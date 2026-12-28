@@ -1,0 +1,170 @@
+//! Serves `/stream/*` directly. Playlists and subtitles always come through
+//! here. In production the reverse proxy serves the media itself, and this
+//! passes the same bytes along when there is no proxy in front.
+
+use std::sync::Arc;
+
+use axum::{
+    body::Body,
+    extract::State,
+    http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header},
+    response::Response,
+};
+
+use crate::{
+    app::App,
+    error::{Error, Result},
+    gate::{Grant, Kind, authorize},
+    leases::{Minter, save_resources},
+    manifest::{self, Refused},
+    upstream::Upstream,
+    util::now,
+};
+
+const MAX_PLAYLIST_BYTES: usize = 16 * 1024 * 1024;
+/// Everything else, cookies above all, stays on the upstream side.
+const RETURNED: &[HeaderName] = &[
+    header::CONTENT_LENGTH,
+    header::CONTENT_RANGE,
+    header::ACCEPT_RANGES,
+    header::ETAG,
+    header::LAST_MODIFIED,
+];
+
+impl From<Refused> for Error {
+    fn from(refused: Refused) -> Self {
+        Self::Upstream(refused.to_string())
+    }
+}
+
+pub async fn serve(
+    State(app): State<Arc<App>>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Result<Response> {
+    let path = uri
+        .path_and_query()
+        .map_or("", |both| both.as_str())
+        .to_owned();
+    let grant = app.db.read(move |db| authorize(db, &path, now())).await?;
+    let upstream = app
+        .upstream
+        .as_ref()
+        .ok_or_else(|| Error::Upstream("no media server is configured".into()))?;
+    match grant.kind {
+        Kind::Playlist => playlist(&app, upstream, grant).await,
+        _ => media(upstream, &grant, method, &headers).await,
+    }
+}
+
+async fn playlist(app: &App, upstream: &Upstream, grant: Grant) -> Result<Response> {
+    let mut answer = upstream
+        .fetch(Method::GET, &grant.upstream_path, &HeaderMap::new())
+        .await?;
+    if !answer.status().is_success() {
+        return Err(Error::Upstream(format!("playlist: {}", answer.status())));
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = answer.chunk().await? {
+        bytes.extend_from_slice(&chunk);
+        if bytes.len() > MAX_PLAYLIST_BYTES {
+            return Err(Refused("too large").into());
+        }
+    }
+    let text = String::from_utf8(bytes).map_err(|_| Refused("not text"))?;
+
+    let mut minter = Minter {
+        upstream,
+        key: &grant.key,
+        lease_id: &grant.path.lease_id,
+        generation: grant.path.generation,
+        expires_at: grant.path.expires_at,
+        rows: Vec::new(),
+    };
+    let rewritten = manifest::rewrite::<Error>(&text, |kind, uri| {
+        let leaf = child_leaf(kind, uri).ok_or(Refused("a segment has an unknown type"))?;
+        minter.mint(kind, &grant.upstream_path, uri, leaf)
+    })?;
+    // Nothing should be left to find. If something is, nobody receives it.
+    if rewritten.contains(upstream.token()) || rewritten.contains(&upstream.origin()) {
+        return Err(Refused("an upstream address was left in").into());
+    }
+    let rows = std::mem::take(&mut minter.rows);
+    let (lease_id, generation) = (grant.path.lease_id, grant.path.generation);
+    app.db
+        .write(move |db| save_resources(db, &lease_id, generation, &rows))
+        .await?;
+    respond(StatusCode::OK, "m3u8", Body::from(rewritten))
+}
+
+fn child_leaf(kind: Kind, uri: &str) -> Option<&'static str> {
+    if kind == Kind::Playlist {
+        return Some("media.m3u8");
+    }
+    let path = uri.split(['?', '#']).next()?.to_ascii_lowercase();
+    match path.rsplit('.').next()? {
+        "ts" => Some("segment.ts"),
+        "m4s" => Some("segment.m4s"),
+        "mp4" => Some("segment.mp4"),
+        "aac" => Some("segment.aac"),
+        "vtt" => Some("subtitles.vtt"),
+        _ => None,
+    }
+}
+
+async fn media(
+    upstream: &Upstream,
+    grant: &Grant,
+    method: Method,
+    headers: &HeaderMap,
+) -> Result<Response> {
+    let answer = upstream
+        .fetch(method, &grant.upstream_path, headers)
+        .await?;
+    let status = answer.status();
+    if !matches!(
+        status,
+        StatusCode::OK | StatusCode::PARTIAL_CONTENT | StatusCode::RANGE_NOT_SATISFIABLE
+    ) {
+        return Err(Error::Upstream(format!("{:?}: {status}", grant.kind)));
+    }
+    let kept: Vec<_> = RETURNED
+        .iter()
+        .filter_map(|name| Some((name.clone(), answer.headers().get(name)?.clone())))
+        .collect();
+    let extension = grant.path.leaf.rsplit('.').next().unwrap_or_default();
+    let mut response = respond(status, extension, Body::from_stream(answer.bytes_stream()))?;
+    response.headers_mut().extend(kept);
+    Ok(response)
+}
+
+/// The type comes from the signed leaf and never from upstream, so an upstream
+/// error page cannot run as a page on Strimi's own address.
+fn respond(status: StatusCode, extension: &str, body: Body) -> Result<Response> {
+    let content_type = match extension {
+        "m3u8" => "application/vnd.apple.mpegurl",
+        "vtt" => "text/vtt; charset=utf-8",
+        "ass" => "text/x-ssa; charset=utf-8",
+        "ts" => "video/mp2t",
+        "m4s" | "mp4" => "video/mp4",
+        "aac" => "audio/aac",
+        "jpg" => "image/jpeg",
+        "ttf" => "font/ttf",
+        "otf" => "font/otf",
+        "ttc" => "font/collection",
+        "woff" => "font/woff",
+        "woff2" => "font/woff2",
+        _ => "application/octet-stream",
+    };
+    let mut response = Response::new(body);
+    *response.status_mut() = status;
+    let out = response.headers_mut();
+    out.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    // A cached segment would outlive a revoked lease.
+    out.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    Ok(response)
+}

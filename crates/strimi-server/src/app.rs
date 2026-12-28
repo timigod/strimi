@@ -1,0 +1,160 @@
+use std::sync::Arc;
+
+use axum::{
+    Json, Router,
+    extract::{DefaultBodyLimit, Request, State},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use serde_json::{Value, json};
+use tokio::sync::Notify;
+use tower_http::compression::CompressionLayer;
+
+use crate::{
+    auth,
+    config::Config,
+    db::Db,
+    error::{Error, Result},
+    gate, leases, library, preferences, stream,
+    upstream::Upstream,
+    web,
+};
+
+pub struct App {
+    pub config: Config,
+    pub db: Db,
+    pub upstream: Option<Upstream>,
+    /// Wakes the worker when an encoding should stop now.
+    pub stops: Notify,
+}
+
+const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; \
+    script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; \
+    media-src 'self' blob:; img-src 'self' data:; style-src 'self'; \
+    object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+
+impl App {
+    pub fn new(config: Config) -> Result<Arc<Self>> {
+        let db = Db::open(&config.data_dir)?;
+        let upstream = config.upstream.clone().map(Upstream::new).transpose()?;
+        Ok(Arc::new(Self {
+            config,
+            db,
+            upstream,
+            stops: Notify::new(),
+        }))
+    }
+}
+
+pub fn router(app: Arc<App>) -> Router {
+    let api = Router::new()
+        .route("/capabilities", get(capabilities))
+        .route(
+            "/session",
+            get(auth::show).post(auth::sign_in).delete(auth::sign_out),
+        )
+        .route("/session/demo", post(auth::start_demo))
+        .route("/session/everywhere", post(auth::sign_out_everywhere))
+        .route(
+            "/preferences",
+            get(preferences::show).put(preferences::save),
+        )
+        .route("/titles", get(library::titles))
+        .route("/activity", get(library::activity))
+        .route("/watch/leases", post(leases::create))
+        .route("/watch/leases/{lease_id}/revoke", post(leases::revoke))
+        .route("/watch/progress", post(library::progress))
+        .route("/watch/stop", post(leases::stop).delete(leases::stop))
+        .route("/internal/stream-gate", get(gate::stream_gate))
+        .fallback(|| async { Error::new(StatusCode::NOT_FOUND, "not_found", "Not found.") })
+        .layer(middleware::from_fn(same_site_writes))
+        .layer(DefaultBodyLimit::max(64 * 1024));
+
+    Router::new()
+        .nest("/api", api)
+        .fallback(get(web::serve))
+        .layer(CompressionLayer::new())
+        // Added after compression: media must keep its exact bytes and ranges.
+        .route("/healthz", get(|| async { Json(json!({ "ok": true })) }))
+        .route("/stream/{*path}", get(stream::serve))
+        .layer(middleware::from_fn(security_headers))
+        .with_state(app)
+}
+
+/// Refuses writes another site starts. Browsers always say where a write came
+/// from, so one that says nothing did not come from a browser with a cookie.
+async fn same_site_writes(request: Request, next: Next) -> Response {
+    let safe = matches!(*request.method(), Method::GET | Method::HEAD);
+    if safe || from_this_site(request.headers()) {
+        return next.run(request).await;
+    }
+    Error::new(
+        StatusCode::FORBIDDEN,
+        "other_site",
+        "This came from another site.",
+    )
+    .into_response()
+}
+
+fn from_this_site(headers: &HeaderMap) -> bool {
+    let text = |name: &str| headers.get(name).map(|value| value.to_str().unwrap_or("?"));
+    if let Some(site) = text("sec-fetch-site") {
+        return matches!(site, "same-origin" | "none");
+    }
+    match (text("origin"), text("host")) {
+        (None, _) => true,
+        (Some(origin), Some(host)) => origin
+            .split_once("://")
+            .is_some_and(|(_, authority)| authority.eq_ignore_ascii_case(host)),
+        (Some(_), None) => false,
+    }
+}
+
+async fn security_headers(request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    let fixed = [
+        (header::CONTENT_SECURITY_POLICY, CONTENT_SECURITY_POLICY),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        (header::REFERRER_POLICY, "no-referrer"),
+    ];
+    for (name, value) in fixed {
+        headers.insert(name, HeaderValue::from_static(value));
+    }
+    headers
+        .entry(header::CACHE_CONTROL)
+        .or_insert(HeaderValue::from_static("no-store"));
+    response
+}
+
+/// What this server can do. The web app shows a control only when it is here,
+/// so one build fits every kind of server.
+async fn capabilities(State(app): State<Arc<App>>) -> Result<Json<Value>> {
+    let people: i64 = app
+        .db
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT COUNT(*) FROM users WHERE role <> 'guest'",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+        .await?;
+    let mode = match (app.config.demo, people) {
+        (true, _) => "demo",
+        (false, 0 | 1) => "solo",
+        _ => "friends",
+    };
+    let streaming = app.upstream.is_some();
+    Ok(Json(json!({
+        "version": 1,
+        "mode": mode,
+        "ratings": { "available": false, "provider": null },
+        "reviews": { "available": false, "sources": [] },
+        "diary": { "available": false, "providers": [] },
+        "streaming": { "available": streaming, "burnIn": streaming },
+        "cast": { "available": false, "receiverId": null },
+    })))
+}
