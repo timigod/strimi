@@ -12,9 +12,9 @@ async function open(run, title = FILM) {
   await videoIs(page, () => document.querySelector('video').currentTime > 0.1 && !document.querySelector('.spinner'))
 }
 
-const wake = (page) => page.locator('.surface').dispatchEvent('pointermove', { pointerType: 'mouse', pointerId: 99 })
+export const wake = (page) => page.locator('.surface').dispatchEvent('pointermove', { pointerType: 'mouse', pointerId: 99 })
 /** Shows the controls and presses one. On a busy machine they can fade before the press, so it is tried again. */
-const press = async (page, name) => {
+export const press = async (page, name) => {
   for (let tries = 1; ; tries += 1) {
     await wake(page)
     try {
@@ -28,7 +28,7 @@ const back = async (page) => {
   await press(page, 'Back')
   await page.waitForFunction(() => !document.querySelector('.app-shell').inert)
 }
-const panel = async (page, name) => {
+export const panel = async (page, name) => {
   await press(page, name)
   await page.locator('.panel').waitFor()
 }
@@ -38,8 +38,8 @@ const settled = async (page) => {
   await videoIs(page, () => document.querySelector('video').clientHeight === innerHeight)
   await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))))
 }
-const choose = (page, name) => page.getByRole('radio', { name, exact: true }).first().check({ force: true })
-const until = async (test, limitMs = 6_000) => {
+export const choose = (page, name) => page.getByRole('radio', { name, exact: true }).first().check({ force: true })
+export const until = async (test, limitMs = 6_000) => {
   const end = performance.now() + limitMs
   while (performance.now() < end) {
     if (await test()) return true

@@ -1,0 +1,179 @@
+/** Files as release groups make them, and the player inside another program's pages. */
+import { RELEASE } from '../lib/media-server.mjs'
+import { choose, panel, press, until } from './one-thing.mjs'
+import { time, tooLow, videoIs } from './walk.mjs'
+
+const LONG = 'A name for a track that is much too long to fit on a single row of this list'
+
+/** How far the chosen row is inside the list, once the page has settled. */
+const rowInList = (page) => page.evaluate(async () => {
+  await new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)))
+  const [inner, row] = [document.querySelector('.options.short'), document.querySelector('.options.short label:has(:checked)')].map((one) => one.getBoundingClientRect())
+  return { above: row.top - inner.top, below: inner.bottom - row.bottom, top: document.querySelector('.panel').scrollTop }
+})
+
+/** Thirty languages, a marked dub, and styled subtitles that can be made plain. */
+export async function manyTracks(run) {
+  const { page, origin, check, media, viewer, shot } = run
+  await page.goto(`${origin}/app/watch/${RELEASE.Id}`)
+  await videoIs(page, () => document.querySelector('video').currentTime > 0.1)
+  const play = media.playsOf(viewer).at(-1)
+  const master = media.requests.find((request) => request.raw.includes('/master.m3u8') && request.url.searchParams.get('PlaySessionId') === play)
+  check('English is played, not the marked dub', master.url.searchParams.get('AudioStreamIndex') === '3', master.raw)
+
+  await panel(page, 'Subtitles and sound')
+  const names = await page.locator('.panel .options label').allTextContents()
+  check('English comes first, then the rest by name', names.slice(0, 5).join('; ') === 'Off; English; English, Styled; Arabic; Chinese', names)
+  check('sound has short names', names.slice(-3).join('; ') === 'Turkish, 5.1; English, Commentary; English, 5.1', names)
+  check('no name of a release group is shown', names.every((name) => !/GRP|SUBRIP|Dolby/.test(name)), names)
+  check('subtitles start out off', await page.getByRole('radio', { name: 'Off', exact: true }).isChecked())
+
+  /** The groups that are cut off or out of sight before anything is scrolled. */
+  const outOfView = (groups) => page.evaluate((wanted) => {
+    const sheet = document.querySelector('.panel').getBoundingClientRect()
+    const parts = [...document.querySelectorAll('.panel legend, .panel .field > span')]
+    return wanted.filter((name) => {
+      const box = parts.find((one) => one.textContent === name)?.parentElement.getBoundingClientRect()
+      return !box || box.top < sheet.top || box.top + 44 > sheet.bottom
+    })
+  }, groups)
+  const list = await page.evaluate(() => {
+    const { clientHeight, scrollHeight } = document.querySelector('.options.short')
+    return { clientHeight, scrollHeight }
+  })
+  check('the long list scrolls inside a few rows', list.clientHeight <= 200 && list.scrollHeight > 1_200, list)
+  await choose(page, 'English')
+  const STYLE = ['Size', 'Weight', 'Behind the words', 'Height']
+  await page.getByText('Behind the words').waitFor()
+  const hidden = await outOfView(['Subtitles', ...STYLE, 'Sound'])
+  check('style and sound are in view under it', hidden.length === 0, hidden)
+  await shot('dark-player-many-subtitles')
+
+  // The dot of a chosen row keeps clear of its words, also where those wrap.
+  const dot = await page.evaluate((words) => {
+    const span = document.querySelector('.options.short input:checked + span')
+    const before = span.firstChild.data
+    span.firstChild.data = words
+    const text = document.createRange()
+    text.selectNodeContents(span)
+    const mark = getComputedStyle(span, '::after')
+    const inner = span.getBoundingClientRect().right - parseFloat(getComputedStyle(span).paddingRight)
+    const seen = { width: mark.width, rows: text.getClientRects().length, gap: inner - parseFloat(mark.width) - text.getBoundingClientRect().right }
+    span.firstChild.data = before
+    return seen
+  }, LONG)
+  check('the dot is whole and clear of a name that wraps', dot.width === '8px' && dot.rows > 1 && dot.gap >= 9.9, dot)
+
+  // A film that stands still at a moment when something is said.
+  await page.evaluate(() => {
+    const video = document.querySelector('video')
+    video.pause()
+    video.currentTime = 9.5
+  })
+  const words = page.locator('.over-picture p')
+  const drawn = async () => ({ canvas: await page.locator('canvas').isVisible(), words: await words.count() })
+  const isStyled = async () => {
+    const { canvas, words: lines } = await drawn()
+    return canvas && lines === 0
+  }
+  const isPlain = async () => {
+    const { canvas, words: lines } = await drawn()
+    return !canvas && lines > 0
+  }
+  await choose(page, 'English, Styled')
+  check('a styled track starts out styled', await until(isStyled) && await page.getByRole('radio', { name: 'Styled', exact: true }).isChecked(), await drawn())
+  check('with no style of our own to pick', (await outOfView(STYLE)).length === STYLE.length)
+  await choose(page, 'Plain')
+  check('Plain shows the same words as captions', await until(isPlain), await drawn())
+  const fontSize = () => words.first().evaluate((element) => parseFloat(getComputedStyle(element).fontSize))
+  await choose(page, 'S')
+  const small = await fontSize()
+  await choose(page, 'XL')
+  check('and size works on them at once', await fontSize() > small, { small, large: await fontSize() })
+  await choose(page, 'M')
+  const under = await outOfView(['Subtitles', 'Look', ...STYLE, 'Sound'])
+  check('everything is still in view with that choice', under.length === 0, under)
+  const low = await tooLow(page, '.panel')
+  check('every choice is at least 44 px high', low.length === 0, low)
+  await shot('dark-player-plain-subtitles')
+  const kept = await rowInList(page)
+  check('and so is the chosen row', kept.above >= 0 && kept.below >= 0, kept)
+  await choose(page, 'Styled')
+  check('Styled brings the drawing back', await until(isStyled), await drawn())
+
+  for (const name of ['Plain', 'Styled', 'Plain']) await choose(page, name)
+  await until(isPlain)
+  await page.waitForTimeout(500)
+  check('quick changes leave only the last one', await isPlain(), await drawn())
+
+  // Another stream of the same film keeps the choice. Another track does not.
+  const plays = media.playsOf(viewer).length
+  await page.keyboard.press('Escape')
+  await panel(page, 'Quality')
+  await choose(page, 'Save data')
+  await until(() => media.playsOf(viewer).length > plays)
+  await videoIs(page, () => !document.querySelector('.spinner') && document.querySelector('video').readyState >= 2)
+  check('a change of quality keeps it plain', await until(isPlain), { ...await drawn(), at: await time(page) })
+  await page.keyboard.press('Escape')
+  await panel(page, 'Subtitles and sound')
+  await choose(page, 'Off')
+  await choose(page, 'English, Styled')
+  check('picked again, it is styled again', await until(isStyled), await drawn())
+
+  await choose(page, 'Vietnamese')
+  await page.keyboard.press('Escape')
+  await panel(page, 'Subtitles and sound')
+  const chosen = await rowInList(page)
+  check('the list opens at the chosen row', chosen.above >= 0 && chosen.below >= 0 && chosen.top === 0, chosen)
+}
+
+/** Where Back and the other player lead when another program opened this one. */
+export async function waysOut(run) {
+  const { page, origin, check, shot } = run
+  const link = page.getByRole('link', { name: 'Switch to classic player' })
+  const start = async (query) => {
+    await page.goto(`${origin}/app/watch/${RELEASE.Id}${query}`)
+    await page.getByRole('button', { name: 'Quality', exact: true }).waitFor({ state: 'attached' })
+    await page.evaluate(() => (window.samePage = true))
+  }
+  const at = () => page.evaluate(() => ({ path: location.pathname + location.search, samePage: window.samePage === true }))
+
+  await start(`?back=${encodeURIComponent('/app/library?from=shelf')}`)
+  await press(page, 'Back')
+  await page.waitForURL(`${origin}/app/library?from=shelf`)
+  check('Back goes to the page that was asked for, as a new page', !(await at()).samePage, await at())
+
+  for (const bad of ['javascript:alert(1)', '//evil.com', 'https://evil.com', '/\\evil.com', '/app/../healthz', '/healthz']) {
+    const named = encodeURIComponent(bad)
+    await start(`?back=${named}&fallback=${named}`)
+    await panel(page, 'Quality')
+    check(`${bad} is no other player`, await link.count() === 0)
+    await page.keyboard.press('Escape')
+    await press(page, 'Back')
+    await until(async () => (await at()).path === '/app')
+    const after = await at()
+    check(`${bad} is no way back`, after.path === '/app' && after.samePage, after)
+  }
+
+  await start('')
+  await panel(page, 'Quality')
+  check('by itself there is no other player to go to', await link.count() === 0)
+
+  await start(`?fallback=${encodeURIComponent('/watch/42?t=90')}`)
+  await panel(page, 'Quality')
+  const { height } = await link.boundingBox()
+  check('the other player is offered under Quality', await link.getAttribute('href') === '/watch/42?t=90' && height >= 44, height)
+  await shot('dark-player-other-player')
+  await link.click()
+  await page.waitForURL(`${origin}/watch/42?t=90`)
+  check('and the link goes there', true)
+
+  await page.route('**/api/watch/leases', (route) => route.fulfill({ status: 502, contentType: 'application/json', body: '{}' }))
+  await start('?fallback=/watch/42')
+  await page.locator('.notice').waitFor()
+  check('it is offered when a film does not play', await page.locator('.notice').getByRole('link').getAttribute('href') === '/watch/42')
+  await shot('dark-player-failed-other-player')
+  await start('')
+  await page.locator('.notice').waitFor()
+  check('and by itself that offers nothing more', await page.locator('.notice').getByRole('link').count() === 0)
+}

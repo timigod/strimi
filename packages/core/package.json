@@ -9,6 +9,7 @@
     ".": "./src/index.ts",
     "./abr": "./src/abr.ts",
     "./subtitles": "./src/subtitles.ts",
-    "./interaction-contract": "./src/interaction-contract.ts"
+    "./interaction-contract": "./src/interaction-contract.ts",
+    "./way-out": "./src/way-out.ts"
   }
 }

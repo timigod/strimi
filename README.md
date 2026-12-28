@@ -75,6 +75,15 @@ curl http://127.0.0.1:8640/api/internal/viewer-handoff \
 
 Keep `/api/internal` off the public address. The Caddyfile above does.
 
+A page on the same site can open `/app/watch/<id>` with two addresses of its own:
+
+| | |
+| --- | --- |
+| `?back=/app/...` | Where Back leads |
+| `?fallback=/watch/...` | Another player, offered under Quality and when a film does not play |
+
+Each has to be a plain path that starts as shown. Anything else is ignored.
+
 ### Container
 
 ```sh
@@ -115,11 +124,19 @@ first tap, and lets quality or subtitles change without closing the player.
 **A small shell.** The first visit downloads at most 25 KiB of HTML, CSS and
 code, gzipped. The player arrives when somebody presses play.
 
+**Sound and subtitles to start with.** English sound comes before a dub that the
+file marks, and commentary is never picked while there is anything else. Without
+English, the file decides. Subtitles start in English when the sound is in
+another language. With English sound, only a track of signs and foreign lines is
+on, or an English one that the file marks. Names say the language and what sets
+a track apart, never what the file calls it.
+
 **Subtitles.** Plain ones are drawn by the app in the size and style you pick.
 Styled ones (ASS and SSA) are drawn on a canvas with the browser's own text, in
 the fonts that came with the video. Place, font, size, colour, weight and slant
 are kept. Movement, fades, karaoke and drawn shapes are not: those lines stand
-still, and the shapes are left out.
+still, and the shapes are left out. They can also be shown plain, in your own
+size and style.
 
 ## Work on it
 

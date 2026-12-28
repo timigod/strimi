@@ -57,6 +57,27 @@ const STREAMS = [
 
 /** Reachable by its address only, like everything past the end of a long list. */
 export const UNLISTED = { ...ITEMS[0], ...episode(539, 'Harbour Patrol', 9, 14, 'Low Tide') }
+/**
+ * A file the way release groups make them: their own dub first and marked, their
+ * name on everything, and subtitles in every language in no order.
+ */
+export const RELEASE = { ...ITEMS[0], ...episode(77, 'Harbour Patrol', 1, 1, 'Long Shadows') }
+const LANGUAGES = {
+  tae: 'Tariana', chi: 'Chinese', tur: 'Turkish', ara: 'Arabic', vie: 'Vietnamese', fre: 'French', ger: 'German', spa: 'Spanish', ita: 'Italian',
+  por: 'Portuguese', rus: 'Russian', pol: 'Polish', dut: 'Dutch', swe: 'Swedish', nor: 'Norwegian', dan: 'Danish', fin: 'Finnish', cze: 'Czech',
+  hun: 'Hungarian', rum: 'Romanian', gre: 'Greek', heb: 'Hebrew', hin: 'Hindi', tha: 'Thai', ind: 'Indonesian', may: 'Malay', kor: 'Korean', ukr: 'Ukrainian',
+}
+const RELEASE_STREAMS = [
+  { Type: 'Video', Codec: 'hevc' },
+  { Type: 'Audio', Codec: 'eac3', Language: 'tur', Title: 'GRP', Channels: 6, IsDefault: true, DisplayTitle: 'GRP - Turkish - Dolby Digital Plus + Dolby Atmos - 5.1 - Default' },
+  { Type: 'Audio', Codec: 'aac', Language: 'eng', Title: 'GRP Commentary', Channels: 2, DisplayTitle: 'GRP Commentary - English - AAC - Stereo' },
+  { Type: 'Audio', Codec: 'eac3', Language: 'eng', Title: 'GRP', Channels: 6, DisplayTitle: 'GRP - English - Dolby Digital Plus - 5.1' },
+  ...Object.entries(LANGUAGES).map(([code, name]) => ({
+    Type: 'Subtitle', Codec: 'subrip', Language: code, Title: `GRP | ${code.toUpperCase()}`, IsDefault: code === 'tae', DisplayTitle: `GRP | ${code.toUpperCase()} - ${name} - SUBRIP`,
+  })),
+  { Type: 'Subtitle', Codec: 'ass', Language: 'eng', Title: 'GRP', DisplayTitle: 'GRP - English - ASS' },
+  { Type: 'Subtitle', Codec: 'subrip', Language: 'eng', Title: 'GRP', DisplayTitle: 'GRP - English - SUBRIP' },
+].map((stream, index) => ({ Index: index, ...stream }))
 const PICTURE = Buffer.from('/9j/2wBDAAEBAQ==', 'base64')
 
 export async function startMediaServer({ port = 0 } = {}) {
@@ -125,7 +146,7 @@ export async function startMediaServer({ port = 0 } = {}) {
       if (url.pathname === '/Users/Me') return send(400, '')
       if (parts[0] === 'Users' && parts.length === 2) return parts[1].startsWith('jf-') ? json({ Id: parts[1] }) : send(404, '')
       if (parts[0] === 'Users' && parts[2] === 'Items') {
-        const item = [...ITEMS, UNLISTED].find((one) => one.Id === parts[3])
+        const item = [...ITEMS, UNLISTED, RELEASE].find((one) => one.Id === parts[3])
         return item ? json({ ...item, UserData: placeOf(parts[1], item.Id) }) : send(404, '')
       }
       if (parts[0] === 'Sessions' && parts[1] === 'Playing' && request.method === 'POST') {
@@ -147,7 +168,7 @@ export async function startMediaServer({ port = 0 } = {}) {
         plays += 1
         Object.assign(seen, { viewer: query.get('userId'), play: `play${plays}` })
         return json({ PlaySessionId: `play${plays}`, MediaSources: [{
-          Id: SOURCE, RunTimeTicks: 24 * TICKS, DefaultAudioStreamIndex: 1, MediaStreams: STREAMS,
+          Id: SOURCE, RunTimeTicks: 24 * TICKS, DefaultAudioStreamIndex: 1, MediaStreams: parts[1] === RELEASE.Id ? RELEASE_STREAMS : STREAMS,
           MediaAttachments: [
             { Index: 6, FileName: 'StrimiSign.ttf', MimeType: 'application/x-truetype-font' },
             { Index: 7, FileName: 'cover.jpg', MimeType: 'image/jpeg' },

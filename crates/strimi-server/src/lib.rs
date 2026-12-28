@@ -13,6 +13,7 @@ pub mod preferences;
 pub mod reports;
 pub mod signing;
 pub mod stream;
+pub mod tracks;
 pub mod upstream;
 pub mod util;
 pub mod web;

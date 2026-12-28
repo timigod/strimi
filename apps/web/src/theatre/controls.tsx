@@ -4,9 +4,9 @@ import {
 import type { GestureEvent, GestureState, Quality } from '@strimi/core'
 import { batch, createEffect, createMemo, createSignal, For, onCleanup, onMount, Show } from 'solid-js'
 import type { JSX } from 'solid-js'
-import { leaveWatching } from '../router.ts'
+import { leaveWatching, wayOut } from '../router.ts'
 import * as icons from '../ui/icons.tsx'
-import { clock, share } from '../ui/parts.tsx'
+import { clock, Segments, share } from '../ui/parts.tsx'
 import { SubtitleControls, SubtitleStage } from '../ui/subtitles.tsx'
 import type { Playback } from './playback.ts'
 
@@ -183,6 +183,7 @@ export function Controls(props: { playback: Playback; root: HTMLElement }): JSX.
             <button class="button primary" type="button" onClick={playback.retry}>Play again</button>
             <button class="button" type="button" onClick={leaveWatching}>Go back</button>
           </div>
+          <OtherPlayer />
         </div>
       </Show>
     </>
@@ -362,11 +363,23 @@ function Options<T>(props: {
   choose: (value: T) => void
   /** Puts short names next to each other. */
   sideBySide?: boolean
+  /** Keeps a long list to a few rows that scroll by themselves. */
+  short?: boolean
 }): JSX.Element {
+  let list!: HTMLDivElement
+  onMount(() => {
+    // Also when the list gives up rows to what appears under it.
+    const observer = new ResizeObserver(() => {
+      const chosen = list.querySelector<HTMLElement>('label:has(:checked)')
+      if (chosen) list.scrollTop = chosen.offsetTop - (list.clientHeight - chosen.offsetHeight) / 2
+    })
+    observer.observe(list)
+    onCleanup(() => observer.disconnect())
+  })
   return (
     <fieldset class="choices">
       <legend>{props.legend}</legend>
-      <div class="options" classList={{ 'side-by-side': props.sideBySide === true }}>
+      <div class="options" ref={list} classList={{ 'side-by-side': props.sideBySide === true, short: props.short === true }}>
         <For each={props.options}>
           {(option) => (
             <label>
@@ -380,8 +393,12 @@ function Options<T>(props: {
   )
 }
 
+const LOOKS = [['styled', 'Styled'], ['plain', 'Plain']] as const
+
 function SubtitlePanel(props: { playback: Playback }): JSX.Element {
   const lease = () => props.playback.lease()
+  const subtitle = () => props.playback.subtitle()
+  const hasLooks = () => subtitle()?.kind === 'styled' && Boolean(subtitle()?.captionsUrl)
   const subtitles = createMemo(() => [
     { value: undefined, label: 'Off' },
     ...(lease()?.subtitles ?? []).map((track) => ({ value: track, label: track.label })),
@@ -390,11 +407,14 @@ function SubtitlePanel(props: { playback: Playback }): JSX.Element {
   return (
     <div class="panel" role="group" aria-label="Subtitles and sound">
       <Options
-        legend="Subtitles" name="subtitle-track" options={subtitles()}
-        chosen={(track) => track?.index === props.playback.subtitle()?.index}
-        choose={(track) => void props.playback.showSubtitle(track)}
+        legend="Subtitles" name="subtitle-track" options={subtitles()} short
+        chosen={(track) => track?.index === subtitle()?.index}
+        choose={props.playback.setSubtitles}
       />
-      <Show when={props.playback.subtitle()?.kind === 'text'}><SubtitleControls name="player" /></Show>
+      <Show when={hasLooks()}>
+        <Segments legend="Look" name="subtitle-look" options={LOOKS} value={props.playback.plain() ? 'plain' : 'styled'} onChange={(look) => props.playback.setPlainSubtitles(look === 'plain')} />
+      </Show>
+      <Show when={subtitle()?.kind === 'text' || (hasLooks() && props.playback.plain())}><SubtitleControls name="player" /></Show>
       <Show when={audio().length > 1}>
         <Options
           legend="Sound" name="audio-track" options={audio()} sideBySide
@@ -418,6 +438,12 @@ function QualityPanel(props: { playback: Playback }): JSX.Element {
   return (
     <div class="panel" role="group" aria-label="Quality">
       <Options legend="Quality" name="quality" options={options()} chosen={(value) => value === props.playback.quality()} choose={props.playback.setQuality} />
+      <OtherPlayer />
     </div>
   )
+}
+
+/** Only there when the program that opened this one has a player of its own. */
+function OtherPlayer(): JSX.Element {
+  return <Show when={wayOut('fallback', '/watch')}>{(path) => <a class="link small" href={path()}>Switch to classic player</a>}</Show>
 }

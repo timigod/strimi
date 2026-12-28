@@ -61,6 +61,8 @@ struct Media {
     failing_places: AtomicU16,
     /// Who the token belongs to. A key belongs to nobody.
     owner: Mutex<Option<&'static str>>,
+    /// The tracks of the title, and the sound marked to play, when a test has its own.
+    tracks: Mutex<Option<(i32, Value)>>,
 }
 
 impl Media {
@@ -248,25 +250,26 @@ async fn start_media() -> (Arc<Media>, String) {
     let app = Router::new()
         .route(
             "/jf/Items",
-            get(|| async {
-                Json(json!({ "Items": [title(ITEM)] }))
-            }),
+            get(|| async { Json(json!({ "Items": [title(ITEM)] })) }),
         )
         .route(
             "/jf/Items/{id}/PlaybackInfo",
             post(|State(media): State<Arc<Media>>| async move {
                 let play = media.plays.fetch_add(1, Ordering::Relaxed) + 1;
+                let (sound, streams) = media.tracks.lock().unwrap().clone().unwrap_or_else(|| {
+                    (1, json!([
+                        { "Index": 0, "Type": "Video", "Codec": "h264" },
+                        { "Index": 1, "Type": "Audio", "Codec": "aac", "Language": "eng" },
+                        { "Index": 2, "Type": "Subtitle", "Codec": "subrip", "Language": "eng" },
+                        { "Index": 3, "Type": "Subtitle", "Codec": "ass" },
+                        { "Index": 4, "Type": "Subtitle", "Codec": "PGSSUB" }
+                    ]))
+                });
                 Json(json!({
                     "PlaySessionId": format!("play-{play}"),
                     "MediaSources": [{
-                        "Id": "src", "RunTimeTicks": 240_000_000, "DefaultAudioStreamIndex": 1,
-                        "MediaStreams": [
-                            { "Index": 0, "Type": "Video", "Codec": "h264" },
-                            { "Index": 1, "Type": "Audio", "Codec": "aac", "Language": "eng" },
-                            { "Index": 2, "Type": "Subtitle", "Codec": "subrip", "Language": "eng" },
-                            { "Index": 3, "Type": "Subtitle", "Codec": "ass" },
-                            { "Index": 4, "Type": "Subtitle", "Codec": "PGSSUB" }
-                        ],
+                        "Id": "src", "RunTimeTicks": 240_000_000, "DefaultAudioStreamIndex": sound,
+                        "MediaStreams": streams,
                         "MediaAttachments": [
                             { "Index": 5, "FileName": "Blocks.ttf", "MimeType": "font/ttf" },
                             { "Index": 6, "FileName": "cover.jpg", "MimeType": "image/jpeg" },
@@ -287,7 +290,9 @@ async fn start_media() -> (Arc<Media>, String) {
         .route(
             "/jf/Videos/{id}/master.m3u8",
             get(|| async {
-                format!("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nmain.m3u8?ApiKey={TOKEN}&A=b%20c\n")
+                format!(
+                    "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nmain.m3u8?ApiKey={TOKEN}&A=b%20c\n"
+                )
             }),
         )
         .route(
@@ -683,6 +688,96 @@ async fn burning_in_a_subtitle_asks_for_it_by_index() {
             400
         );
     }
+}
+
+/// The file of a release group: its own dub first and marked, its name on
+/// everything, and thirty languages in no order.
+#[tokio::test]
+async fn a_release_with_many_tracks_opens_in_english() {
+    let server = Server::start().await;
+    let streams = json!([
+        { "Index": 0, "Type": "Video", "Codec": "hevc" },
+        { "Index": 1, "Type": "Audio", "Codec": "eac3", "Language": "tur", "IsDefault": true,
+          "Title": "Turkseed", "Channels": 8, "ChannelLayout": "5.1.2",
+          "DisplayTitle": "Turkseed - Turkish - Dolby Digital Plus + Dolby Atmos - 5.1.2 - Default" },
+        { "Index": 2, "Type": "Audio", "Codec": "ac3", "Language": "eng", "Title": "Turkseed Commentary",
+          "DisplayTitle": "Turkseed Commentary - English - Stereo", "Channels": 2 },
+        { "Index": 3, "Type": "Audio", "Codec": "eac3", "Language": "eng", "Title": "Turkseed",
+          "DisplayTitle": "Turkseed - English - 5.1", "Channels": 6, "ChannelLayout": "5.1" },
+        { "Index": 4, "Type": "Subtitle", "Codec": "subrip", "Language": "tae", "Title": "TAE",
+          "DisplayTitle": "TAE - Tariana - Default - SUBRIP", "IsDefault": true },
+        { "Index": 5, "Type": "Subtitle", "Codec": "subrip", "Language": "chi", "Title": "CHS | GRP",
+          "DisplayTitle": "CHS | GRP - Chinese - SUBRIP" },
+        { "Index": 6, "Type": "Subtitle", "Codec": "PGSSUB", "Language": "eng",
+          "DisplayTitle": "English - PGSSUB" },
+        { "Index": 7, "Type": "Subtitle", "Codec": "subrip", "Language": "eng", "IsHearingImpaired": true,
+          "DisplayTitle": "English - Hearing Impaired - SUBRIP" },
+        { "Index": 8, "Type": "Subtitle", "Codec": "subrip", "Language": "eng",
+          "DisplayTitle": "English - SUBRIP" }
+    ]);
+    let summary = |lease: &Value| {
+        let names = |kind: &str, mark: &str| -> Vec<String> {
+            let tracks = lease[kind].as_array().unwrap().iter();
+            tracks
+                .map(|track| {
+                    let on = if track[mark] == true { "*" } else { "" };
+                    format!("{}{on}", track["label"].as_str().unwrap())
+                })
+                .collect()
+        };
+        (names("audio", "selected"), names("subtitles", "isDefault"))
+    };
+    let tracks = |marked: i32, streams: &Value| {
+        *server.media.tracks.lock().unwrap() = Some((marked, streams.clone()));
+    };
+    tracks(1, &streams);
+    let ada = server.sign_in("Ada").await;
+    let lease = ada.lease(json!({})).await;
+    let (sound, subtitles) = summary(&lease);
+    assert_eq!(
+        sound,
+        ["Turkish, 7.1", "English, Commentary", "English, 5.1*"]
+    );
+    let listed = [
+        "English",
+        "English, SDH",
+        "English, Picture",
+        "Chinese",
+        "Tariana",
+    ];
+    assert_eq!(subtitles, listed);
+    for name in ["Turkseed", "GRP", "SUBRIP", "Dolby"] {
+        assert!(!lease.to_string().contains(name), "{name}");
+    }
+    server.text(lease["masterUrl"].as_str().unwrap()).await;
+    let master = server.media.requests("master.m3u8").remove(0);
+    assert!(master.contains("AudioStreamIndex=3&"), "{master}");
+
+    // Somebody who asks for the dub gets it, and English words to go with it.
+    let (sound, subtitles) = summary(&ada.lease(json!({ "audioIndex": 1 })).await);
+    assert_eq!(sound[0], "Turkish, 7.1*");
+    assert_eq!(subtitles[0], "English*");
+
+    // English sound with a track of only the foreign lines.
+    let mut forced = streams.clone();
+    forced[8]["IsForced"] = json!(true);
+    tracks(1, &forced);
+    let (_, subtitles) = summary(&ada.lease(json!({})).await);
+    assert_eq!(subtitles[0], "English, Signs*");
+    assert_eq!(subtitles.join(" ").matches('*').count(), 1);
+
+    // Nothing in English to prefer.
+    tracks(
+        1,
+        &json!([
+            { "Index": 1, "Type": "Audio", "Language": "kor", "Channels": 2, "IsDefault": true },
+            { "Index": 2, "Type": "Subtitle", "Codec": "subrip", "Language": "chi", "IsDefault": true },
+            { "Index": 3, "Type": "Subtitle", "Codec": "subrip", "Language": "ara", "IsForced": true }
+        ]),
+    );
+    let (sound, subtitles) = summary(&ada.lease(json!({})).await);
+    assert_eq!(sound, ["Korean, Stereo*"]);
+    assert_eq!(subtitles, ["Arabic, Signs", "Chinese"]);
 }
 
 #[tokio::test]

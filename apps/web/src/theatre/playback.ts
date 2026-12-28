@@ -52,6 +52,8 @@ function build({ root, video, canvas, track }: TheatreElements) {
   const [quality, setQualityChoice] = createSignal<Quality>('auto')
   const [bitrate, setBitrate] = createSignal<Bitrate>()
   const [subtitle, setSubtitle] = createSignal<SubtitleTrack>()
+  /** On when a styled track is shown as plain captions, in the size and look somebody chose. */
+  const [plain, setPlain] = createSignal(false)
   const [allCues, setAllCues] = createSignal<Cue[]>([])
   /** On while the browser draws the captions itself, in its own full screen. */
   const [nativeCaptions, setNativeCaptions] = createSignal(false)
@@ -92,6 +94,8 @@ function build({ root, video, canvas, track }: TheatreElements) {
   let lastSeenAt: number | undefined
   let frame = 0
   let styled: StyledTrack | undefined
+  /** Goes up whenever other subtitles are asked for, or the same ones another way. */
+  let asked = 0
 
   const now = () => performance.now()
   const phone = video as AirPlayVideo
@@ -108,6 +112,7 @@ function build({ root, video, canvas, track }: TheatreElements) {
     batch(() => {
       setLease(undefined)
       setSubtitle(undefined)
+      setPlain(false)
       setAllCues([])
       setPositionMs(0)
       setBufferedMs(0)
@@ -428,8 +433,22 @@ function build({ root, video, canvas, track }: TheatreElements) {
     reload()
   }
 
+  /** Somebody's own choice. A styled track starts out the way it was made. */
+  function setSubtitles(next: SubtitleTrack | undefined): void {
+    setPlain(false)
+    void showSubtitle(next)
+  }
+
+  function setPlainSubtitles(on: boolean): void {
+    setPlain(on)
+    void showSubtitle(subtitle())
+  }
+
   async function showSubtitle(next: SubtitleTrack | undefined): Promise<void> {
     const mine = run
+    asked += 1
+    const wanted = asked
+    const late = (): boolean => mine !== run || wanted !== asked
     const plan = planSubtitles(next)
     const burnIn = plan.draw === 'burn-in' ? plan.index : undefined
     setSubtitle(next)
@@ -445,18 +464,18 @@ function build({ root, video, canvas, track }: TheatreElements) {
     // A new lease has new addresses for the same track.
     const current = lease()
     const fresh = current?.subtitles.find((one) => one.index === next?.index)
-    const now = planSubtitles(fresh)
+    const now = planSubtitles(fresh, { styled: !plain() })
     try {
       if (now.draw === 'stage') {
         const text = await textOf(now.url)
-        if (mine !== run || subtitle() !== next) return
+        if (late()) return
         setAllCues(parseCues(text))
         useTrack(now.url)
       } else if (now.draw === 'styled') {
         const { openStyled } = await import('./styled.ts')
-        if (mine !== run || subtitle() !== next) return
+        if (late()) return
         const opened = await openStyled(canvas, now.url, allowedFonts(current?.fonts ?? []))
-        if (mine !== run || subtitle() !== next) return opened.close()
+        if (late()) return opened.close()
         styled = opened
         canvas.hidden = false
         // At once, because a paused film has no next frame to wait for.
@@ -464,7 +483,7 @@ function build({ root, video, canvas, track }: TheatreElements) {
         if (now.captionsUrl) useTrack(now.captionsUrl)
       }
     } catch {
-      if (mine === run && subtitle() === next) {
+      if (!late()) {
         clearCaptions()
         setSubtitle(undefined)
         toast('Those subtitles did not load')
@@ -600,8 +619,8 @@ function build({ root, video, canvas, track }: TheatreElements) {
   })
 
   return {
-    video, status, waiting, failure, lease, title, positionMs, bufferedMs, durationMs, skip, quality, bitrate, subtitle, cues,
-    picture, open, close, togglePlay, seek, setQuality, setAudio, showSubtitle, holdSpeed, canFullScreen,
+    video, status, waiting, failure, lease, title, positionMs, bufferedMs, durationMs, skip, quality, bitrate, subtitle, plain, cues,
+    picture, open, close, togglePlay, seek, setQuality, setAudio, setSubtitles, setPlainSubtitles, holdSpeed, canFullScreen,
     toggleFullScreen, retry: restart,
   }
 }

@@ -24,6 +24,11 @@
       "source": "packages/core/src/subtitles.ts",
       "tests": ["packages/core/test/subtitles.test.ts"],
       "runner": "vitest"
+    },
+    "way-out": {
+      "source": "packages/core/src/way-out.ts",
+      "tests": ["packages/core/test/way-out.test.ts"],
+      "runner": "vitest"
     }
   }
 }

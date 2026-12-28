@@ -20,6 +20,7 @@ use crate::{
     library::{Progress, find_place, require_item_id, save_progress},
     reports::{self, Step},
     signing::{SigningKey, active_key},
+    tracks::{self, SubtitleKind},
     upstream::{MediaAttachment, MediaSource, Trickplay, Upstream},
     util::{is_url_safe, now, random_id},
 };
@@ -98,14 +99,6 @@ struct SubtitleTrack {
     url: Option<String>,
     /// Plain captions for players that draw their own, such as full screen on a phone.
     captions_url: Option<String>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-enum SubtitleKind {
-    Text,
-    Styled,
-    Image,
 }
 
 #[derive(Serialize)]
@@ -192,16 +185,6 @@ pub fn save_resources(
         ])?;
     }
     Ok(())
-}
-
-fn subtitle_kind(codec: &str) -> Option<SubtitleKind> {
-    match codec.to_ascii_lowercase().as_str() {
-        "srt" | "subrip" | "vtt" | "webvtt" | "mov_text" | "text" => Some(SubtitleKind::Text),
-        "ass" | "ssa" => Some(SubtitleKind::Styled),
-        "pgssub" | "hdmv_pgs_subtitle" | "sup" | "dvdsub" | "dvd_subtitle" | "vobsub"
-        | "dvbsub" | "dvb_subtitle" => Some(SubtitleKind::Image),
-        _ => None,
-    }
 }
 
 /// Every type a font inside a video is known by. The whole name has to match:
@@ -315,7 +298,9 @@ pub async fn create(
         .ok_or_else(|| Error::Upstream("the title has no playable file".into()))?;
 
     let streams = &source.media_streams;
-    let audio_index = request.audio_index.or(source.default_audio_stream_index);
+    let audio_index = request
+        .audio_index
+        .or_else(|| tracks::default_audio(source));
     let has = |index: i32, kind: &str| {
         streams
             .iter()
@@ -371,7 +356,7 @@ pub async fn create(
         &format!("master.m3u8?{}", plan.master_query()),
         "master.m3u8",
     )?;
-    let subtitles = subtitle_tracks(&mut minter, &base, source)?;
+    let subtitles = subtitle_tracks(&mut minter, &base, source, audio_index)?;
     let fonts = fonts(&mut minter, &base, source)?;
     let trickplay = item
         .trickplay
@@ -382,12 +367,11 @@ pub async fn create(
         .transpose()?;
     let rows = std::mem::take(&mut minter.rows);
 
-    let audio = streams
-        .iter()
-        .filter(|stream| stream.kind == "Audio")
-        .map(|stream| AudioTrack {
+    let audio = tracks::audio_tracks(streams)
+        .into_iter()
+        .map(|(stream, label)| AudioTrack {
             index: stream.index,
-            label: label(stream, "Audio"),
+            label,
             language: stream.language.clone(),
             selected: Some(stream.index) == audio_index,
         })
@@ -585,51 +569,39 @@ fn resource_map(lease: &Lease) -> String {
     .to_string()
 }
 
-fn label(stream: &crate::upstream::MediaStream, fallback: &str) -> String {
-    stream
-        .display_title
-        .clone()
-        .or_else(|| stream.language.clone())
-        .unwrap_or_else(|| format!("{fallback} {}", stream.index))
-}
-
 fn subtitle_tracks(
     minter: &mut Minter,
     base: &str,
     source: &MediaSource,
+    audio_index: Option<i32>,
 ) -> Result<Vec<SubtitleTrack>> {
-    let mut tracks = Vec::new();
-    for stream in &source.media_streams {
-        let codec = stream.codec.as_deref().unwrap_or_default();
-        let Some(kind) = subtitle_kind(codec).filter(|_| stream.kind == "Subtitle") else {
-            continue;
-        };
-        let mut file = |extension: &str| {
-            let path = format!(
-                "{}/Subtitles/{}/0/Stream.{extension}",
-                source.id, stream.index
-            );
-            minter.mint(Kind::Text, base, &path, &format!("subtitles.{extension}"))
-        };
-        let captions_url = match kind {
-            SubtitleKind::Image => None,
-            _ => Some(file("vtt")?),
-        };
-        let url = match kind {
-            SubtitleKind::Styled => Some(file("ass")?),
-            _ => captions_url.clone(),
-        };
-        tracks.push(SubtitleTrack {
-            index: stream.index,
-            label: label(stream, "Subtitles"),
-            language: stream.language.clone(),
-            kind,
-            is_default: stream.is_default,
-            url,
-            captions_url,
-        });
-    }
-    Ok(tracks)
+    tracks::subtitle_tracks(&source.media_streams, audio_index)
+        .into_iter()
+        .map(|track| {
+            let index = track.stream.index;
+            let mut file = |extension: &str| {
+                let path = format!("{}/Subtitles/{index}/0/Stream.{extension}", source.id);
+                minter.mint(Kind::Text, base, &path, &format!("subtitles.{extension}"))
+            };
+            let captions_url = match track.kind {
+                SubtitleKind::Image => None,
+                _ => Some(file("vtt")?),
+            };
+            let url = match track.kind {
+                SubtitleKind::Styled => Some(file("ass")?),
+                _ => captions_url.clone(),
+            };
+            Ok(SubtitleTrack {
+                index,
+                label: track.label,
+                language: track.stream.language.clone(),
+                kind: track.kind,
+                is_default: track.is_default,
+                url,
+                captions_url,
+            })
+        })
+        .collect()
 }
 
 fn fonts(minter: &mut Minter, base: &str, source: &MediaSource) -> Result<Vec<Font>> {

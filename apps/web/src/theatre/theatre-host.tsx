@@ -1,6 +1,6 @@
 import { createEffect, createResource, createSignal, on, onCleanup, Show, untrack } from 'solid-js'
 import type { Component, JSX } from 'solid-js'
-import { leaveWatching, watching } from '../router.ts'
+import { leaveWatching, showPage, watching } from '../router.ts'
 import { user } from '../store.ts'
 import type { Playback } from './playback.ts'
 
@@ -85,7 +85,7 @@ function Waiting(props: { failed: boolean; retry: () => void }): JSX.Element {
           <Show when={props.failed}>
             <button class="button primary" type="button" onClick={() => props.retry()}>Try again</button>
           </Show>
-          <button class="button" type="button" onClick={leaveWatching}>{props.failed ? 'Go back' : 'Sign in'}</button>
+          <button class="button" type="button" onClick={props.failed ? leaveWatching : showPage}>{props.failed ? 'Go back' : 'Sign in'}</button>
         </div>
       </div>
     </Show>

@@ -1,3 +1,5 @@
+import { safePath } from '@strimi/core/way-out'
+import type { WayOut } from '@strimi/core/way-out'
 import { createSignal } from 'solid-js'
 
 export type Page = 'home' | 'browse' | 'library' | 'connect' | 'you'
@@ -44,12 +46,24 @@ export function watch(itemId: string): void {
   follow()
 }
 
+/** A way out that the program which opened the player put in its address. */
+export const wayOut = (name: 'back' | 'fallback', start: WayOut): string | undefined =>
+  safePath(new URLSearchParams(location.search).get(name), start)
+
 export function leaveWatching(): void {
   if (openedHere) {
     openedHere = false
     history.back()
     return
   }
+  const back = wayOut('back', '/app')
+  if (back) location.assign(back)
+  else showPage()
+}
+
+/** Puts the player away and shows the page under it. */
+export function showPage(): void {
+  openedHere = false
   history.replaceState(null, '', PATHS[page()])
   follow()
 }

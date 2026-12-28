@@ -307,7 +307,7 @@ async function player(run) {
       else if (performance.now() - started > 5_000) done(Infinity)
       else setTimeout(look, 10)
     }
-    ;[...document.querySelectorAll('.panel label')].find((label) => label.textContent === 'English, styled').querySelector('input').click()
+    ;[...document.querySelectorAll('.panel label')].find((label) => label.textContent === 'English, Styled').querySelector('input').click()
     look()
   }))
   measured[`${engine}-${size}`].styledWhilePausedMs = round(drawnAfter, 0)
@@ -395,7 +395,7 @@ async function player(run) {
   await seekTo(5)
   const leaseBefore = media.stops.length
   await openPanel('Subtitles and sound')
-  await choose('English, from the disc')
+  await choose('English, Picture')
   await closePanel()
   await waitForPixels(page, picture, BURNED_IN, area * 0.005)
   const burned = countPixels(await page.screenshot({ clip: await picture() }), BURNED_IN, 70)

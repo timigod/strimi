@@ -471,9 +471,17 @@ pub struct MediaStream {
     pub kind: String,
     pub codec: Option<String>,
     pub language: Option<String>,
+    /// What the file calls the track. Often a note between the people who made it.
+    pub title: Option<String>,
     pub display_title: Option<String>,
+    pub channels: Option<i32>,
+    pub channel_layout: Option<String>,
     #[serde(default)]
     pub is_default: bool,
+    #[serde(default)]
+    pub is_forced: bool,
+    #[serde(default)]
+    pub is_hearing_impaired: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
