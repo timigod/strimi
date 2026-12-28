@@ -1,0 +1,19 @@
+{
+  "modules": {
+    "abr": {
+      "source": "packages/core/src/abr.ts",
+      "tests": ["packages/core/test/abr.test.ts"],
+      "runner": "vitest"
+    },
+    "interaction-contract": {
+      "source": "packages/core/src/interaction-contract.ts",
+      "tests": ["packages/core/test/interaction-contract.test.ts"],
+      "runner": "vitest"
+    },
+    "subtitles": {
+      "source": "packages/core/src/subtitles.ts",
+      "tests": ["packages/core/test/subtitles.test.ts"],
+      "runner": "vitest"
+    }
+  }
+}
