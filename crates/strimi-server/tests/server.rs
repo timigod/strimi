@@ -1586,6 +1586,59 @@ async fn a_place_that_did_not_arrive_is_sent_again() {
 }
 
 #[tokio::test]
+async fn watching_again_keeps_the_newer_place_and_that_it_was_watched() {
+    let server = Server::start().await;
+    let media = &server.media;
+    let alice = server.sign_in_as("Alice", ALICE).await;
+    let first = alice.lease(json!({})).await;
+    media.failing_places.store(1, Ordering::Relaxed);
+    alice.at(&first, 22_000, false).await;
+    let told = media.told(3).await;
+    let (_, lost) = told
+        .iter()
+        .find(|(line, _)| line.contains("UserData"))
+        .unwrap();
+    assert_eq!(lost["Played"], true);
+    let earlier = lost["LastPlayedDate"].as_str().unwrap().to_owned();
+    // Dates are whole seconds, and the second try is four seconds away.
+    sleep(Duration::from_millis(1_100)).await;
+
+    let second = alice.lease(json!({})).await;
+    assert_ne!(second["leaseId"], first["leaseId"]);
+    alice.at(&second, 8_500, false).await;
+    // Two starts, one place each, and the first place told once more.
+    media.told(7).await;
+    sleep(Duration::from_millis(200)).await;
+
+    let key = ("jf-alice".to_owned(), ITEM.to_owned());
+    let kept = media.places.lock().unwrap()[&key].clone();
+    assert_eq!(kept["PlaybackPositionTicks"], 85_000_000);
+    assert_eq!(kept["Played"], true);
+    assert!(kept["LastPlayedDate"].as_str().unwrap() > earlier.as_str());
+    let told = media.told(7).await;
+    let saves = told.iter().filter(|(line, _)| line.contains("UserData"));
+    assert_eq!(saves.count(), 2, "the older place is not tried again");
+    assert_eq!(alice.lease(json!({})).await["resumeMs"], 8_500);
+}
+
+#[tokio::test]
+async fn going_back_from_the_credits_still_says_it_was_watched() {
+    let server = Server::start().await;
+    let media = &server.media;
+    let alice = server.sign_in_as("Alice", ALICE).await;
+    let lease = alice.lease(json!({})).await;
+    media.failing_places.store(1, Ordering::Relaxed);
+    alice.at(&lease, 22_000, false).await;
+    media.told(3).await;
+    alice.at(&lease, 8_500, false).await;
+    let told = media.told(5).await;
+    let (line, body) = &told[4];
+    assert!(line.contains("UserData"), "{told:?}");
+    assert_eq!(body["PlaybackPositionTicks"], 85_000_000);
+    assert_eq!(body["Played"], true);
+}
+
+#[tokio::test]
 async fn one_persons_token_never_speaks_for_another() {
     let server = Server::start().await;
     *server.media.owner.lock().unwrap() = Some("jf-alice");

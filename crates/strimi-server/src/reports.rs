@@ -51,6 +51,8 @@ pub struct Report {
     pub paused: bool,
     pub event: String,
     pub watched: bool,
+    /// Watched to the end before, which the media server may not know yet.
+    pub mark_played: bool,
     saves_place: bool,
     /// When it happened, in the form the media server writes its own dates.
     pub at: String,
@@ -63,7 +65,7 @@ pub fn is_watched(position_ms: i64, duration_ms: i64) -> bool {
 
 /// Remembers that a lease opened or ended.
 pub fn queue(db: &Connection, lease_id: &str, step: Step, at: i64) -> Result<()> {
-    insert(db, lease_id, step, "timeupdate", false, at)
+    insert(db, lease_id, step, "timeupdate", false, false, at)
 }
 
 /// Remembers where the player of a lease is. Reaching the credits is written
@@ -93,17 +95,38 @@ pub fn queue_place(
     };
     // Without a length, the player does not know yet where it is.
     let saves_place = linked && duration_ms > 0 && !(watched && was_watched);
-    if saves_place {
-        // An older place in the same title, still waiting to be tried again,
-        // must not arrive after this one.
-        db.execute(
-            "UPDATE playback_reports SET saves_place = 0
-             WHERE lease_id <> ?1 AND NOT watched AND (upstream_user_id, item_id) =
-               (SELECT upstream_user_id, item_id FROM watch_leases WHERE lease_id = ?1)",
-            [lease_id],
-        )?;
-    }
-    insert(db, lease_id, Step::Progress, event, saves_place, at)
+    let carried_played = saves_place && take_over_older(db, lease_id)?;
+    insert(
+        db,
+        lease_id,
+        Step::Progress,
+        event,
+        saves_place,
+        carried_played,
+        at,
+    )
+}
+
+/// An older place in the same title, still waiting to be tried again, must not
+/// arrive after a newer one. True when it had yet to say the title was watched,
+/// which the newer one then has to say instead.
+fn take_over_older(db: &Connection, lease_id: &str) -> Result<bool> {
+    let carried_played = db.query_row(
+        "SELECT EXISTS (
+           SELECT 1 FROM playback_reports
+           WHERE lease_id <> ?1 AND saves_place AND (watched OR mark_played)
+             AND (upstream_user_id, item_id) =
+               (SELECT upstream_user_id, item_id FROM watch_leases WHERE lease_id = ?1))",
+        [lease_id],
+        |row| row.get(0),
+    )?;
+    db.execute(
+        "UPDATE playback_reports SET saves_place = 0
+         WHERE lease_id <> ?1 AND saves_place AND (upstream_user_id, item_id) =
+           (SELECT upstream_user_id, item_id FROM watch_leases WHERE lease_id = ?1)",
+        [lease_id],
+    )?;
+    Ok(carried_played)
 }
 
 fn insert(
@@ -112,23 +135,32 @@ fn insert(
     step: Step,
     event: &str,
     saves_place: bool,
+    carried_played: bool,
     at: i64,
 ) -> Result<()> {
     db.prepare_cached(
         "INSERT INTO playback_reports (lease_id, step, upstream_user_id, device_id, item_id,
            media_source_id, play_session_id, position_ms, paused, event, watched, saves_place,
-           at, next_attempt_at)
+           mark_played, at, next_attempt_at)
          SELECT lease_id, ?2, upstream_user_id, device_id, item_id, media_source_id,
-           play_session_id, position_ms, paused, ?3, watched, ?4, ?5, ?5
+           play_session_id, position_ms, paused, ?3, watched, ?4, watched OR ?5, ?6, ?6
          FROM watch_leases WHERE lease_id = ?1
          ON CONFLICT (lease_id, step) DO UPDATE SET
            media_source_id = excluded.media_source_id, play_session_id = excluded.play_session_id,
            position_ms = excluded.position_ms, paused = excluded.paused, event = excluded.event,
            watched = excluded.watched, saves_place = excluded.saves_place OR saves_place,
+           mark_played = mark_played OR excluded.mark_played,
            at = excluded.at, revision = revision + 1, attempts = 0,
            next_attempt_at = excluded.next_attempt_at",
     )?
-    .execute(params![lease_id, step.as_str(), event, saves_place, at])?;
+    .execute(params![
+        lease_id,
+        step.as_str(),
+        event,
+        saves_place,
+        carried_played,
+        at
+    ])?;
     Ok(())
 }
 
@@ -181,8 +213,8 @@ fn next_due(db: &Connection, at: i64) -> Result<Option<Report>> {
     Ok(db
         .prepare_cached(
             "SELECT seq, revision, step, upstream_user_id, device_id, item_id, media_source_id,
-               play_session_id, position_ms, paused, event, watched, saves_place,
-               strftime('%Y-%m-%dT%H:%M:%SZ', at, 'unixepoch')
+               play_session_id, position_ms, paused, event, watched, mark_played,
+               saves_place, strftime('%Y-%m-%dT%H:%M:%SZ', at, 'unixepoch')
              FROM playback_reports r
              WHERE next_attempt_at <= ?1 AND NOT EXISTS (
                SELECT 1 FROM playback_reports earlier
@@ -209,8 +241,9 @@ fn next_due(db: &Connection, at: i64) -> Result<Option<Report>> {
                 paused: row.get(9)?,
                 event: row.get(10)?,
                 watched: row.get(11)?,
-                saves_place: row.get(12)?,
-                at: row.get(13)?,
+                mark_played: row.get(12)?,
+                saves_place: row.get(13)?,
+                at: row.get(14)?,
             })
         })
         .optional()?)

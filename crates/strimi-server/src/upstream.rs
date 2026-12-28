@@ -349,6 +349,8 @@ impl Upstream {
         if report.watched {
             // Left at the credits, it would stay in Continue Watching.
             body["PlaybackPositionTicks"] = json!(0);
+        }
+        if report.watched || report.mark_played {
             body["Played"] = json!(true);
         }
         let path = format!("UserItems/{}/UserData", report.item_id);

@@ -96,8 +96,8 @@ A page on the same site can open `/app/watch/<id>` with two addresses of its own
 | `?back=/app/...` | Where Back leads |
 | `?fallback=/watch/...` | Another player, offered under Quality and when a film does not play |
 
-Both are offered as well when somebody is no longer signed in. Each has to be a
-plain path that starts as shown, with no slash, backslash or percent sign in code.
+Somebody who is no longer signed in is offered these instead of a sign in. Each has
+to be a plain path that starts as shown, with no slash, backslash or percent sign in code.
 Anything else is ignored.
 
 ### Container

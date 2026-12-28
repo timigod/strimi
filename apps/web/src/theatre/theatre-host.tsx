@@ -78,26 +78,29 @@ export function TheatreHost(): JSX.Element {
 }
 
 /**
- * Somebody whom another program sent here may have no code to sign in with, so
- * the ways back to that program are offered too.
+ * Somebody whom another program sent here has no code to sign in with, so only
+ * the ways back to that program are offered. Signing in is for everybody else.
  */
 function Waiting(props: { failed: boolean; retry: () => void }): JSX.Element {
-  const canGoBack = () => props.failed || wayOut('back', '/app') !== undefined
+  const back = () => wayOut('back', '/app') !== undefined
+  const fallback = () => wayOut('fallback', '/watch') !== undefined
   return (
     <Show when={props.failed || user() === null} fallback={<div class="spinner" role="status" aria-label="Loading" />}>
       <div class="notice">
         <p>{props.failed ? 'The player did not load.' : 'Sign in to watch this.'}</p>
-        <div class="buttons">
-          <Show when={props.failed}>
-            <button class="button primary" type="button" onClick={() => props.retry()}>Try again</button>
-          </Show>
-          <Show when={canGoBack()}>
-            <button class="button" classList={{ primary: !props.failed }} type="button" onClick={leaveWatching}>Go back</button>
-          </Show>
-          <Show when={!props.failed}>
-            <button class="button" type="button" onClick={showPage}>Sign in</button>
-          </Show>
-        </div>
+        <Show when={props.failed || back() || !fallback()}>
+          <div class="buttons">
+            <Show when={props.failed}>
+              <button class="button primary" type="button" onClick={() => props.retry()}>Try again</button>
+            </Show>
+            <Show when={props.failed || back()}>
+              <button class="button" classList={{ primary: !props.failed && !fallback() }} type="button" onClick={leaveWatching}>Go back</button>
+            </Show>
+            <Show when={!props.failed && !back() && !fallback()}>
+              <button class="button" type="button" onClick={showPage}>Sign in</button>
+            </Show>
+          </div>
+        </Show>
         <OtherPlayer />
       </div>
     </Show>

@@ -28,9 +28,11 @@ const back = async (page) => {
   await press(page, 'Back')
   await page.waitForFunction(() => !document.querySelector('.app-shell').inert)
 }
+/** Opens a panel. Its list goes to the chosen row at once, so a press waits for that. */
 export const panel = async (page, name) => {
   await press(page, name)
   await page.locator('.panel').waitFor()
+  await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))))
 }
 /** The picture goes back to the middle once a panel has closed. */
 const settled = async (page) => {

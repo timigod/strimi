@@ -150,6 +150,7 @@ await main('browser', 240_000, async ({ check, measured }) => {
       [strimi, media, engine, 'phone', signUnderTheTitle],
       [strimi, media, engine, 'desktop', wordsBesideThePanel],
       [strimi, media, engine, 'phone', sessionRanOut],
+      [strimi, media, engine, 'desktop', sessionRanOut],
     ])
     // Only hls.js has a patience of its own to set. First, because it only waits.
     runs.unshift([strimi, media, 'chromium', 'desktop', slowStart])

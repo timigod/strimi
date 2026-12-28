@@ -12,6 +12,27 @@ const rowInList = (page) => page.evaluate(async () => {
   return { above: row.top - inner.top, below: inner.bottom - row.bottom, top: document.querySelector('.panel').scrollTop }
 })
 
+/**
+ * Stops the film at a moment, and waits until its picture is there. It has to be
+ * playing first: the player itself seeks to where the sound and picture begin,
+ * and WebKit for Linux can hang for good when it is paused during that seek.
+ */
+async function stopAt(page, seconds) {
+  await videoIs(page, () => {
+    const { currentTime, paused, seeking, readyState } = document.querySelector('video')
+    return !paused && !seeking && readyState >= 3 && currentTime > 0.5
+  })
+  await page.evaluate((to) => {
+    const video = document.querySelector('video')
+    video.pause()
+    video.currentTime = to
+  }, seconds)
+  await page.waitForFunction((to) => {
+    const { currentTime, seeking, readyState } = document.querySelector('video')
+    return !seeking && readyState >= 2 && Math.abs(currentTime - to) < 0.5
+  }, seconds)
+}
+
 /** Thirty languages, a marked dub, and styled subtitles that can be made plain. */
 export async function manyTracks(run) {
   const { page, origin, check, media, viewer, shot } = run
@@ -65,11 +86,7 @@ export async function manyTracks(run) {
   check('the dot is whole and clear of a name that wraps', dot.width === '8px' && dot.rows > 1 && dot.gap >= 9.9, dot)
 
   // A film that stands still at a moment when something is said.
-  await page.evaluate(() => {
-    const video = document.querySelector('video')
-    video.pause()
-    video.currentTime = 9.5
-  })
+  await stopAt(page, 9.5)
   const words = page.locator('.over-picture p')
   const drawn = async () => ({ canvas: await page.locator('canvas').isVisible(), words: await words.count() })
   const isStyled = async () => {
@@ -130,13 +147,7 @@ export async function manyTracks(run) {
 /** Holds the film still at a moment with words, and opens the list of tracks. */
 async function heldStill({ page, origin }) {
   await page.goto(`${origin}/app/watch/${RELEASE.Id}`)
-  await videoIs(page, () => document.querySelector('video').currentTime > 0.1)
-  await page.evaluate(() => {
-    const video = document.querySelector('video')
-    video.pause()
-    video.currentTime = 9.5
-  })
-  await videoIs(page, () => !document.querySelector('video').seeking)
+  await stopAt(page, 9.5)
   await panel(page, 'Subtitles and sound')
 }
 
@@ -235,7 +246,8 @@ export async function sessionRanOut(run) {
   const fallback = encodeURIComponent('/watch/42?t=90')
 
   await start(`?back=${back}&fallback=${fallback}`)
-  check('there is a way back, another player and a way to sign in', await button('Go back').isVisible() && await link.isVisible() && await button('Sign in').isVisible())
+  check('there is a way back and another player', await button('Go back').isVisible() && await link.isVisible())
+  check('and no way to a code they do not have', await button('Sign in').count() === 0)
   const low = await tooLow(page, '.notice')
   check('each is at least 44 px high', low.length === 0, low)
   await shot('dark-player-session-ran-out')
@@ -249,7 +261,9 @@ export async function sessionRanOut(run) {
   check('and the other player opens', true)
 
   await start(`?fallback=${fallback}`)
-  check('without a way back only the other player is offered', await button('Go back').count() === 0 && await link.isVisible())
+  check('without a way back only the other player is offered', await link.isVisible() && await notice.getByRole('button').count() === 0)
+  await start(`?back=${back}`)
+  check('without another player only the way back is offered', await button('Go back').isVisible() && await notice.getByRole('button').count() === 1 && await link.count() === 0)
   for (const query of ['', `?back=${encodeURIComponent('//evil.com')}&fallback=${encodeURIComponent('/watch/..;/app')}`]) {
     await start(query)
     check(`${query || 'nothing'} offers no way out`, await button('Go back').count() === 0 && await link.count() === 0 && await button('Sign in').isVisible())
