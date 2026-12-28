@@ -1,4 +1,10 @@
-use std::{env, process::ExitCode, sync::Arc};
+use std::{
+    env,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    process::ExitCode,
+    sync::Arc,
+    time::Duration,
+};
 
 use strimi_server::{
     app::{App, router},
@@ -9,8 +15,10 @@ use strimi_server::{
     worker,
 };
 use tokio::{
-    net::TcpListener,
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
     signal::unix::{SignalKind, signal},
+    time::timeout,
 };
 
 const HELP: &str = "\
@@ -31,6 +39,7 @@ Environment only, each also as NAME_FILE:
   STRIMI_MEDIA_UPSTREAM_TOKEN, STRIMI_GATE_SECRET";
 
 type Failure = Box<dyn std::error::Error>;
+const HEALTH_TIMEOUT: Duration = Duration::from_secs(4);
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -75,9 +84,8 @@ async fn run() -> Result<(), Failure> {
             Ok(())
         }
         "healthcheck" => {
-            let port = Config::load(&args)?.bind.port();
-            let url = format!("http://127.0.0.1:{port}/healthz");
-            reqwest::get(url).await?.error_for_status()?;
+            let bind = Config::load(&args)?.bind;
+            timeout(HEALTH_TIMEOUT, healthcheck(bind)).await??;
             Ok(())
         }
         other => Err(format!("unknown command {other}\n\n{HELP}").into()),
@@ -94,6 +102,26 @@ async fn serve(config: Config) -> Result<(), Failure> {
         .with_graceful_shutdown(stop_signal())
         .await?;
     worker.abort();
+    Ok(())
+}
+
+/// Plain HTTP over this machine's own loopback. An HTTP client would first
+/// load certificates, which a minimal image may not have.
+async fn healthcheck(bind: SocketAddr) -> Result<(), Failure> {
+    let ip = match bind.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => Ipv4Addr::LOCALHOST.into(),
+        IpAddr::V6(ip) if ip.is_unspecified() => Ipv6Addr::LOCALHOST.into(),
+        ip => ip,
+    };
+    let mut stream = TcpStream::connect((ip, bind.port())).await?;
+    let request = "GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    stream.write_all(request.as_bytes()).await?;
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).await?;
+    if !answer.starts_with("HTTP/1.1 200 ") {
+        let status = answer.lines().next().unwrap_or("nothing");
+        return Err(format!("the server answered {status}").into());
+    }
     Ok(())
 }
 

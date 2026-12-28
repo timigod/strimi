@@ -66,6 +66,8 @@ await main('caddy', 60_000, async ({ check, measured }) => {
     check('the last bytes can be asked for alone', end.status === 206
       && end.headers.get('content-range') === `bytes ${whole.length - 500}-${whole.length - 1}/${whole.length}`
       && Buffer.from(await end.arrayBuffer()).equals(whole.subarray(-500)), end.status)
+    const beyond = await fetch(site + segment, { headers: { Range: `bytes=${whole.length + 1}-` } })
+    check('a range past the end answers 416', beyond.status === 416 && beyond.headers.get('content-range') === `bytes */${whole.length}`, beyond.status)
     const head = await fetch(site + segment, { method: 'HEAD' })
     check('HEAD works', head.status === 200 && head.headers.get('content-length') === String(whole.length), head.status)
 
@@ -83,6 +85,33 @@ await main('caddy', 60_000, async ({ check, measured }) => {
 
     const others = await Promise.all([lease.fonts[0].url, lease.trickplay.urls[0], lease.subtitles[0].url].map((url) => fetch(site + url)))
     check('fonts, previews and subtitles arrive', others.every((answer) => answer.status === 200), others.map((answer) => answer.status))
+
+    // A media server that sends pages in place of media, with everything it can think of.
+    check('a font that says it is a page is not offered', lease.fonts.length === 1 && lease.fonts[0].name === 'StrimiSign.ttf', lease.fonts)
+    media.settings.hostile = true
+    const KEPT = ['accept-ranges', 'cache-control', 'content-length', 'content-security-policy', 'content-type', 'date', 'referrer-policy', 'x-content-type-options']
+    for (const [name, url, type] of [['font', lease.fonts[0].url, 'font/ttf'], ['preview', lease.trickplay.urls[0], 'image/jpeg'], ['segment', segment, 'video/mp2t']]) {
+      const [proxied, direct] = await Promise.all([site, strimi.origin].map((origin) => fetch(origin + url)))
+      for (const [way, answer] of [['through Caddy', proxied], ['without Caddy', direct]]) {
+        const { headers, status } = answer
+        check(`a ${name} ${way} is only ever ${type}`, status === 200 && headers.get('content-type') === type
+          && headers.get('content-security-policy') === "default-src 'none'; sandbox" && headers.get('x-content-type-options') === 'nosniff', [...headers])
+        const extra = [...headers.keys()].filter((header) => !KEPT.includes(header))
+        check(`a ${name} ${way} has no other header from the media server`, extra.length === 0, extra)
+      }
+    }
+    media.settings.hostile = false
+    media.settings.broken = true
+    const page = await fetch(site + segment)
+    check('an error page of the media server stays there', page.status === 502 && (await page.text()) === '' && !page.headers.has('set-cookie'), [...page.headers])
+    media.settings.broken = false
+
+    await (await fetch(site + segment, { headers: {
+      'X-Strimi-Gate-Secret': 'mine', 'X-Emby-Token': 'mine', 'X-Emby-Authorization': 'mine', 'X-MediaBrowser-Token': 'mine',
+      'X-Forwarded-For': '10.0.0.1', 'X-Forwarded-Host': 'mine', 'X-Forwarded-Proto': 'mine', 'X-Gate-Content-Type': 'text/html',
+    } })).arrayBuffer()
+    const names = forUpstream().at(-1).headerNames.filter((name) => name.startsWith('x-'))
+    check('no header a browser makes up reaches the media server', names.length === 0, names)
 
     const refusals = async (name, status, url, init) => {
       const before = forUpstream().length

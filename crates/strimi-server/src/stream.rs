@@ -133,8 +133,11 @@ async fn media(
         .iter()
         .filter_map(|name| Some((name.clone(), answer.headers().get(name)?.clone())))
         .collect();
-    let extension = grant.path.leaf.rsplit('.').next().unwrap_or_default();
-    let mut response = respond(status, extension, Body::from_stream(answer.bytes_stream()))?;
+    let mut response = respond(
+        status,
+        grant.path.extension(),
+        Body::from_stream(answer.bytes_stream()),
+    )?;
     response.headers_mut().extend(kept);
     Ok(response)
 }
@@ -142,7 +145,28 @@ async fn media(
 /// The type comes from the signed leaf and never from upstream, so an upstream
 /// error page cannot run as a page on Strimi's own address.
 fn respond(status: StatusCode, extension: &str, body: Body) -> Result<Response> {
-    let content_type = match extension {
+    let mut response = Response::new(body);
+    *response.status_mut() = status;
+    let out = response.headers_mut();
+    out.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(content_type(extension)),
+    );
+    out.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'none'; sandbox"),
+    );
+    // A cached segment would outlive a revoked lease.
+    out.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    Ok(response)
+}
+
+/// What a signed leaf is served as. The reverse proxy is told the same.
+pub fn content_type(extension: &str) -> &'static str {
+    match extension {
         "m3u8" => "application/vnd.apple.mpegurl",
         "vtt" => "text/vtt; charset=utf-8",
         "ass" => "text/x-ssa; charset=utf-8",
@@ -156,15 +180,5 @@ fn respond(status: StatusCode, extension: &str, body: Body) -> Result<Response> 
         "woff" => "font/woff",
         "woff2" => "font/woff2",
         _ => "application/octet-stream",
-    };
-    let mut response = Response::new(body);
-    *response.status_mut() = status;
-    let out = response.headers_mut();
-    out.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-    // A cached segment would outlive a revoked lease.
-    out.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("private, no-store"),
-    );
-    Ok(response)
+    }
 }

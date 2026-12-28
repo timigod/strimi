@@ -410,7 +410,13 @@ async function player(run) {
 
   await openPanel('Quality')
   await run.shot('dark-player-quality')
-  await choose('0.8 Mbps')
+  const names = await page.locator('.panel label').allTextContents()
+  check('quality is three plain choices', /^Auto, now (high|medium|low)$/.test(names[0]) && names.slice(1).join() === 'Best,Save data', names)
+  await choose('Save data')
+  const small = () => media.requests.some((request) => request.raw.includes('/master.m3u8') && request.raw.includes(run.titles[2].id)
+    && request.url.searchParams.get('VideoBitrate') === '1308000')
+  await waitUntil(small)
+  check('saving data asks for a small stream', small())
   await videoIs(page, () => document.querySelector('video').videoWidth > 0 && !document.querySelector('.spinner'))
   await closePanel()
 }

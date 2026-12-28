@@ -18,6 +18,7 @@ use crate::{
     app::App,
     error::{Error, Result},
     signing::{SigningKey, StreamPath, find_key},
+    stream::content_type,
     util::now,
 };
 
@@ -156,6 +157,11 @@ pub async fn stream_gate(State(app): State<Arc<App>>, headers: HeaderMap) -> Res
     let mut auth = HeaderValue::from_str(&upstream.authorization()).map_err(invalid)?;
     auth.set_sensitive(true);
     out.insert("x-gate-upstream-auth", auth);
+    // The proxy sends this in place of whatever type the media server names.
+    out.insert(
+        "x-gate-content-type",
+        HeaderValue::from_static(content_type(grant.path.extension())),
+    );
     out.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     Ok(response)
 }

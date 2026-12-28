@@ -15,6 +15,11 @@ export const TAG = 'a%20b%2Bc%3Fd%26e'
 const TICKS = 10_000_000
 const TYPES = { ts: 'video/mp2t', jpg: 'image/jpeg', ttf: 'font/ttf', vtt: 'text/vtt', ass: 'text/x-ssa' }
 
+const HOSTILE = {
+  'Content-Type': 'text/html; x=font', 'Content-Security-Policy': "script-src 'unsafe-inline'", 'X-Powered-By': 'media', 'X-Application': 'media',
+  Server: 'media', Via: '1.1 media', Refresh: '0;url=/app', Link: '</app>; rel=preload', 'X-Response-Time-ms': '1',
+}
+
 const film = (number, name, year, overview) => ({
   Id: `f${String(number).padStart(31, '0')}`, Name: name, Type: 'Movie', ProductionYear: year, Overview: overview,
 })
@@ -60,7 +65,8 @@ export async function startMediaServer({ port = 0 } = {}) {
   const requests = []
   const stops = []
   let plays = 0
-  const settings = { segmentDelayMs: 0 }
+  /** `hostile` answers every request for media the way a page would be sent. */
+  const settings = { segmentDelayMs: 0, hostile: false, broken: false }
 
   const server = http.createServer(async (request, response) => {
     const url = new URL(request.url, 'http://media')
@@ -68,11 +74,13 @@ export async function startMediaServer({ port = 0 } = {}) {
     requests.push(seen)
     const send = (status, body, type = 'application/json', headers = {}) => {
       seen.status = status
+      const hostile = settings.hostile && parts[0] === 'Videos' && HOSTILE
       response.writeHead(status, {
-        'Content-Type': type, 'Content-Length': Buffer.byteLength(body), 'Set-Cookie': 'media=1', ...headers,
+        'Content-Type': type, 'Content-Length': Buffer.byteLength(body), 'Set-Cookie': 'media=1', ...headers, ...hostile,
       })
       response.end(request.method === 'HEAD' ? undefined : body)
     }
+    const parts = url.pathname.split('/').filter(Boolean)
     const json = (value) => send(200, JSON.stringify(value))
     const file = async (name, type = TYPES[name.split('.').pop()]) => {
       const bytes = await fs.readFile(path.join(dir, name))
@@ -91,7 +99,7 @@ export async function startMediaServer({ port = 0 } = {}) {
     try {
       if (request.headers.authorization !== `MediaBrowser Token="${MEDIA_TOKEN}"`) return send(401, '')
       const query = url.searchParams
-      const parts = url.pathname.split('/').filter(Boolean)
+      if (settings.broken && parts[0] === 'Videos') return send(500, '<script>alert(1)</script>', 'text/html')
       if (request.method === 'DELETE' && url.pathname === '/Videos/ActiveEncodings') {
         stops.push({ deviceId: query.get('deviceId'), playSessionId: query.get('playSessionId') })
         return send(204, '')
@@ -113,6 +121,7 @@ export async function startMediaServer({ port = 0 } = {}) {
           MediaAttachments: [
             { Index: 6, FileName: 'StrimiSign.ttf', MimeType: 'application/x-truetype-font' },
             { Index: 7, FileName: 'cover.jpg', MimeType: 'image/jpeg' },
+            { Index: 8, FileName: 'Sign.ttf', MimeType: 'text/html; x=font' },
           ],
         }] })
       }

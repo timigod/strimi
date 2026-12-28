@@ -135,6 +135,41 @@ export async function timeline(run) {
   check('one loop follows the film, however often it is moved', loops > 0.5 && loops < 1.2, loops)
 }
 
+/**
+ * A mouse that points at the bar, drags to somewhere else and then stays still.
+ * The film is paused, so nothing but the drag can move it.
+ */
+export async function mouseDrags(run) {
+  const { page, check } = run
+  await open(run)
+  await page.evaluate(() => document.querySelector('video').pause())
+  await wake(page)
+  const bar = await box(page, '.scrub input')
+  const y = bar.y + bar.height / 2
+  const previews = () => page.evaluate(() => [...document.querySelectorAll('.scrub-preview')].map((one) => one.textContent))
+  for (const [from, to, shown] of [[0.15, 0.65, '0:15'], [0.76, 0.3, '0:07']]) {
+    const name = `a drag from ${from * 100}% to ${to * 100}%`
+    await page.mouse.move(bar.x + bar.width * from, y)
+    await page.locator('.scrub-preview').waitFor()
+    await page.mouse.down()
+    await page.mouse.move(bar.x + bar.width * to, y, { steps: 12 })
+    const during = await previews()
+    await page.mouse.up()
+    check(`${name} shows where it is`, during.length === 1 && during[0] === shown, during)
+    await page.waitForTimeout(350)
+    const soon = await previews()
+    const at = await until(async () => Math.abs((await time(page)) - 24 * to) <= 0.3, 3_000)
+    check(`${name} goes there`, at, await time(page))
+    await page.waitForTimeout(1_250)
+    const later = await previews()
+    check(`${name} leaves no preview behind`, soon.length === 0 && later.length === 0, { soon, later })
+    check(`${name} stays there`, Math.abs((await time(page)) - 24 * to) <= 0.3, await time(page))
+  }
+  await page.mouse.move(bar.x + bar.width * 0.5, y)
+  await page.locator('.scrub-preview').waitFor()
+  check('pointing at the bar again shows a preview again', /^0:1[12]$/.test((await previews())[0]), await previews())
+}
+
 /** Where captions sit on a phone, and whether everything about them can be found. */
 export async function subtitlesOnAPhone(run) {
   const { page, check, api, shot } = run
@@ -246,12 +281,12 @@ export async function quickChoices(run) {
     check(`${name}: and nothing says it is playing`, rows.length > 0 && rows.every((row) => !row.playing), rows)
     check(`${name}: the place in the film is kept`, rows[0].positionMs > 4_000, rows[0])
   }
-  await changes('6 Mbps', '4 Mbps')
+  await changes('Best', 'Save data')
   await back(page)
-  await nothingLeft('6, 4, Back')
+  await nothingLeft('two choices, Back')
 
   await open(run)
-  await changes('6 Mbps', '4 Mbps', '2.5 Mbps', '1.5 Mbps')
+  await changes('Best', 'Save data', 'Best', 'Save data')
   await page.waitForTimeout(1_500)
   await videoIs(page, () => !document.querySelector('.spinner') && document.querySelector('video').readyState >= 3)
   check('after four choices there is one stream', server.openLeases(person) === 1, server.openLeases(person))
@@ -267,7 +302,7 @@ export async function quickChoices(run) {
   })
   page.on('response', note)
   await open(run)
-  await changes('6 Mbps')
+  await changes('Best')
   await page.waitForTimeout(1_500)
   await back(page)
   await nothingLeft('a slow save, Back')
@@ -290,7 +325,7 @@ export async function quickChoices(run) {
   })
   await panel(page, 'Quality')
   const ended = await fetch(`${run.origin}/api/watch/leases/${lease.leaseId}/revoke`, { method: 'POST', headers: { Cookie: await run.signIn() } })
-  await choose(page, '4 Mbps')
+  await choose(page, 'Save data')
   await page.locator('.notice p', { hasText: 'This was stopped, or signed out somewhere else.' }).waitFor()
   check('a stream ended elsewhere is not opened again by a choice', ended.status === 204 && server.openLeases(person) === 0, server.openLeases(person))
   await page.getByRole('button', { name: 'Go back' }).click()

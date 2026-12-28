@@ -38,13 +38,13 @@ if (mode === "coverage") {
     reporters: ["clear-text", "json"],
     jsonReporter: { fileName: "reports/mutation/" + name + ".json" },
     thresholds: { high: 100, low: 100, break: 100 },
-    ignorePatterns: [".quality-tmp", "reports", "coverage", ".worktrees"]
+    ignorePatterns: [".quality-tmp", "reports", "coverage", ".worktrees", "target", "bench", "dist"]
   }, null, 2));
   args = ["node_modules/@stryker-mutator/core/bin/stryker.js", "run", temporary];
 }
 const child = spawn(process.execPath, args, { stdio: "inherit", detached: true });
 const timeout = mode === "mutation" ? setTimeout(() => {
-  console.error("Mutation exceeded 290 seconds; keep this module manual/--semantic. Landing must proceed separately.");
+  console.error("Mutation testing took longer than 290 seconds. Split the module, or make its tests faster.");
   process.kill(-child.pid, "SIGKILL");
 }, 290000) : null;
 child.on("error", error => { throw error; });

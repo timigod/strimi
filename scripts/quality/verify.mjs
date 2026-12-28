@@ -3,16 +3,16 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { acquireLock } from "./lock.mjs";
-const config = JSON.parse(fs.readFileSync(".bo-quality.json", "utf8"));
+const config = JSON.parse(fs.readFileSync(".strimi-quality.json", "utf8"));
 const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
-const lockDir = path.join(os.homedir(), ".bo-quality");
+const lockDir = path.join(os.homedir(), ".strimi-quality");
 const lockFile = path.join(lockDir, "typecheck.lock");
 function run(command, args) {
-  const result = spawnSync(command, args, { stdio: "inherit", env: { ...process.env, BO_VERIFY_ACTIVE: "1" } });
+  const result = spawnSync(command, args, { stdio: "inherit", env: { ...process.env, STRIMI_VERIFY_ACTIVE: "1" } });
   if (result.error) throw result.error;
   if (result.status !== 0) process.exit(result.status ?? 1);
 }
-if (process.env.BO_VERIFY_ACTIVE) throw new Error("Recursive verify:task alias: configure .bo-quality.json testScripts");
+if (process.env.STRIMI_VERIFY_ACTIVE) throw new Error("Recursive verify:task alias: configure .strimi-quality.json testScripts");
 const releaseLock = acquireLock({ lockFile });
 process.on("exit", releaseLock);
 for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {

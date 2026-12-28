@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { ABR, BITRATES, START_TIME_TICKS, startAbr, startBitrate, stepAbr } from '../src/abr.ts'
+import { ABR, BITRATES, pictureTier, START_TIME_TICKS, startAbr, startBitrate, stepAbr } from '../src/abr.ts'
 import type { AbrEvent, AbrState, Engine, Quality } from '../src/abr.ts'
 
 type Timed = [seconds: number, event: AbrEvent]
@@ -8,7 +8,7 @@ function run(events: Timed[], options: { engine?: Engine; quality?: Quality; dev
   let state: AbrState = startAbr({
     engine: options.engine ?? 'mse',
     device: options.device ?? 'desktop',
-    quality: options.quality ?? { mode: 'auto' },
+    quality: options.quality ?? 'auto',
     now: 0,
   })
   const changes: [number, number, string][] = []
@@ -124,10 +124,10 @@ describe('restraint', () => {
     ])
     expect(changes.map(([at]) => at)).toEqual([22, 34, 46, 142])
   })
-  it.each<Quality>([{ mode: 'original' }, { mode: 'fixed', bitrate: 6_000_000 }])('leaves $mode alone', (quality) => {
-    const { state, changes } = run([[20, stalled], [60, tick]], { quality })
+  it('leaves the best alone', () => {
+    const { state, changes } = run([[20, stalled], [60, tick]], { quality: 'best' })
     expect(changes).toEqual([])
-    expect(state.bitrate).toBe(quality.mode === 'fixed' ? 6_000_000 : undefined)
+    expect(state.bitrate).toBeUndefined()
   })
 })
 
@@ -150,11 +150,31 @@ describe('stepping up', () => {
     expect(run(events, { device: 'mobile' }).changes.map(([at]) => at)).toEqual([141])
   })
   it('ignores measurements for the original file', () => {
-    const { state, changes } = run([[80, slow(1e5)], [300, tick]], { quality: { mode: 'original' } })
+    const { state, changes } = run([[80, slow(1e5)], [300, tick]], { quality: 'best' })
     expect(changes).toEqual([])
     expect(state.slowInARow).toBe(0)
   })
   it('stops at the best', () => {
     expect(run([[80, slow(90e6, 30)], [300, tick]]).changes).toEqual([])
+  })
+})
+
+describe('saving data', () => {
+  const quality = 'save-data'
+  it('starts low on every device', () => {
+    for (const device of ['mobile', 'desktop'] as const) expect(run([], { quality, device }).state.bitrate).toBe(1_500_000)
+  })
+  it('still steps down when even that is too much, and back up, but never past its cap', () => {
+    const { changes } = run([[20, stalled], [22, tick], [23, playing], [100, slow(90e6, 30)], [113, tick], [300, tick]], { quality })
+    expect(changes).toEqual([[22, 800_000, 'starved'], [113, 1_500_000, 'recovered']])
+  })
+  it('stays under its cap where throughput cannot be measured too', () => {
+    expect(run([[400, tick]], { quality, engine: 'native' }).changes).toEqual([])
+  })
+})
+
+describe('the word for a picture', () => {
+  it('is one of three', () => {
+    expect(BITRATES.map(pictureTier)).toEqual(['high', 'high', 'medium', 'medium', 'low', 'low'])
   })
 })

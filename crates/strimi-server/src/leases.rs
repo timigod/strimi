@@ -200,6 +200,24 @@ fn subtitle_kind(codec: &str) -> Option<SubtitleKind> {
     }
 }
 
+/// Every type a font inside a video is known by. The whole name has to match:
+/// `text/html; x=font` also has the word in it. Files made by older tools say
+/// `x-truetype-font` or `x-font`.
+const FONT_TYPES: &[&str] = &[
+    "font/ttf",
+    "font/otf",
+    "font/woff",
+    "font/woff2",
+    "font/collection",
+    "application/x-font-ttf",
+    "application/x-font-opentype",
+    "application/x-truetype-font",
+    "application/x-font",
+    "application/font-woff",
+    "application/font-woff2",
+    "application/vnd.ms-opentype",
+];
+
 /// Only real font files are offered to the browser, whatever the video carries.
 fn font_extension(attachment: &MediaAttachment) -> Option<&'static str> {
     let name = attachment.file_name.as_deref()?.to_ascii_lowercase();
@@ -208,11 +226,9 @@ fn font_extension(attachment: &MediaAttachment) -> Option<&'static str> {
         .find(|extension| name.rsplit('.').next() == Some(*extension) && name.contains('.'))?;
     let mime = attachment.mime_type.as_deref().unwrap_or_default();
     let mime = mime.to_ascii_lowercase();
-    let plausible = mime.is_empty()
-        || mime == "application/octet-stream"
-        || mime == "application/vnd.ms-opentype"
-        || mime.contains("font");
-    plausible.then_some(extension)
+    // Some files say nothing about their type, or only that it is some file.
+    let unnamed = mime.is_empty() || mime == "application/octet-stream";
+    (unnamed || FONT_TYPES.contains(&mime.as_str())).then_some(extension)
 }
 
 struct Plan<'a> {
@@ -821,7 +837,12 @@ mod tests {
             ("a.b.otf", "application/vnd.ms-opentype", Some("otf")),
             ("a.woff2", "", Some("woff2")),
             ("cover.jpg", "image/jpeg", None),
+            ("a.woff", "application/font-woff", Some("woff")),
+            ("a.ttc", "Font/Collection", Some("ttc")),
             ("a.ttf", "text/html", None),
+            ("a.ttf", "text/html; x=font", None),
+            ("a.ttf", "font/ttf; x=text/html", None),
+            ("a.ttf", "application/x-font-anything", None),
             ("ttf", "font/ttf", None),
             ("a.ttf.exe", "font/ttf", None),
         ] {

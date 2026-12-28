@@ -11,13 +11,16 @@
 export const BITRATES = [10_000_000, 6_000_000, 4_000_000, 2_500_000, 1_500_000, 800_000] as const
 
 export type Bitrate = (typeof BITRATES)[number]
-export type Quality = { mode: 'auto' } | { mode: 'fixed'; bitrate: Bitrate } | { mode: 'original' }
+/** What a person can choose. `best` is the original file, and never changes by itself. */
+export type Quality = 'auto' | 'best' | 'save-data'
 export type DeviceClass = 'mobile' | 'desktop'
 /** `native` is a browser playing HLS by itself. It reports no throughput. */
 export type Engine = 'mse' | 'native'
 
 export const ABR = {
   startCap: { mobile: 4_000_000, desktop: 10_000_000 },
+  /** Saving data starts here and never goes above it. */
+  saveDataCap: 1_500_000,
   starvationMs: 2_000,
   stallWindowMs: 30_000,
   stallShare: 0.05,
@@ -56,7 +59,7 @@ interface Stall {
 export interface AbrState {
   readonly engine: Engine
   readonly quality: Quality
-  /** Undefined only for the original file. */
+  /** Undefined only for `best`, the original file. */
   readonly bitrate: Bitrate | undefined
   readonly stalls: readonly Stall[]
   readonly slowInARow: number
@@ -70,6 +73,12 @@ export interface AbrState {
 export interface AbrStep {
   state: AbrState
   change?: { bitrate: Bitrate; reason: SwitchReason }
+}
+
+/** A word for how good the picture is, for people who do not think in bits. */
+export function pictureTier(bitrate: Bitrate): 'high' | 'medium' | 'low' {
+  if (bitrate >= 6_000_000) return 'high'
+  return bitrate >= 2_500_000 ? 'medium' : 'low'
 }
 
 export function startBitrate(device: DeviceClass, hintBitsPerSecond?: number): Bitrate {
@@ -91,8 +100,7 @@ export function startAbr(options: {
   return {
     engine,
     quality,
-    bitrate:
-      quality.mode === 'auto' ? startBitrate(device, hintBitsPerSecond) : (quality as { bitrate?: Bitrate }).bitrate,
+    bitrate: { auto: startBitrate(device, hintBitsPerSecond), best: undefined, 'save-data': ABR.saveDataCap }[quality],
     stalls: [],
     slowInARow: 0,
     lastThroughput: undefined,
@@ -106,11 +114,12 @@ export function startAbr(options: {
 /** Feeds in one thing that happened. Pure: the same inputs give the same step. */
 export function stepAbr(before: AbrState, event: AbrEvent, now: number): AbrStep {
   const state = record(before, event, now)
-  if (state.quality.mode !== 'auto' || now < state.quietUntil) return { state }
+  if (now < state.quietUntil) return { state }
   const recent = state.switches.filter((at) => now - at < ABR.switchWindowMs)
   if (recent.length >= ABR.maxSwitches) return { state }
 
   const down = reasonToStepDown(state, now)
+  // The original has no bitrate, so there is nothing below or above it to change to.
   const current = state.bitrate as Bitrate
   const bitrate = down === undefined ? stepUp(state, current, now) : stepDown(state, current, down)
   if (bitrate === undefined) return { state }
@@ -176,5 +185,6 @@ function stepUp(state: AbrState, current: Bitrate, now: number): Bitrate | undef
   // Where the network can be measured, a calm minute is not enough evidence.
   const fits = (bitrate: Bitrate): boolean =>
     state.engine === 'native' || (state.lastThroughput ?? 0) >= bitrate * ABR.headroom
-  return BITRATES.findLast((bitrate) => bitrate > current && fits(bitrate))
+  const allowed = (bitrate: Bitrate): boolean => state.quality === 'auto' || bitrate <= ABR.saveDataCap
+  return BITRATES.findLast((bitrate) => bitrate > current && allowed(bitrate) && fits(bitrate))
 }

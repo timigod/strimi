@@ -15,7 +15,14 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # No image is built, and `latest` does not move, unless every check passes.
+  checks:
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
   build:
+    needs: [checks]
     strategy:
       fail-fast: false
       matrix:

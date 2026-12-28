@@ -37,14 +37,18 @@
 	route @media {
 		request_header -X-Gate-Path
 		request_header -X-Gate-Upstream-Auth
+		request_header -X-Gate-Content-Type
 
 		# Asked on every request and never cached. No answer means no media.
 		forward_auth {$STRIMI_APP} {
 			uri /api/internal/stream-gate
 			header_up X-Strimi-Gate-Secret {$STRIMI_GATE_SECRET}
 			header_up -Cookie
-			copy_headers X-Gate-Path X-Gate-Upstream-Auth
+			copy_headers X-Gate-Path X-Gate-Upstream-Auth X-Gate-Content-Type
 		}
+
+		# Here, because the removals below would take this one away as well.
+		header X-Content-Type-Options nosniff
 
 		# Path and query arrive as one value. Two would encode the "?" twice.
 		rewrite * {http.request.header.X-Gate-Path}
@@ -54,9 +58,45 @@
 			header_up -Cookie
 			header_up -X-Gate-Path
 			header_up -X-Gate-Upstream-Auth
+			header_up -X-Gate-Content-Type
+			header_up -X-Strimi-Gate-Secret
+			header_up -X-Emby-Token
+			header_up -X-Emby-Authorization
+			header_up -X-MediaBrowser-Token
+			header_up -X-Forwarded-For
+			header_up -X-Forwarded-Host
+			header_up -X-Forwarded-Proto
+
+			# What the media server says about its answer is not trusted. The type
+			# comes from the signed address, and nothing it sends can run as a
+			# page here.
 			header_down -Set-Cookie
+			header_down -Server
+			header_down -Via
+			header_down -X-*
+			header_down -Access-Control-*
+			header_down -Alt-Svc
+			header_down -Clear-Site-Data
+			header_down -Content-Disposition
+			header_down -Content-Security-Policy-Report-Only
+			header_down -Link
+			header_down -Location
+			header_down -Refresh
+			header_down -Strict-Transport-Security
+			header_down Content-Type {http.request.header.X-Gate-Content-Type}
+			header_down Content-Security-Policy "default-src 'none'; sandbox"
+			header_down Referrer-Policy no-referrer
 			header_down Cache-Control "private, no-store"
-			header_down X-Content-Type-Options nosniff
+
+			# A range past the end is an answer. Any other failure stays there.
+			@past_end status 416
+			handle_response @past_end {
+				copy_response
+			}
+			@failed status 3xx 4xx 5xx
+			handle_response @failed {
+				respond 502
+			}
 		}
 	}
 

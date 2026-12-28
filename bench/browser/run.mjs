@@ -11,7 +11,7 @@ import { chromium, webkit } from 'playwright'
 import { startMediaServer } from '../lib/media-server.mjs'
 import { main, round } from '../lib/report.mjs'
 import { client, startStrimi } from '../lib/strimi.mjs'
-import { darkAndLight, edges, endOfFilm, fullScreen, longSilence, lostPicture, quickChoices, subtitlesOnAPhone, timeline } from './one-thing.mjs'
+import { darkAndLight, edges, endOfFilm, fullScreen, longSilence, lostPicture, mouseDrags, quickChoices, subtitlesOnAPhone, timeline } from './one-thing.mjs'
 import { recovery, revocation } from './slow-network.mjs'
 import { walk } from './walk.mjs'
 
@@ -132,6 +132,7 @@ await main('browser', 240_000, async ({ check, measured }) => {
       [slowStrimi, slowMedia, engine, 'desktop', recovery],
       [slowStrimi, slowMedia, engine, 'phone', revocation],
       [strimi, media, engine, 'phone', timeline],
+      [strimi, media, engine, 'desktop', mouseDrags],
       [strimi, media, engine, 'phone', subtitlesOnAPhone],
       [strimi, media, engine, 'phone', quickChoices],
       [strimi, media, engine, 'desktop', endOfFilm],

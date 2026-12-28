@@ -54,6 +54,10 @@ impl StreamPath {
             leaf: leaf.into(),
         })
     }
+
+    pub fn extension(&self) -> &str {
+        self.leaf.rsplit('.').next().unwrap_or_default()
+    }
 }
 
 /// One number has one spelling, so `+1` and `01` are not other names for `1`.

@@ -24,6 +24,8 @@ export async function recovery({ page, origin, check, measured, engine, round })
   const source = await page.evaluate(() => document.querySelector('video').currentSrc)
   check('starts at the desktop cap', leases[0]?.body.maxBitrate === 10_000_000, leases[0]?.body.maxBitrate)
   await page.waitForFunction((before) => document.querySelector('video').currentSrc !== before, source, { timeout: 30_000 })
+  // The page can use an answer before this has read its copy of it.
+  while (leases.length < 2) await page.waitForTimeout(20)
   const [first, second] = leases
   check('steps down to what the network carries', second.body.maxBitrate < first.body.maxBitrate, second.body.maxBitrate)
   check('moves the same lease on by one generation', second.body.leaseId === first.body.leaseId && second.body.generation === 2)

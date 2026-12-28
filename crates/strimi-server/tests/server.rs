@@ -134,7 +134,8 @@ async fn start_media() -> (Arc<Media>, String) {
                         ],
                         "MediaAttachments": [
                             { "Index": 5, "FileName": "Blocks.ttf", "MimeType": "font/ttf" },
-                            { "Index": 6, "FileName": "cover.jpg", "MimeType": "image/jpeg" }
+                            { "Index": 6, "FileName": "cover.jpg", "MimeType": "image/jpeg" },
+                            { "Index": 7, "FileName": "Sign.ttf", "MimeType": "text/html; x=font" }
                         ]
                     }]
                 }))
@@ -446,6 +447,10 @@ async fn nothing_from_upstream_reaches_the_browser() {
     assert_eq!(part.headers()[header::CONTENT_RANGE], "bytes 10-19/256");
     assert_eq!(part.headers()[header::CONTENT_TYPE], "video/mp2t");
     assert_eq!(part.headers()[header::CACHE_CONTROL], "private, no-store");
+    assert_eq!(
+        part.headers()[header::CONTENT_SECURITY_POLICY],
+        "default-src 'none'; sandbox"
+    );
     assert!(part.headers().get(header::SET_COOKIE).is_none());
     let expected: Vec<u8> = (10..20).collect();
     assert_eq!(part.bytes().await.unwrap(), expected);
@@ -612,6 +617,10 @@ async fn the_gate_answers_the_proxy_and_nobody_else() {
     );
     let auth = &allowed.headers()["x-gate-upstream-auth"];
     assert_eq!(auth, &format!("MediaBrowser Token=\"{TOKEN}\""));
+    assert_eq!(allowed.headers()["x-gate-content-type"], "video/mp2t");
+    let font = lease["fonts"][0]["url"].as_str().unwrap();
+    let font = server.gate(font).send().await.unwrap();
+    assert_eq!(font.headers()["x-gate-content-type"], "font/ttf");
 
     let master = lease["masterUrl"].as_str().unwrap();
     assert_eq!(server.gate_status(master).await, 403);
@@ -914,6 +923,29 @@ async fn the_web_app_can_come_from_a_directory() {
     }
     assert_eq!(server.text("/assets/index.js").await, "code");
     assert_eq!(server.text("/healthz").await, "{\"ok\":true}");
+}
+
+#[tokio::test]
+async fn the_healthcheck_needs_no_certificates() {
+    let server = Server::start().await;
+    let ask = |address: String| {
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_strimi-server"))
+            .args(["healthcheck", "--bind", &address])
+            .env_clear()
+            .env("SSL_CERT_FILE", "/nonexistent")
+            .env("SSL_CERT_DIR", "/nonexistent")
+            .output()
+    };
+    let address = server.origin.replace("http://", "");
+    let well = ask(address.clone()).await.unwrap();
+    assert!(well.status.success(), "{well:?}");
+    let port = address.split_once(':').unwrap().1;
+    let everywhere = ask(format!("0.0.0.0:{port}")).await.unwrap();
+    assert!(everywhere.status.success(), "{everywhere:?}");
+    let media = ask(server.media_origin.replace("http://", ""))
+        .await
+        .unwrap();
+    assert!(!media.status.success());
 }
 
 #[tokio::test]

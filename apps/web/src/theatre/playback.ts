@@ -43,7 +43,7 @@ function build({ root, video, canvas, track }: TheatreElements) {
   const [lease, setLease] = createSignal<Lease>()
   const [positionMs, setPositionMs] = createSignal(0)
   const [bufferedMs, setBufferedMs] = createSignal(0)
-  const [quality, setQualityChoice] = createSignal<Quality>({ mode: 'auto' })
+  const [quality, setQualityChoice] = createSignal<Quality>('auto')
   const [bitrate, setBitrate] = createSignal<Bitrate>()
   const [subtitle, setSubtitle] = createSignal<SubtitleTrack>()
   const [allCues, setAllCues] = createSignal<Cue[]>([])
@@ -127,7 +127,7 @@ function build({ root, video, canvas, track }: TheatreElements) {
       itemId,
       ...choice,
       ...(abr?.bitrate !== undefined && { maxBitrate: abr.bitrate }),
-      hevc: abr?.quality.mode === 'original' && playsHevc(),
+      hevc: abr?.quality === 'best' && playsHevc(),
       ...(replacing && { replaces: { leaseId: replacing.leaseId, generation: replacing.generation } }),
     }
     try {

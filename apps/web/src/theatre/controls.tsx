@@ -1,8 +1,8 @@
 import {
-  BITRATES, captionRoom, GESTURE_IDLE, GESTURES, stepGesture, trickplayFrame,
+  captionRoom, GESTURE_IDLE, GESTURES, pictureTier, stepGesture, trickplayFrame,
 } from '@strimi/core'
 import type { GestureEvent, GestureState, Quality } from '@strimi/core'
-import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show } from 'solid-js'
+import { batch, createEffect, createMemo, createSignal, For, onCleanup, onMount, Show } from 'solid-js'
 import type { JSX } from 'solid-js'
 import { leaveWatching } from '../router.ts'
 import * as icons from '../ui/icons.tsx'
@@ -270,9 +270,14 @@ function Scrub(props: { playback: Playback; wake: () => void }): JSX.Element {
     const box = input.getBoundingClientRect()
     return Math.min(1, Math.max(0, (event.clientX - box.left) / box.width)) * playback.durationMs()
   }
+  const forget = (): void => void setHovering(undefined)
+  /** Where the pointer was before the drag says nothing about where it is after it. */
   const letGo = (): void => {
     finger = undefined
-    setDragging(undefined)
+    batch(() => {
+      forget()
+      setDragging(undefined)
+    })
     props.wake()
   }
   onMount(() => {
@@ -281,6 +286,8 @@ function Scrub(props: { playback: Playback; wake: () => void }): JSX.Element {
     const mine = (event: Event): void => event.preventDefault()
     input.addEventListener('touchstart', mine, { passive: false })
     input.addEventListener('mousedown', mine)
+    input.addEventListener('touchend', forget)
+    input.addEventListener('touchcancel', forget)
     addEventListener('blur', letGo)
     onCleanup(() => removeEventListener('blur', letGo))
   })
@@ -321,7 +328,10 @@ function Scrub(props: { playback: Playback; wake: () => void }): JSX.Element {
           finger = event.pointerId
           // Followed from here on even when the finger leaves the bar.
           input.setPointerCapture(event.pointerId)
-          setDragging(msAt(event))
+          batch(() => {
+            forget()
+            setDragging(msAt(event))
+          })
           props.wake()
         }}
         onPointerMove={(event) => {
@@ -337,7 +347,7 @@ function Scrub(props: { playback: Playback; wake: () => void }): JSX.Element {
         }}
         onPointerCancel={(event) => event.pointerId === finger && letGo()}
         onLostPointerCapture={(event) => event.pointerId === finger && letGo()}
-        onPointerLeave={() => setHovering(undefined)}
+        onPointerLeave={forget}
         onBlur={letGo}
       />
     </div>
@@ -396,26 +406,18 @@ function SubtitlePanel(props: { playback: Playback }): JSX.Element {
   )
 }
 
-const rate = (bitrate: number): string => `${bitrate / 1_000_000} Mbps`
-
 function QualityPanel(props: { playback: Playback }): JSX.Element {
-  const options = createMemo(() => {
-    const bitrate = props.playback.bitrate()
-    const auto = props.playback.quality().mode === 'auto' && bitrate ? `Auto, now ${rate(bitrate)}` : 'Auto'
-    const fixed = BITRATES.map((value) => ({ value: { mode: 'fixed', bitrate: value } as Quality, label: rate(value) }))
+  const options = createMemo((): { value: Quality; label: string }[] => {
+    const bitrate = props.playback.quality() === 'auto' ? props.playback.bitrate() : undefined
     return [
-      { value: { mode: 'auto' } as Quality, label: auto },
-      { value: { mode: 'original' } as Quality, label: 'Original' },
-      ...fixed,
+      { value: 'auto', label: bitrate ? `Auto, now ${pictureTier(bitrate)}` : 'Auto' },
+      { value: 'best', label: 'Best' },
+      { value: 'save-data', label: 'Save data' },
     ]
   })
-  const same = (value: Quality): boolean => {
-    const current = props.playback.quality()
-    return value.mode === current.mode && (value.mode !== 'fixed' || value.bitrate === (current as typeof value).bitrate)
-  }
   return (
     <div class="panel" role="group" aria-label="Quality">
-      <Options legend="Quality" name="quality" options={options()} chosen={same} choose={props.playback.setQuality} />
+      <Options legend="Quality" name="quality" options={options()} chosen={(value) => value === props.playback.quality()} choose={props.playback.setQuality} />
     </div>
   )
 }
