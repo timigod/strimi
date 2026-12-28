@@ -82,7 +82,8 @@ function build({ root, video, canvas, track }: TheatreElements) {
   let abr: AbrState | undefined
   let choice: Choice = {}
   let savedAt = 0
-  let lastSaved: { leaseId: string; positionMs: number; paused: boolean } | undefined
+  let lastSaved: { itemId: string; positionMs: number; paused: boolean } | undefined
+  let movedSincePause = false
   /** By the clock on the wall, which goes on while a laptop sleeps. */
   let heardAt = 0
   let timer: ReturnType<typeof setInterval> | undefined
@@ -110,6 +111,8 @@ function build({ root, video, canvas, track }: TheatreElements) {
     opening = true
     startAtMs = 0
     wantsToPlay = true
+    lastSaved = undefined
+    movedSincePause = false
     batch(() => {
       setLease(undefined)
       setSubtitle(undefined)
@@ -371,13 +374,14 @@ function build({ root, video, canvas, track }: TheatreElements) {
   }
 
   const unchangedPause = (at: Place): boolean =>
-    Boolean(held && lastSaved && at.paused && lastSaved.paused && lastSaved.leaseId === held.leaseId && lastSaved.positionMs === at.positionMs)
+    Boolean(lastSaved && at.paused && lastSaved.paused && lastSaved.itemId === itemId && !movedSincePause)
 
   function save(): void {
     savedAt = now()
     const at = place()
     if (!at || !held || unchangedPause(at)) return
-    lastSaved = { leaseId: held.leaseId, positionMs: at.positionMs, paused: at.paused }
+    lastSaved = { itemId, positionMs: at.positionMs, paused: at.paused }
+    movedSincePause = false
     placesSent = Promise.all([placesSent, tell((stream) => api.progress(stream, at))])
   }
 
@@ -388,6 +392,7 @@ function build({ root, video, canvas, track }: TheatreElements) {
     cancelAnimationFrame(frame)
     save()
     lastSaved = undefined
+    movedSincePause = false
     void release()
     // Left open, full screen would go on covering the page with an empty player.
     void leaveFullScreen()
@@ -425,6 +430,7 @@ function build({ root, video, canvas, track }: TheatreElements) {
     if (over && to === last) return
     startAtMs = to
     setPositionMs(to)
+    movedSincePause = true
     if (over) return restart()
     if (video.readyState > 0) video.currentTime = to / 1000
   }
@@ -568,6 +574,7 @@ function build({ root, video, canvas, track }: TheatreElements) {
 
   const on = (name: string, run: () => void): void => video.addEventListener(name, run)
   on('playing', () => {
+    movedSincePause = true
     batch(() => {
       setStatus('playing')
       setWaiting(false)
@@ -587,8 +594,12 @@ function build({ root, video, canvas, track }: TheatreElements) {
     save()
   })
   on('seeking', () => feed({ type: 'idle' }))
-  on('seeked', follow)
+  on('seeked', () => {
+    if (lastSaved && Math.abs(Math.round(video.currentTime * 1000) - lastSaved.positionMs) >= 500) movedSincePause = true
+    follow()
+  })
   on('ended', () => {
+    movedSincePause = true
     feed({ type: 'idle' })
     clearInterval(timer)
     setPositionMs(durationMs())

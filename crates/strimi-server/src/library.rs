@@ -112,10 +112,26 @@ pub fn find_place(db: &Connection, session: &Session, item: &Item) -> Result<Pla
     let ours: Option<(i64, i64)> = db
         .prepare_cached(
             "SELECT position_ms, duration_ms FROM watch_progress
-             WHERE user_id = ?1 AND item_id = ?2 AND updated_at > COALESCE(unixepoch(?3), 0)",
+             WHERE user_id = ?1 AND item_id = ?2 AND (
+               updated_at > COALESCE(unixepoch(?3, 'subsec'), 0.0)
+               OR (
+                 updated_at = unixepoch(?3, 'subsec')
+                 AND EXISTS (
+                   SELECT 1 FROM watch_leases
+                   WHERE upstream_user_id = ?4 AND item_id = ?2
+                     AND saved_at = updated_at AND saved_ticks = ?5
+                 )
+               )
+             )",
         )?
         .query_row(
-            params![session.user_id, item.id, theirs.last_played_date],
+            params![
+                session.user_id,
+                item.id,
+                theirs.last_played_date,
+                session.upstream_user_id,
+                theirs.playback_position_ticks
+            ],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;

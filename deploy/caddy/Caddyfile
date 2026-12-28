@@ -83,7 +83,10 @@
 			header_down -Content-Security-Policy-Report-Only
 			header_down -Link
 			header_down -Location
+			header_down -NEL
 			header_down -Refresh
+			header_down -Report-To
+			header_down -Reporting-Endpoints
 			header_down -Strict-Transport-Security
 			header_down Content-Type {http.request.header.X-Gate-Content-Type}
 			header_down Content-Security-Policy "default-src 'none'; sandbox"

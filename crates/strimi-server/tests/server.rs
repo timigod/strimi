@@ -2110,11 +2110,18 @@ async fn failed_seek_after_pause_in_one_second_keeps_the_newer_seek() {
     media.told(3).await;
     media.failing_places.store(1, Ordering::Relaxed);
     alice.stop_at(&lease, 19_000, true).await;
+    media.told(5).await;
 
-    let told = media.told(8).await;
-    assert!(told.last().unwrap().0.contains("/Stopped?"), "{told:?}");
+    // Even before the failed retry lands, reopening must show the newer 19 s seek.
+    assert_eq!(alice.lease(json!({})).await["resumeMs"], 19_000);
+
+    let told = media.told(9).await;
     let key = ("jf-alice".to_owned(), ITEM.to_owned());
     let kept = media.places.lock().unwrap()[&key].clone();
     assert_eq!(kept["PlaybackPositionTicks"], 190_000_000);
     assert_eq!(alice.lease(json!({})).await["resumeMs"], 19_000);
+    assert!(
+        told.iter().any(|(line, _)| line.contains("/Stopped?")),
+        "{told:?}"
+    );
 }
