@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
-  GESTURE_IDLE, GESTURES, keepOrder, PERMANENT_ELEMENTS, SHELL, shellLayout, skipAt, stepGesture, TOASTS, trickplayFrame,
+  captionRoom, CONTROLS_PX, fitPicture, GESTURE_IDLE, GESTURES, keepOrder, PERMANENT_ELEMENTS, SHELL, shellLayout, skipAt, stepGesture, TOASTS, trickplayFrame,
 } from '../src/interaction-contract.ts'
 import type { GestureAction, GestureEvent, GestureState } from '../src/interaction-contract.ts'
 
@@ -18,6 +18,31 @@ const down = (x: number, y = 100): GestureEvent => ({ type: 'down', x, y, width:
 const up: GestureEvent = { type: 'up', width: WIDTH }
 const timer: GestureEvent = { type: 'timer' }
 const toggle: GestureAction = { type: 'toggle-controls' }
+
+describe('the picture', () => {
+  it('fits its box, with bars on two sides', () => {
+    expect(fitPicture({ width: 390, height: 844 }, { width: 640, height: 360 })).toEqual({ x: 0, y: 312.3125, width: 390, height: 219.375 })
+    expect(fitPicture({ width: 844, height: 390 }, { width: 400, height: 300 })).toEqual({ x: 162, y: 0, width: 520, height: 390 })
+  })
+  it('is taken to be widescreen until its size is known', () => {
+    for (const video of [{ width: 0, height: 0 }, { width: 4, height: 0 }, { width: 0, height: 4 }]) {
+      expect(fitPicture({ width: 160, height: 100 }, video)).toEqual({ x: 0, y: 5, width: 160, height: 90 })
+    }
+  })
+  const room = (picture: { y: number; height: number }, stageHeight: number, middleEndsAt: number, controlsShown = true) =>
+    captionRoom({ picture: { x: 0, width: 100, ...picture }, stageHeight, middleEndsAt, controlsShown })
+  it('is all there for captions once the controls are gone', () => {
+    expect(room({ y: 0, height: 390 }, 390, 200, false)).toEqual({ above: 0, below: 0 })
+  })
+  it('keeps captions between the buttons and the bar', () => {
+    expect(room({ y: 312, height: 219 }, 844, 440)).toEqual({ above: 128, below: 0 })
+    expect(room({ y: 50, height: 720 }, 820, 400)).toEqual({ above: 350, below: CONTROLS_PX - 50 })
+    expect(room({ y: 300, height: 219 }, 844, 250)).toEqual({ above: 0, below: 0 })
+  })
+  it('never gives more than a third to the bar, or two to the buttons', () => {
+    expect(room({ y: 0, height: 240 }, 240, 230)).toEqual({ above: 160, below: 80 })
+  })
+})
 
 describe('the shell', () => {
   it('locks what may not drift', () => {

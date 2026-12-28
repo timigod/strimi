@@ -14,7 +14,7 @@ const [user, setUser] = createSignal<User | null>()
 const [failure, setFailure] = createSignal<string>()
 const [titles, setTitles] = createStore<{ list: Title[]; loaded: boolean }>({ list: [], loaded: false })
 const [activity, setActivity] = createStore<{ rows: ActivityRow[] }>({ rows: [] })
-const [preferences, setPreferences] = createStore<Preferences>(structuredClone(DEFAULT_PREFERENCES))
+const [preferences, setPreferences] = createStore<Preferences>({ ...structuredClone(DEFAULT_PREFERENCES), theme: window.strimiTheme.saved() })
 
 export { activity, capabilities, failure, preferences, titles, user }
 

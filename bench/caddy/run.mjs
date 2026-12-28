@@ -7,7 +7,7 @@ import { promisify } from 'node:util'
 import { OUT as FIXTURES } from '../fixtures/generate.mjs'
 import { MEDIA_TOKEN, startMediaServer, TAG } from '../lib/media-server.mjs'
 import { main } from '../lib/report.mjs'
-import { client, freePort, GATE_SECRET, ROOT, startStrimi } from '../lib/strimi.mjs'
+import { client, endWithUs, freePort, GATE_SECRET, ROOT, startStrimi } from '../lib/strimi.mjs'
 import { findCaddy } from './caddy-binary.mjs'
 
 const CADDYFILE = path.join(ROOT, 'deploy/caddy/Caddyfile')
@@ -26,7 +26,7 @@ await main('caddy', 60_000, async ({ check, measured }) => {
   const args = ['--config', CADDYFILE, '--adapter', 'caddyfile']
   const valid = await promisify(execFile)(binary.path, ['validate', ...args], { env }).then(() => true, (error) => error.stderr)
   check('the Caddyfile is valid', valid === true, valid)
-  const caddy = spawn(binary.path, ['run', ...args], { env, stdio: ['ignore', 'ignore', 'pipe'] })
+  const caddy = endWithUs(spawn(binary.path, ['run', ...args], { env, stdio: ['ignore', 'ignore', 'pipe'] }))
   const exited = new Promise((done) => caddy.once('exit', done))
   let log = ''
   caddy.stderr.on('data', (chunk) => (log += chunk))
@@ -62,6 +62,10 @@ await main('caddy', 60_000, async ({ check, measured }) => {
       && ranged.headers.get('content-range') === `bytes 1000-1999/${whole.length}`
       && ranged.headers.get('accept-ranges') === 'bytes'
       && Buffer.from(await ranged.arrayBuffer()).equals(whole.subarray(1000, 2000)), ranged.status)
+    const end = await fetch(site + segment, { headers: { Range: 'bytes=-500' } })
+    check('the last bytes can be asked for alone', end.status === 206
+      && end.headers.get('content-range') === `bytes ${whole.length - 500}-${whole.length - 1}/${whole.length}`
+      && Buffer.from(await end.arrayBuffer()).equals(whole.subarray(-500)), end.status)
     const head = await fetch(site + segment, { method: 'HEAD' })
     check('HEAD works', head.status === 200 && head.headers.get('content-length') === String(whole.length), head.status)
 
@@ -69,6 +73,13 @@ await main('caddy', 60_000, async ({ check, measured }) => {
       'X-Gate-Path': '/Items', 'X-Gate-Upstream-Auth': 'mine', 'X-Forwarded-Uri': '/other', 'X-Strimi-Gate-Secret': 'mine',
     } })
     check('headers a browser makes up change nothing', Buffer.from(await spoofed.arrayBuffer()).equals(whole), spoofed.status)
+
+    const named = await Promise.all(['/healthz', '/app', '/nope', '/api/internal/stream-gate', segment, '/stream/v1/a/b/1/c/9/d/segment.ts']
+      .map(async (url) => {
+        const { status, headers } = await fetch(site + url)
+        return { url: url.slice(0, 30), status, via: headers.get('via'), server: headers.get('server') }
+      }))
+    check('no answer names the programs behind it', named.every(({ via, server }) => via === null && server === null), named)
 
     const others = await Promise.all([lease.fonts[0].url, lease.trickplay.urls[0], lease.subtitles[0].url].map((url) => fetch(site + url)))
     check('fonts, previews and subtitles arrive', others.every((answer) => answer.status === 200), others.map((answer) => answer.status))
@@ -92,6 +103,8 @@ await main('caddy', 60_000, async ({ check, measured }) => {
     await strimi.stop()
     stopped = true
     await refusals('no answer from the gate means no media', 502, open)
+    const broken = await fetch(site + open)
+    check('an error names no program either', broken.status === 502 && !broken.headers.has('via') && !broken.headers.has('server'), [...broken.headers])
   } finally {
     caddy.kill('SIGTERM')
     const late = setTimeout(() => caddy.kill('SIGKILL'), 3_000)

@@ -31,6 +31,51 @@ export function shellLayout({ innerHeight, visibleHeight, scale }: Viewport): { 
   return { height: Math.round(keyboard ? visibleHeight : innerHeight), keyboard }
 }
 
+export interface Size {
+  width: number
+  height: number
+}
+
+export interface Rect extends Size {
+  x: number
+  y: number
+}
+
+const WIDESCREEN: Size = { width: 16, height: 9 }
+
+/** Where the picture is inside its box. The rest of the box is black bars. */
+export function fitPicture(box: Size, video: Size): Rect {
+  const shape = video.width > 0 && video.height > 0 ? video : WIDESCREEN
+  const scale = Math.min(box.width / shape.width, box.height / shape.height)
+  const width = shape.width * scale
+  const height = shape.height * scale
+  return { x: (box.width - width) / 2, y: (box.height - height) / 2, width, height }
+}
+
+/** The scrub bar and the buttons under it, up from the bottom of the player. */
+export const CONTROLS_PX = 112
+
+/**
+ * The part of the picture that captions keep to. While the controls show, that
+ * is under the buttons in the middle and over the bar at the bottom, which is
+ * never taken to need more than the lowest third of the picture.
+ */
+export function captionRoom({ picture, stageHeight, controlsShown, middleEndsAt }: {
+  picture: Rect
+  stageHeight: number
+  controlsShown: boolean
+  /** The bottom edge of the buttons in the middle, down from the top of the player. */
+  middleEndsAt: number
+}): { above: number; below: number } {
+  if (!controlsShown) return { above: 0, below: 0 }
+  const third = picture.height / 3
+  const underPicture = stageHeight - picture.y - picture.height
+  return {
+    above: Math.min(2 * third, Math.max(0, middleEndsAt - picture.y)),
+    below: Math.min(third, Math.max(0, CONTROLS_PX - underPicture)),
+  }
+}
+
 export const GESTURES = {
   holdMs: 380,
   doubleTapMs: 280,

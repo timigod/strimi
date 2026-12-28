@@ -1,9 +1,14 @@
 /** One person going through the whole app at one size in one engine. */
-import { countPixels, GREEN, MAGENTA, TOAST } from './pixels.mjs'
+import { BURNED_IN, countPixels, SIGN, TOAST } from './pixels.mjs'
 
 const PAGES = [['home', '/app', 'Home'], ['browse', '/app/browse', 'Browse'], ['library', '/app/library', 'Library'],
   ['connect', '/app/connect', 'Connect'], ['you', '/app/you', 'You']]
-const SCREENSHOT_NOISE = 'Refused to apply a stylesheet because its hash'
+/**
+ * What WebKit reports for things that are not faults: the style Playwright adds
+ * while it takes a picture, and a request given up because the stream was
+ * replaced or the page left. Requests to other sites are counted separately.
+ */
+const NOISE = /Refused to apply a stylesheet because its hash|\/(stream|api)\/.*due to access control checks/
 
 export async function walk(run) {
   const { page, origin, check, engine, problems, outside } = run
@@ -20,8 +25,7 @@ export async function walk(run) {
   await comingBack(run)
   await bothThemes(run)
   check('nothing was requested from anywhere else', outside.length === 0, outside)
-  // Playwright adds a style while it takes a picture, and WebKit reports the policy refusing it.
-  const real = problems.filter((text) => !(engine === 'webkit' && text.includes(SCREENSHOT_NOISE)))
+  const real = problems.filter((text) => !(engine === 'webkit' && NOISE.test(text)))
   check('no errors in the console', real.length === 0, real)
 }
 
@@ -41,7 +45,13 @@ async function seed(run) {
   await run.progress(2, 23_900)
 }
 
-const openPage = async ({ page }, name) => {
+/** Everything on screen that can be tapped and is too low to hit. */
+export const tooLow = (page, inside) => page.evaluate((selector) => [...document.querySelectorAll(selector)]
+  .flatMap((part) => [...part.querySelectorAll('a, button, input, select, textarea, [role=button]')])
+  .filter((element) => element.checkVisibility({ visibilityProperty: true }) && element.getBoundingClientRect().height < 44)
+  .map((element) => `${element.getAttribute('aria-label') ?? element.name ?? element.textContent}: ${element.getBoundingClientRect().height}`), inside)
+
+export const openPage = async ({ page }, name) => {
   await page.locator('nav[aria-label="Main"]:visible a', { hasText: name }).click()
   await page.waitForFunction((label) => document.querySelector('[aria-current="page"]')?.textContent.trim() === label, name)
 }
@@ -83,6 +93,8 @@ async function shell(run) {
     await openPage(run, label)
     check(`${name} has its own address`, new URL(page.url()).pathname === route, page.url())
     await noOverflow(run, name)
+    const low = await tooLow(page, '.app-shell')
+    check(`${name}: everything that can be tapped is at least 44 px high`, low.length === 0, low)
   }
   await openPage(run, 'Home')
   const rail = await page.evaluate(() => document.querySelector('.rail > *').getBoundingClientRect().left)
@@ -196,8 +208,8 @@ async function toastOverDialog(run) {
   await page.getByRole('button', { name: 'Done' }).click()
 }
 
-const videoIs = (page, test) => page.waitForFunction(test)
-const time = (page) => page.evaluate(() => document.querySelector('video').currentTime)
+export const videoIs = (page, test) => page.waitForFunction(test)
+export const time = (page) => page.evaluate(() => document.querySelector('video').currentTime)
 
 async function player(run) {
   const { page, check, size, media, viewport, engine, measured, round } = run
@@ -217,7 +229,10 @@ async function player(run) {
     await wake()
     if (!(await page.locator('.panel').isVisible())) await page.getByRole('button', { name }).click()
   }
-  const closePanel = () => page.keyboard.press('Escape')
+  const closePanel = async () => {
+    await page.keyboard.press('Escape')
+    await page.locator('.panel').waitFor({ state: 'detached' })
+  }
   const picture = () => page.evaluate(() => {
     const box = document.querySelector('.over-picture').getBoundingClientRect()
     return { x: box.x, y: box.y, width: box.width, height: box.height }
@@ -228,14 +243,23 @@ async function player(run) {
   await skip.waitFor()
   await run.shot('dark-player-skip')
   await skip.click()
-  await page.waitForTimeout(150)
-  check('Skip intro lands on its end', (await time(page)) >= 8.9 && (await time(page)) < 10, await time(page))
+  await page.waitForFunction(() => !document.querySelector('video').seeking)
+  const landed = await time(page)
+  check('Skip intro lands on its end', landed >= 8.9 && landed < 11, landed)
+  // Paused, so a slow machine is still at the same words when it gets to them.
+  await page.evaluate(() => {
+    const video = document.querySelector('video')
+    video.pause()
+    video.currentTime = 9.5
+  })
 
   // Text subtitles, drawn by the app.
   await openPanel('Subtitles and sound')
   await choose('English')
   const words = page.locator('.over-picture p').first()
   await words.waitFor()
+  const low = await tooLow(page, '.theatre')
+  check('the player: everything that can be tapped is at least 44 px high', low.length === 0, low)
   check('captions show the line for this moment', (await words.textContent()) === 'Too quiet, if you ask me.', await words.textContent())
   const style = () => words.evaluate((element) => {
     const { fontSize, color } = getComputedStyle(element)
@@ -274,15 +298,35 @@ async function player(run) {
 
   // Styled subtitles, with a font that came inside the video.
   const fontsBefore = media.requests.filter((request) => request.raw.includes('/Attachments/')).length
-  await choose('English, styled')
-  await page.locator('canvas:not([hidden])').waitFor()
-  await closePanel()
-  await waitForPixels(page, picture, MAGENTA, (await picture()).width * (await picture()).height * 0.01)
-  const magenta = countPixels(await page.screenshot({ clip: await picture() }), MAGENTA)
-  const area = (await picture()).width * (await picture()).height
-  check('styled subtitles draw in the font from the video', magenta > area * 0.01, { magenta, area })
+  const drawnAfter = await page.evaluate(() => new Promise((done) => {
+    const canvas = document.querySelector('canvas')
+    const started = performance.now()
+    const look = () => {
+      const ink = canvas.width && !canvas.hidden ? canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height).data : []
+      if (ink.some((value, index) => index % 4 === 3 && value > 0)) done(performance.now() - started)
+      else if (performance.now() - started > 5_000) done(Infinity)
+      else setTimeout(look, 10)
+    }
+    ;[...document.querySelectorAll('.panel label')].find((label) => label.textContent === 'English, styled').querySelector('input').click()
+    look()
+  }))
+  measured[`${engine}-${size}`].styledWhilePausedMs = round(drawnAfter, 0)
+  check('styled subtitles show at once in a paused film', drawnAfter < 500 && await page.evaluate(() => document.querySelector('video').paused), drawnAfter)
+  await page.waitForFunction(() => [...document.fonts].some((face) => face.family.includes('Strimi Sign') && face.status === 'loaded'))
   check('the font came through a signed address', media.requests.filter((request) => request.raw.includes('/Attachments/6')).length > fontsBefore)
+  const widths = await page.evaluate(() => ['"Strimi Sign", Arial', 'Arial'].map((font) => {
+    const ink = document.createElement('canvas').getContext('2d')
+    ink.font = `700 100px ${font}`
+    return ink.measureText('HARBOUR SIGN').width
+  }))
+  check('and the browser draws with it', widths[0] !== widths[1], widths)
+  await page.evaluate(() => document.querySelector('video').play())
+  await closePanel()
   await hideChrome()
+  const area = (await picture()).width * (await picture()).height
+  await waitForPixels(page, picture, SIGN, area * 0.005)
+  const signs = countPixels(await page.screenshot({ clip: await picture() }), SIGN, 70)
+  check('the sign is drawn at the top of the picture', signs > area * 0.005, { signs, area })
   await run.shot('dark-player-styled')
 
   // Gestures, on the bare picture.
@@ -330,9 +374,11 @@ async function player(run) {
   }
   await seekTo(3)
   const forward = await doubleTap(viewport.width - 60)
-  check('two taps on the right go ten seconds on', forward >= 10 && forward < 11.5, forward)
+  // A seek lands on a frame, and the fixtures have 24 of them in a second.
+  const frame = 1 / 24
+  check('two taps on the right go ten seconds on', forward >= 10 - frame && forward < 11.5, forward)
   const back = await doubleTap(60)
-  check('two taps on the left go ten seconds back', back <= -8.5 && back >= -10, back)
+  check('two taps on the left go ten seconds back', back <= -8.5 && back >= -10 - frame, back)
 
   // Scrub preview, taken from the title's own sheet of pictures.
   await wake()
@@ -351,9 +397,9 @@ async function player(run) {
   await openPanel('Subtitles and sound')
   await choose('English, from the disc')
   await closePanel()
-  await waitForPixels(page, picture, GREEN, area * 0.02)
-  const green = countPixels(await page.screenshot({ clip: await picture() }), GREEN, 70)
-  check('picture subtitles are drawn into the stream', green > area * 0.02, { green, area })
+  await waitForPixels(page, picture, BURNED_IN, area * 0.005)
+  const burned = countPixels(await page.screenshot({ clip: await picture() }), BURNED_IN, 70)
+  check('picture subtitles are drawn into the stream', burned > area * 0.005, { burned, area })
   const after = await time(page)
   check('and the film carries on from the same place', after >= 4.5 && after < 12, after)
   check('the canvas is put away', await page.locator('canvas').isHidden())

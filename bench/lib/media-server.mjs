@@ -52,7 +52,11 @@ const STREAMS = [
 
 export async function startMediaServer({ port = 0 } = {}) {
   const dir = await ensureFixtures()
-  /** @type {{method: string, url: URL, cookie?: string, range?: string, status: number}[]} */
+  /**
+   * What was asked for. The names of all headers are kept, and none of their
+   * values, because the token is one of them.
+   * @type {{method: string, url: URL, cookie?: string, range?: string, headerNames: string[], status: number}[]}
+   */
   const requests = []
   const stops = []
   let plays = 0
@@ -60,7 +64,7 @@ export async function startMediaServer({ port = 0 } = {}) {
 
   const server = http.createServer(async (request, response) => {
     const url = new URL(request.url, 'http://media')
-    const seen = { at: performance.now(), method: request.method, raw: request.url, url, cookie: request.headers.cookie, range: request.headers.range, status: 0 }
+    const seen = { at: performance.now(), method: request.method, raw: request.url, url, cookie: request.headers.cookie, range: request.headers.range, headerNames: Object.keys(request.headers).sort(), status: 0 }
     requests.push(seen)
     const send = (status, body, type = 'application/json', headers = {}) => {
       seen.status = status
@@ -72,10 +76,12 @@ export async function startMediaServer({ port = 0 } = {}) {
     const json = (value) => send(200, JSON.stringify(value))
     const file = async (name, type = TYPES[name.split('.').pop()]) => {
       const bytes = await fs.readFile(path.join(dir, name))
-      const range = /^bytes=(\d+)-(\d*)$/.exec(request.headers.range ?? '')
+      const range = /^bytes=(?:(\d+)-(\d*)|-(\d+))$/.exec(request.headers.range ?? '')
       if (!range) return send(200, bytes, type, { 'Accept-Ranges': 'bytes' })
-      const from = Number(range[1])
-      const to = Math.min(bytes.length - 1, range[2] ? Number(range[2]) : Infinity)
+      const [, first, last, suffix] = range
+      // `-500` asks for the last 500 bytes, or for all of a file that has fewer.
+      const from = suffix === undefined ? Number(first) : Math.max(0, bytes.length - Number(suffix))
+      const to = Math.min(bytes.length - 1, last ? Number(last) : Infinity)
       if (from > to) return send(416, '', type, { 'Content-Range': `bytes */${bytes.length}` })
       return send(206, bytes.subarray(from, to + 1), type, {
         'Accept-Ranges': 'bytes', 'Content-Range': `bytes ${from}-${to}/${bytes.length}`,
@@ -105,7 +111,7 @@ export async function startMediaServer({ port = 0 } = {}) {
         return json({ PlaySessionId: `play${plays}`, MediaSources: [{
           Id: SOURCE, RunTimeTicks: 24 * TICKS, DefaultAudioStreamIndex: 1, MediaStreams: STREAMS,
           MediaAttachments: [
-            { Index: 6, FileName: 'StrimiBlocks.ttf', MimeType: 'application/x-truetype-font' },
+            { Index: 6, FileName: 'StrimiSign.ttf', MimeType: 'application/x-truetype-font' },
             { Index: 7, FileName: 'cover.jpg', MimeType: 'image/jpeg' },
           ],
         }] })
@@ -132,7 +138,7 @@ export async function startMediaServer({ port = 0 } = {}) {
       }
       if (parts[2] === 'Trickplay' && parts[4] === '0.jpg') return await file('tiles.jpg')
       if (parts[3] === 'Subtitles') return await file(parts[6].endsWith('.ass') ? 'styled.ass' : 'captions.vtt')
-      if (parts[3] === 'Attachments' && parts[4] === '6') return await file('blocks.ttf')
+      if (parts[3] === 'Attachments' && parts[4] === '6') return await file('sign.ttf')
       return send(404, '')
     } catch (error) {
       send(500, String(error), 'text/plain')

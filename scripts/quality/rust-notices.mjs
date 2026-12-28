@@ -7,6 +7,7 @@
 import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
+import { satisfies } from './licences.mjs'
 
 const ROOT = path.resolve(import.meta.dirname, '../..')
 const ALLOWED = new Set([
@@ -15,42 +16,7 @@ const ALLOWED = new Set([
 ])
 const TEXT = /^(licen[cs]e|copying|copyright|notice|unlicense)[^/]*$/i
 
-/** Whether a licence expression can be met with allowed licences only. */
-export function acceptable(expression) {
-  const tokens = expression.replaceAll('/', ' OR ').match(/[()]|[^\s()]+/g) ?? []
-  let at = 0
-  const one = () => {
-    if (tokens[at] === '(') {
-      at += 1
-      const inner = any()
-      at += 1
-      return inner
-    }
-    let name = tokens[at++]
-    if (tokens[at] === 'WITH') {
-      name = `${name} WITH ${tokens[at + 1]}`
-      at += 2
-    }
-    return ALLOWED.has(name)
-  }
-  const all = () => {
-    let fine = one()
-    while (tokens[at] === 'AND') {
-      at += 1
-      fine = one() && fine
-    }
-    return fine
-  }
-  const any = () => {
-    let fine = all()
-    while (tokens[at] === 'OR') {
-      at += 1
-      fine = all() || fine
-    }
-    return fine
-  }
-  return any() && at === tokens.length
-}
+const allowed = (name, exception) => ALLOWED.has(exception ? `${name} WITH ${exception}` : name)
 
 const [output, target] = process.argv.slice(2)
 const args = ['metadata', '--format-version', '1', '--locked', ...(target ? ['--filter-platform', target] : [])]
@@ -64,7 +30,7 @@ for (const id of linked) {
 }
 const crates = [...linked].map((id) => byId.get(id)).filter((entry) => entry.source)
   .sort((a, b) => `${a.name} ${a.version}`.localeCompare(`${b.name} ${b.version}`))
-const refused = crates.filter((entry) => !entry.license || !acceptable(entry.license))
+const refused = crates.filter((entry) => !entry.license || !satisfies(entry.license, allowed))
 if (refused.length > 0) {
   console.error(`These crates cannot ship:\n  ${refused.map((entry) => `${entry.name} ${entry.version}: ${entry.license}`).join('\n  ')}`)
   process.exit(1)

@@ -25,7 +25,12 @@ use strimi_server::{
     app::{App, router},
     auth::{create_sign_in_code, create_user},
     config::{Config, UpstreamConfig},
+    error::Error,
+    gate::authorize,
+    leases::{LEASE_SECONDS, LIVE_SECONDS, renew},
+    library::{activity_rows, save_progress},
     signing::rotate_key,
+    util::now,
     worker,
 };
 use tempfile::TempDir;
@@ -88,6 +93,12 @@ async fn start_media() -> (Arc<Media>, String) {
                     (header::CONTENT_TYPE, "text/html"),
                 ],
                 bytes[10..20].to_vec(),
+            )
+                .into_response(),
+            Some("bytes=-6") => (
+                StatusCode::PARTIAL_CONTENT,
+                [(header::CONTENT_RANGE, "bytes 250-255/256")],
+                bytes[250..].to_vec(),
             )
                 .into_response(),
             _ => ([(header::ACCEPT_RANGES, "bytes")], bytes).into_response(),
@@ -439,12 +450,21 @@ async fn nothing_from_upstream_reaches_the_browser() {
     let expected: Vec<u8> = (10..20).collect();
     assert_eq!(part.bytes().await.unwrap(), expected);
 
+    let request = ada
+        .send(Method::GET, segment)
+        .header(header::RANGE, "bytes=-6");
+    let end = request.send().await.unwrap();
+    assert_eq!(end.status(), 206);
+    assert_eq!(end.headers()[header::CONTENT_RANGE], "bytes 250-255/256");
+    let expected: Vec<u8> = (250..=255).collect();
+    assert_eq!(end.bytes().await.unwrap(), expected);
+
     let seen = server.media.seen.lock().unwrap();
     assert!(seen.iter().all(|(_, cookie, _)| cookie.is_none()));
     assert!(seen.iter().all(|(line, ..)| !line.contains(TOKEN)));
     let (line, _, range) = seen.last().unwrap();
     assert_eq!(line, "GET /jf/Videos/item-1/hls1/main/0.ts?T=0");
-    assert_eq!(range.as_deref(), Some("bytes=10-19"));
+    assert_eq!(range.as_deref(), Some("bytes=-6"));
     let master = seen.iter().find(|(line, ..)| line.contains("master.m3u8"));
     let master = &master.unwrap().0;
     assert!(master.contains("StartTimeTicks=0&"));
@@ -547,6 +567,18 @@ async fn every_way_to_revoke_refuses_the_very_next_request() {
     assert_eq!(server.status(&segment).await, 200);
     assert_eq!(server.gate_status(&segment).await, 200);
     assert_eq!(ada.status(Method::POST, &revoke, json!(null)).await, 204);
+    // Only the stream that was ended is told so. One that was overtaken may be asked for afresh.
+    for (generation, code) in [(1, "lease_ended"), (9, "lease_replaced")] {
+        let old = json!({ "leaseId": lease["leaseId"], "generation": generation });
+        let answer = ada
+            .send(Method::POST, "/api/watch/leases")
+            .json(&json!({ "itemId": ITEM, "replaces": old }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(answer.status(), 409);
+        assert_eq!(answer.json::<Value>().await.unwrap()["error"]["code"], code);
+    }
     assert_eq!(server.status(&segment).await, 403);
     assert_eq!(server.gate_status(&segment).await, 403);
     let master = lease["masterUrl"].as_str().unwrap();
@@ -664,6 +696,148 @@ async fn progress_belongs_to_the_open_lease() {
     assert_eq!(ada.status(Method::POST, path, body).await, 409);
 }
 
+/// The code of a refusal, or nothing when it was allowed.
+fn code<T>(result: Result<T, Error>) -> Option<&'static str> {
+    match result {
+        Ok(_) => None,
+        Err(Error::Refused { code, .. }) => Some(code),
+        Err(error) => panic!("{error}"),
+    }
+}
+
+/// Everything here is told the time, so a minute and a half passes at once.
+#[tokio::test]
+async fn a_stream_lives_only_while_its_player_is_heard_from() {
+    let server = Server::start().await;
+    let ada = server.sign_in("Ada").await;
+    let lease = ada.lease(json!({})).await;
+    let segment = server.first_segment(&lease).await;
+    let id = lease["leaseId"].as_str().unwrap().to_owned();
+    let expires_at = lease["expiresAt"].as_i64().unwrap();
+    let start = expires_at - LEASE_SECONDS;
+    let place = move |ms: i64| {
+        let mut body = reference(&lease);
+        body["title"] = json!("Harbour Lights");
+        body["positionMs"] = json!(ms);
+        body["durationMs"] = json!(24_000);
+        serde_json::from_value(body).unwrap()
+    };
+    server
+        .app
+        .db
+        .write(move |db| {
+            let user: String =
+                db.query_row("SELECT id FROM users WHERE name = 'Ada'", [], |row| {
+                    row.get(0)
+                })?;
+            let playing = |at| activity_rows(db, &user, at).unwrap()[0].playing;
+            let saved = |at| activity_rows(db, &user, at).unwrap()[0].position_ms;
+
+            // Saying where the film is moves the deadline.
+            let at = start + LIVE_SECONDS - 1;
+            assert_eq!(code(save_progress(db, &user, &place(9_000), at)), None);
+            let at = at + LIVE_SECONDS - 1;
+            assert_eq!(code(authorize(db, &segment, at)), None);
+            assert!(playing(at));
+
+            // So does a heartbeat. The film is paused then, and not called playing.
+            assert_eq!(code(renew(db, &user, &id, 1, at)), None);
+            let at = at + LIVE_SECONDS - 1;
+            assert_eq!(code(authorize(db, &segment, at)), None);
+            assert!(!playing(at));
+
+            // After the deadline nothing is served or saved, and it stays that way.
+            for late in [at + 1, at + 2, at + LIVE_SECONDS] {
+                assert_eq!(code(authorize(db, &segment, late)), Some("stream_ended"));
+                assert_eq!(code(renew(db, &user, &id, 1, late)), Some("stream_lapsed"));
+                let late_place = save_progress(db, &user, &place(20_000), late);
+                assert_eq!(code(late_place), Some("stream_lapsed"));
+                assert_eq!(code(authorize(db, &segment, late)), Some("stream_ended"));
+                assert_eq!(saved(late), 9_000);
+            }
+
+            // However often it is heard from, a stream never outlives its lease.
+            db.execute("UPDATE watch_leases SET live_until = expires_at", [])?;
+            assert_eq!(code(renew(db, &user, &id, 1, expires_at - 1)), None);
+            assert_eq!(
+                code(save_progress(db, &user, &place(20_000), expires_at)),
+                Some("stream_lapsed")
+            );
+            assert_eq!(saved(expires_at), 9_000);
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_late_heartbeat_brings_nothing_back() {
+    let server = Server::start().await;
+    let ada = server.sign_in("Ada").await;
+    let grace = server.sign_in("Grace").await;
+    let beat = |person: &Person, lease: &Value| {
+        let request = person
+            .send(Method::POST, "/api/watch/heartbeat")
+            .json(&reference(lease));
+        async move {
+            let answer = request.send().await.unwrap();
+            let status = answer.status().as_u16();
+            let body: Value = answer.json().await.unwrap_or_default();
+            let code = body["error"]["code"].as_str().unwrap_or_default();
+            (status, code.to_owned())
+        }
+    };
+    let ended = (409, "stream_ended".to_owned());
+    let lapsed = (409, "stream_lapsed".to_owned());
+
+    let first = ada.lease(json!({})).await;
+    assert_eq!(beat(&ada, &first).await.0, 204);
+    assert_eq!(beat(&grace, &first).await.0, 409);
+
+    // Replaced: only the newer generation can be kept open.
+    let old = server.first_segment(&first).await;
+    let second = ada.lease(json!({ "replaces": reference(&first) })).await;
+    assert_eq!(beat(&ada, &first).await, ended);
+    assert_eq!(server.status(&old).await, 403);
+    assert_eq!(beat(&ada, &second).await.0, 204);
+
+    // Ended from another device.
+    let segment = server.first_segment(&second).await;
+    let id = second["leaseId"].as_str().unwrap();
+    let path = format!("/api/watch/leases/{id}/revoke");
+    assert_eq!(ada.status(Method::POST, &path, json!(null)).await, 204);
+    assert_eq!(beat(&ada, &second).await, ended);
+    assert_eq!(server.status(&segment).await, 403);
+
+    // Left alone. Its encoding is stopped without anybody asking, and the
+    // player may have a new stream, because nobody ended the old one.
+    let third = ada.lease(json!({})).await;
+    let segment = server.first_segment(&third).await;
+    let stops = server.stops(2).await.len();
+    server
+        .app
+        .db
+        .write(|db| {
+            db.execute(
+                "UPDATE watch_leases SET live_until = ?1 WHERE revoked_at IS NULL",
+                [now()],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(server.status(&segment).await, 403);
+    assert_eq!(server.gate_status(&segment).await, 403);
+    assert_eq!(beat(&ada, &third).await, lapsed);
+    server.stops(stops + 1).await;
+    assert_eq!(beat(&ada, &third).await, lapsed);
+    assert_eq!(server.status(&segment).await, 403);
+    let again = json!({ "itemId": ITEM, "replaces": reference(&third) });
+    let answer = ada.send(Method::POST, "/api/watch/leases").json(&again);
+    let answer: Value = answer.send().await.unwrap().json().await.unwrap();
+    assert_eq!(answer["error"]["code"], "lease_replaced");
+}
+
 #[tokio::test]
 async fn preferences_are_checked_and_kept() {
     let server = Server::start().await;
@@ -719,27 +893,26 @@ async fn guests_only_get_in_when_it_is_a_demo() {
 }
 
 #[tokio::test]
-async fn the_web_app_comes_from_a_directory_and_its_renderer_can_be_replaced() {
+async fn the_web_app_can_come_from_a_directory() {
     let web = tempfile::tempdir().unwrap();
-    std::fs::create_dir(web.path().join("wasm")).unwrap();
+    std::fs::create_dir(web.path().join("assets")).unwrap();
     std::fs::write(web.path().join("index.html"), "<p>home</p>").unwrap();
-    std::fs::write(web.path().join("wasm/jassub-worker.wasm"), "bundled").unwrap();
+    std::fs::write(web.path().join("assets/index.js"), "code").unwrap();
     let web_dir = web.path().to_owned();
     let server = Server::with(|config| config.web_dir = Some(web_dir)).await;
     for page in ["/", "/app", "/app/watch/item-1"] {
         assert_eq!(server.text(page).await, "<p>home</p>", "{page}");
     }
-    for missing in ["/nope", "/../Cargo.toml", "/%2e%2e/x", "/.hidden", "/wasm/"] {
+    for missing in [
+        "/nope",
+        "/../Cargo.toml",
+        "/%2e%2e/x",
+        "/.hidden",
+        "/assets/",
+    ] {
         assert_eq!(server.status(missing).await, 404, "{missing}");
     }
-    let wasm = "/wasm/jassub-worker.wasm";
-    assert_eq!(server.text(wasm).await, "bundled");
-    let overrides = server.dir.path().join("data/web-overrides");
-    std::fs::create_dir_all(overrides.join("wasm")).unwrap();
-    std::fs::write(overrides.join("wasm/jassub-worker.wasm"), "mine").unwrap();
-    std::fs::write(overrides.join("index.html"), "other").unwrap();
-    assert_eq!(server.text(wasm).await, "mine");
-    assert_eq!(server.text("/app").await, "<p>home</p>");
+    assert_eq!(server.text("/assets/index.js").await, "code");
     assert_eq!(server.text("/healthz").await, "{\"ok\":true}");
 }
 

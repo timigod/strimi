@@ -31,7 +31,7 @@ pub struct App {
 }
 
 const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; \
-    script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; \
+    script-src 'self'; worker-src 'self' blob:; \
     media-src 'self' blob:; img-src 'self' data:; style-src 'self'; \
     object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
@@ -66,6 +66,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/watch/leases", post(leases::create))
         .route("/watch/leases/{lease_id}/revoke", post(leases::revoke))
         .route("/watch/progress", post(library::progress))
+        .route("/watch/heartbeat", post(leases::heartbeat))
         .route("/watch/stop", post(leases::stop).delete(leases::stop))
         .route("/internal/stream-gate", get(gate::stream_gate))
         .fallback(|| async { Error::new(StatusCode::NOT_FOUND, "not_found", "Not found.") })

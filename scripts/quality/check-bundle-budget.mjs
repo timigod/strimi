@@ -10,7 +10,7 @@ export const SHELL_BUDGET = 25 * 1024
 export function measureBundle() {
   const size = (file) => gzipSync(fs.readFileSync(path.join(DIST, file)), { level: 9 }).length
   const html = fs.readFileSync(path.join(DIST, 'index.html'), 'utf8')
-  const linked = [...html.matchAll(/(?:src|href)="\/(assets\/[^"]+)"/g)].map((match) => match[1])
+  const linked = [...html.matchAll(/(?:src|href)="\/([^"]+\.(?:js|css))"/g)].map((match) => match[1])
   // Follow static imports too: they download with the page.
   const eager = new Set(linked)
   for (const file of eager) {
@@ -30,7 +30,7 @@ if (process.argv[1] === import.meta.filename) {
   const kib = (bytes) => `${(bytes / 1024).toFixed(2)} KiB`
   for (const [file, bytes] of Object.entries(shell)) console.log(`  shell  ${kib(bytes).padStart(11)}  ${file}`)
   for (const [file, bytes] of Object.entries(lazy)) console.log(`  later  ${kib(bytes).padStart(11)}  ${file}`)
-  const eagerPlayer = Object.keys(shell).filter((file) => /hls|styled|playback|controls/.test(file))
+  const eagerPlayer = Object.keys(shell).filter((file) => /hls|styled|playback|controls|ass-|font-names/.test(file))
   if (eagerPlayer.length > 0) {
     console.error(`The player loads with the shell: ${eagerPlayer.join(', ')}`)
     process.exit(1)

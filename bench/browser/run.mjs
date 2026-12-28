@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Drives the real app, served by the real program, in Chromium and WebKit at
- * three sizes. Two more runs per engine use a slow media server.
+ * three sizes. Shorter runs look at one thing each, some with a slow media server.
  *
  *   node bench/browser/run.mjs [--only chromium-phone]
  */
@@ -11,6 +11,7 @@ import { chromium, webkit } from 'playwright'
 import { startMediaServer } from '../lib/media-server.mjs'
 import { main, round } from '../lib/report.mjs'
 import { client, startStrimi } from '../lib/strimi.mjs'
+import { darkAndLight, edges, endOfFilm, fullScreen, longSilence, lostPicture, quickChoices, subtitlesOnAPhone, timeline } from './one-thing.mjs'
 import { recovery, revocation } from './slow-network.mjs'
 import { walk } from './walk.mjs'
 
@@ -21,35 +22,58 @@ const VIEWPORTS = {
   desktop: { width: 1280, height: 820 },
 }
 export const SCREENSHOTS = path.resolve(import.meta.dirname, '../out/screenshots')
+/** More pages than this at once and they would only wait for each other. */
+const AT_ONCE = 6
+const RUN_LIMIT_MS = 75_000
+const FROZEN = 'The page does not answer'
 const only = process.argv.includes('--only') ? process.argv[process.argv.indexOf('--only') + 1] : undefined
 
-await main('browser', 110_000, async ({ check, measured }) => {
+await main('browser', 240_000, async ({ check, measured }) => {
   await fs.rm(SCREENSHOTS, { recursive: true, force: true })
   await fs.mkdir(SCREENSHOTS, { recursive: true })
-  const media = await startMediaServer()
-  const slowMedia = await startMediaServer()
-  slowMedia.settings.segmentDelayMs = 1_850
-  const strimi = await startStrimi({ mediaOrigin: media.origin })
-  const slowStrimi = await startStrimi({ mediaOrigin: slowMedia.origin })
+  /** What has to be closed again, newest first, even when a later start fails. */
+  const closing = []
+  const started = async (starting, close) => {
+    const one = await starting
+    closing.unshift(() => close(one))
+    return one
+  }
   const browsers = {}
   measured.engines = {}
+  measured.frozenPages = 0
   try {
+    const media = await started(startMediaServer(), (one) => one.close())
+    const slowMedia = await started(startMediaServer(), (one) => one.close())
+    slowMedia.settings.segmentDelayMs = 1_850
+    const strimi = await started(startStrimi({ mediaOrigin: media.origin }), (one) => one.stop())
+    const slowStrimi = await started(startStrimi({ mediaOrigin: slowMedia.origin }), (one) => one.stop())
     for (const [name, type] of Object.entries(ENGINES)) {
-      browsers[name] = await type.launch({ timeout: 20_000 })
+      browsers[name] = await started(type.launch({ timeout: 20_000 }), (one) => one.close())
       measured.engines[name] = browsers[name].version()
     }
+    /**
+     * WebKit for Linux sometimes locks up inside its own media library, with the
+     * page's process asleep and no script able to run. Safari does not use that
+     * library. Such a run is made once more, and counted in the scorecard. A
+     * check that failed is reported whatever happens next, and never repeated.
+     */
+    const inPage = async (...run) => {
+      if (await tryInPage(1, ...run) !== FROZEN) return
+      measured.frozenPages += 1
+      await tryInPage(2, ...run)
+    }
     /** Opens a signed-in page and hands it to one run, which reports under its own name. */
-    const inPage = async (server, mediaServer, engine, size, run) => {
+    const tryInPage = async (attempt, server, mediaServer, engine, size, run) => {
       const name = `${engine}-${size}`
       const label = run === walk ? name : `${name}-${run.name}`
       if (only && !label.startsWith(only)) return
       const viewport = VIEWPORTS[size]
       const context = await browsers[engine].newContext({
-        viewport, hasTouch: size !== 'desktop', isMobile: size !== 'desktop',
+        viewport, hasTouch: size !== 'desktop', isMobile: size !== 'desktop', colorScheme: 'dark',
         ...(engine === 'chromium' && { permissions: ['clipboard-read', 'clipboard-write'] }),
       })
       context.setDefaultTimeout(12_000)
-      const person = label.replaceAll('-', ' ')
+      const person = `${label.replaceAll('-', ' ')}${attempt > 1 ? ' again' : ''}`
       const cookie = await server.signIn(person)
       const [cookieName, value] = cookie.split('=')
       await context.addCookies([{ name: cookieName, value, url: server.origin, httpOnly: true, sameSite: 'Lax' }])
@@ -61,41 +85,70 @@ await main('browser', 110_000, async ({ check, measured }) => {
       page.on('request', (request) => {
         if (!request.url().startsWith(server.origin) && !/^(blob|data|about):/.test(request.url())) outside.push(request.url())
       })
-      const mine = (title, passed, detail) => check(`${label}: ${title}`, passed, detail)
+      const passes = []
+      const mine = (title, passed, detail) => {
+        if (passed) passes.push(title)
+        else check(`${label}: ${title}`, false, detail)
+      }
+      const began = performance.now()
+      let late
+      const tooLate = new Promise((_, fail) => {
+        late = setTimeout(() => fail(new Error('This run did not end by itself')), RUN_LIMIT_MS)
+      })
       try {
-        await run({
+        await Promise.race([tooLate, run({
           page, context, engine, size, viewport, name, origin: server.origin, media: mediaServer, problems, outside,
-          check: mine, measured, person, api: client(server.origin, cookie), signIn: () => server.signIn(person), round,
+          check: mine, measured, person, server, api: client(server.origin, cookie), signIn: () => server.signIn(person), round,
           shot: async (view) => {
             // Long enough for a fade to finish.
             await page.waitForTimeout(260)
             await page.screenshot({ path: path.join(SCREENSHOTS, `${name}-${view}.png`) })
           },
-        })
+        })])
       } catch (error) {
-        await page.screenshot({ path: path.join(SCREENSHOTS, `${label}-FAILED.png`) }).catch(() => undefined)
-        const video = await page.evaluate(() => {
+        await page.screenshot({ path: path.join(SCREENSHOTS, `${label}-FAILED.png`), timeout: 5_000 }).catch(() => undefined)
+        const stuck = new Promise((done) => setTimeout(done, 5_000, FROZEN))
+        const video = await Promise.race([stuck, page.evaluate(() => {
           const { currentTime, readyState, networkState, paused, seeking, ended, error, buffered } = document.querySelector('video')
           const ranges = Array.from({ length: buffered.length }, (_, index) => [buffered.start(index), buffered.end(index)])
           return { currentTime, readyState, networkState, paused, seeking, ended, error: error?.message, ranges, path: location.pathname }
-        }).catch(String)
+        }).catch(String)])
+        if (video === FROZEN && engine === 'webkit' && attempt === 1) {
+          passes.length = 0
+          console.log(`${label}: the page froze, so this is run once more`)
+          return FROZEN
+        }
         mine('ran to its end', false, { error: String(error).slice(0, 400), video })
       } finally {
-        await context.close()
+        clearTimeout(late)
+        for (const title of passes) check(`${label}: ${title}`, true)
+        // A page that is stuck can keep its context from closing. Closing the browser ends it.
+        await Promise.race([context.close(), new Promise((done) => setTimeout(done, 5_000))])
+        console.log(`${label}: ${round((performance.now() - began) / 1000)} s`)
       }
     }
-    await Promise.all(Object.keys(ENGINES).flatMap((engine) => [
-      ...Object.keys(VIEWPORTS).map((size) => inPage(strimi, media, engine, size, walk)),
-      inPage(slowStrimi, slowMedia, engine, 'desktop', recovery),
-      inPage(slowStrimi, slowMedia, engine, 'phone', revocation),
-    ]))
+    const runs = Object.keys(ENGINES).flatMap((engine) => [
+      ...Object.keys(VIEWPORTS).map((size) => [strimi, media, engine, size, walk]),
+      [slowStrimi, slowMedia, engine, 'desktop', recovery],
+      [slowStrimi, slowMedia, engine, 'phone', revocation],
+      [strimi, media, engine, 'phone', timeline],
+      [strimi, media, engine, 'phone', subtitlesOnAPhone],
+      [strimi, media, engine, 'phone', quickChoices],
+      [strimi, media, engine, 'desktop', endOfFilm],
+      [strimi, media, engine, 'desktop', fullScreen],
+      [strimi, media, engine, 'phone', lostPicture],
+      [strimi, media, engine, 'phone', edges],
+      [strimi, media, engine, 'desktop', longSilence],
+      [strimi, media, engine, 'phone', darkAndLight],
+    ])
+    await Promise.all(Array.from({ length: AT_ONCE }, async () => {
+      while (runs.length > 0) await inPage(...runs.shift())
+    }))
     if (!only) {
-      check('the media server never saw a cookie', [...media.requests, ...slowMedia.requests].every((request) => !request.cookie))
+      check('the media server never saw a cookie', [...media.requests, ...slowMedia.requests].every((request) => !request.headerNames.includes('cookie')))
       check('no server error was logged', strimi.errors.length + slowStrimi.errors.length === 0, [...strimi.errors, ...slowStrimi.errors])
     }
   } finally {
-    await Promise.all(Object.values(browsers).map((browser) => browser.close()))
-    await Promise.all([strimi.stop(), slowStrimi.stop()])
-    await Promise.all([media.close(), slowMedia.close()])
+    for (const close of closing) await close().catch((error) => console.error(`Closing: ${error}`))
   }
 })

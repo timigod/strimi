@@ -76,6 +76,10 @@ await main('server', 90_000, async ({ check, measured }) => {
     check('a byte range answers 206 with those exact bytes', ranged.status === 206
       && ranged.headers.get('content-range') === `bytes 188-563/${whole.length}` && bytes.equals(whole.subarray(188, 564)),
     { status: ranged.status, range: ranged.headers.get('content-range') })
+    const end = await direct(url, { Range: 'bytes=-500' })
+    check('the last bytes can be asked for alone', end.status === 206
+      && end.headers.get('content-range') === `bytes ${whole.length - 500}-${whole.length - 1}/${whole.length}`
+      && Buffer.from(await end.arrayBuffer()).equals(whole.subarray(-500)), { status: end.status, range: end.headers.get('content-range') })
     const beyond = await direct(url, { Range: `bytes=${whole.length + 1}-` })
     check('a range past the end answers 416', beyond.status === 416, beyond.status)
 
@@ -119,7 +123,7 @@ await main('server', 90_000, async ({ check, measured }) => {
     check('every encoding was stopped by name', media.stops.length === 3
       && media.stops.every((stop) => /^strimi-.+/.test(stop.deviceId) && /^play\d+$/.test(stop.playSessionId)), media.stops)
     check('no cookie and no token in an address reached the media server',
-      media.requests.every((request) => request.cookie === undefined && !/api_?key/i.test(request.raw)))
+      media.requests.every((request) => !request.headerNames.includes('cookie') && !/api_?key/i.test(request.raw)))
     measured.busyRssMiB = round(await rssMiB(strimi.pid))
     check('the server logged no errors', strimi.errors.length === 0, strimi.errors)
   } finally {

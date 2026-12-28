@@ -20,7 +20,7 @@ export interface Preferences {
 }
 
 export const DEFAULT_PREFERENCES: Preferences = {
-  theme: 'dark',
+  theme: 'system',
   subtitles: { size: 'M', weight: 'regular', backdrop: 'shadow', lift: 4 },
 }
 
@@ -33,13 +33,15 @@ export const SUBTITLE_COLOUR = '#e8e6df'
 const SIZE_OF_PICTURE = { S: 0.042, M: 0.054, L: 0.068, XL: 0.086 } as const
 const SMALLEST_PX = { S: 13, M: 16, L: 20, XL: 25 } as const
 
-/** Custom properties for the subtitle stage. */
+/** Custom properties for the subtitle stage, over a picture this many pixels high. */
 export function subtitleVariables(style: SubtitleStyle, pictureHeight: number): Record<string, string> {
   const px = Math.max(SMALLEST_PX[style.size], pictureHeight * SIZE_OF_PICTURE[style.size])
+  const lift = Math.min(MAX_LIFT, Math.max(0, style.lift))
   return {
     '--sub-size': `${Math.round(px * 10) / 10}px`,
     '--sub-weight': style.weight === 'bold' ? '700' : '500',
-    '--sub-lift': `${Math.min(MAX_LIFT, Math.max(0, style.lift))}%`,
+    // In pixels, because a percentage in CSS padding is a share of the width.
+    '--subtitle-lift-px': `${Math.round(pictureHeight * lift) / 100}px`,
   }
 }
 
@@ -152,6 +154,6 @@ function parseBody(text: string): CueSpan[][] {
 }
 
 /** Cues on screen at `ms`. */
-export function cuesAt(cues: readonly Cue[], ms: number): Cue[] {
+export function cuesAt<T extends { startMs: number; endMs: number }>(cues: readonly T[], ms: number): T[] {
   return cues.filter((cue) => cue.startMs <= ms && cue.endMs > ms)
 }

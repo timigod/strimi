@@ -44,9 +44,11 @@ export function Segments<T extends string>(props: {
   options: readonly (readonly [T, string])[]
   value: T
   onChange: (value: T) => void
+  /** Short enough to share a row in the player. */
+  half?: boolean
 }): JSX.Element {
   return (
-    <fieldset class="choices">
+    <fieldset class="choices" classList={{ half: props.half === true }}>
       <legend>{props.legend}</legend>
       <div class="segments">
         <For each={props.options}>

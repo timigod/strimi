@@ -14,6 +14,19 @@
 }
 
 {$STRIMI_SITE} {
+	# Nothing here needs to say which programs answered.
+	header {
+		-Via
+		-Server
+	}
+	handle_errors {
+		header {
+			-Via
+			-Server
+		}
+		respond {err.status_code}
+	}
+
 	# The gate is for this proxy alone.
 	@internal path /api/internal /api/internal/*
 	respond @internal 404
@@ -42,7 +55,6 @@
 			header_up -X-Gate-Path
 			header_up -X-Gate-Upstream-Auth
 			header_down -Set-Cookie
-			header_down -Server
 			header_down Cache-Control "private, no-store"
 			header_down X-Content-Type-Options nosniff
 		}

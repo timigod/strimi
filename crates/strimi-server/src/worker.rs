@@ -4,7 +4,12 @@ use std::{sync::Arc, time::Duration};
 
 use rusqlite::{Connection, params};
 
-use crate::{app::App, error::Result, leases::LEASE_SECONDS, util::now};
+use crate::{
+    app::App,
+    error::Result,
+    leases::{self, LEASE_SECONDS},
+    util::now,
+};
 
 const TICK: Duration = Duration::from_secs(5);
 const CLEANUP_SECONDS: i64 = 60 * 60;
@@ -17,6 +22,9 @@ pub async fn run(app: Arc<App>) {
         if let Err(error) = stop_encodings(&app).await {
             eprintln!("error: stopping encodings: {error}");
         }
+        if let Err(error) = end_lapsed(&app).await {
+            eprintln!("error: ending abandoned streams: {error}");
+        }
         if now() >= next_cleanup {
             next_cleanup = now() + CLEANUP_SECONDS;
             if let Err(error) = app.db.write(|db| clean_up(db, now())).await {
@@ -26,6 +34,25 @@ pub async fn run(app: Arc<App>) {
         // Either a stream just ended, or it is time to retry an earlier one.
         let _ = tokio::time::timeout(TICK, app.stops.notified()).await;
     }
+}
+
+/// Ends what nobody has watched for a while, so that its encoding stops too.
+async fn end_lapsed(app: &App) -> Result<()> {
+    let lapsed = app.db.read(|db| leases::lapsed(db, now())).await?;
+    if lapsed.is_empty() {
+        return Ok(());
+    }
+    app.db
+        .write(move |db| {
+            // One may have been replaced since, which gave it a new deadline.
+            for lease_id in leases::lapsed(db, now())? {
+                leases::revoke_where(db, "lease_id", &lease_id)?;
+            }
+            Ok(())
+        })
+        .await?;
+    app.stops.notify_one();
+    Ok(())
 }
 
 async fn stop_encodings(app: &App) -> Result<()> {

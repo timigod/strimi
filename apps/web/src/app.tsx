@@ -1,4 +1,4 @@
-import { createEffect, createSignal, For, Match, on, onCleanup, Show, Switch } from 'solid-js'
+import { createEffect, For, Match, on, onCleanup, Show, Switch } from 'solid-js'
 import type { Component, JSX } from 'solid-js'
 import { Browse } from './pages/browse.tsx'
 import { Connect } from './pages/connect.tsx'
@@ -111,12 +111,6 @@ function rememberScroll(scroller: () => HTMLElement): void {
 
 function followTheme(): void {
   const light = matchMedia('(prefers-color-scheme: light)')
-  const [deviceIsLight, setDeviceIsLight] = createSignal(light.matches)
-  light.addEventListener('change', () => setDeviceIsLight(light.matches))
-  createEffect(() => {
-    const theme = preferences.theme === 'system' ? (deviceIsLight() ? 'light' : 'dark') : preferences.theme
-    document.documentElement.dataset['theme'] = theme
-    const background = theme === 'light' ? '#f6f3ee' : '#000000'
-    document.querySelector('meta[name="theme-color"]')?.setAttribute('content', background)
-  })
+  light.addEventListener('change', () => window.strimiTheme.use(preferences.theme))
+  createEffect(() => window.strimiTheme.use(preferences.theme))
 }

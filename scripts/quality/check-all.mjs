@@ -29,6 +29,10 @@ const results = await Promise.all([
   run('unit tests', 'npx', ['vitest', 'run', '--root', 'packages/core', '--coverage']),
   run('attribution and dashes', ...script('check-no-attribution')),
   run('copy', ...script('check-copy')),
-  run('build', 'npm', ['run', 'build']).then((built) => built && run('bundle budget', ...script('check-bundle-budget'))),
+  run('licence rules', 'node', ['--test', 'scripts/quality/licences.test.mjs']),
+  run('build', 'npm', ['run', 'build']).then(async (built) => built && (await Promise.all([
+    run('bundle budget', ...script('check-bundle-budget')),
+    run('licences', ...script('check-licences')),
+  ])).every(Boolean)),
 ])
 process.exit(results.every(Boolean) ? 0 : 1)

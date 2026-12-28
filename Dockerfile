@@ -3,7 +3,6 @@
 FROM node:22-bookworm-slim AS web
 WORKDIR /src
 COPY package.json package-lock.json LICENSE-APACHE LICENSE-MIT THIRD_PARTY_NOTICES.md ./
-COPY licenses licenses
 COPY packages/core packages/core
 COPY apps/web apps/web
 RUN --mount=type=cache,target=/root/.npm npm ci && npm run build
@@ -16,7 +15,7 @@ ARG TARGETARCH
 WORKDIR /src
 COPY Cargo.toml Cargo.lock LICENSE-APACHE LICENSE-MIT ./
 COPY crates crates
-COPY scripts/quality/rust-notices.mjs scripts/quality/rust-notices.mjs
+COPY scripts/quality/rust-notices.mjs scripts/quality/licences.mjs scripts/quality/
 COPY --from=web /src/apps/web/dist apps/web/dist
 # Node only runs the script that collects the crates' licences.
 COPY --from=web /usr/local/bin/node /usr/local/bin/node

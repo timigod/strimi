@@ -19,6 +19,7 @@
     "check:budget": "node scripts/quality/check-bundle-budget.mjs",
     "check:attribution": "node scripts/quality/check-no-attribution.mjs",
     "check:copy": "node scripts/quality/check-copy.mjs",
+    "check:licences": "node scripts/quality/check-licences.mjs",
     "verify": "node scripts/quality/check-all.mjs",
     "fixtures": "node bench/fixtures/generate.mjs",
     "demo": "node bench/lib/demo.mjs",

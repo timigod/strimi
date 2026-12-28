@@ -25,6 +25,9 @@ use crate::{
 /// Longer than any film with its pauses. The address in a lease cannot be
 /// extended, so this is also how long one sitting can last.
 pub const LEASE_SECONDS: i64 = 60 * 60 * 12;
+/// How long a stream stays open without a word from its player. A page in the
+/// background may only run once a minute, so this has to be longer than that.
+pub const LIVE_SECONDS: i64 = 90;
 const TICKS_PER_MS: i64 = 10_000;
 const AUDIO_BITRATE: u32 = 192_000;
 const MAX_FONTS: usize = 64;
@@ -422,6 +425,14 @@ const LEASE_GONE: Error = Error::new(
     "This was stopped or is playing somewhere newer.",
 );
 
+/// Somebody ended the very stream that was to be replaced. Unlike a stream that
+/// was only overtaken, this must not be answered by opening another.
+const LEASE_ENDED: Error = Error::new(
+    StatusCode::CONFLICT,
+    "lease_ended",
+    "This was stopped, or signed out somewhere else.",
+);
+
 struct LeaseRow {
     session: Session,
     lease_id: String,
@@ -456,8 +467,8 @@ impl LeaseRow {
             db.execute(
                 "INSERT INTO watch_leases (lease_id, user_id, session_id, user_epoch,
                    session_epoch, item_id, generation, resource_map_json, device_id,
-                   play_session_id, created_at, expires_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                   play_session_id, created_at, expires_at, live_until)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, MIN(?12, ?11 + ?13))",
                 params![
                     self.lease_id,
                     self.session.user_id,
@@ -471,6 +482,7 @@ impl LeaseRow {
                     self.play_session_id,
                     now(),
                     self.expires_at,
+                    LIVE_SECONDS,
                 ],
             )?;
         }
@@ -479,16 +491,21 @@ impl LeaseRow {
 
     fn replace(&self, db: &Connection) -> Result<()> {
         let old = self.generation - 1;
-        let old_play: String = db
+        let at = now();
+        let (old_play, live, ended): (String, bool, bool) = db
             .query_row(
-                "SELECT play_session_id FROM watch_leases
-                 WHERE lease_id = ?1 AND generation = ?2 AND session_id = ?3 AND item_id = ?4
-                   AND revoked_at IS NULL AND expires_at > ?5",
-                params![self.lease_id, old, self.session.id, self.item_id, now()],
-                |row| row.get(0),
+                "SELECT play_session_id, revoked_at IS NULL AND live_until > ?5,
+                   COALESCE(revoked_at < live_until, 0)
+                 FROM watch_leases
+                 WHERE lease_id = ?1 AND generation = ?2 AND session_id = ?3 AND item_id = ?4",
+                params![self.lease_id, old, self.session.id, self.item_id, at],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?
             .ok_or(LEASE_GONE)?;
+        if !live {
+            return Err(if ended { LEASE_ENDED } else { LEASE_GONE });
+        }
         if old_play != self.play_session_id {
             queue_stop(db, &self.device_id, &old_play)?;
         }
@@ -498,14 +515,17 @@ impl LeaseRow {
         )?;
         db.execute(
             "UPDATE watch_leases
-             SET generation = ?2, resource_map_json = ?3, play_session_id = ?4, expires_at = ?5
+             SET generation = ?2, resource_map_json = ?3, play_session_id = ?4, expires_at = ?5,
+               live_until = MIN(?5, ?6 + ?7)
              WHERE lease_id = ?1",
             params![
                 self.lease_id,
                 self.generation,
                 self.resource_map,
                 self.play_session_id,
-                self.expires_at
+                self.expires_at,
+                at,
+                LIVE_SECONDS
             ],
         )?;
         Ok(())
@@ -661,6 +681,71 @@ pub fn revoke_where(db: &Connection, column: &'static str, id: &str) -> Result<(
         )?;
     }
     Ok(())
+}
+
+/// The leases that ran out because their player went quiet.
+pub fn lapsed(db: &Connection, at: i64) -> Result<Vec<String>> {
+    Ok(db
+        .prepare_cached(
+            "SELECT lease_id FROM watch_leases WHERE revoked_at IS NULL AND live_until <= ?1",
+        )?
+        .query_map([at], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+/// Moves the deadline of a stream that is still open. Nothing brings back one
+/// that lapsed, was ended or was replaced, however late its player speaks up.
+pub fn renew(
+    db: &Connection,
+    user_id: &str,
+    lease_id: &str,
+    generation: i64,
+    at: i64,
+) -> Result<()> {
+    let renewed = db.execute(
+        "UPDATE watch_leases SET live_until = MIN(expires_at, ?4 + ?5)
+         WHERE lease_id = ?1 AND generation = ?2 AND user_id = ?3
+           AND revoked_at IS NULL AND live_until > ?4",
+        params![lease_id, generation, user_id, at, LIVE_SECONDS],
+    )?;
+    if renewed == 1 {
+        return Ok(());
+    }
+    let ended: bool = db.query_row(
+        "SELECT EXISTS (SELECT 1 FROM watch_leases
+         WHERE lease_id = ?1 AND user_id = ?3
+           AND (generation <> ?2 OR revoked_at < live_until))",
+        params![lease_id, generation, user_id],
+        |row| row.get(0),
+    )?;
+    let (code, message) = if ended {
+        ("stream_ended", "This stream has ended.")
+    } else {
+        // Nobody ended it, so its player may ask for another.
+        ("stream_lapsed", "This stream was left alone for too long.")
+    };
+    Err(Error::new(StatusCode::CONFLICT, code, message))
+}
+
+/// Sent now and then by a player that has nothing else to say.
+pub async fn heartbeat(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Json(lease): Json<LeaseRef>,
+) -> Result<StatusCode> {
+    let session = app.require_session(&headers).await?;
+    app.db
+        .write(move |db| {
+            renew(
+                db,
+                &session.user_id,
+                &lease.lease_id,
+                lease.generation,
+                now(),
+            )
+        })
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Ends a stream from any of the same person's devices.

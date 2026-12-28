@@ -10,6 +10,7 @@ export function countPixels(screenshot, [r, g, b], tolerance = 40) {
   return count
 }
 
-export const MAGENTA = [255, 0, 255]
-export const GREEN = [0, 255, 0]
+/** The sign in the styled subtitles, and the words that are part of the picture. */
+export const SIGN = [0x7f, 0xe3, 0xff]
+export const BURNED_IN = [0xff, 0xe0, 0x00]
 export const TOAST = [0xf3, 0xf0, 0xea]

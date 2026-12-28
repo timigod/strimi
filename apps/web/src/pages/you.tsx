@@ -43,7 +43,7 @@ export function You(): JSX.Element {
           <button class="button" type="button" onClick={leave(true)}>Sign out everywhere</button>
         </div>
       </section>
-      <p class="dim"><a href="/third-party-notices.txt" target="_blank" rel="noopener">Open-source licences</a></p>
+      <p class="dim"><a class="link" href="/third-party-notices.txt" target="_blank" rel="noopener">Open-source licences</a></p>
     </div>
   )
 }

@@ -21,9 +21,9 @@ pub struct Preferences {
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Theme {
-    #[default]
     Dark,
     Light,
+    #[default]
     System,
 }
 

@@ -40,8 +40,8 @@ export function SubtitleControls(props: { name: string }): JSX.Element {
   return (
     <>
       <Segments legend="Size" name={`${props.name}-size`} options={SIZES} value={preferences.subtitles.size} onChange={(size) => change({ size })} />
-      <Segments legend="Weight" name={`${props.name}-weight`} options={WEIGHTS} value={preferences.subtitles.weight} onChange={(weight) => change({ weight })} />
-      <Segments legend="Behind the words" name={`${props.name}-backdrop`} options={BACKDROPS} value={preferences.subtitles.backdrop} onChange={(backdrop) => change({ backdrop })} />
+      <Segments half legend="Weight" name={`${props.name}-weight`} options={WEIGHTS} value={preferences.subtitles.weight} onChange={(weight) => change({ weight })} />
+      <Segments half legend="Behind the words" name={`${props.name}-backdrop`} options={BACKDROPS} value={preferences.subtitles.backdrop} onChange={(backdrop) => change({ backdrop })} />
       <label class="field">
         <span>Height</span>
         <input class="range" type="range" min="0" max={MAX_LIFT} value={preferences.subtitles.lift} onInput={(event) => change({ lift: event.currentTarget.valueAsNumber })} />

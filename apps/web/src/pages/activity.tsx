@@ -21,8 +21,7 @@ export function ActivityRows(props: { only: (row: ActivityRow) => boolean }): JS
                 <span class="name">{row.title}</span>
                 <Progress positionMs={row.positionMs} durationMs={row.durationMs} />
                 <span class="small dim" data-part="position">
-                  {finished(row) ? 'Watched' : `${clock(Math.max(0, row.durationMs - row.positionMs))} left`}
-                  {row.playing ? ', playing now' : ''}
+                  {finished(row) ? 'Watched' : `${clock(Math.max(0, row.durationMs - row.positionMs))} left${row.playing ? ', playing now' : ''}`}
                 </span>
               </div>
               <button class="button" type="button" aria-label={`${finished(row) ? 'Watch again' : 'Resume'}: ${row.title}`} onClick={() => watch(row.key)}>

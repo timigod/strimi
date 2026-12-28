@@ -28,8 +28,12 @@ describe('appearance', () => {
     expect([weight('regular'), weight('bold')]).toEqual(['500', '700'])
   })
   it('keeps the lift in range', () => {
-    const lift = (value: number) => subtitleVariables({ ...DEFAULT_PREFERENCES.subtitles, lift: value }, 500)['--sub-lift']
-    expect([lift(-5), lift(12), lift(99)]).toEqual(['0%', '12%', '30%'])
+    const lift = (value: number) => subtitleVariables({ ...DEFAULT_PREFERENCES.subtitles, lift: value }, 500)['--subtitle-lift-px']
+    expect([lift(-5), lift(12), lift(99)]).toEqual(['0px', '60px', '150px'])
+  })
+  it('lifts by a share of the height, on a phone too', () => {
+    const phone = subtitleVariables({ ...DEFAULT_PREFERENCES.subtitles, lift: 30 }, 219.375)
+    expect(phone['--subtitle-lift-px']).toBe('65.81px')
   })
 })
 

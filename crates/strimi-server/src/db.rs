@@ -17,7 +17,10 @@ use crate::error::{Error, Result};
 /// 3.51.3 fixed a bug where resetting the write-ahead log could corrupt it.
 pub const MINIMUM_SQLITE: i32 = 3_051_003;
 
-const MIGRATIONS: &[&str] = &[include_str!("../migrations/0001_foundation.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("../migrations/0001_foundation.sql"),
+    include_str!("../migrations/0002_live_until.sql"),
+];
 const READERS: usize = 4;
 
 #[derive(Clone)]

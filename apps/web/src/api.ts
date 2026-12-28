@@ -105,6 +105,8 @@ export const api = {
   lease: (request: LeaseRequest) => call<Lease>('POST', '/watch/leases', request),
   progress: (lease: LeaseRef, title: string, positionMs: number, durationMs: number) =>
     call<void>('POST', '/watch/progress', { ...ref(lease), title, positionMs, durationMs }, true),
+  /** Keeps a stream open while there is no place to save. */
+  heartbeat: (lease: LeaseRef) => call<void>('POST', '/watch/heartbeat', ref(lease)),
   stop: (lease: LeaseRef) => call<void>('POST', '/watch/stop', ref(lease), true),
   /** For a page that is closing, which cannot wait for an answer. */
   stopNow: (lease: LeaseRef) => navigator.sendBeacon('/api/watch/stop', JSON.stringify(ref(lease))),

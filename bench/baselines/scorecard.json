@@ -8,52 +8,52 @@
   },
   "checks": {
     "server": {
-      "passed": 22,
+      "passed": 23,
       "failed": 0
     },
     "caddy": {
-      "passed": 19,
+      "passed": 22,
       "failed": 0
     },
     "browser": {
-      "passed": 432,
+      "passed": 619,
       "failed": 0
     }
   },
   "shellGzipBytes": {
-    "total": 23840,
+    "total": 24835,
     "budget": 25600,
     "files": {
-      "index.html": 408,
-      "assets/index.js": 18800,
-      "assets/index.css": 4632
+      "index.html": 412,
+      "theme.js": 500,
+      "assets/index.js": 18969,
+      "assets/index.css": 4954
     }
   },
   "laterGzipBytes": {
     "assets/abr.js": 1000,
-    "assets/controls.js": 3419,
+    "assets/controls.js": 4101,
     "assets/hls.light.js": 113475,
-    "assets/playback.js": 3283,
-    "assets/styled.js": 5097,
-    "assets/worker.js": 12542
+    "assets/playback.js": 3822,
+    "assets/styled.js": 3846
   },
   "server": {
     "coldStartMs": {
       "median": 10.4,
-      "p95": 20,
+      "p95": 15.5,
       "runs": 15
     },
-    "binaryMiB": 11.3,
-    "idleRssMiB": 9.8,
+    "binaryMiB": 9.7,
+    "idleRssMiB": 9.9,
     "gate": {
       "requests": 3000,
       "atOnce": 16,
-      "medianMs": 2.87,
-      "p95Ms": 7.98,
-      "perSecond": 4358
+      "medianMs": 3.66,
+      "p95Ms": 7.41,
+      "perSecond": 3766
     },
-    "revokeToRefusalMs": 1.19,
-    "busyRssMiB": 15.4
+    "revokeToRefusalMs": 1.25,
+    "busyRssMiB": 15.9
   },
   "caddy": {
     "version": "v2.11.9"
@@ -63,27 +63,36 @@
       "chromium": "153.0.8010.12",
       "webkit": "26.6"
     },
+    "frozenPages": 0,
     "chromiumRevocationNoticeS": 1.3,
-    "webkitRevocationNoticeS": 0.8,
     "chromium-phone": {
-      "firstPictureMs": 417
-    },
-    "chromium-desktop": {
-      "firstPictureMs": 441
+      "firstPictureMs": 379,
+      "styledWhilePausedMs": 50
     },
     "chromium-tablet": {
-      "firstPictureMs": 444
+      "firstPictureMs": 385,
+      "styledWhilePausedMs": 45
     },
-    "webkit-desktop": {
-      "firstPictureMs": 621
+    "chromium-desktop": {
+      "firstPictureMs": 409,
+      "styledWhilePausedMs": 57
+    },
+    "chromiumFullScreenTested": true,
+    "chromiumStepDownS": 13.2,
+    "webkit-phone": {
+      "firstPictureMs": 828,
+      "styledWhilePausedMs": 107
     },
     "webkit-tablet": {
-      "firstPictureMs": 621
+      "firstPictureMs": 682,
+      "styledWhilePausedMs": 67
     },
-    "webkit-phone": {
-      "firstPictureMs": 646
+    "webkitRevocationNoticeS": 1.8,
+    "webkit-desktop": {
+      "firstPictureMs": 510,
+      "styledWhilePausedMs": 71
     },
-    "webkitStepDownS": 11.7,
-    "chromiumStepDownS": 13.3
+    "webkitStepDownS": 10.7,
+    "webkitFullScreenTested": true
   }
 }

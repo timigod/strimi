@@ -149,11 +149,11 @@
   .segments { display: flex; padding: 3px; border-radius: 12px; background: var(--surface-2); }
   .segments label { position: relative; flex: 1; }
   .segments input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
-  .segments span { display: grid; place-items: center; min-height: 40px; padding: 0 8px; border-radius: 10px; color: var(--text-dim); font-weight: 600; font-size: 0.9375rem; }
+  .segments span { display: grid; place-items: center; min-height: var(--tap); padding: 0 6px; border-radius: 10px; color: var(--text-dim); font-weight: 600; font-size: 0.9375rem; }
   .segments input:checked + span { background: var(--bg); color: var(--text); }
   .segments input:focus-visible + span { outline: 2px solid var(--focus); outline-offset: 1px; }
 
-  .range { width: 100%; height: 28px; margin: 0; accent-color: var(--accent); }
+  .range { width: 100%; height: var(--tap); margin: 0; accent-color: var(--accent); }
 
   .facts { display: grid; }
   .facts > div { display: flex; justify-content: space-between; gap: 16px; padding: 11px 0; border-bottom: 1px solid var(--line); }
@@ -200,8 +200,9 @@
   @keyframes toast-in { from { opacity: 0; transform: translateY(10px); } }
   @media (min-width: 900px) { .toasts { bottom: 32px; } }
   /* Over a film, clear of the scrub bar and the Skip button. */
-  body:has(.theatre[data-open='true']) .toasts { bottom: calc(172px + var(--safe-bottom)); }
+  body:has(.theatre[data-open='true']) .toasts { bottom: calc(182px + var(--safe-bottom)); }
 
+  /* The lower part of a picture. A phone has room for all of it. */
   .subtitle-preview {
     position: relative;
     aspect-ratio: 16 / 6;
@@ -209,4 +210,7 @@
     border-radius: 12px;
     background: linear-gradient(160deg, #14283f, #6f3a36 60%, #c47a44);
   }
+  @media (max-width: 640px) { .subtitle-preview { aspect-ratio: 16 / 9; } }
+
+  .link { display: inline-flex; align-items: center; min-height: var(--tap); text-decoration: underline; text-underline-offset: 3px; }
 }

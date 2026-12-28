@@ -73,7 +73,8 @@ The image holds one static program and runs as an ordinary user.
 and preview address is signed for that lease and expires. Before each one is
 served, the server checks that the lease and the session behind it are still
 good. Signing out or revoking a lease refuses the next request and stops the
-encoding on the media server. Playlists are rebuilt from known tags only, so
+encoding on the media server. So does silence: a player that has not been heard
+from for 90 seconds loses its stream, and asks for a new one when it is back. Playlists are rebuilt from known tags only, so
 nothing from the media server's own addresses or keys reaches the browser.
 
 **One video element.** The player, its subtitle canvas and its caption track
@@ -84,8 +85,10 @@ first tap, and lets quality or subtitles change without closing the player.
 code, gzipped. The player arrives when somebody presses play.
 
 **Subtitles.** Plain ones are drawn by the app in the size and style you pick.
-Styled ones use an LGPL renderer that loads only when needed, and that
-[you can replace](THIRD_PARTY_NOTICES.md#replacing-the-renderer).
+Styled ones (ASS and SSA) are drawn on a canvas with the browser's own text, in
+the fonts that came with the video. Place, font, size, colour, weight and slant
+are kept. Movement, fades, karaoke and drawn shapes are not: those lines stand
+still, and the shapes are left out.
 
 ## Work on it
 
@@ -93,7 +96,7 @@ Styled ones use an LGPL renderer that loads only when needed, and that
 npm run demo                     # the server, on port 8640
 npm run dev --workspace @strimi/web   # the web app with live reload, in another terminal
 
-npm run verify                   # types, unit tests, build, bundle budget, copy and history rules
+npm run verify                   # types, unit tests, build, bundle budget, licences, copy and history rules
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 ```

@@ -5,6 +5,16 @@
       "tests": ["packages/core/test/abr.test.ts"],
       "runner": "vitest"
     },
+    "ass": {
+      "source": "packages/core/src/ass.ts",
+      "tests": ["packages/core/test/ass.test.ts"],
+      "runner": "vitest"
+    },
+    "font-names": {
+      "source": "packages/core/src/font-names.ts",
+      "tests": ["packages/core/test/font-names.test.ts"],
+      "runner": "vitest"
+    },
     "interaction-contract": {
       "source": "packages/core/src/interaction-contract.ts",
       "tests": ["packages/core/test/interaction-contract.test.ts"],

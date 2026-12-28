@@ -17,10 +17,6 @@ use crate::{app::App, util::encode, util::sha256};
 #[allow_missing = true]
 struct Embedded;
 
-/// The subtitle renderer is LGPL, so anybody running Strimi can swap in their
-/// own build of it by putting the file here under the data directory.
-pub const REPLACEABLE_WASM: &str = "wasm/jassub-worker.wasm";
-
 pub async fn serve(State(app): State<Arc<App>>, uri: Uri, headers: HeaderMap) -> Response {
     let path = uri.path().trim_start_matches('/');
     if path.is_empty() {
@@ -45,12 +41,6 @@ async fn find(app: &App, name: &str) -> Option<Cow<'static, [u8]>> {
         .all(|part| !part.is_empty() && !part.starts_with('.') && !part.contains(['\\', '%']));
     if !plain {
         return None;
-    }
-    if name == REPLACEABLE_WASM {
-        let replacement = app.config.data_dir.join("web-overrides").join(name);
-        if let Some(bytes) = read(&replacement).await {
-            return Some(bytes);
-        }
     }
     match &app.config.web_dir {
         Some(dir) => read(&dir.join(name)).await,

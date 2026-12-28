@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 /**
  * Makes the media every check plays. Nothing here is downloaded or copied from
- * a film: the picture is a moving gradient and the sound is a quiet tone.
+ * a film: the picture is a moving gradient and the sound is a quiet tone. The
+ * letters are DejaVu Sans, from this machine.
  *
  *   node bench/fixtures/generate.mjs           make them, and compare with manifest.json
  *   node bench/fixtures/generate.mjs --write   make them, and record new hashes
@@ -11,7 +12,7 @@ import { createHash } from 'node:crypto'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { promisify } from 'node:util'
-import { blockFont } from './font.mjs'
+import { renameFont } from './font.mjs'
 
 const run = promisify(execFile)
 const HERE = import.meta.dirname
@@ -23,7 +24,14 @@ const picture = (size) => `gradients=size=${size}:rate=24:duration=${SECONDS}:se
   + 'c0=0x0a0f24:c1=0x3a2350:c2=0xb4583c:c3=0x142a48:x0=0:y0=0:x1=640:y1=360'
 const SOUND = `sine=frequency=196:sample_rate=48000:duration=${SECONDS},volume=0.05`
 /** Stands in for a picture subtitle the media server has drawn into the video. */
-const BURNED = 'drawbox=x=iw*0.3:y=ih*0.78:w=iw*0.4:h=ih*0.12:color=0x00ff00:t=fill'
+const burned = (font) => `drawtext=fontfile='${font}':text='The harbour is quiet tonight.':fontsize=28:`
+  + 'fontcolor=0xffe000:borderw=2:bordercolor=black:x=(w-text_w)/2:y=h-64'
+
+async function findFont() {
+  const { stdout } = await run('fc-match', ['-f', '%{file}', 'DejaVu Sans:bold'])
+  if (!/DejaVuSans-Bold/.test(stdout)) throw new Error(`The test media needs the DejaVu Sans font. This machine offered ${stdout}`)
+  return stdout
+}
 
 const hls = async (name, size, bitrate, filter) => {
   const dir = path.join(OUT, name)
@@ -67,12 +75,12 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Sign,Strimi Blocks,48,&H00FF00FF,&H00FF00FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,8,20,20,40,1
+Style: Sign,Strimi Sign,44,&H00FFE37F,&H00FFE37F,&H00101010,&H80000000,-1,0,0,0,100,100,0,0,1,2,1,8,20,20,30,1
 Style: Speech,Liberation Sans,26,&H00DFE6E8,&H00DFE6E8,&H00101010,&H80000000,0,1,0,0,100,100,0,0,1,2,1,2,20,20,28,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
-Dialogue: 0,0:00:00.20,0:00:23.80,Sign,,0,0,0,,HARBOUR
+Dialogue: 0,0:00:00.20,0:00:23.80,Sign,,0,0,0,,HARBOUR SIGN
 Dialogue: 0,0:00:00.50,0:00:23.50,Speech,,0,0,0,,The harbour is quiet tonight.
 `
 
@@ -88,14 +96,15 @@ async function files(dir, prefix = '') {
 export async function generate({ write = false } = {}) {
   await fs.rm(OUT, { recursive: true, force: true })
   await fs.mkdir(OUT, { recursive: true })
+  const font = await findFont()
   await Promise.all([
     hls('high', '640x360', '900k'),
     hls('low', '320x180', '200k'),
-    hls('burned', '640x360', '900k', BURNED),
+    hls('burned', '640x360', '900k', burned(font)),
     tiles(),
     fs.writeFile(path.join(OUT, 'captions.vtt'), CAPTIONS),
     fs.writeFile(path.join(OUT, 'styled.ass'), STYLED),
-    fs.writeFile(path.join(OUT, 'blocks.ttf'), blockFont()),
+    fs.readFile(font).then((file) => fs.writeFile(path.join(OUT, 'sign.ttf'), renameFont(file, 'Strimi Sign', 'Bold'))),
   ])
   const version = (await run('ffmpeg', ['-hide_banner', '-version'])).stdout.split('\n')[0].split(' ')[2]
   const hashes = {}
@@ -110,16 +119,17 @@ export async function generate({ write = false } = {}) {
   const known = JSON.parse(await fs.readFile(MANIFEST, 'utf8'))
   const names = new Set([...Object.keys(known.sha256), ...Object.keys(hashes)])
   const differing = [...names].filter((name) => known.sha256[name] !== hashes[name])
-  // Another ffmpeg encodes the same picture to other bytes. That is not a fault.
+  // Another ffmpeg encodes the same picture to other bytes, and another system
+  // can have another release of the font. Neither is a fault.
   const comparable = known.ffmpeg === version
-  const encoded = (name) => /\.(ts|jpg)$/.test(name)
+  const encoded = (name) => /\.(ts|jpg|ttf)$/.test(name)
   const wrong = comparable ? differing : differing.filter((name) => !encoded(name))
   return { made, same: wrong.length === 0, comparable, differing }
 }
 
 export async function ensureFixtures() {
   try {
-    await fs.access(path.join(OUT, 'burned/main.m3u8'))
+    await fs.access(path.join(OUT, 'sign.ttf'))
     await fs.access(path.join(OUT, 'tiles.jpg'))
   } catch {
     await generate()

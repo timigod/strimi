@@ -1,5 +1,5 @@
 import {
-  BITRATES, GESTURE_IDLE, GESTURES, stepGesture, trickplayFrame,
+  BITRATES, captionRoom, GESTURE_IDLE, GESTURES, stepGesture, trickplayFrame,
 } from '@strimi/core'
 import type { GestureEvent, GestureState, Quality } from '@strimi/core'
 import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show } from 'solid-js'
@@ -11,8 +11,10 @@ import { SubtitleControls, SubtitleStage } from '../ui/subtitles.tsx'
 import type { Playback } from './playback.ts'
 
 const HIDE_MS = 3_000
-/** The height of the scrub bar and the buttons under it, with a little air. */
-const CONTROLS_PX = 104
+/** Shorter waits, such as those after a skip, leave the buttons where they are. */
+const SPINNER_AFTER_MS = 250
+/** How far in from either side a touch may be the hand that holds the phone. */
+const EDGE_PX = 20
 type Panel = 'subtitles' | 'quality'
 
 export function Controls(props: { playback: Playback; root: HTMLElement }): JSX.Element {
@@ -20,6 +22,8 @@ export function Controls(props: { playback: Playback; root: HTMLElement }): JSX.
   const [shown, setShown] = createSignal(true)
   const [panel, setPanel] = createSignal<Panel>()
   const [speed, setSpeed] = createSignal<number>()
+  const [stage, setStage] = createSignal({ height: 0, middleEndsAt: 0 })
+  let middle!: HTMLDivElement
   let hiding: ReturnType<typeof setTimeout> | undefined
 
   /** Shows the controls, and hides them again once the film is left to play. */
@@ -27,7 +31,7 @@ export function Controls(props: { playback: Playback; root: HTMLElement }): JSX.
     setShown(true)
     clearTimeout(hiding)
     hiding = setTimeout(() => {
-      const busy = playback.status() !== 'playing' || panel() || props.root.querySelector('.chrome :focus-visible')
+      const busy = playback.status() !== 'playing' || panel() || props.root.querySelector('.chrome :focus-visible, .scrub-preview')
       if (!busy) setShown(false)
     }, HIDE_MS)
   }
@@ -71,11 +75,51 @@ export function Controls(props: { playback: Playback; root: HTMLElement }): JSX.
     onCleanup(() => removeEventListener('keydown', onKey))
   })
 
-  /** How far captions move up to stay clear of the controls under the picture. */
-  const clear = (): number => {
-    const { y, height } = playback.picture()
-    return shown() ? Math.max(0, CONTROLS_PX - (playback.video.clientHeight - y - height)) : 0
-  }
+  /**
+   * A phone gives a tap that is only near a button to that button, so keeping
+   * the buttons away from the edges is not enough. The place it reports is true.
+   */
+  onMount(() => {
+    const outside = (x: number): boolean => x <= EDGE_PX || x >= innerWidth - EDGE_PX
+    const onPicture = (event: Event): boolean => (event.target as Element).matches('.surface')
+    const onDown = (event: PointerEvent): void => {
+      if (event.pointerType === 'touch' && outside(event.clientX) && !onPicture(event)) event.stopPropagation()
+    }
+    // Without its default a touch never becomes a click.
+    const onTouch = (event: TouchEvent): void => {
+      if (onPicture(event) || outside(event.changedTouches[0]?.clientX ?? 0)) event.preventDefault()
+    }
+    props.root.addEventListener('pointerdown', onDown, { capture: true })
+    props.root.addEventListener('touchstart', onTouch, { capture: true, passive: false })
+    onCleanup(() => {
+      props.root.removeEventListener('pointerdown', onDown, { capture: true })
+      props.root.removeEventListener('touchstart', onTouch, { capture: true })
+    })
+  })
+
+  const failed = () => playback.status() === 'failed'
+  const [spinning, setSpinning] = createSignal(playback.status() === 'loading')
+  createEffect(() => {
+    if (!playback.waiting() || failed()) return void setSpinning(false)
+    const showing = setTimeout(() => setSpinning(true), playback.status() === 'loading' ? 0 : SPINNER_AFTER_MS)
+    onCleanup(() => clearTimeout(showing))
+  })
+
+  onMount(() => {
+    const measure = (): void => {
+      const { top } = props.root.getBoundingClientRect()
+      const button = middle.querySelector('.big') as HTMLElement
+      setStage({ height: props.root.clientHeight, middleEndsAt: button.getBoundingClientRect().bottom - top })
+    }
+    const observer = new ResizeObserver(measure)
+    observer.observe(props.root)
+    observer.observe(middle)
+    onCleanup(() => observer.disconnect())
+  })
+  /** Captions stay between the buttons in the middle and the bar at the bottom. */
+  const room = () => captionRoom({
+    picture: playback.picture(), stageHeight: stage().height, controlsShown: shown(), middleEndsAt: stage().middleEndsAt,
+  })
 
   const toggleControls = (): void => {
     if (panel()) return void setPanel(undefined)
@@ -86,7 +130,7 @@ export function Controls(props: { playback: Playback; root: HTMLElement }): JSX.
   return (
     <>
       <Surface playback={playback} toggleControls={toggleControls} seekBy={seekBy} setSpeed={setSpeed} wake={wake} />
-      <Show when={playback.waiting() && playback.status() !== 'failed'}>
+      <Show when={spinning()}>
         <div class="spinner" role="status" aria-label="Loading" />
       </Show>
       <Show when={speed()}>{(rate) => <p class="speed">{rate()}x</p>}</Show>
@@ -96,9 +140,9 @@ export function Controls(props: { playback: Playback; root: HTMLElement }): JSX.
           <button class="icon" type="button" aria-label="Back" onClick={leaveWatching}><icons.Back /></button>
           <h1>{playback.lease()?.title}</h1>
         </div>
-        <div class="chrome-middle">
+        <div class="chrome-middle" ref={middle} data-hidden={spinning() || failed()}>
           <button class="icon" type="button" aria-label="Back 10 seconds" onClick={() => seekBy(-GESTURES.seekMs)}><icons.Rewind /></button>
-          <button class="icon big" type="button" aria-label={playback.status() === 'playing' ? 'Pause' : 'Play'} onClick={playback.togglePlay}>
+          <button class="icon big" type="button" aria-label={{ playing: 'Pause', ended: 'Play again' }[playback.status() as string] ?? 'Play'} onClick={playback.togglePlay}>
             <Show when={playback.status() === 'playing'} fallback={<icons.Play />}><icons.Pause /></Show>
           </button>
           <button class="icon" type="button" aria-label="Forward 10 seconds" onClick={() => seekBy(GESTURES.seekMs)}><icons.Forward /></button>
@@ -109,7 +153,9 @@ export function Controls(props: { playback: Playback; root: HTMLElement }): JSX.
             <span class="time">{clock(playback.positionMs())} / {clock(playback.durationMs())}</span>
             <button class="icon" type="button" aria-label="Subtitles and sound" aria-expanded={panel() === 'subtitles'} onClick={() => setPanel(panel() === 'subtitles' ? undefined : 'subtitles')}><icons.Captions /></button>
             <button class="icon" type="button" aria-label="Quality" aria-expanded={panel() === 'quality'} onClick={() => setPanel(panel() === 'quality' ? undefined : 'quality')}><icons.Quality /></button>
-            <button class="icon" type="button" aria-label="Full screen" onClick={playback.toggleFullScreen}><icons.Expand /></button>
+            <Show when={playback.canFullScreen()}>
+              <button class="icon" type="button" aria-label="Full screen" onClick={() => void playback.toggleFullScreen()}><icons.Expand /></button>
+            </Show>
           </div>
         </div>
       </div>
@@ -119,18 +165,18 @@ export function Controls(props: { playback: Playback; root: HTMLElement }): JSX.
         style={{
           '--picture-x': `${playback.picture().x}px`, '--picture-y': `${playback.picture().y}px`,
           '--picture-w': `${playback.picture().width}px`, '--picture-h': `${playback.picture().height}px`,
-          '--clear': `${clear()}px`,
+          '--above': `${room().above}px`, '--below': `${room().below}px`,
         }}
       >
         <SubtitleStage cues={playback.cues()} height={playback.picture().height} place="over-picture" />
       </div>
 
-      <Show when={!panel() && playback.skip()}>
+      <Show when={!panel() && !failed() && playback.skip()}>
         {(skip) => <button class="button skip" type="button" onClick={() => playback.seek(skip().toMs)}>{skip().label}</button>}
       </Show>
-      <Show when={panel() === 'subtitles'}><SubtitlePanel playback={playback} /></Show>
-      <Show when={panel() === 'quality'}><QualityPanel playback={playback} /></Show>
-      <Show when={playback.status() === 'failed'}>
+      <Show when={panel() === 'subtitles' && !failed()}><SubtitlePanel playback={playback} /></Show>
+      <Show when={panel() === 'quality' && !failed()}><QualityPanel playback={playback} /></Show>
+      <Show when={failed()}>
         <div class="notice" role="alert">
           <p>{playback.failure()}</p>
           <div class="buttons">
@@ -208,25 +254,52 @@ function Scrub(props: { playback: Playback; wake: () => void }): JSX.Element {
   const { playback } = props
   const [dragging, setDragging] = createSignal<number>()
   const [hovering, setHovering] = createSignal<number>()
+  let input!: HTMLInputElement
+  let finger: number | undefined
   const at = () => dragging() ?? playback.positionMs()
   const preview = createMemo(() => {
     const ms = dragging() ?? hovering()
-    const sheet = playback.lease()?.trickplay
-    const frame = ms !== undefined && sheet ? trickplayFrame(sheet, ms) : undefined
-    return ms !== undefined && sheet && frame ? { ms, sheet, frame } : undefined
+    if (ms === undefined) return undefined
+    // The pictures' addresses end with the stream. The time is worth showing without one.
+    const sheet = playback.status() === 'ended' ? undefined : playback.lease()?.trickplay
+    const frame = sheet ? trickplayFrame(sheet, ms) : undefined
+    return { ms, picture: sheet && frame ? { sheet, frame } : undefined }
+  })
+
+  const msAt = (event: PointerEvent): number => {
+    const box = input.getBoundingClientRect()
+    return Math.min(1, Math.max(0, (event.clientX - box.left) / box.width)) * playback.durationMs()
+  }
+  const letGo = (): void => {
+    finger = undefined
+    setDragging(undefined)
+    props.wake()
+  }
+  onMount(() => {
+    // The browser's own slider is left to the keyboard and to screen readers. On
+    // a phone it moves its thumb for a tap and never says that the tap ended.
+    const mine = (event: Event): void => event.preventDefault()
+    input.addEventListener('touchstart', mine, { passive: false })
+    input.addEventListener('mousedown', mine)
+    addEventListener('blur', letGo)
+    onCleanup(() => removeEventListener('blur', letGo))
   })
   return (
     <div class="scrub">
       <Show when={preview()}>
         {(shot) => (
-          <div class="scrub-preview" style={{ '--at': share(shot().ms, playback.durationMs()), '--w': `${shot().sheet.width}px`, '--h': `${shot().sheet.height}px` }}>
-            <div
-              style={{
-                'background-image': `url("${shot().frame.url}")`,
-                'background-position': `-${shot().frame.x}px -${shot().frame.y}px`,
-                'background-size': `${shot().sheet.width * shot().sheet.columns}px ${shot().sheet.height * shot().sheet.rows}px`,
-              }}
-            />
+          <div class="scrub-preview" style={{ '--at': share(shot().ms, playback.durationMs()), '--w': `${shot().picture?.sheet.width ?? 64}px`, '--h': `${shot().picture?.sheet.height ?? 0}px` }}>
+            <Show when={shot().picture}>
+              {(picture) => (
+                <div
+                  style={{
+                    'background-image': `url("${picture().frame.url}")`,
+                    'background-position': `-${picture().frame.x}px -${picture().frame.y}px`,
+                    'background-size': `${picture().sheet.width * picture().sheet.columns}px ${picture().sheet.height * picture().sheet.rows}px`,
+                  }}
+                />
+              )}
+            </Show>
             {clock(shot().ms)}
           </div>
         )}
@@ -236,23 +309,36 @@ function Scrub(props: { playback: Playback; wake: () => void }): JSX.Element {
         <span class="played" />
       </div>
       <input
+        ref={input}
         type="range" min="0" step="1000" aria-label="Position"
         max={playback.durationMs()} value={at()} aria-valuetext={`${clock(at())} of ${clock(playback.durationMs())}`}
         onInput={(event) => {
-          setDragging(event.currentTarget.valueAsNumber)
+          playback.seek(event.currentTarget.valueAsNumber)
           props.wake()
         }}
-        onChange={(event) => {
-          playback.seek(event.currentTarget.valueAsNumber)
-          setDragging(undefined)
+        onPointerDown={(event) => {
+          if (event.button !== 0 || finger !== undefined) return
+          finger = event.pointerId
+          // Followed from here on even when the finger leaves the bar.
+          input.setPointerCapture(event.pointerId)
+          setDragging(msAt(event))
+          props.wake()
         }}
         onPointerMove={(event) => {
-          if (event.pointerType !== 'mouse') return
-          const box = event.currentTarget.getBoundingClientRect()
-          const part = Math.min(1, Math.max(0, (event.clientX - box.left) / box.width))
-          setHovering(part * playback.durationMs())
+          if (event.pointerId === finger) {
+            setDragging(msAt(event))
+            props.wake()
+          } else if (event.pointerType === 'mouse') setHovering(msAt(event))
         }}
+        onPointerUp={(event) => {
+          if (event.pointerId !== finger) return
+          playback.seek(msAt(event))
+          letGo()
+        }}
+        onPointerCancel={(event) => event.pointerId === finger && letGo()}
+        onLostPointerCapture={(event) => event.pointerId === finger && letGo()}
         onPointerLeave={() => setHovering(undefined)}
+        onBlur={letGo}
       />
     </div>
   )
@@ -264,11 +350,13 @@ function Options<T>(props: {
   options: { value: T; label: string }[]
   chosen: (value: T) => boolean
   choose: (value: T) => void
+  /** Puts short names next to each other. */
+  sideBySide?: boolean
 }): JSX.Element {
   return (
     <fieldset class="choices">
       <legend>{props.legend}</legend>
-      <div class="options">
+      <div class="options" classList={{ 'side-by-side': props.sideBySide === true }}>
         <For each={props.options}>
           {(option) => (
             <label>
@@ -299,7 +387,7 @@ function SubtitlePanel(props: { playback: Playback }): JSX.Element {
       <Show when={props.playback.subtitle()?.kind === 'text'}><SubtitleControls name="player" /></Show>
       <Show when={audio().length > 1}>
         <Options
-          legend="Sound" name="audio-track" options={audio()}
+          legend="Sound" name="audio-track" options={audio()} sideBySide
           chosen={(index) => Boolean(lease()?.audio.find((track) => track.index === index)?.selected)}
           choose={props.playback.setAudio}
         />

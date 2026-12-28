@@ -101,7 +101,7 @@ pub fn authorize(db: &Connection, path: &str, at: i64) -> Result<Grant> {
              JOIN lease_resources r
                ON r.lease_id = l.lease_id AND r.generation = l.generation
              WHERE l.lease_id = ?1 AND l.generation = ?2 AND r.handle = ?3
-               AND l.revoked_at IS NULL AND l.expires_at > ?4
+               AND l.revoked_at IS NULL AND l.live_until > ?4
                AND s.revoked_at IS NULL AND s.expires_at > ?4
                AND s.revocation_epoch = l.session_epoch
                AND u.revocation_epoch = l.user_epoch",

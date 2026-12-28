@@ -31,8 +31,11 @@ export function createReport(suite) {
  */
 export async function main(suite, limitMs, run) {
   const report = createReport(suite)
-  const limit = setTimeout(() => {
-    console.error(`${suite}: stopped after ${limitMs / 1000} seconds`)
+  // Leaving through `exit` is what ends the programs this one has started.
+  for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.once(signal, () => process.exit(1))
+  const limit = setTimeout(async () => {
+    report.check(`the suite ended within ${limitMs / 1000} seconds`, false)
+    await report.finish()
     process.exit(1)
   }, limitMs)
   let passed = false
