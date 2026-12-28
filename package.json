@@ -1,0 +1,49 @@
+{
+  "name": "strimi",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT OR Apache-2.0",
+  "description": "A self-hosted streaming companion: one Rust binary, one fast web app.",
+  "engines": {
+    "node": ">=22.12"
+  },
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "typecheck": "tsc -p packages/core && tsc -p apps/web",
+    "test": "vitest run --root packages/core",
+    "build": "npm run build --workspace @strimi/web",
+    "check:budget": "node scripts/quality/check-bundle-budget.mjs",
+    "check:attribution": "node scripts/quality/check-no-attribution.mjs",
+    "check:copy": "node scripts/quality/check-copy.mjs",
+    "verify": "node scripts/quality/check-all.mjs",
+    "fixtures": "node bench/fixtures/generate.mjs",
+    "demo": "node bench/lib/demo.mjs",
+    "bench": "node bench/run.mjs",
+    "bench:server": "node bench/server/run.mjs",
+    "bench:caddy": "node bench/caddy/run.mjs",
+    "bench:browser": "node bench/browser/run.mjs",
+    "test:rust": "cargo test --workspace --locked",
+    "verify:task": "node scripts/quality/verify.mjs",
+    "coverage:task": "node scripts/quality/semantic.mjs coverage",
+    "mutation:task": "node scripts/quality/semantic.mjs mutation"
+  },
+  "devDependencies": {
+    "@stryker-mutator/core": "10.0.0",
+    "@vitest/coverage-v8": "5.1.2",
+    "c8": "12.0.0",
+    "playwright": "1.63.0",
+    "pngjs": "7.0.0",
+    "tsx": "4.23.13",
+    "typescript": "7.1.2",
+    "vite": "8.4.6",
+    "vite-plugin-solid": "2.11.17",
+    "vitest": "5.1.2"
+  },
+  "overrides": {
+    "parse5": "8.1.1"
+  }
+}

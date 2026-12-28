@@ -1,0 +1,118 @@
+#!/usr/bin/env node
+// Keep the check active when core.hooksPath replaces Git's per-repository hooks.
+Promise.all([import("node:fs"), import("node:path"), import("node:child_process"), import("./commit-policy.mjs")])
+  .then(([fs, path, { spawnSync }, { rejectsCommit }]) => {
+    const args = process.argv.slice(2);
+    const git = (...argv) => {
+      const result = spawnSync("git", argv, { encoding: "utf8" });
+      if (result.error) throw result.error;
+      return result.stdout?.trim();
+    };
+    function messageForCheck() {
+      let message = fs.readFileSync(args[0], "utf8");
+      // Git sets GIT_EDITOR=: when no editor runs. That path can retain
+      // literal comments and scissors, so always inspect the full message.
+      if (process.env.GIT_EDITOR === ":") return message;
+      let cleanup = git("config", "--get", "commit.cleanup") || "default";
+      let unknownSource = false;
+      const initialLines = new Set();
+      let initialFile;
+      const configured = git("config", "--type=bool-or-int", "--get", "commit.verbose");
+      let verbose = configured === "true" || Number(configured) > 0;
+      // Git does not pass its command-line cleanup overrides to hooks.
+      // Only consult flags on the calling Git process, never print its arguments.
+      const parent = "/proc/" + process.ppid;
+      if (fs.existsSync(parent + "/comm") && fs.readFileSync(parent + "/comm", "utf8").trim() === "git") {
+        const flags = fs.readFileSync(parent + "/cmdline", "utf8").split("\0");
+        for (let i = flags.indexOf("commit") + 1; i > 0 && i < flags.length && flags[i] !== "--"; i++) {
+          const flag = flags[i];
+          if (/^(-[aqseiponzv]*[cCt]|--(?:template|reuse-message|reedit-message|squash|fixup|amend)(?:=|$))/.test(flag)) unknownSource = true;
+          if (flag === "--no-message") initialLines.clear();
+          const fileOption = flag.match(/^(?:-[aqseiponzv]*F|--file(?:=|$))(.*)$/s);
+          if (fileOption) initialFile = fileOption[1] || flags[i + 1];
+          const messageOption = flag.match(/^(?:-[aqseiponzv]*m|--message(?:=|$))(.*)$/s);
+          if (messageOption) {
+            const value = messageOption[1] || flags[i + 1] || "";
+            for (const line of value.split("\n")) initialLines.add(line[0]);
+          }
+          if (flag === "--cleanup") cleanup = flags[++i];
+          else if (flag.startsWith("--cleanup=")) cleanup = flag.slice(10);
+          else if (flag === "--verbose" || /^-[aqseiponzv]*v/.test(flag)) verbose = true;
+          else if (flag === "--no-verbose") verbose = false;
+          // A message, path or trailer can itself look like an option.
+          if (/^(-[aqseiponzv]*[mFcCt]|--(message|file|author|date|trailer|template|reuse-message|reedit-message|squash|fixup|pathspec-from-file))$/.test(flag)) i++;
+        }
+      }
+      let prefix = git("config", "--get", "core.commentChar") || "#";
+      if (prefix.toLowerCase() === "auto") {
+        // With auto, Git chooses a single character before the editor runs.
+        // A plain commit starts with #. With prefilled content, Git can
+        // choose a different prefix for its instructions and cut line.
+        const template = message.match(/^([#;@!$%^&|:]) (?:------------------------ >8 ------------------------|Please enter the commit message for your changes\.)[^\n]*\n\1 [^\n]+\n\1(?: |\n)/m);
+        if (initialFile) {
+          // The editor can replace the template entirely. Only consult a
+          // regular message file, never consume stdin or reopen a pipe.
+          try {
+            const file = path.resolve(process.env.GIT_PREFIX || "", initialFile);
+            const info = fs.lstatSync(file);
+            const edited = fs.statSync(args[0]);
+            // Git can reuse its edit buffer as the draft. The original is
+            // gone in that case, so never infer a prefix from the edited file.
+            if (initialFile === "-" || !info.isFile() || info.size > 1024 * 1024 ||
+                (info.dev === edited.dev && info.ino === edited.ino)) unknownSource = true;
+            else for (const line of fs.readFileSync(file, "utf8").split("\n")) initialLines.add(line[0]);
+          } catch { unknownSource = true; }
+        }
+        if (unknownSource || git("config", "--get", "commit.template") ||
+            ["MERGE_MSG", "SQUASH_MSG"].some(name => fs.existsSync(git("rev-parse", "--git-path", name)))) {
+          if (!template) return message;
+          prefix = template[1];
+        } else {
+          prefix = [..."#;@!$%^&|:"].find(char => !initialLines.has(char));
+          if (!prefix) return message;
+        }
+      }
+      if (verbose || cleanup === "scissors") {
+        const cut = prefix + " ------------------------ >8 ------------------------\n";
+        const marker = ("\n" + message).indexOf("\n" + cut);
+        if (marker >= 0) message = message.slice(0, marker);
+      }
+      if (cleanup !== "strip" && cleanup !== "default") return message;
+      const stripped = spawnSync("git", ["-c", "core.commentChar=" + prefix, "stripspace", "--strip-comments"], {
+        input: message, encoding: "utf8", maxBuffer: Buffer.byteLength(message) + 1024,
+      });
+      return stripped.status === 0 ? stripped.stdout : message;
+    }
+    function check() {
+      const identities = [];
+      for (const role of ["AUTHOR", "COMMITTER"]) {
+        const prefix = "GIT_" + role + "_";
+        identities.push(process.env[prefix + "NAME"], process.env[prefix + "EMAIL"], git("var", prefix + "IDENT"));
+      }
+      if (rejectsCommit(messageForCheck(), identities.filter(Boolean))) {
+        console.error("Commit rejected. Remove automated credits and co-author trailers, and use a human Git identity.");
+        process.exit(1);
+      }
+    }
+    check();
+    const common = git("rev-parse", "--git-common-dir");
+    if (!common) return;
+    const global = git("config", "--global", "--path", "--get", "core.hooksPath");
+    const previous = git("config", "--global", "--path", "--get", "commitguard.previousHooksPath");
+    const seen = [fs.statSync(process.argv[1])];
+    for (const dir of [global, previous, path.resolve(common, "hooks")]) {
+      if (!dir) continue;
+      const local = path.resolve(dir, "commit-msg");
+      const hook = fs.statSync(local, { throwIfNoEntry: false });
+      if (!hook?.isFile() || !(hook.mode & 0o111)) continue;
+      if (seen.some(file => hook.dev === file.dev && hook.ino === file.ino)) continue;
+      if (hook.size === seen[0].size && fs.readFileSync(local).equals(fs.readFileSync(process.argv[1]))) continue;
+      seen.push(hook);
+      const result = spawnSync(local, args, { stdio: "inherit" });
+      if (result.error || result.signal) {
+        console.error("Chained commit-msg hook failed:", local, result.error?.code || result.signal);
+      }
+      if (result.status !== 0) process.exit(result.status ?? 1);
+      check(); // A chained hook may have edited the message.
+    }
+  });

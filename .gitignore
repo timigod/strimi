@@ -1,0 +1,11 @@
+node_modules/
+target/
+dist/
+coverage/
+/data/
+bench/out/
+bench/fixtures/out/
+.DS_Store
+reports/
+.stryker-tmp/
+.quality-tmp/
