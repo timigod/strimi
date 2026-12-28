@@ -83,6 +83,7 @@ function build({ root, video, canvas, track }: TheatreElements) {
   let choice: Choice = {}
   let savedAt = 0
   let lastSaved: { itemId: string; positionMs: number; paused: boolean } | undefined
+  let moved = false
   let movedSincePause = false
   /** By the clock on the wall, which goes on while a laptop sleeps. */
   let heardAt = 0
@@ -112,6 +113,7 @@ function build({ root, video, canvas, track }: TheatreElements) {
     startAtMs = 0
     wantsToPlay = true
     lastSaved = undefined
+    moved = false
     movedSincePause = false
     batch(() => {
       setLease(undefined)
@@ -374,7 +376,7 @@ function build({ root, video, canvas, track }: TheatreElements) {
   }
 
   const unchangedPause = (at: Place): boolean =>
-    Boolean(lastSaved && at.paused && lastSaved.paused && lastSaved.itemId === itemId && !movedSincePause)
+    !moved || Boolean(lastSaved && at.paused && lastSaved.paused && lastSaved.itemId === itemId && !movedSincePause)
 
   function save(): void {
     savedAt = now()
@@ -392,6 +394,7 @@ function build({ root, video, canvas, track }: TheatreElements) {
     cancelAnimationFrame(frame)
     save()
     lastSaved = undefined
+    moved = false
     movedSincePause = false
     void release()
     // Left open, full screen would go on covering the page with an empty player.
@@ -430,6 +433,7 @@ function build({ root, video, canvas, track }: TheatreElements) {
     if (over && to === last) return
     startAtMs = to
     setPositionMs(to)
+    moved = true
     movedSincePause = true
     if (over) return restart()
     if (video.readyState > 0) video.currentTime = to / 1000
@@ -574,6 +578,7 @@ function build({ root, video, canvas, track }: TheatreElements) {
 
   const on = (name: string, run: () => void): void => video.addEventListener(name, run)
   on('playing', () => {
+    moved = true
     movedSincePause = true
     batch(() => {
       setStatus('playing')
@@ -595,10 +600,14 @@ function build({ root, video, canvas, track }: TheatreElements) {
   })
   on('seeking', () => feed({ type: 'idle' }))
   on('seeked', () => {
-    if (lastSaved && Math.abs(Math.round(video.currentTime * 1000) - lastSaved.positionMs) >= 500) movedSincePause = true
+    if (Math.abs(Math.round(video.currentTime * 1000) - (lastSaved?.positionMs ?? startAtMs)) >= 500) {
+      moved = true
+      movedSincePause = true
+    }
     follow()
   })
   on('ended', () => {
+    moved = true
     movedSincePause = true
     feed({ type: 'idle' })
     clearInterval(timer)

@@ -2125,3 +2125,53 @@ async fn failed_seek_after_pause_in_one_second_keeps_the_newer_seek() {
         "{told:?}"
     );
 }
+
+#[tokio::test]
+async fn unmoved_resumed_tab_close_keeps_a_newer_place_from_another_app() {
+    for (variant, via_progress, paused) in [
+        ("stop-paused", false, true),
+        ("stop-playing", false, false),
+        ("progress-paused", true, true),
+        ("progress-playing", true, false),
+    ] {
+        let server = Server::start().await;
+        let media = &server.media;
+        media.put("jf-alice", ITEM, 8_000, "2026-12-28T10:00:00Z");
+        let alice = server.sign_in_as("Alice", ALICE).await;
+        let lease = alice.lease(json!({})).await;
+        assert_eq!(lease["resumeMs"], 8_000, "{variant}");
+        media.told(1).await;
+
+        let newer = "2099-01-01T00:00:05Z";
+        media.put("jf-alice", ITEM, 15_000, newer);
+
+        if via_progress {
+            alice.at(&lease, 8_000, paused).await;
+            alice.stop(&lease).await;
+        } else {
+            alice.stop_at(&lease, 8_000, paused).await;
+        }
+        let told = media.told(2).await;
+        assert!(
+            told.last().unwrap().0.contains("/Stopped?"),
+            "{variant}: {told:?}"
+        );
+        let saves = told
+            .iter()
+            .filter(|(line, _)| line.contains("UserData"))
+            .count();
+        assert_eq!(
+            saves, 0,
+            "{variant}: unmoved tab must not write UserData: {told:?}"
+        );
+        let key = ("jf-alice".to_owned(), ITEM.to_owned());
+        let kept = media.places.lock().unwrap()[&key].clone();
+        assert_eq!(kept["PlaybackPositionTicks"], 150_000_000, "{variant}");
+        assert_eq!(kept["LastPlayedDate"], newer, "{variant}");
+        assert_eq!(
+            alice.lease(json!({})).await["resumeMs"],
+            15_000,
+            "{variant}"
+        );
+    }
+}

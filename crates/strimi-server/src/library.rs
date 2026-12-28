@@ -349,13 +349,19 @@ pub async fn progress(
 pub fn save_progress(db: &Connection, user_id: &str, body: &Progress, at: i64) -> Result<()> {
     renew(db, user_id, &body.lease_id, body.generation, at)?;
     let position_ms = body.position_ms.min(body.duration_ms);
-    let (was_paused, prev_position_ms, was_watched): (bool, i64, bool) = db.query_row(
-        "SELECT paused, position_ms, watched FROM watch_leases WHERE lease_id = ?1",
-        [&body.lease_id],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-    )?;
+    let (was_paused, prev_position_ms, was_watched, has_progress): (bool, i64, bool, bool) = db
+        .query_row(
+            "SELECT paused, position_ms, watched, has_progress FROM watch_leases WHERE lease_id = ?1",
+            [&body.lease_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )?;
+    // A tab that resumed at a place and never moved must not re-write it over another app's place.
+    if !has_progress && position_ms > 0 && position_ms == prev_position_ms {
+        return Ok(());
+    }
     // Closing or refreshing an unchanged paused tab must not re-date our place over another app's.
-    if was_paused
+    if has_progress
+        && was_paused
         && body.paused
         && position_ms == prev_position_ms
         && is_watched(position_ms, body.duration_ms) == was_watched

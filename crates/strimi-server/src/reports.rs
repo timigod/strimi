@@ -88,7 +88,7 @@ pub fn queue_place(
     )?;
     let watched = is_watched(position_ms, duration_ms);
     db.execute(
-        "UPDATE watch_leases SET position_ms = ?2, paused = ?3, watched = ?4 WHERE lease_id = ?1",
+        "UPDATE watch_leases SET position_ms = ?2, paused = ?3, watched = ?4, has_progress = 1 WHERE lease_id = ?1",
         params![lease_id, position_ms, paused, watched],
     )?;
     let event = match (was_paused, paused) {
