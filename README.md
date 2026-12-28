@@ -26,12 +26,23 @@ The demo makes its own short test videos. Nothing is downloaded.
 ```sh
 export STRIMI_MEDIA_UPSTREAM_URL=http://media:8096
 export STRIMI_MEDIA_UPSTREAM_TOKEN_FILE=/run/secrets/media-token
+export STRIMI_REQUIRE_VIEWER_BINDING=1
 strimi-server serve
-strimi-server sign-in-code Ada   # a code for Ada: 15 minutes, one use
+strimi-server sign-in-code Ada --upstream-user 4c9505fcd3a342b4b9eb64e957985eb8
 ```
 
-The media server is any server that speaks the Jellyfin API. So far this has
-been checked only against the stand-in in `bench/lib/media-server.mjs`.
+The last line prints a code for Ada that works once, for 15 minutes. It also
+says who Ada is on the media server. From then on Strimi asks for everything as
+that user: their library, their place in each title, and what they have watched.
+A film paused in another app goes on here from the same second, and the other
+way round.
+
+The media server is any server that speaks the Jellyfin API. This was checked
+against Jellyfin 12.4 and the stand-in in `bench/lib/media-server.mjs`.
+
+Use an API key as the token. It belongs to nobody, so Strimi can write each
+person's place to their own record. With somebody's own token, only that person
+shows up as playing something. Places are still saved for everybody.
 
 | Setting | Default | |
 | --- | --- | --- |
@@ -40,8 +51,9 @@ been checked only against the stand-in in `bench/lib/media-server.mjs`.
 | `STRIMI_PUBLIC_URL` | | Address people use, when behind a proxy |
 | `STRIMI_MEDIA_UPSTREAM_URL` | | The media server |
 | `STRIMI_MEDIA_UPSTREAM_TOKEN` | | Its key. Never sent to a browser |
-| `STRIMI_MEDIA_UPSTREAM_USER_ID` | | Whose library to show, if the key needs one |
-| `STRIMI_GATE_SECRET` | | Shared with Caddy, for the setup below |
+| `STRIMI_MEDIA_UPSTREAM_USER_ID` | | Whose library to show to people who are not linked. Their places stay in Strimi |
+| `STRIMI_REQUIRE_VIEWER_BINDING` | | `1` refuses people who are not linked |
+| `STRIMI_GATE_SECRET` | | Shared with Caddy, for the setup below, and with programs that hand people over |
 | `STRIMI_WEB_DIR` | built in | Serve another build of the web app |
 
 Both secrets can come from a file: add `_FILE` to the name.
@@ -49,6 +61,19 @@ Both secrets can come from a file: add `_FILE` to the name.
 To have [Caddy](https://caddyserver.com) send video straight from the media
 server, use [`deploy/caddy/Caddyfile`](deploy/caddy/Caddyfile). Strimi still
 approves every request.
+
+### Hand somebody over from another program
+
+A program that already knows who somebody is can send them here signed in. It
+asks for a code that works once, for two minutes:
+
+```sh
+curl http://127.0.0.1:8640/api/internal/viewer-handoff \
+  -H "X-Strimi-Gate-Secret: $STRIMI_GATE_SECRET" -H 'Content-Type: application/json' \
+  -d '{"name": "Ada", "upstreamUserId": "4c9505fcd3a342b4b9eb64e957985eb8"}'
+```
+
+Keep `/api/internal` off the public address. The Caddyfile above does.
 
 ### Container
 
@@ -76,6 +101,12 @@ good. Signing out or revoking a lease refuses the next request and stops the
 encoding on the media server. So does silence: a player that has not been heard
 from for 90 seconds loses its stream, and asks for a new one when it is back. Playlists are rebuilt from known tags only, so
 nothing from the media server's own addresses or keys reaches the browser.
+
+**One place in every app.** Opening, pausing and closing the player are reported
+to the media server as they happen, and each place is written to the viewer's own
+record. A write that fails is tried again for a quarter of an hour. When a title
+opens, the later of the two places counts: the media server's, or Strimi's own.
+Past nine tenths a title is marked as watched, once.
 
 **One video element.** The player, its subtitle canvas and its caption track
 are made once and never replaced. That keeps sound allowed on iPhones after the
@@ -122,7 +153,7 @@ Screenshots go to `bench/out/screenshots`. Measurements go to
 
 - Passkeys. Signing in uses a one-time code from the server.
 - Requests, downloads and library management.
-- Artwork. Posters are generated colours.
+- Artwork in the app. The server passes it on, and posters are still generated colours.
 - A check on a real iPhone. Safari's own HLS player, AirPlay and iPhone full
   screen have code paths that no test here can reach.
 

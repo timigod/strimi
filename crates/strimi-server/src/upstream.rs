@@ -2,15 +2,18 @@
 
 use std::time::Duration;
 
-use axum::http::{HeaderMap, HeaderName, Method, header};
-use reqwest::{Client, Response, redirect::Policy};
+use axum::http::{HeaderMap, HeaderName, Method, StatusCode, header};
+use reqwest::{Client, RequestBuilder, Response, redirect::Policy};
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
+use tokio::sync::OnceCell;
 use url::{Url, form_urlencoded};
 
 use crate::{
     config::UpstreamConfig,
     error::{Error, Result},
+    reports::{Report, Step},
+    util::upstream_id,
 };
 
 const TOKEN_PARAMETERS: &[&str] = &[
@@ -26,10 +29,26 @@ const TOKEN_PARAMETERS: &[&str] = &[
 /// What a byte range request needs. Cookies are deliberately not here.
 const FORWARDED: &[HeaderName] = &[header::RANGE, header::IF_RANGE];
 const API_TIMEOUT: Duration = Duration::from_secs(20);
+const TICKS_PER_MS: i64 = 10_000;
+const NOT_HERE: Error = Error::new(
+    StatusCode::NOT_FOUND,
+    "title_not_found",
+    "That title is not here any more.",
+);
+
+/// Who a request is made for, and from which browser. Every call that answers
+/// for somebody, or changes something of theirs, has to name one.
+#[derive(Clone, Debug)]
+pub struct Viewer {
+    pub user_id: Option<String>,
+    pub device_id: String,
+}
 
 pub struct Upstream {
     client: Client,
     config: UpstreamConfig,
+    /// The user the token belongs to. An API key belongs to nobody.
+    token_owner: OnceCell<Option<String>>,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -50,7 +69,11 @@ impl Upstream {
             .connect_timeout(Duration::from_secs(5))
             .read_timeout(Duration::from_secs(60))
             .build()?;
-        Ok(Self { client, config })
+        Ok(Self {
+            client,
+            config,
+            token_owner: OnceCell::new(),
+        })
     }
 
     pub fn authorization(&self) -> String {
@@ -139,125 +162,219 @@ impl Upstream {
         Ok(request.send().await?)
     }
 
-    async fn api<T: for<'de> Deserialize<'de>>(
+    /// One call for one viewer. The media server knows the browser by the
+    /// device named here, and the person by the user in the query.
+    fn request(
         &self,
+        viewer: &Viewer,
         method: Method,
         path: &str,
         query: &[(&str, &str)],
-        body: Option<serde_json::Value>,
-    ) -> Result<T> {
+    ) -> Result<RequestBuilder> {
         let mut url = self.url(&format!("{}{path}", self.config.base.path()))?;
         {
             let mut pairs = url.query_pairs_mut();
             pairs.extend_pairs(query);
-            if let Some(user) = &self.config.user_id {
+            if let Some(user) = &viewer.user_id {
                 pairs.append_pair("userId", user);
             }
         }
-        let mut request = self
+        let identity = format!(
+            "{}, Client=\"Strimi\", Device=\"Strimi Web\", DeviceId=\"{}\", Version=\"{}\"",
+            self.authorization(),
+            viewer.device_id,
+            env!("CARGO_PKG_VERSION")
+        );
+        Ok(self
             .client
             .request(method, url)
             .timeout(API_TIMEOUT)
-            .header(header::AUTHORIZATION, self.authorization());
-        if let Some(body) = body {
-            request = request.json(&body);
-        }
-        let response = request.send().await?;
-        if response.status() == reqwest::StatusCode::NOT_FOUND {
-            return Err(Error::new(
-                axum::http::StatusCode::NOT_FOUND,
-                "title_not_found",
-                "That title is not here any more.",
-            ));
-        }
-        Ok(response.error_for_status()?.json().await?)
+            .header(header::AUTHORIZATION, identity))
     }
 
-    pub async fn items(&self) -> Result<Vec<Item>> {
-        let page: Page<Item> = self
-            .api(
-                Method::GET,
-                "Items",
-                &[
-                    ("recursive", "true"),
-                    ("includeItemTypes", "Movie,Episode"),
-                    ("fields", "Overview"),
-                    ("sortBy", "SortName"),
-                    ("limit", "500"),
-                ],
-                None,
-            )
-            .await?;
+    async fn send(request: RequestBuilder) -> Result<Response> {
+        let response = request.send().await?;
+        // It answers 400 to an id that it could not have made itself.
+        if matches!(
+            response.status(),
+            StatusCode::NOT_FOUND | StatusCode::BAD_REQUEST
+        ) {
+            return Err(NOT_HERE);
+        }
+        Ok(response.error_for_status()?)
+    }
+
+    pub async fn items(&self, viewer: &Viewer) -> Result<Vec<Item>> {
+        let query = [
+            ("recursive", "true"),
+            ("includeItemTypes", "Movie,Episode"),
+            ("fields", "Overview"),
+            ("sortBy", "SortName"),
+            ("limit", "500"),
+        ];
+        let request = self.request(viewer, Method::GET, "Items", &query)?;
+        let page: Page<Item> = Self::send(request).await?.json().await?;
         Ok(page.items)
     }
 
-    pub async fn item(&self, id: &str) -> Result<Item> {
-        let page: Page<Item> = self
-            .api(
-                Method::GET,
-                "Items",
-                &[("ids", id), ("fields", "Trickplay")],
-                None,
-            )
-            .await?;
-        page.items
-            .into_iter()
-            .find(|item| item.id == id)
-            .ok_or(Error::new(
-                axum::http::StatusCode::NOT_FOUND,
-                "title_not_found",
-                "That title is not here any more.",
-            ))
+    /// One title, with this viewer's own place in it.
+    pub async fn item(&self, viewer: &Viewer, id: &str) -> Result<Item> {
+        if let Some(user) = &viewer.user_id {
+            let path = format!("Users/{user}/Items/{id}");
+            let request = self.request(viewer, Method::GET, &path, &[])?;
+            return Ok(Self::send(request).await?.json().await?);
+        }
+        // With a key and no user, only the list can be asked.
+        let query = [("ids", id), ("fields", "Trickplay,MediaSources")];
+        let request = self.request(viewer, Method::GET, "Items", &query)?;
+        let page: Page<Item> = Self::send(request).await?.json().await?;
+        page.items.into_iter().next().ok_or(NOT_HERE)
     }
 
-    pub async fn playback_info(&self, id: &str, max_bitrate: Option<u32>) -> Result<PlaybackInfo> {
-        self.api(
-            Method::POST,
-            &format!("Items/{id}/PlaybackInfo"),
-            &[],
-            Some(json!({
+    pub async fn playback_info(
+        &self,
+        viewer: &Viewer,
+        id: &str,
+        max_bitrate: Option<u32>,
+    ) -> Result<PlaybackInfo> {
+        let path = format!("Items/{id}/PlaybackInfo");
+        let request = self
+            .request(viewer, Method::POST, &path, &[])?
+            .json(&json!({
+                "UserId": viewer.user_id,
                 "MaxStreamingBitrate": max_bitrate,
                 "StartTimeTicks": 0,
                 "AlwaysBurnInSubtitleWhenTranscoding": true,
                 "AutoOpenLiveStream": false,
-            })),
-        )
-        .await
+            }));
+        Ok(Self::send(request).await?.json().await?)
     }
 
-    pub async fn media_segments(&self, id: &str) -> Result<Vec<MediaSegment>> {
-        let page: Page<MediaSegment> = self
-            .api(Method::GET, &format!("MediaSegments/{id}"), &[], None)
-            .await?;
+    pub async fn media_segments(&self, viewer: &Viewer, id: &str) -> Result<Vec<MediaSegment>> {
+        let path = format!("MediaSegments/{id}");
+        let request = self.request(viewer, Method::GET, &path, &[])?;
+        let page: Page<MediaSegment> = Self::send(request).await?.json().await?;
         Ok(page.items)
     }
 
+    pub async fn image(
+        &self,
+        viewer: &Viewer,
+        id: &str,
+        image: &str,
+        max_width: &str,
+    ) -> Result<Response> {
+        let path = format!("Items/{id}/Images/{image}");
+        let query = [("maxWidth", max_width), ("quality", "90")];
+        Self::send(self.request(viewer, Method::GET, &path, &query)?).await
+    }
+
+    /// Fails when the media server has no such user.
+    pub async fn require_user(&self, user_id: &str) -> Result<()> {
+        let nobody = Viewer {
+            user_id: None,
+            device_id: "strimi".into(),
+        };
+        let request = self.request(&nobody, Method::GET, &format!("Users/{user_id}"), &[])?;
+        match Self::send(request).await {
+            Err(Error::Refused { .. }) => Err(Error::new(
+                StatusCode::NOT_FOUND,
+                "viewer_not_found",
+                "The media server has no such user.",
+            )),
+            answer => answer.map(drop),
+        }
+    }
+
     /// Stops one encoding. A blank play session would stop somebody else's.
-    pub async fn stop_encoding(&self, device_id: &str, play_session_id: &str) -> Result<()> {
-        if device_id.is_empty() || play_session_id.is_empty() {
+    pub async fn stop_encoding(&self, viewer: &Viewer, play_session_id: &str) -> Result<()> {
+        if viewer.device_id.is_empty() || play_session_id.is_empty() {
             return Err(Error::Internal(
                 "refusing to stop an unnamed encoding".into(),
             ));
         }
-        let mut url = self.url(&format!(
-            "{}Videos/ActiveEncodings",
-            self.config.base.path()
-        ))?;
-        url.query_pairs_mut()
-            .append_pair("deviceId", device_id)
-            .append_pair("playSessionId", play_session_id);
-        let response = self
-            .client
-            .delete(url)
-            .timeout(API_TIMEOUT)
-            .header(header::AUTHORIZATION, self.authorization())
-            .send()
-            .await?;
+        let query = [
+            ("deviceId", viewer.device_id.as_str()),
+            ("playSessionId", play_session_id),
+        ];
+        let request = self.request(viewer, Method::DELETE, "Videos/ActiveEncodings", &query)?;
+        let response = request.send().await?;
         // Not found means it already ended.
-        if response.status() != reqwest::StatusCode::NOT_FOUND {
+        if response.status() != StatusCode::NOT_FOUND {
             response.error_for_status()?;
         }
         Ok(())
+    }
+
+    /// Says what is playing now. The media server takes this to be about the
+    /// user its token belongs to, so with somebody's own token it is only sent
+    /// for them. Anybody else's place would land on the wrong person.
+    pub async fn report_session(&self, report: &Report) -> Result<()> {
+        let owner = self
+            .token_owner
+            .get_or_try_init(|| self.find_token_owner(&report.viewer))
+            .await?;
+        if owner.is_some() && *owner != report.viewer.user_id {
+            return Ok(());
+        }
+        let mut body = json!({
+            "ItemId": report.item_id,
+            "MediaSourceId": report.media_source_id,
+            "PlaySessionId": report.play_session_id,
+            "PositionTicks": report.position_ms * TICKS_PER_MS,
+        });
+        if report.step != Step::Stop {
+            body["IsPaused"] = json!(report.paused);
+            body["CanSeek"] = json!(true);
+            body["PlayMethod"] = json!("Transcode");
+        }
+        let path = match report.step {
+            Step::Start => "Sessions/Playing",
+            Step::Progress => {
+                body["EventName"] = json!(report.event);
+                "Sessions/Playing/Progress"
+            }
+            Step::Stop => "Sessions/Playing/Stopped",
+        };
+        self.post(&report.viewer, path, &body).await
+    }
+
+    /// Writes somebody's place to their own record. This names the person, so
+    /// it is right whoever the token belongs to.
+    pub async fn save_place(&self, report: &Report) -> Result<()> {
+        let mut body = json!({
+            "PlaybackPositionTicks": report.position_ms * TICKS_PER_MS,
+            "LastPlayedDate": report.at,
+        });
+        if report.watched {
+            // Left at the credits, it would stay in Continue Watching.
+            body["PlaybackPositionTicks"] = json!(0);
+            body["Played"] = json!(true);
+        }
+        let path = format!("UserItems/{}/UserData", report.item_id);
+        self.post(&report.viewer, &path, &body).await
+    }
+
+    async fn post(&self, viewer: &Viewer, path: &str, body: &Value) -> Result<()> {
+        let request = self.request(viewer, Method::POST, path, &[])?.json(body);
+        Self::send(request).await.map(drop)
+    }
+
+    async fn find_token_owner(&self, viewer: &Viewer) -> Result<Option<String>> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "PascalCase")]
+        struct User {
+            id: String,
+        }
+        let anybody = Viewer {
+            user_id: None,
+            ..viewer.clone()
+        };
+        match Self::send(self.request(&anybody, Method::GET, "Users/Me", &[])?).await {
+            Ok(response) => Ok(upstream_id(&response.json::<User>().await?.id)),
+            Err(Error::Refused { .. }) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 }
 
@@ -291,6 +408,24 @@ pub struct Item {
     #[serde(default)]
     pub trickplay:
         Option<std::collections::HashMap<String, std::collections::HashMap<String, Trickplay>>>,
+    #[serde(default)]
+    pub media_sources: Vec<MediaSource>,
+    #[serde(default)]
+    pub image_tags: std::collections::HashMap<String, String>,
+    #[serde(default)]
+    pub backdrop_image_tags: Vec<String>,
+    pub user_data: Option<UserData>,
+}
+
+/// What the user who was asked for has seen of a title.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct UserData {
+    #[serde(default)]
+    pub playback_position_ticks: i64,
+    #[serde(default)]
+    pub played: bool,
+    pub last_played_date: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -312,10 +447,14 @@ pub struct PlaybackInfo {
     pub play_session_id: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct MediaSource {
     pub id: String,
+    pub name: Option<String>,
+    pub container: Option<String>,
+    pub bitrate: Option<i64>,
+    pub size: Option<i64>,
     pub run_time_ticks: Option<i64>,
     #[serde(default)]
     pub media_streams: Vec<MediaStream>,
@@ -324,7 +463,7 @@ pub struct MediaSource {
     pub default_audio_stream_index: Option<i32>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct MediaStream {
     pub index: i32,
@@ -337,7 +476,7 @@ pub struct MediaStream {
     pub is_default: bool,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct MediaAttachment {
     pub index: i32,

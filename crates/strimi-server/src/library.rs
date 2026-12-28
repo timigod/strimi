@@ -1,16 +1,25 @@
 use std::sync::Arc;
 
-use axum::{Json, extract::State, http::HeaderMap};
-use rusqlite::{Connection, params};
+use axum::{
+    Json,
+    body::Body,
+    extract::{Path, RawQuery, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    response::Response,
+};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use url::form_urlencoded;
 
 use crate::{
     app::App,
+    auth::Session,
     error::{Error, Result},
     leases::{LIVE_SECONDS, renew},
-    upstream::Item,
-    util::now,
+    reports::{is_watched, queue_place},
+    upstream::{Item, Upstream},
+    util::{is_url_safe, now},
 };
 
 const TICKS_PER_MS: i64 = 10_000;
@@ -39,20 +48,16 @@ pub fn title(item: &Item) -> String {
 }
 
 pub async fn titles(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Json<Value>> {
-    app.require_session(&headers).await?;
+    let session = app.require_session(&headers).await?;
     let items = match &app.upstream {
-        Some(upstream) => upstream.items().await?,
+        Some(upstream) => upstream.items(&app.viewer(&session)?).await?,
         None => Vec::new(),
     };
     let titles: Vec<Title> = items
         .into_iter()
         .map(|item| Title {
             title: title(&item),
-            kind: if item.series_name.is_some() {
-                "episode"
-            } else {
-                "film"
-            },
+            kind: kind(&item),
             year: item.production_year,
             duration_ms: item.run_time_ticks.unwrap_or(0) / TICKS_PER_MS,
             overview: item.overview,
@@ -61,6 +66,183 @@ pub async fn titles(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<J
         .collect();
     Ok(Json(json!({ "titles": titles })))
 }
+
+fn kind(item: &Item) -> &'static str {
+    if item.series_name.is_some() {
+        "episode"
+    } else {
+        "film"
+    }
+}
+
+const NO_MEDIA_SERVER: Error = Error::new(
+    StatusCode::SERVICE_UNAVAILABLE,
+    "no_media_server",
+    "This Strimi is not connected to a media server yet.",
+);
+
+impl App {
+    pub fn require_upstream(&self) -> Result<&Upstream> {
+        self.upstream.as_ref().ok_or(NO_MEDIA_SERVER)
+    }
+}
+
+pub fn require_item_id(id: &str) -> Result<()> {
+    if is_url_safe(id, 64) {
+        return Ok(());
+    }
+    Err(Error::bad_request("bad_item", "That is not a title."))
+}
+
+/// How far somebody is in a title, from whichever app they watched it in last.
+pub struct Place {
+    pub resume_ms: i64,
+    pub played: bool,
+}
+
+/// Weighs the place kept here against the one on the media server. The later
+/// one counts, and on a tie theirs, where it may have been changed since. The
+/// shared user's place is nobody's, so it is never offered to anybody.
+pub fn find_place(db: &Connection, session: &Session, item: &Item) -> Result<Place> {
+    let theirs = item
+        .user_data
+        .clone()
+        .filter(|_| session.upstream_user_id.is_some())
+        .unwrap_or_default();
+    let ours: Option<(i64, i64)> = db
+        .prepare_cached(
+            "SELECT position_ms, duration_ms FROM watch_progress
+             WHERE user_id = ?1 AND item_id = ?2 AND updated_at > COALESCE(unixepoch(?3), 0)",
+        )?
+        .query_row(
+            params![session.user_id, item.id, theirs.last_played_date],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let (position_ms, duration_ms) = ours.unwrap_or((
+        theirs.playback_position_ticks / TICKS_PER_MS,
+        item.run_time_ticks.unwrap_or(0) / TICKS_PER_MS,
+    ));
+    let over = is_watched(position_ms, duration_ms);
+    Ok(Place {
+        resume_ms: if over { 0 } else { position_ms },
+        played: over || theirs.played,
+    })
+}
+
+/// One title by its id, whether or not the list reaches as far as it.
+pub async fn title_by_id(
+    State(app): State<Arc<App>>,
+    Path(item_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<Value>> {
+    let session = app.require_session(&headers).await?;
+    let viewer = app.viewer(&session)?;
+    require_item_id(&item_id)?;
+    let item = app.require_upstream()?.item(&viewer, &item_id).await?;
+    let (item, place) = app
+        .db
+        .read(move |db| {
+            let place = find_place(db, &session, &item)?;
+            Ok((item, place))
+        })
+        .await?;
+    let ms = |ticks: Option<i64>| ticks.unwrap_or(0) / TICKS_PER_MS;
+    // A source also knows where its file is. That stays on this side.
+    let sources: Vec<Value> = item
+        .media_sources
+        .iter()
+        .map(|source| {
+            json!({
+                "id": source.id,
+                "name": source.name,
+                "container": source.container,
+                "runtimeMs": ms(source.run_time_ticks),
+                "bitrate": source.bitrate,
+                "size": source.size,
+            })
+        })
+        .collect();
+    Ok(Json(json!({
+        "id": item.id,
+        "title": title(&item),
+        "kind": kind(&item),
+        "seriesName": item.series_name,
+        "seasonNumber": item.season,
+        "episodeNumber": item.episode,
+        "year": item.production_year,
+        "overview": item.overview,
+        "runtimeMs": ms(item.run_time_ticks),
+        "resumeMs": place.resume_ms,
+        "played": place.played,
+        "hasPrimaryArt": item.image_tags.contains_key("Primary"),
+        "hasBackdropArt": !item.backdrop_image_tags.is_empty(),
+        "mediaSources": sources,
+    })))
+}
+
+const IMAGE_TYPES: &[&str] = &["image/jpeg", "image/png", "image/webp"];
+
+/// Passes one picture on, as a picture and nothing else.
+pub async fn image(
+    State(app): State<Arc<App>>,
+    Path(item_id): Path<String>,
+    RawQuery(query): RawQuery,
+    headers: HeaderMap,
+) -> Result<Response> {
+    let session = app.require_session(&headers).await?;
+    let viewer = app.viewer(&session)?;
+    require_item_id(&item_id)?;
+    // Only these few are ever asked for, so nobody can have others made.
+    let query = query.unwrap_or_default();
+    let asked = |name: &str| {
+        form_urlencoded::parse(query.as_bytes())
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.into_owned())
+    };
+    let image = match asked("kind").as_deref() {
+        Some("primary") => "Primary",
+        Some("backdrop") => "Backdrop/0",
+        _ => return Err(BAD_IMAGE),
+    };
+    let max_width = asked("maxWidth")
+        .filter(|width| matches!(width.as_str(), "320" | "640" | "1280"))
+        .ok_or(BAD_IMAGE)?;
+    let upstream = app.require_upstream()?;
+    let answer = upstream
+        .image(&viewer, &item_id, image, &max_width)
+        .await
+        .map_err(|error| match error {
+            Error::Refused { .. } => NO_IMAGE,
+            error => error,
+        })?;
+    let named = answer.headers().get(header::CONTENT_TYPE);
+    let content_type = IMAGE_TYPES
+        .iter()
+        .find(|known| named.is_some_and(|named| named.as_bytes() == known.as_bytes()))
+        .ok_or_else(|| Error::Upstream("a picture has an unknown type".into()))?;
+    let mut response = Response::new(Body::from_stream(answer.bytes_stream()));
+    for (name, value) in [
+        (header::CONTENT_TYPE, *content_type),
+        (header::CACHE_CONTROL, "private, max-age=3600"),
+        (
+            header::CONTENT_SECURITY_POLICY,
+            "default-src 'none'; sandbox",
+        ),
+    ] {
+        response
+            .headers_mut()
+            .insert(name, HeaderValue::from_static(value));
+    }
+    Ok(response)
+}
+
+const BAD_IMAGE: Error = Error::bad_request("bad_image", "There is no picture of that kind.");
+const NO_IMAGE: Error = Error::new(
+    StatusCode::NOT_FOUND,
+    "no_image",
+    "This title has no such picture.",
+);
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -117,24 +299,34 @@ pub struct Progress {
     title: String,
     position_ms: i64,
     duration_ms: i64,
+    #[serde(default)]
+    paused: bool,
+}
+
+impl Progress {
+    pub fn check(&self) -> Result<()> {
+        if self.position_ms < 0 || self.duration_ms < 0 || self.title.len() > 500 {
+            return Err(Error::bad_request(
+                "bad_progress",
+                "That is not a position in a title.",
+            ));
+        }
+        Ok(())
+    }
 }
 
 pub async fn progress(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
     Json(body): Json<Progress>,
-) -> Result<axum::http::StatusCode> {
+) -> Result<StatusCode> {
     let session = app.require_session(&headers).await?;
-    if body.position_ms < 0 || body.duration_ms < 0 || body.title.len() > 500 {
-        return Err(Error::bad_request(
-            "bad_progress",
-            "That is not a position in a title.",
-        ));
-    }
+    body.check()?;
     app.db
         .write(move |db| save_progress(db, &session.user_id, &body, now()))
         .await?;
-    Ok(axum::http::StatusCode::NO_CONTENT)
+    app.reports.notify_one();
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Keeps the place, and the stream it came from, unless that stream is over.
@@ -154,5 +346,12 @@ pub fn save_progress(db: &Connection, user_id: &str, body: &Progress, at: i64) -
             at
         ],
     )?;
-    Ok(())
+    queue_place(
+        db,
+        &body.lease_id,
+        body.position_ms.min(body.duration_ms),
+        body.duration_ms,
+        body.paused,
+        at,
+    )
 }

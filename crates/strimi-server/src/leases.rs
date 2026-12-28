@@ -17,6 +17,8 @@ use crate::{
     auth::Session,
     error::{Error, Result},
     gate::Kind,
+    library::{Progress, find_place, require_item_id, save_progress},
+    reports::{self, Step},
     signing::{SigningKey, active_key},
     upstream::{MediaAttachment, MediaSource, Trickplay, Upstream},
     util::{is_url_safe, now, random_id},
@@ -64,6 +66,8 @@ pub struct Lease {
     item_id: String,
     title: String,
     duration_ms: i64,
+    /// Where this person left off, in any app. Zero to start from the top.
+    resume_ms: i64,
     max_bitrate: Option<u32>,
     burn_in_index: Option<i32>,
     master_url: String,
@@ -283,14 +287,9 @@ pub async fn create(
     Json(request): Json<LeaseRequest>,
 ) -> Result<(StatusCode, Json<Lease>)> {
     let session = app.require_session(&headers).await?;
-    let upstream = app.upstream.as_ref().ok_or(Error::new(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "no_media_server",
-        "This Strimi is not connected to a media server yet.",
-    ))?;
-    if !is_url_safe(&request.item_id, 64) {
-        return Err(Error::bad_request("bad_item", "That is not a title."));
-    }
+    let upstream = app.require_upstream()?;
+    let viewer = app.viewer(&session)?;
+    require_item_id(&request.item_id)?;
     if request
         .max_bitrate
         .is_some_and(|rate| !(300_000..=200_000_000).contains(&rate))
@@ -302,11 +301,12 @@ pub async fn create(
     }
     let item_id = request.item_id.as_str();
     let (item, info, markers) = tokio::try_join!(
-        upstream.item(item_id),
-        upstream.playback_info(item_id, request.max_bitrate),
+        upstream.item(&viewer, item_id),
+        upstream.playback_info(&viewer, item_id, request.max_bitrate),
         async {
             // A missing Skip Intro is no reason not to play the film.
-            Ok(upstream.media_segments(item_id).await.unwrap_or_default())
+            let markers = upstream.media_segments(&viewer, item_id).await;
+            Ok(markers.unwrap_or_default())
         },
     )?;
     let source = info
@@ -349,7 +349,7 @@ pub async fn create(
         request: &request,
         source,
         audio_index,
-        device_id: format!("strimi-{lease_id}"),
+        device_id: viewer.device_id,
         play_session_id: info
             .play_session_id
             .clone()
@@ -402,13 +402,22 @@ pub async fn create(
         })
         .collect();
     let duration_ms = source.run_time_ticks.or(item.run_time_ticks).unwrap_or(0) / TICKS_PER_MS;
+    let title = crate::library::title(&item);
+    let (session, item_id, place) = app
+        .db
+        .read(move |db| {
+            let place = find_place(db, &session, &item)?;
+            Ok((session, item.id, place))
+        })
+        .await?;
     let lease = Lease {
         lease_id: lease_id.clone(),
         generation,
         expires_at,
-        item_id: request.item_id.clone(),
-        title: crate::library::title(&item),
+        item_id: item_id.clone(),
+        title,
         duration_ms,
+        resume_ms: place.resume_ms,
         max_bitrate: request.max_bitrate,
         burn_in_index: request.burn_in_index,
         master_url,
@@ -422,7 +431,9 @@ pub async fn create(
         session,
         lease_id,
         generation,
-        item_id: request.item_id.clone(),
+        item_id,
+        media_source_id: source.id.clone(),
+        position_ms: place.resume_ms,
         resource_map: resource_map(&lease),
         device_id: plan.device_id.clone(),
         play_session_id: plan.play_session_id.clone(),
@@ -432,6 +443,7 @@ pub async fn create(
     };
     app.db.write(move |db| row.save(db)).await?;
     app.stops.notify_one();
+    app.reports.notify_one();
     Ok((StatusCode::CREATED, Json(lease)))
 }
 
@@ -454,6 +466,8 @@ struct LeaseRow {
     lease_id: String,
     generation: i64,
     item_id: String,
+    media_source_id: String,
+    position_ms: i64,
     resource_map: String,
     device_id: String,
     play_session_id: String,
@@ -483,8 +497,10 @@ impl LeaseRow {
             db.execute(
                 "INSERT INTO watch_leases (lease_id, user_id, session_id, user_epoch,
                    session_epoch, item_id, generation, resource_map_json, device_id,
-                   play_session_id, created_at, expires_at, live_until)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, MIN(?12, ?11 + ?13))",
+                   play_session_id, created_at, expires_at, live_until, upstream_user_id,
+                   media_source_id, position_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, MIN(?12, ?11 + ?13),
+                   ?14, ?15, ?16)",
                 params![
                     self.lease_id,
                     self.session.user_id,
@@ -499,8 +515,12 @@ impl LeaseRow {
                     now(),
                     self.expires_at,
                     LIVE_SECONDS,
+                    self.session.upstream_user_id,
+                    self.media_source_id,
+                    self.position_ms,
                 ],
             )?;
+            reports::queue(db, &self.lease_id, Step::Start, now())?;
         }
         save_resources(db, &self.lease_id, self.generation, &self.rows)
     }
@@ -523,7 +543,7 @@ impl LeaseRow {
             return Err(if ended { LEASE_ENDED } else { LEASE_GONE });
         }
         if old_play != self.play_session_id {
-            queue_stop(db, &self.device_id, &old_play)?;
+            queue_stop(db, &self.lease_id)?;
         }
         db.execute(
             "DELETE FROM lease_resources WHERE lease_id = ?1",
@@ -532,7 +552,7 @@ impl LeaseRow {
         db.execute(
             "UPDATE watch_leases
              SET generation = ?2, resource_map_json = ?3, play_session_id = ?4, expires_at = ?5,
-               live_until = MIN(?5, ?6 + ?7)
+               live_until = MIN(?5, ?6 + ?7), media_source_id = ?8
              WHERE lease_id = ?1",
             params![
                 self.lease_id,
@@ -541,7 +561,8 @@ impl LeaseRow {
                 self.play_session_id,
                 self.expires_at,
                 at,
-                LIVE_SECONDS
+                LIVE_SECONDS,
+                self.media_source_id,
             ],
         )?;
         Ok(())
@@ -669,28 +690,31 @@ fn trickplay(minter: &mut Minter, base: &str, source_id: &str, tiles: &Trickplay
     })
 }
 
-fn queue_stop(db: &Connection, device_id: &str, play_session_id: &str) -> Result<()> {
+/// Has the encoding stopped that a lease is showing now.
+fn queue_stop(db: &Connection, lease_id: &str) -> Result<()> {
     db.execute(
-        "INSERT OR IGNORE INTO encoding_stops (device_id, play_session_id, next_attempt_at)
-         VALUES (?1, ?2, ?3)",
-        params![device_id, play_session_id, now()],
+        "INSERT OR IGNORE INTO encoding_stops
+           (upstream_user_id, device_id, play_session_id, next_attempt_at)
+         SELECT upstream_user_id, device_id, play_session_id, ?2
+         FROM watch_leases WHERE lease_id = ?1",
+        params![lease_id, now()],
     )?;
     Ok(())
 }
 
 /// Ends every open lease whose `column` is `id`. `column` is never user input.
 pub fn revoke_where(db: &Connection, column: &'static str, id: &str) -> Result<()> {
-    let ended: Vec<(String, String, String)> = db
+    let at = now();
+    let ended: Vec<String> = db
         .prepare(&format!(
             "UPDATE watch_leases SET revoked_at = ?2 WHERE {column} = ?1 AND revoked_at IS NULL
-             RETURNING lease_id, device_id, play_session_id"
+             RETURNING lease_id"
         ))?
-        .query_map(params![id, now()], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-        })?
+        .query_map(params![id, at], |row| row.get(0))?
         .collect::<rusqlite::Result<_>>()?;
-    for (lease_id, device_id, play_session_id) in ended {
-        queue_stop(db, &device_id, &play_session_id)?;
+    for lease_id in ended {
+        queue_stop(db, &lease_id)?;
+        reports::queue(db, &lease_id, Step::Stop, at)?;
         db.execute(
             "DELETE FROM lease_resources WHERE lease_id = ?1",
             [lease_id],
@@ -789,7 +813,17 @@ pub async fn revoke(
         })
         .await?;
     app.stops.notify_one();
+    app.reports.notify_one();
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Stop {
+    lease_id: String,
+    generation: i64,
+    /// Where the player was, from a page that has no time to say so first.
+    progress: Option<Progress>,
 }
 
 /// Stops playback when a page closes. A closing page sends this as plain text
@@ -800,8 +834,11 @@ pub async fn stop(
     body: Bytes,
 ) -> Result<StatusCode> {
     let session = app.require_session(&headers).await?;
-    let lease: LeaseRef = serde_json::from_slice(&body)
+    let lease: Stop = serde_json::from_slice(&body)
         .map_err(|_| Error::bad_request("bad_stop", "Name the stream to stop."))?;
+    if let Some(progress) = &lease.progress {
+        progress.check()?;
+    }
     app.db
         .write(move |db| {
             // A page that closed late must not end the generation after its own.
@@ -812,12 +849,20 @@ pub async fn stop(
                 |row| row.get(0),
             )?;
             if current {
+                if let Some(progress) = &lease.progress {
+                    // Too late to keep the place is no reason not to stop.
+                    match save_progress(db, &session.user_id, progress, now()) {
+                        Ok(()) | Err(Error::Refused { .. }) => {}
+                        Err(error) => return Err(error),
+                    }
+                }
                 revoke_where(db, "lease_id", &lease.lease_id)?;
             }
             Ok(())
         })
         .await?;
     app.stops.notify_one();
+    app.reports.notify_one();
     Ok(StatusCode::NO_CONTENT)
 }
 

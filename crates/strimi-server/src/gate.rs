@@ -122,19 +122,27 @@ pub fn authorize(db: &Connection, path: &str, at: i64) -> Result<Grant> {
     })
 }
 
-pub async fn stream_gate(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Response> {
-    const REFUSED: Error = Error::new(
-        StatusCode::FORBIDDEN,
-        "gate_refused",
-        "This address is for the reverse proxy.",
-    );
-    let text = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
+const REFUSED: Error = Error::new(
+    StatusCode::FORBIDDEN,
+    "gate_refused",
+    "This address is not for browsers.",
+);
 
-    let expected = app.config.gate_secret.as_deref().ok_or(REFUSED)?;
-    let given = text("x-strimi-gate-secret").ok_or(REFUSED)?;
-    if !bool::from(expected.as_bytes().ct_eq(given.as_bytes())) {
-        return Err(REFUSED);
+impl App {
+    /// Passes only for the reverse proxy and other programs of the same owner.
+    pub fn require_gate_secret(&self, headers: &HeaderMap) -> Result<()> {
+        let expected = self.config.gate_secret.as_deref().ok_or(REFUSED)?;
+        let given = headers.get("x-strimi-gate-secret").ok_or(REFUSED)?;
+        if !bool::from(expected.as_bytes().ct_eq(given.as_bytes())) {
+            return Err(REFUSED);
+        }
+        Ok(())
     }
+}
+
+pub async fn stream_gate(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Response> {
+    app.require_gate_secret(&headers)?;
+    let text = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
     let upstream = app.upstream.as_ref().ok_or(REFUSED)?;
     if !matches!(text("x-forwarded-method"), Some("GET" | "HEAD")) {
         return Err(REFUSED);

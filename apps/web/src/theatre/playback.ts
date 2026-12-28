@@ -5,8 +5,8 @@ import type { AbrEvent, AbrState, Bitrate, Cue, Engine, Quality, SubtitleTrack }
 import type Hls from 'hls.js'
 import { batch, createMemo, createRoot, createSignal } from 'solid-js'
 import { api, ApiError } from '../api.ts'
-import type { Lease, LeaseRef, LeaseRequest } from '../api.ts'
-import { activity, messageOf, refreshActivity } from '../store.ts'
+import type { Lease, LeaseRef, LeaseRequest, Place } from '../api.ts'
+import { activity, messageOf, refreshActivity, titleOf } from '../store.ts'
 import { toast } from '../ui/toasts.tsx'
 import type { StyledTrack } from './styled.ts'
 import type { TheatreElements } from './theatre-host.tsx'
@@ -21,6 +21,11 @@ interface Choice {
 
 const TICK_MS = 500
 const SAVE_MS = 5_000
+/**
+ * How long a segment may take to begin. A large film can need this long to get
+ * going, and asking again would make the media server start over.
+ */
+const FIRST_BYTE_MS = 60_000
 /** The server closes a stream after 90 seconds without a word from its player. */
 const HEARTBEAT_MS = 30_000
 /** Closer to the start than this is a look, not a start: not kept, not resumed. */
@@ -41,6 +46,7 @@ function build({ root, video, canvas, track }: TheatreElements) {
   const [waiting, setWaiting] = createSignal(true)
   const [failure, setFailure] = createSignal('')
   const [lease, setLease] = createSignal<Lease>()
+  const [title, setTitle] = createSignal('')
   const [positionMs, setPositionMs] = createSignal(0)
   const [bufferedMs, setBufferedMs] = createSignal(0)
   const [quality, setQualityChoice] = createSignal<Quality>('auto')
@@ -79,6 +85,8 @@ function build({ root, video, canvas, track }: TheatreElements) {
   let timer: ReturnType<typeof setInterval> | undefined
   /** Where to be once the new stream can be placed. */
   let startAtMs = 0
+  /** On until the server has said where this person left off. */
+  let opening = false
   let wantsToPlay = true
   let normalRate = 1
   let lastSeenAt: number | undefined
@@ -94,18 +102,26 @@ function build({ root, video, canvas, track }: TheatreElements) {
     itemId = id
     choice = {}
     engine = chooseEngine()
-    const row = activity.rows.find((one) => one.key === id)
-    startAtMs = row && row.positionMs > RESUME_AFTER_MS && row.positionMs < row.durationMs * 0.95 ? row.positionMs : 0
+    opening = true
+    startAtMs = 0
     wantsToPlay = true
     batch(() => {
       setLease(undefined)
       setSubtitle(undefined)
       setAllCues([])
-      setPositionMs(startAtMs)
+      setPositionMs(0)
       setBufferedMs(0)
+      setTitle(titleOf(id)?.title ?? '')
     })
     abr = startAbr({ engine, device, quality: quality(), now: now() })
+    if (!title()) void nameIt(id)
     await load()
+  }
+
+  /** The list of titles has an end, and an address can lead past it. */
+  async function nameIt(id: string): Promise<void> {
+    const found = await api.title(id).catch(() => undefined)
+    if (found && itemId === id && !title()) setTitle(found.title)
   }
 
   /**
@@ -151,6 +167,12 @@ function build({ root, video, canvas, track }: TheatreElements) {
       held = next
       heardAt = Date.now()
       swapping = false
+      if (opening) {
+        opening = false
+        startAtMs = next.resumeMs > RESUME_AFTER_MS ? next.resumeMs : 0
+        setPositionMs(startAtMs)
+      }
+      setTitle(next.title)
       setLease(next)
       await attach(next.masterUrl)
       if (mine !== run) return
@@ -172,7 +194,11 @@ function build({ root, video, canvas, track }: TheatreElements) {
       const mine = run
       const { default: Player } = await import('hls.js/light')
       if (mine !== run) return
-      const player = new Player({ startPosition: startAtMs / 1000, maxBufferLength: 30, backBufferLength: 30 })
+      const { default: patience } = Player.DefaultConfig.fragLoadPolicy
+      const player = new Player({
+        startPosition: startAtMs / 1000, maxBufferLength: 30, backBufferLength: 30,
+        fragLoadPolicy: { default: { ...patience, maxTimeToFirstByteMs: FIRST_BYTE_MS } },
+      })
       hls = player
       listen(Player, player)
       player.loadSource(url)
@@ -328,13 +354,20 @@ function build({ root, video, canvas, track }: TheatreElements) {
     return 0
   }
 
-  function save(): void {
+  /** Where the film is now, unless that is not worth keeping or not known. */
+  function place(): Place | undefined {
     const current = lease()
     if (!current || !held || swapping || video.readyState === 0) return
+    const { title, durationMs } = current
+    const positionMs = Math.round(video.ended ? durationMs : placeMs())
+    const isLook = positionMs < RESUME_AFTER_MS && !current.resumeMs && !activity.rows.some((row) => row.key === current.itemId)
+    return isLook ? undefined : { title, positionMs, durationMs, paused: video.paused }
+  }
+
+  function save(): void {
     savedAt = now()
-    const at = Math.round(video.ended ? current.durationMs : placeMs())
-    if (at < RESUME_AFTER_MS && !activity.rows.some((row) => row.key === current.itemId)) return
-    placesSent = Promise.all([placesSent, tell((stream) => api.progress(stream, current.title, at, current.durationMs))])
+    const at = place()
+    if (at) placesSent = Promise.all([placesSent, tell((stream) => api.progress(stream, at))])
   }
 
   /** Ends this sitting. The video element stays, empty, for the next one. */
@@ -555,7 +588,7 @@ function build({ root, video, canvas, track }: TheatreElements) {
   new ResizeObserver(measure).observe(video)
 
   addEventListener('pagehide', () => {
-    if (held) api.stopNow(held)
+    if (held) api.stopNow(held, place())
   })
   addEventListener('pageshow', (event) => {
     // Came back from the browser's cache, and its stream was stopped on the way out.
@@ -567,7 +600,7 @@ function build({ root, video, canvas, track }: TheatreElements) {
   })
 
   return {
-    video, status, waiting, failure, lease, positionMs, bufferedMs, durationMs, skip, quality, bitrate, subtitle, cues,
+    video, status, waiting, failure, lease, title, positionMs, bufferedMs, durationMs, skip, quality, bitrate, subtitle, cues,
     picture, open, close, togglePlay, seek, setQuality, setAudio, showSubtitle, holdSpeed, canFullScreen,
     toggleFullScreen, retry: restart,
   }

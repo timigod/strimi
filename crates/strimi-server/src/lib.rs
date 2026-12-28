@@ -10,6 +10,7 @@ pub mod leases;
 pub mod library;
 pub mod manifest;
 pub mod preferences;
+pub mod reports;
 pub mod signing;
 pub mod stream;
 pub mod upstream;

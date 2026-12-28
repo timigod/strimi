@@ -28,6 +28,8 @@ pub struct App {
     pub upstream: Option<Upstream>,
     /// Wakes the worker when an encoding should stop now.
     pub stops: Notify,
+    /// Wakes the worker when the media server should hear about a player now.
+    pub reports: Notify,
 }
 
 const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; \
@@ -44,6 +46,7 @@ impl App {
             db,
             upstream,
             stops: Notify::new(),
+            reports: Notify::new(),
         }))
     }
 }
@@ -62,6 +65,8 @@ pub fn router(app: Arc<App>) -> Router {
             get(preferences::show).put(preferences::save),
         )
         .route("/titles", get(library::titles))
+        .route("/titles/{item_id}", get(library::title_by_id))
+        .route("/library/image/{item_id}", get(library::image))
         .route("/activity", get(library::activity))
         .route("/watch/leases", post(leases::create))
         .route("/watch/leases/{lease_id}/revoke", post(leases::revoke))
@@ -69,6 +74,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/watch/heartbeat", post(leases::heartbeat))
         .route("/watch/stop", post(leases::stop).delete(leases::stop))
         .route("/internal/stream-gate", get(gate::stream_gate))
+        .route("/internal/viewer-handoff", post(auth::viewer_handoff))
         .fallback(|| async { Error::new(StatusCode::NOT_FOUND, "not_found", "Not found.") })
         .layer(middleware::from_fn(same_site_writes))
         .layer(DefaultBodyLimit::max(64 * 1024));

@@ -40,3 +40,33 @@ pub fn is_url_safe(text: &str, max: usize) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
+
+/// One spelling for a user of the media server, which writes the same id with
+/// dashes and without, or none if this cannot be one.
+pub fn upstream_id(text: &str) -> Option<String> {
+    let plain = text.replace('-', "").to_ascii_lowercase();
+    if plain.len() == 32 && plain.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Some(plain);
+    }
+    is_url_safe(text, 64).then(|| text.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_user_has_one_id() {
+        let plain = "eefd153e8d774a98945ea6cff3379038";
+        for (text, expected) in [
+            (plain, Some(plain)),
+            ("EEFD153E-8D77-4A98-945E-A6CFF3379038", Some(plain)),
+            ("jf-alice", Some("jf-alice")),
+            ("", None),
+            ("a/../b", None),
+            ("a&userId=b", None),
+        ] {
+            assert_eq!(upstream_id(text).as_deref(), expected, "{text}");
+        }
+    }
+}

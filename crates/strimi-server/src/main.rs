@@ -12,6 +12,8 @@ use strimi_server::{
     config::Config,
     db::Db,
     signing::rotate_key,
+    upstream::Upstream,
+    util::upstream_id,
     worker,
 };
 use tokio::{
@@ -24,6 +26,7 @@ use tokio::{
 const HELP: &str = "\
 strimi-server [serve] [options]        Run the server
 strimi-server sign-in-code NAME        Print a one-time sign-in code
+    [--upstream-user ID]               for this user of the media server
 strimi-server rotate-key [--drop-old]  Sign streams with a new key
 strimi-server healthcheck              Ask a running server whether it is well
 
@@ -34,6 +37,10 @@ Options (or the environment):
   --public-url URL          STRIMI_PUBLIC_URL
   --media-upstream-url URL  STRIMI_MEDIA_UPSTREAM_URL
   --demo                    STRIMI_DEMO=1, lets anybody in as a guest
+
+Environment only:
+  STRIMI_MEDIA_UPSTREAM_USER_ID    whose library people see who are not linked
+  STRIMI_REQUIRE_VIEWER_BINDING=1  refuses people who are not linked
 
 Environment only, each also as NAME_FILE:
   STRIMI_MEDIA_UPSTREAM_TOKEN, STRIMI_GATE_SECRET";
@@ -69,8 +76,17 @@ async fn run() -> Result<(), Failure> {
                 return Err("say who the code is for: strimi-server sign-in-code NAME".into());
             }
             let name = args.remove(0);
-            let db = Db::open(&Config::load(&args)?.data_dir)?;
-            let code = db.write(move |db| create_sign_in_code(db, &name)).await?;
+            let user = take_option(&mut args, "--upstream-user")?
+                .map(|text| upstream_id(&text).ok_or("--upstream-user is not a user id"))
+                .transpose()?;
+            let config = Config::load(&args)?;
+            if let (Some(user), Some(upstream)) = (&user, config.upstream) {
+                Upstream::new(upstream)?.require_user(user).await?;
+            }
+            let db = Db::open(&config.data_dir)?;
+            let code = db
+                .write(move |db| create_sign_in_code(db, &name, user.as_deref()))
+                .await?;
             println!("{code}");
             Ok(())
         }
@@ -90,6 +106,22 @@ async fn run() -> Result<(), Failure> {
         }
         other => Err(format!("unknown command {other}\n\n{HELP}").into()),
     }
+}
+
+/// Takes `--name VALUE` or `--name=VALUE` out of the arguments.
+fn take_option(args: &mut Vec<String>, name: &str) -> Result<Option<String>, Failure> {
+    let given = |arg: &String| arg.split('=').next() == Some(name);
+    let Some(at) = args.iter().position(given) else {
+        return Ok(None);
+    };
+    let arg = args.remove(at);
+    if let Some((_, value)) = arg.split_once('=') {
+        return Ok(Some(value.to_owned()));
+    }
+    if at == args.len() {
+        return Err(format!("{name} needs a value").into());
+    }
+    Ok(Some(args.remove(at)))
 }
 
 async fn serve(config: Config) -> Result<(), Failure> {

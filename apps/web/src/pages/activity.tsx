@@ -5,8 +5,8 @@ import { watch } from '../router.ts'
 import { activity } from '../store.ts'
 import { clock, Progress } from '../ui/parts.tsx'
 
-/** Past 95% is the credits. */
-export const finished = (row: ActivityRow): boolean => row.durationMs > 0 && row.positionMs >= row.durationMs * 0.95
+/** Past 90% is the credits. The server draws the line there too. */
+export const finished = (row: ActivityRow): boolean => row.durationMs > 0 && row.positionMs >= row.durationMs * 0.9
 export const unfinished = (row: ActivityRow): boolean => !finished(row)
 
 /** Every row, updated in place: the same buttons stay as the numbers change. */

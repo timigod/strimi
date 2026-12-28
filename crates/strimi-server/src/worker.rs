@@ -8,6 +8,8 @@ use crate::{
     app::App,
     error::Result,
     leases::{self, LEASE_SECONDS},
+    reports,
+    upstream::Viewer,
     util::now,
 };
 
@@ -16,7 +18,12 @@ const CLEANUP_SECONDS: i64 = 60 * 60;
 /// About a quarter of an hour. By then the media server ended it by itself.
 const MAX_ATTEMPTS: i64 = 8;
 
+/// Reports have a loop of their own, so a slow one never keeps an encoding going.
 pub async fn run(app: Arc<App>) {
+    tokio::join!(reports::run(Arc::clone(&app)), end_streams(app));
+}
+
+async fn end_streams(app: Arc<App>) {
     let mut next_cleanup = 0;
     loop {
         if let Err(error) = stop_encodings(&app).await {
@@ -52,6 +59,7 @@ async fn end_lapsed(app: &App) -> Result<()> {
         })
         .await?;
     app.stops.notify_one();
+    app.reports.notify_one();
     Ok(())
 }
 
@@ -59,25 +67,31 @@ async fn stop_encodings(app: &App) -> Result<()> {
     let Some(upstream) = &app.upstream else {
         return Ok(());
     };
-    let due: Vec<(String, String)> = app
+    let due: Vec<(Viewer, String)> = app
         .db
         .read(|db| {
             Ok(db
                 .prepare_cached(
-                    "SELECT device_id, play_session_id FROM encoding_stops
+                    "SELECT upstream_user_id, device_id, play_session_id FROM encoding_stops
                      WHERE next_attempt_at <= ?1 ORDER BY next_attempt_at LIMIT 20",
                 )?
-                .query_map([now()], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .query_map([now()], |row| {
+                    let viewer = Viewer {
+                        user_id: row.get(0)?,
+                        device_id: row.get(1)?,
+                    };
+                    Ok((viewer, row.get(2)?))
+                })?
                 .collect::<rusqlite::Result<_>>()?)
         })
         .await?;
-    for (device, play) in due {
-        let stopped = upstream.stop_encoding(&device, &play).await;
+    for (viewer, play) in due {
+        let stopped = upstream.stop_encoding(&viewer, &play).await;
         if let Err(error) = &stopped {
             eprintln!("an encoding did not stop, trying again: {error}");
         }
         app.db
-            .write(move |db| settle(db, &device, &play, stopped.is_ok(), now()))
+            .write(move |db| settle(db, &viewer.device_id, &play, stopped.is_ok(), now()))
             .await?;
     }
     Ok(())

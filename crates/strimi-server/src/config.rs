@@ -2,6 +2,8 @@ use std::{collections::HashMap, env, fs, net::SocketAddr, path::PathBuf};
 
 use url::Url;
 
+use crate::util::upstream_id;
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub bind: SocketAddr,
@@ -15,12 +17,16 @@ pub struct Config {
     pub public_url: Option<Url>,
     /// Lets anybody open a guest session. For local demos only.
     pub demo: bool,
+    /// Refuses people who are nobody on the media server, in place of showing
+    /// them the shared user's library.
+    pub require_viewer_binding: bool,
 }
 
 #[derive(Clone)]
 pub struct UpstreamConfig {
     pub base: Url,
     pub token: String,
+    /// Whose library people see who are not linked to a user of their own.
     pub user_id: Option<String>,
 }
 
@@ -93,7 +99,11 @@ impl Config {
                         .ok_or("STRIMI_MEDIA_UPSTREAM_TOKEN is not set")?,
                     user_id: env::var("STRIMI_MEDIA_UPSTREAM_USER_ID")
                         .ok()
-                        .filter(|value| !value.is_empty()),
+                        .filter(|value| !value.is_empty())
+                        .map(|id| {
+                            upstream_id(&id).ok_or("STRIMI_MEDIA_UPSTREAM_USER_ID is not a user id")
+                        })
+                        .transpose()?,
                 })
             })
             .transpose()?;
@@ -107,6 +117,8 @@ impl Config {
             gate_secret: secret("STRIMI_GATE_SECRET")?,
             public_url,
             demo,
+            require_viewer_binding: env::var("STRIMI_REQUIRE_VIEWER_BINDING")
+                .is_ok_and(|value| value == "1"),
         })
     }
 }

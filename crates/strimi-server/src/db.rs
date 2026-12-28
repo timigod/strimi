@@ -20,6 +20,7 @@ pub const MINIMUM_SQLITE: i32 = 3_051_003;
 const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0001_foundation.sql"),
     include_str!("../migrations/0002_live_until.sql"),
+    include_str!("../migrations/0003_upstream_user.sql"),
 ];
 const READERS: usize = 4;
 

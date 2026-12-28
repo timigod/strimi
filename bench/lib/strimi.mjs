@@ -74,9 +74,9 @@ export async function startStrimi({ mediaOrigin, demo = false, port, dataDir } =
     pid: child.pid,
     errors,
     coldStartMs: performance.now() - started,
-    /** Signs somebody in with a real one-time code, and returns their cookie. */
-    async signIn(name) {
-      const { stdout } = await run(BINARY, ['sign-in-code', name], { env })
+    /** Signs somebody in with a real one-time code, as `viewer` on the media server, and returns their cookie. */
+    async signIn(name, viewer) {
+      const { stdout } = await run(BINARY, ['sign-in-code', name, ...(viewer ? ['--upstream-user', viewer] : [])], { env })
       const response = await fetch(`${origin}/api/session`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code: stdout.trim() }),
       })

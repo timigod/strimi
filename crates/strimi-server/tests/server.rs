@@ -2,6 +2,7 @@
 //! speaks the same protocol and leaks everything it can.
 
 use std::{
+    collections::HashMap,
     os::unix::fs::PermissionsExt,
     path::Path,
     sync::{
@@ -13,7 +14,7 @@ use std::{
 
 use axum::{
     Json, Router,
-    extract::{Request, State},
+    extract::{Path as Part, RawQuery, Request, State},
     http::{HeaderMap, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -39,7 +40,10 @@ use tokio::{net::TcpListener, task::JoinHandle, time::sleep};
 const TOKEN: &str = "upstream-token-9f2c";
 const GATE_SECRET: &str = "gate-secret";
 const ITEM: &str = "item-1";
+const UNLISTED: &str = "item-539";
 
+/// What one viewer has seen of one title, by both their ids.
+type Places = HashMap<(String, String), Value>;
 /// Method, path with query, and the cookie and range it came with.
 type Seen = (String, Option<String>, Option<String>);
 
@@ -49,6 +53,14 @@ struct Media {
     seen: Mutex<Vec<Seen>>,
     plays: AtomicU16,
     failing_stops: AtomicU16,
+    /// Everything posted about players and places: path with query, and body.
+    told: Mutex<Vec<(String, Value)>>,
+    /// The identities that came with those.
+    devices: Mutex<Vec<String>>,
+    places: Mutex<Places>,
+    failing_places: AtomicU16,
+    /// Who the token belongs to. A key belongs to nobody.
+    owner: Mutex<Option<&'static str>>,
 }
 
 impl Media {
@@ -59,6 +71,29 @@ impl Media {
             .filter(|line| line.contains(needle))
             .collect()
     }
+
+    /// Another app of the same person saves a place.
+    fn put(&self, user: &str, item: &str, position_ms: i64, at: &str) {
+        let place = json!({ "PlaybackPositionTicks": position_ms * 10_000, "Played": false,
+            "LastPlayedDate": at });
+        let key = (user.to_owned(), item.to_owned());
+        self.places.lock().unwrap().insert(key, place);
+    }
+
+    /// Waits until `count` things were told, and returns them all.
+    async fn told(&self, count: usize) -> Vec<(String, Value)> {
+        for _ in 0..200 {
+            let told = self.told.lock().unwrap().clone();
+            if told.len() >= count {
+                return told;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+        panic!(
+            "expected {count} reports, got {:?}",
+            self.told.lock().unwrap()
+        );
+    }
 }
 
 async fn record(State(media): State<Arc<Media>>, request: Request, next: Next) -> Response {
@@ -68,13 +103,119 @@ async fn record(State(media): State<Arc<Media>>, request: Request, next: Next) -
     let entry = (line, text(header::COOKIE), text(header::RANGE));
     media.seen.lock().unwrap().push(entry);
     let expected = format!("MediaBrowser Token=\"{TOKEN}\"");
-    if text(header::AUTHORIZATION) != Some(expected) {
+    let identity = text(header::AUTHORIZATION).unwrap_or_default();
+    if identity.split(", ").next() != Some(&expected) {
         return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if request.method() == Method::POST {
+        media.devices.lock().unwrap().push(identity);
     }
     let mut response = next.run(request).await;
     let cookie = "upstream=1".parse().unwrap();
     response.headers_mut().insert(header::SET_COOKIE, cookie);
     response
+}
+
+/// The one title in the list, or one that the list does not reach.
+fn title(id: &str) -> Option<Value> {
+    let mut item = json!({
+        "Id": id, "Name": "Harbour Lights", "Type": "Movie", "RunTimeTicks": 240_000_000,
+        "MediaSources": [{ "Id": "src", "Name": "Harbour Lights", "Container": "mkv",
+            "Path": "/srv/films/Harbour Lights.mkv", "RunTimeTicks": 240_000_000,
+            "Bitrate": 8_000_000, "Size": 24_000_000 }],
+        "Trickplay": { "src": { "160": {
+            "Width": 160, "Height": 90, "TileWidth": 2, "TileHeight": 2,
+            "ThumbnailCount": 5, "Interval": 2000 } } }
+    });
+    if id == UNLISTED {
+        item["Name"] = json!("Low Tide");
+        item["Type"] = json!("Episode");
+        item["SeriesName"] = json!("Harbour Patrol");
+        item["ParentIndexNumber"] = json!(9);
+        item["IndexNumber"] = json!(14);
+        item["ProductionYear"] = json!(2026);
+        item["ImageTags"] = json!({ "Primary": "a1" });
+    }
+    [ITEM, UNLISTED].contains(&id).then_some(item)
+}
+
+type FromMedia = State<Arc<Media>>;
+
+/// The routes that answer for one person, or change something of theirs.
+fn personal_routes() -> Router<Arc<Media>> {
+    let tell = |State(media): FromMedia, request: Request| async move {
+        let line = request.uri().to_string();
+        let body = axum::body::to_bytes(request.into_body(), 10_000).await;
+        let body: Value = serde_json::from_slice(&body.unwrap()).unwrap();
+        media.told.lock().unwrap().push((line, body));
+        StatusCode::NO_CONTENT
+    };
+    let save = |State(media): FromMedia, Part(item): Part<String>, request: Request| async move {
+        let line = request.uri().to_string();
+        let user = line.split_once("userId=").unwrap().1.to_owned();
+        let body = axum::body::to_bytes(request.into_body(), 10_000).await;
+        let body: Value = serde_json::from_slice(&body.unwrap()).unwrap();
+        media.told.lock().unwrap().push((line, body.clone()));
+        let left = media.failing_places.load(Ordering::Relaxed);
+        if left > 0 {
+            media.failing_places.store(left - 1, Ordering::Relaxed);
+            return StatusCode::INTERNAL_SERVER_ERROR;
+        }
+        let mut places = media.places.lock().unwrap();
+        let place = places.entry((user, item)).or_insert_with(|| json!({}));
+        for (name, value) in body.as_object().unwrap() {
+            place[name] = value.clone();
+        }
+        StatusCode::OK
+    };
+    Router::new()
+        .route(
+            "/jf/Users/Me",
+            get(|State(media): FromMedia| async move {
+                let owner = *media.owner.lock().unwrap();
+                let owner = owner.ok_or(StatusCode::BAD_REQUEST)?;
+                Ok::<_, StatusCode>(Json(json!({ "Id": owner })))
+            }),
+        )
+        .route(
+            "/jf/Users/{user}",
+            get(|Part(user): Part<String>| async move {
+                let known = user.starts_with("jf-");
+                known
+                    .then(|| Json(json!({ "Id": user })))
+                    .ok_or(StatusCode::NOT_FOUND)
+            }),
+        )
+        .route(
+            "/jf/Users/{user}/Items/{id}",
+            get(
+                |State(media): FromMedia, Part((user, id)): Part<(String, String)>| async move {
+                    let mut item = title(&id).ok_or(StatusCode::NOT_FOUND)?;
+                    let place = media.places.lock().unwrap().get(&(user, id)).cloned();
+                    item["UserData"] = place.unwrap_or_else(|| json!({ "Played": false }));
+                    Ok::<_, StatusCode>(Json(item))
+                },
+            ),
+        )
+        .route("/jf/Sessions/Playing", post(tell))
+        .route("/jf/Sessions/Playing/{step}", post(tell))
+        .route("/jf/UserItems/{id}/UserData", post(save))
+        .route(
+            "/jf/Items/{id}/Images/{*image}",
+            get(
+                |Part((id, image)): Part<(String, String)>, RawQuery(query): RawQuery| async move {
+                    let width = query.unwrap().contains("maxWidth=320&");
+                    let page = [(header::CONTENT_TYPE, "text/html")];
+                    match (id.as_str(), image.as_str()) {
+                        (UNLISTED, "Primary") if width => {
+                            ([(header::CONTENT_TYPE, "image/webp")], "picture").into_response()
+                        }
+                        (UNLISTED, "Primary") => (page, "<script>").into_response(),
+                        _ => StatusCode::NOT_FOUND.into_response(),
+                    }
+                },
+            ),
+        )
 }
 
 async fn start_media() -> (Arc<Media>, String) {
@@ -108,13 +249,7 @@ async fn start_media() -> (Arc<Media>, String) {
         .route(
             "/jf/Items",
             get(|| async {
-                Json(json!({ "Items": [{
-                    "Id": ITEM, "Name": "Harbour Lights", "Type": "Movie",
-                    "RunTimeTicks": 240_000_000,
-                    "Trickplay": { "src": { "160": {
-                        "Width": 160, "Height": 90, "TileWidth": 2, "TileHeight": 2,
-                        "ThumbnailCount": 5, "Interval": 2000 } } }
-                }] }))
+                Json(json!({ "Items": [title(ITEM)] }))
             }),
         )
         .route(
@@ -185,6 +320,7 @@ async fn start_media() -> (Arc<Media>, String) {
                 StatusCode::NO_CONTENT
             }),
         )
+        .merge(personal_routes())
         .layer(middleware::from_fn_with_state(Arc::clone(&media), record))
         .with_state(Arc::clone(&media));
     let (origin, _) = listen(app).await;
@@ -236,6 +372,7 @@ impl Server {
             gate_secret: Some(GATE_SECRET.into()),
             public_url: None,
             demo: false,
+            require_viewer_binding: false,
         };
         change(&mut config);
         let app = App::new(config).unwrap();
@@ -252,12 +389,21 @@ impl Server {
     }
 
     async fn sign_in(&self, name: &'static str) -> Person {
+        self.sign_in_as(name, None).await
+    }
+
+    /// Signs in somebody who is `user` on the media server.
+    async fn sign_in_as(&self, name: &'static str, user: Option<&'static str>) -> Person {
         let code = self
             .app
             .db
-            .write(move |db| create_sign_in_code(db, name))
+            .write(move |db| create_sign_in_code(db, name, user))
             .await
             .unwrap();
+        self.enter(&code).await
+    }
+
+    async fn enter(&self, code: &str) -> Person {
         let response = self
             .http
             .post(format!("{}/api/session", self.origin))
@@ -330,6 +476,24 @@ impl Person {
         request.send().await.unwrap().status().as_u16()
     }
 
+    async fn json(&self, path: &str) -> Value {
+        let response = self.send(Method::GET, path).send().await.unwrap();
+        assert_eq!(response.status(), 200, "{path}");
+        response.json().await.unwrap()
+    }
+
+    /// The player says where it is.
+    async fn at(&self, lease: &Value, position_ms: i64, paused: bool) {
+        let body = place(lease, position_ms, paused);
+        let status = self.status(Method::POST, "/api/watch/progress", body);
+        assert_eq!(status.await, 204);
+    }
+
+    async fn stop(&self, lease: &Value) {
+        let status = self.status(Method::POST, "/api/watch/stop", reference(lease));
+        assert_eq!(status.await, 204);
+    }
+
     async fn lease(&self, extra: Value) -> Value {
         let mut body = json!({ "itemId": ITEM, "maxBitrate": 4_000_000 });
         for (name, value) in extra.as_object().unwrap() {
@@ -344,6 +508,22 @@ impl Person {
 
 fn reference(lease: &Value) -> Value {
     json!({ "leaseId": lease["leaseId"], "generation": lease["generation"] })
+}
+
+fn place(lease: &Value, position_ms: i64, paused: bool) -> Value {
+    let mut body = reference(lease);
+    body["title"] = json!("Harbour Lights");
+    body["positionMs"] = json!(position_ms);
+    body["durationMs"] = json!(24_000);
+    body["paused"] = json!(paused);
+    body
+}
+
+/// One value from the query of a recorded request.
+fn parameter(name: &str, line: &str) -> String {
+    let query = line.split_once('?').unwrap().1;
+    let mut pairs = query.split('&').filter_map(|pair| pair.split_once('='));
+    pairs.find(|(key, _)| *key == name).unwrap().1.to_owned()
 }
 
 fn mode(path: &Path) -> u32 {
@@ -374,7 +554,7 @@ async fn a_code_signs_in_once_and_signing_out_ends_the_session() {
     let code = server
         .app
         .db
-        .write(|db| create_sign_in_code(db, "Ada"))
+        .write(|db| create_sign_in_code(db, "Ada", None))
         .await
         .unwrap();
     let url = format!("{}/api/session", server.origin);
@@ -467,9 +647,10 @@ async fn nothing_from_upstream_reaches_the_browser() {
     let seen = server.media.seen.lock().unwrap();
     assert!(seen.iter().all(|(_, cookie, _)| cookie.is_none()));
     assert!(seen.iter().all(|(line, ..)| !line.contains(TOKEN)));
-    let (line, _, range) = seen.last().unwrap();
-    assert_eq!(line, "GET /jf/Videos/item-1/hls1/main/0.ts?T=0");
-    assert_eq!(range.as_deref(), Some("bytes=-6"));
+    let end = seen
+        .iter()
+        .find(|(.., range)| range.as_deref() == Some("bytes=-6"));
+    assert_eq!(end.unwrap().0, "GET /jf/Videos/item-1/hls1/main/0.ts?T=0");
     let master = seen.iter().find(|(line, ..)| line.contains("master.m3u8"));
     let master = &master.unwrap().0;
     assert!(master.contains("StartTimeTicks=0&"));
@@ -521,8 +702,10 @@ async fn a_new_generation_ends_the_old_one_and_its_encoding() {
     assert_eq!(server.status(&new_segment).await, 200);
 
     let stops = server.stops(1).await;
-    let device = format!("deviceId=strimi-{}", first["leaseId"].as_str().unwrap());
-    assert!(stops[0].contains(&device), "{stops:?}");
+    let master = server.media.requests("master.m3u8").remove(0);
+    let device = parameter("deviceId", &stops[0]);
+    assert!(device.starts_with("strimi-"), "{stops:?}");
+    assert_eq!(device, parameter("DeviceId", &master));
     assert!(stops[0].ends_with("playSessionId=play-1"), "{stops:?}");
 
     // The page that closed late, and the player that lost the race.
@@ -961,4 +1144,444 @@ async fn guests_and_people_do_not_share_names() {
     let me = ada.send(Method::GET, "/api/session").send().await.unwrap();
     let me: Value = me.json().await.unwrap();
     assert_eq!(me["user"]["role"], "owner", "not the guest {guest}");
+}
+
+const ALICE: Option<&str> = Some("jf-alice");
+const BOB: Option<&str> = Some("jf-bob");
+
+#[tokio::test]
+async fn everybody_is_asked_for_as_themselves() {
+    // Even with a shared user set, somebody linked never becomes them.
+    let shared = |config: &mut Config| {
+        config.upstream.as_mut().unwrap().user_id = Some("jf-shared".into());
+    };
+    let server = Server::with(shared).await;
+    let alice = server.sign_in_as("Alice", ALICE).await;
+    let bob = server.sign_in_as("Bob", BOB).await;
+    let sam = server.sign_in("Sam").await;
+    server
+        .media
+        .put("jf-alice", ITEM, 9_000, "2026-12-01T10:00:00.1234567Z");
+    server
+        .media
+        .put("jf-shared", ITEM, 5_000, "2026-12-01T10:00:00Z");
+
+    for (person, user, resume_ms) in [
+        (&alice, "jf-alice", 9_000),
+        (&bob, "jf-bob", 0),
+        // Not linked, so the shared library is shown, but nobody's place in it.
+        (&sam, "jf-shared", 0),
+    ] {
+        server.media.seen.lock().unwrap().clear();
+        person.json("/api/titles").await;
+        let title = person.json(&format!("/api/titles/{ITEM}")).await;
+        assert_eq!(title["resumeMs"], resume_ms, "{user}");
+        let image = format!("/api/library/image/{UNLISTED}?kind=primary&maxWidth=320");
+        assert_eq!(person.status(Method::GET, &image, json!(null)).await, 200);
+        let lease = person.lease(json!({})).await;
+        assert_eq!(lease["resumeMs"], resume_ms, "{user}");
+        let asked = server.media.requests("/jf/");
+        let calls: Vec<_> = asked
+            .iter()
+            .filter(|line| !line.contains("/Sessions/") && !line.contains("/Users/Me"))
+            .collect();
+        for route in ["/Items?", "/Images/", "/PlaybackInfo", "/MediaSegments/"] {
+            assert!(calls.iter().any(|line| line.contains(route)), "{route}");
+        }
+        for line in calls {
+            assert!(line.ends_with(&format!("userId={user}")), "{user}: {line}");
+        }
+        person.at(&lease, 7_000, false).await;
+        person.stop(&lease).await;
+        server.media.told(3).await;
+        let stop = server.stops(1).await.remove(0);
+        let linked = user != "jf-shared";
+        assert_eq!(stop.ends_with(&format!("userId={user}")), linked, "{stop}");
+        sleep(Duration::from_millis(100)).await;
+        for (line, _) in server.media.told.lock().unwrap().drain(..) {
+            assert_eq!(line.ends_with(&format!("?userId={user}")), linked, "{line}");
+            assert!(linked || !line.contains("UserData"), "{line}");
+        }
+    }
+    let places = server.media.places.lock().unwrap();
+    let ticks =
+        |user: &str| places[&(user.to_owned(), ITEM.to_owned())]["PlaybackPositionTicks"].clone();
+    assert_eq!(ticks("jf-alice"), 70_000_000);
+    assert_eq!(ticks("jf-bob"), 70_000_000);
+    assert_eq!(
+        ticks("jf-shared"),
+        50_000_000,
+        "the shared user watched nothing"
+    );
+}
+
+#[tokio::test]
+async fn nobody_becomes_the_shared_user_when_links_are_required() {
+    let server = Server::with(|config| {
+        config.require_viewer_binding = true;
+        config.upstream.as_mut().unwrap().user_id = Some("jf-shared".into());
+    })
+    .await;
+    let sam = server.sign_in("Sam").await;
+    for (method, path) in [
+        (Method::GET, "/api/titles".to_owned()),
+        (Method::GET, format!("/api/titles/{ITEM}")),
+        (
+            Method::GET,
+            format!("/api/library/image/{ITEM}?kind=primary&maxWidth=320"),
+        ),
+        (Method::POST, "/api/watch/leases".to_owned()),
+    ] {
+        let request = sam.send(method, &path).json(&json!({ "itemId": ITEM }));
+        let answer = request.send().await.unwrap();
+        assert_eq!(answer.status(), 403, "{path}");
+        let answer: Value = answer.json().await.unwrap();
+        assert_eq!(answer["error"]["code"], "viewer_not_linked");
+    }
+    assert_eq!(server.media.requests("/jf/"), Vec::<String>::new());
+
+    // Linked later, the same session works at once.
+    server.sign_in_as("Sam", ALICE).await;
+    server.media.seen.lock().unwrap().clear();
+    sam.lease(json!({})).await;
+    assert!(server.media.requests("jf-shared").is_empty());
+}
+
+#[tokio::test]
+async fn a_title_past_the_end_of_the_list_opens_by_its_id() {
+    let server = Server::start().await;
+    let alice = server.sign_in_as("Alice", ALICE).await;
+    server
+        .media
+        .put("jf-alice", UNLISTED, 9_123, "2026-12-01T10:00:00Z");
+    let list = alice.json("/api/titles").await;
+    let list = list["titles"].as_array().unwrap();
+    assert!(list.iter().all(|title| title["id"] != UNLISTED));
+    let title = alice.json(&format!("/api/titles/{UNLISTED}")).await;
+    assert_eq!(
+        title,
+        json!({
+            "id": UNLISTED, "title": "Harbour Patrol, S9\u{a0}E14", "kind": "episode",
+            "seriesName": "Harbour Patrol", "seasonNumber": 9, "episodeNumber": 14,
+            "year": 2026, "overview": null, "runtimeMs": 24_000, "resumeMs": 9_123,
+            "played": false, "hasPrimaryArt": true, "hasBackdropArt": false,
+            "mediaSources": [{ "id": "src", "name": "Harbour Lights", "container": "mkv",
+                "runtimeMs": 24_000, "bitrate": 8_000_000, "size": 24_000_000 }],
+        })
+    );
+    let lease = alice.lease(json!({ "itemId": UNLISTED })).await;
+    assert_eq!(lease["title"], title["title"]);
+    assert_eq!(lease["resumeMs"], 9_123);
+    for (path, status) in [
+        ("/api/titles/item-540", 404),
+        ("/api/titles/..%2fUsers", 400),
+    ] {
+        assert_eq!(alice.status(Method::GET, path, json!(null)).await, status);
+        assert_eq!(server.status(path).await, 401);
+    }
+}
+
+#[tokio::test]
+async fn artwork_is_a_picture_and_nothing_else() {
+    let server = Server::start().await;
+    let alice = server.sign_in_as("Alice", ALICE).await;
+    let path = |rest: &str| format!("/api/library/image/{UNLISTED}?{rest}");
+    let good = path("kind=primary&maxWidth=320");
+    assert_eq!(server.status(&good).await, 401);
+    assert!(server.media.requests("/Images/").is_empty());
+
+    let answer = alice.send(Method::GET, &good).send().await.unwrap();
+    assert_eq!(answer.status(), 200);
+    let headers = answer.headers().clone();
+    assert_eq!(headers[header::CONTENT_TYPE], "image/webp");
+    assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+    assert_eq!(headers[header::CACHE_CONTROL], "private, max-age=3600");
+    assert_eq!(
+        headers[header::CONTENT_SECURITY_POLICY],
+        "default-src 'none'; sandbox"
+    );
+    assert!(headers.get(header::SET_COOKIE).is_none());
+    assert_eq!(answer.text().await.unwrap(), "picture");
+    assert_eq!(
+        server.media.requests("/Images/"),
+        ["GET /jf/Items/item-539/Images/Primary?maxWidth=320&quality=90&userId=jf-alice"]
+    );
+
+    for (rest, status) in [
+        // The media server answers this one with a page.
+        ("kind=primary&maxWidth=640", 502),
+        ("kind=backdrop&maxWidth=1280", 404),
+        ("kind=primary&maxWidth=321", 400),
+        ("kind=logo&maxWidth=320", 400),
+        ("kind=primary", 400),
+        ("", 400),
+    ] {
+        let answer = alice.send(Method::GET, &path(rest)).send().await.unwrap();
+        assert_eq!(answer.status(), status, "{rest}");
+        assert_eq!(answer.headers()[header::CACHE_CONTROL], "no-store");
+    }
+}
+
+#[tokio::test]
+async fn the_media_server_hears_what_a_player_does() {
+    let server = Server::start().await;
+    let media = &server.media;
+    let alice = server.sign_in_as("Alice", ALICE).await;
+    let user = "?userId=jf-alice";
+    let session = |step: &str| format!("/jf/Sessions/Playing{step}{user}");
+    let saves = format!("/jf/UserItems/{ITEM}/UserData{user}");
+    let playing = |play: &str, ticks: i64, paused: bool| {
+        json!({ "ItemId": ITEM, "MediaSourceId": "src", "PlaySessionId": play,
+            "PositionTicks": ticks, "IsPaused": paused, "CanSeek": true,
+            "PlayMethod": "Transcode" })
+    };
+    let progress = |play: &str, ticks: i64, paused: bool, event: &str| {
+        let mut body = playing(play, ticks, paused);
+        body["EventName"] = json!(event);
+        (session("/Progress"), body)
+    };
+
+    let first = alice.lease(json!({})).await;
+    let told = media.told(1).await;
+    assert_eq!(told, [(session(""), playing("play-1", 0, false))]);
+    let started = now();
+    let mut seen = 1;
+    for (ms, paused, event) in [
+        (6_000, false, "timeupdate"),
+        (8_000, true, "pause"),
+        (8_000, true, "timeupdate"),
+        (8_500, false, "unpause"),
+    ] {
+        alice.at(&first, ms, paused).await;
+        let told = media.told(seen + 2).await;
+        assert_eq!(told[seen], progress("play-1", ms * 10_000, paused, event));
+        let (line, body) = &told[seen + 1];
+        assert_eq!(line, &saves);
+        assert_eq!(body["PlaybackPositionTicks"], ms * 10_000);
+        assert_eq!(body.get("Played"), None);
+        let day = body["LastPlayedDate"].as_str().unwrap();
+        assert!(day.ends_with('Z') && day.len() == 20 && now() - started < 30);
+        seen += 2;
+    }
+
+    // Another quality: the same sitting goes on under the new play session.
+    let second = alice.lease(json!({ "replaces": reference(&first) })).await;
+    assert_eq!(second["resumeMs"], 8_500);
+    alice.at(&second, 22_000, false).await;
+    let told = media.told(seen + 2).await;
+    let expected = progress("play-2", 220_000_000, false, "timeupdate");
+    assert_eq!(told[seen], expected, "no stop and no second start");
+    assert_eq!(told[seen + 1].1["Played"], true);
+    assert_eq!(told[seen + 1].1["PlaybackPositionTicks"], 0);
+    seen += 2;
+
+    // The credits run on, through one more change. It was watched once.
+    let third = alice.lease(json!({ "replaces": reference(&second) })).await;
+    assert_eq!(third["resumeMs"], 0);
+    for ms in [23_000, 24_000] {
+        alice.at(&third, ms, false).await;
+        let told = media.told(seen + 1).await;
+        let expected = progress("play-3", ms * 10_000, false, "timeupdate");
+        assert_eq!(told[seen], expected);
+        seen += 1;
+    }
+    alice.stop(&third).await;
+    alice.stop(&third).await;
+    let told = media.told(seen + 1).await;
+    let stopped = json!({ "ItemId": ITEM, "MediaSourceId": "src", "PlaySessionId": "play-3",
+        "PositionTicks": 240_000_000 });
+    assert_eq!(told[seen], (session("/Stopped"), stopped));
+    server.stops(3).await;
+    sleep(Duration::from_millis(200)).await;
+    let told = media.told(seen + 1).await;
+    assert_eq!(told.len(), seen + 1, "{told:?}");
+    let watched = told.iter().filter(|(_, body)| body["Played"] == true);
+    assert_eq!(watched.count(), 1);
+
+    // All of it from one browser, the one whose encodings are stopped.
+    let device = parameter("deviceId", &server.stops(3).await[0]);
+    let identity = format!(
+        "MediaBrowser Token=\"{TOKEN}\", Client=\"Strimi\", Device=\"Strimi Web\", \
+         DeviceId=\"{}\", Version=\"0.1.0\"",
+        device
+    );
+    let devices = media.devices.lock().unwrap();
+    assert!(devices.iter().all(|one| *one == identity), "{devices:?}");
+}
+
+#[tokio::test]
+async fn a_closing_page_leaves_its_place_behind() {
+    let server = Server::start().await;
+    let alice = server.sign_in_as("Alice", ALICE).await;
+    let lease = alice.lease(json!({})).await;
+    let mut body = reference(&lease);
+    body["progress"] = place(&lease, 7_777, false);
+    let beacon = alice
+        .send(Method::POST, "/api/watch/stop")
+        .header(header::CONTENT_TYPE, "text/plain;charset=UTF-8")
+        .body(body.to_string());
+    assert_eq!(beacon.send().await.unwrap().status(), 204);
+    let told = server.media.told(4).await;
+    let save = told.iter().find(|(line, _)| line.contains("UserData"));
+    assert_eq!(save.unwrap().1["PlaybackPositionTicks"], 77_770_000);
+    let (line, last) = told.last().unwrap();
+    assert!(line.contains("/Stopped?"));
+    assert_eq!(last["PositionTicks"], 77_770_000);
+    assert_eq!(alice.lease(json!({})).await["resumeMs"], 7_777);
+}
+
+#[tokio::test]
+async fn the_later_of_two_places_counts() {
+    let server = Server::start().await;
+    let alice = server.sign_in_as("Alice", ALICE).await;
+    let lease = alice.lease(json!({})).await;
+    alice.at(&lease, 9_000, true).await;
+    server.media.told(3).await;
+    let resume = || async { alice.lease(json!({})).await["resumeMs"].clone() };
+    assert_eq!(resume().await, 9_000);
+    let put = |ms, at| server.media.put("jf-alice", ITEM, ms, at);
+    put(4_000, "2020-01-01T00:00:00Z");
+    assert_eq!(resume().await, 9_000, "ours is later");
+    put(12_345, "2099-01-01T00:00:00.5Z");
+    assert_eq!(resume().await, 12_345, "theirs is later");
+    // Another app took it off the list, and left our date on it.
+    let told = server.media.told(3).await;
+    let ours = told
+        .iter()
+        .find_map(|(_, body)| body["LastPlayedDate"].as_str());
+    put(0, ours.unwrap());
+    assert_eq!(resume().await, 0, "on a tie theirs counts");
+}
+
+#[tokio::test]
+async fn a_place_that_did_not_arrive_is_sent_again() {
+    let server = Server::start().await;
+    let alice = server.sign_in_as("Alice", ALICE).await;
+    let lease = alice.lease(json!({})).await;
+    server.media.failing_places.store(1, Ordering::Relaxed);
+    alice.at(&lease, 9_000, true).await;
+    alice.stop(&lease).await;
+    server.media.told(3).await;
+    // Meanwhile it is remembered here, and what came after waits its turn.
+    assert_eq!(alice.lease(json!({})).await["resumeMs"], 9_000);
+    let told = server.media.told(7).await;
+    let saved = told.iter().filter(|(line, _)| line.contains("UserData"));
+    let ticks: Vec<_> = saved
+        .map(|(_, body)| body["PlaybackPositionTicks"].clone())
+        .collect();
+    assert_eq!(ticks, [90_000_000, 90_000_000]);
+    assert!(told.last().unwrap().0.contains("/Stopped?"), "{told:?}");
+}
+
+#[tokio::test]
+async fn one_persons_token_never_speaks_for_another() {
+    let server = Server::start().await;
+    *server.media.owner.lock().unwrap() = Some("jf-alice");
+    let alice = server.sign_in_as("Alice", ALICE).await;
+    let bob = server.sign_in_as("Bob", BOB).await;
+    let lease = bob.lease(json!({})).await;
+    bob.at(&lease, 9_000, false).await;
+    bob.stop(&lease).await;
+    let told = server.media.told(1).await;
+    assert!(told[0].0.ends_with("/UserData?userId=jf-bob"), "{told:?}");
+    alice.lease(json!({})).await;
+    let told = server.media.told(2).await;
+    assert_eq!(told[1].0, "/jf/Sessions/Playing?userId=jf-alice");
+}
+
+#[tokio::test]
+async fn another_program_can_hand_somebody_over() {
+    let server = Server::start().await;
+    let hand = |secret: &'static str, name: &str, user: &str| {
+        let request = server
+            .http
+            .post(format!("{}/api/internal/viewer-handoff", server.origin))
+            .header("x-strimi-gate-secret", secret)
+            .json(&json!({ "name": name, "upstreamUserId": user }));
+        async move {
+            let answer = request.send().await.unwrap();
+            let status = answer.status().as_u16();
+            (status, answer.json::<Value>().await.unwrap())
+        }
+    };
+    for secret in ["", "wrong"] {
+        assert_eq!(hand(secret, "Alice", "jf-alice").await.0, 403);
+    }
+    let (status, answer) = hand(GATE_SECRET, "Alice", "jf-alice").await;
+    assert_eq!(status, 201);
+    let left = answer["expiresAt"].as_i64().unwrap() - now();
+    assert!((100..=120).contains(&left), "{left}");
+    let code = answer["code"].as_str().unwrap();
+    let alice = server.enter(code).await;
+    let me = json!({ "user": { "name": "Alice", "role": "friend" } });
+    assert_eq!(alice.json("/api/session").await, me);
+    let again = server
+        .http
+        .post(format!("{}/api/session", server.origin))
+        .json(&json!({ "code": code }));
+    assert_eq!(again.send().await.unwrap().status(), 401);
+
+    // Known by who they are there, whatever they are called now.
+    let (_, renamed) = hand(GATE_SECRET, "Alice B", "jf-alice").await;
+    let same = server.enter(renamed["code"].as_str().unwrap()).await;
+    assert_eq!(same.json("/api/session").await, me);
+    alice.lease(json!({})).await;
+    assert!(!server.media.requests("/Users/jf-alice/Items/").is_empty());
+
+    for (name, user, status, code) in [
+        ("Alice", "jf-bob", 409, "name_taken"),
+        ("Carol", "nobody", 404, "viewer_not_found"),
+        ("Carol", "a/../b", 400, "bad_viewer"),
+        (" ", "jf-carol", 400, "bad_viewer"),
+    ] {
+        let (answered, body) = hand(GATE_SECRET, name, user).await;
+        assert_eq!((answered, &body["error"]["code"]), (status, &json!(code)));
+    }
+    let closed = Server::with(|config| config.gate_secret = None).await;
+    let request = closed
+        .http
+        .post(format!("{}/api/internal/viewer-handoff", closed.origin))
+        .header("x-strimi-gate-secret", "")
+        .json(&json!({ "name": "Alice", "upstreamUserId": "jf-alice" }));
+    assert_eq!(request.send().await.unwrap().status(), 403);
+}
+
+#[tokio::test]
+async fn a_code_from_the_command_line_can_name_the_viewer() {
+    let server = Server::start().await;
+    let run = |args: &[&str]| {
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_strimi-server"))
+            .arg("sign-in-code")
+            .args(args)
+            .arg("--data-dir")
+            .arg(server.dir.path().join("data"))
+            .env(
+                "STRIMI_MEDIA_UPSTREAM_URL",
+                format!("{}/jf", server.media_origin),
+            )
+            .env("STRIMI_MEDIA_UPSTREAM_TOKEN", TOKEN)
+            .output()
+    };
+    let made = run(&["Alice", "--upstream-user", "jf-alice"])
+        .await
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+    let code = String::from_utf8(made.stdout).unwrap();
+    let alice = server.enter(code.trim()).await;
+    let me = json!({ "user": { "name": "Alice", "role": "owner" } });
+    assert_eq!(alice.json("/api/session").await, me);
+    alice.json(&format!("/api/titles/{ITEM}")).await;
+    assert!(!server.media.requests("/Users/jf-alice/Items/").is_empty());
+    for (args, reason) in [
+        (["Bob", "--upstream-user=nobody"].as_slice(), "no such user"),
+        (&["Bob", "--upstream-user=a/b"], "not a user id"),
+        (
+            &["Alice", "--upstream-user=jf-bob"],
+            "belongs to somebody else",
+        ),
+    ] {
+        let failed = run(args).await.unwrap();
+        let said = String::from_utf8(failed.stderr).unwrap();
+        assert!(!failed.status.success() && said.contains(reason), "{said}");
+    }
 }

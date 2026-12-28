@@ -11,7 +11,7 @@ import { chromium, webkit } from 'playwright'
 import { startMediaServer } from '../lib/media-server.mjs'
 import { main, round } from '../lib/report.mjs'
 import { client, startStrimi } from '../lib/strimi.mjs'
-import { darkAndLight, edges, endOfFilm, fullScreen, longSilence, lostPicture, mouseDrags, quickChoices, subtitlesOnAPhone, timeline } from './one-thing.mjs'
+import { anotherApp, darkAndLight, edges, endOfFilm, fullScreen, longSilence, lostPicture, mouseDrags, quickChoices, slowStart, subtitlesOnAPhone, timeline } from './one-thing.mjs'
 import { recovery, revocation } from './slow-network.mjs'
 import { walk } from './walk.mjs'
 
@@ -74,7 +74,8 @@ await main('browser', 240_000, async ({ check, measured }) => {
       })
       context.setDefaultTimeout(12_000)
       const person = `${label.replaceAll('-', ' ')}${attempt > 1 ? ' again' : ''}`
-      const cookie = await server.signIn(person)
+      const viewer = `jf-${person.replaceAll(' ', '-')}`
+      const cookie = await server.signIn(person, viewer)
       const [cookieName, value] = cookie.split('=')
       await context.addCookies([{ name: cookieName, value, url: server.origin, httpOnly: true, sameSite: 'Lax' }])
       const page = await context.newPage()
@@ -98,7 +99,7 @@ await main('browser', 240_000, async ({ check, measured }) => {
       try {
         await Promise.race([tooLate, run({
           page, context, engine, size, viewport, name, origin: server.origin, media: mediaServer, problems, outside,
-          check: mine, measured, person, server, api: client(server.origin, cookie), signIn: () => server.signIn(person), round,
+          check: mine, measured, person, viewer, server, api: client(server.origin, cookie), signIn: () => server.signIn(person), round,
           shot: async (view) => {
             // Long enough for a fade to finish.
             await page.waitForTimeout(260)
@@ -141,7 +142,10 @@ await main('browser', 240_000, async ({ check, measured }) => {
       [strimi, media, engine, 'phone', edges],
       [strimi, media, engine, 'desktop', longSilence],
       [strimi, media, engine, 'phone', darkAndLight],
+      [strimi, media, engine, 'desktop', anotherApp],
     ])
+    // Only hls.js has a patience of its own to set. First, because it only waits.
+    runs.unshift([strimi, media, 'chromium', 'desktop', slowStart])
     await Promise.all(Array.from({ length: AT_ONCE }, async () => {
       while (runs.length > 0) await inPage(...runs.shift())
     }))

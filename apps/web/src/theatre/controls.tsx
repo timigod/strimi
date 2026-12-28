@@ -42,7 +42,7 @@ export function Controls(props: { playback: Playback; root: HTMLElement }): JSX.
   })
   createEffect(() => (props.root.dataset['chrome'] = String(shown())))
   createEffect(() => {
-    const title = playback.lease()?.title
+    const title = playback.title()
     if (title) document.title = title
   })
   onCleanup(() => {
@@ -138,7 +138,7 @@ export function Controls(props: { playback: Playback; root: HTMLElement }): JSX.
       <div class="chrome" data-shown={shown()} onPointerMove={wake} onFocusIn={wake}>
         <div class="chrome-top">
           <button class="icon" type="button" aria-label="Back" onClick={leaveWatching}><icons.Back /></button>
-          <h1>{playback.lease()?.title}</h1>
+          <h1>{playback.title()}</h1>
         </div>
         <div class="chrome-middle" ref={middle} data-hidden={spinning() || failed()}>
           <button class="icon" type="button" aria-label="Back 10 seconds" onClick={() => seekBy(-GESTURES.seekMs)}><icons.Rewind /></button>

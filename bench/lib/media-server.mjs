@@ -55,6 +55,10 @@ const STREAMS = [
   { Index: 5, Type: 'Subtitle', Codec: 'PGSSUB', Language: 'eng', DisplayTitle: 'English, from the disc' },
 ]
 
+/** Reachable by its address only, like everything past the end of a long list. */
+export const UNLISTED = { ...ITEMS[0], ...episode(539, 'Harbour Patrol', 9, 14, 'Low Tide') }
+const PICTURE = Buffer.from('/9j/2wBDAAEBAQ==', 'base64')
+
 export async function startMediaServer({ port = 0 } = {}) {
   const dir = await ensureFixtures()
   /**
@@ -64,9 +68,15 @@ export async function startMediaServer({ port = 0 } = {}) {
    */
   const requests = []
   const stops = []
+  /** What was said about players: which of the three calls, from which device, and the body. */
+  const reports = []
+  /** What each viewer has seen, by viewer and title. */
+  const places = new Map()
+  const placeOf = (viewer, id) => places.get(`${viewer} ${id}`) ?? { PlaybackPositionTicks: 0, Played: false }
+  const setPlace = (viewer, id, change) => places.set(`${viewer} ${id}`, { ...placeOf(viewer, id), ...change })
   let plays = 0
-  /** `hostile` answers every request for media the way a page would be sent. */
-  const settings = { segmentDelayMs: 0, hostile: false, broken: false }
+  /** `slowFor` is the one viewer whose encodings take eleven seconds to begin. `hostile` answers every request for media the way a page would be sent. */
+  const settings = { segmentDelayMs: 0, slowFor: undefined, hostile: false, broken: false }
 
   const server = http.createServer(async (request, response) => {
     const url = new URL(request.url, 'http://media')
@@ -97,7 +107,10 @@ export async function startMediaServer({ port = 0 } = {}) {
     }
 
     try {
-      if (request.headers.authorization !== `MediaBrowser Token="${MEDIA_TOKEN}"`) return send(401, '')
+      const [, token, rest] = /^MediaBrowser Token="([^"]*)"(.*)$/.exec(request.headers.authorization ?? '') ?? []
+      if (token !== MEDIA_TOKEN) return send(401, '')
+      const device = /, DeviceId="([^"]+)"/.exec(rest)?.[1]
+      const sent = async () => JSON.parse(Buffer.concat(await request.toArray()).toString())
       const query = url.searchParams
       if (settings.broken && parts[0] === 'Videos') return send(500, '<script>alert(1)</script>', 'text/html')
       if (request.method === 'DELETE' && url.pathname === '/Videos/ActiveEncodings') {
@@ -108,6 +121,22 @@ export async function startMediaServer({ port = 0 } = {}) {
         const ids = query.get('ids')
         return json({ Items: ids ? ITEMS.filter((item) => item.Id === ids) : ITEMS })
       }
+      // A key belongs to nobody, so there is no `Me`.
+      if (url.pathname === '/Users/Me') return send(400, '')
+      if (parts[0] === 'Users' && parts.length === 2) return parts[1].startsWith('jf-') ? json({ Id: parts[1] }) : send(404, '')
+      if (parts[0] === 'Users' && parts[2] === 'Items') {
+        const item = [...ITEMS, UNLISTED].find((one) => one.Id === parts[3])
+        return item ? json({ ...item, UserData: placeOf(parts[1], item.Id) }) : send(404, '')
+      }
+      if (parts[0] === 'Sessions' && parts[1] === 'Playing' && request.method === 'POST') {
+        reports.push({ step: parts[2] ?? 'Start', device, viewer: query.get('userId'), ...await sent() })
+        return send(204, '')
+      }
+      if (parts[0] === 'UserItems' && parts[2] === 'UserData' && request.method === 'POST') {
+        setPlace(query.get('userId'), parts[1], await sent())
+        return json(placeOf(query.get('userId'), parts[1]))
+      }
+      if (parts[0] === 'Items' && parts[2] === 'Images') return send(200, PICTURE, 'image/jpeg')
       if (parts[0] === 'MediaSegments') {
         return json({ Items: [
           { Type: 'Intro', StartTicks: 2 * TICKS, EndTicks: 9 * TICKS },
@@ -116,6 +145,7 @@ export async function startMediaServer({ port = 0 } = {}) {
       }
       if (parts[0] === 'Items' && parts[2] === 'PlaybackInfo') {
         plays += 1
+        Object.assign(seen, { viewer: query.get('userId'), play: `play${plays}` })
         return json({ PlaySessionId: `play${plays}`, MediaSources: [{
           Id: SOURCE, RunTimeTicks: 24 * TICKS, DefaultAudioStreamIndex: 1, MediaStreams: STREAMS,
           MediaAttachments: [
@@ -142,6 +172,7 @@ export async function startMediaServer({ port = 0 } = {}) {
         return send(200, text, 'application/x-mpegURL')
       }
       if (parts[2] === 'hls1' && /^(high|low|burned)$/.test(parts[3]) && /^\d+\.ts$/.test(parts[4])) {
+        if (parts[4] === '0.ts' && requests.some((one) => one.play === query.get('PlaySessionId') && one.viewer === settings.slowFor)) await new Promise((done) => setTimeout(done, 11_000))
         if (settings.segmentDelayMs) await new Promise((done) => setTimeout(done, settings.segmentDelayMs))
         return await file(`${parts[3]}/${parts[4]}`)
       }
@@ -158,6 +189,11 @@ export async function startMediaServer({ port = 0 } = {}) {
     origin: `http://127.0.0.1:${server.address().port}`,
     requests,
     stops,
+    reports,
+    placeOf,
+    setPlace,
+    /** The play sessions one viewer was given, oldest first. */
+    playsOf: (viewer) => requests.filter((one) => one.play && one.viewer === viewer).map((one) => one.play),
     settings,
     close: () => {
       server.closeAllConnections()

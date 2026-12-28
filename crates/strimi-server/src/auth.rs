@@ -14,12 +14,15 @@ use crate::{
     app::App,
     error::{Error, Result},
     leases,
-    util::{decode, encode, now, random_bytes, random_id, sha256},
+    upstream::Viewer,
+    util::{decode, encode, now, random_bytes, random_id, sha256, upstream_id},
 };
 
 const COOKIE: &str = "strimi_session";
 const SESSION_SECONDS: i64 = 60 * 60 * 24 * 30;
 const CODE_SECONDS: i64 = 60 * 15;
+/// A program passes this one on at once, so nobody has to type it in time.
+const HANDOFF_SECONDS: i64 = 60 * 2;
 /// No 0, 1, I, L, O or U, so a code survives being read aloud.
 const CODE_ALPHABET: &[u8; 30] = b"23456789ABCDEFGHJKMNPQRSTVWXYZ";
 const CODE_LENGTH: usize = 16;
@@ -32,6 +35,9 @@ pub struct Session {
     pub user_epoch: i64,
     pub name: String,
     pub role: String,
+    /// Who this person is on the media server, when they are somebody there.
+    pub upstream_user_id: Option<String>,
+    pub device_id: String,
 }
 
 #[derive(Serialize)]
@@ -40,7 +46,28 @@ struct Me<'a> {
     role: &'a str,
 }
 
+const NOT_LINKED: Error = Error::new(
+    StatusCode::FORBIDDEN,
+    "viewer_not_linked",
+    "Your account is not linked to the library yet.",
+);
+
 impl App {
+    /// Who the media server is asked as. Somebody linked is always themselves.
+    /// The shared user only ever stands in for people who are nobody there.
+    pub fn viewer(&self, session: &Session) -> Result<Viewer> {
+        let shared = self.config.upstream.as_ref();
+        let user_id = match &session.upstream_user_id {
+            Some(own) => Some(own.clone()),
+            None if self.config.require_viewer_binding => return Err(NOT_LINKED),
+            None => shared.and_then(|upstream| upstream.user_id.clone()),
+        };
+        Ok(Viewer {
+            user_id,
+            device_id: session.device_id.clone(),
+        })
+    }
+
     pub async fn session(&self, headers: &HeaderMap) -> Result<Option<Session>> {
         let Some(token) = session_token(headers) else {
             return Ok(None);
@@ -49,7 +76,8 @@ impl App {
             .read(move |db| {
                 Ok(db
                     .prepare_cached(
-                        "SELECT s.id, s.revocation_epoch, u.id, u.revocation_epoch, u.name, u.role
+                        "SELECT s.id, s.revocation_epoch, u.id, u.revocation_epoch, u.name, u.role,
+                           u.upstream_user_id, s.upstream_device_id
                          FROM sessions s JOIN users u ON u.id = s.user_id
                          WHERE s.token_hash = ?1 AND s.revoked_at IS NULL
                            AND s.expires_at > ?2 AND s.user_epoch = u.revocation_epoch",
@@ -62,6 +90,8 @@ impl App {
                             user_epoch: row.get(3)?,
                             name: row.get(4)?,
                             role: row.get(5)?,
+                            upstream_user_id: row.get(6)?,
+                            device_id: row.get(7)?,
                         })
                     })
                     .optional()?)
@@ -108,36 +138,117 @@ pub fn create_user(db: &Connection, name: &str, role: &str) -> Result<String> {
     Ok(id)
 }
 
+const NAME_TAKEN: Error = Error::new(
+    StatusCode::CONFLICT,
+    "name_taken",
+    "That name belongs to somebody else on the media server.",
+);
+
 /// A single-use code that signs its person in within fifteen minutes.
 /// The first code ever made belongs to the owner.
-pub fn create_sign_in_code(db: &Connection, name: &str) -> Result<String> {
-    let known: Option<String> = db
+pub fn create_sign_in_code(
+    db: &Connection,
+    name: &str,
+    upstream_user_id: Option<&str>,
+) -> Result<String> {
+    let has_owner: bool = db.query_row(
+        "SELECT EXISTS (SELECT 1 FROM users WHERE role = 'owner')",
+        [],
+        |row| row.get(0),
+    )?;
+    let role = if has_owner { "friend" } else { "owner" };
+    let user_id = find_or_create_user(db, name, upstream_user_id, role)?;
+    issue_code(db, &user_id, now() + CODE_SECONDS)
+}
+
+/// Somebody linked is found by who they are on the media server, whatever they
+/// are called today. A name only finds people it cannot mix up: a name that is
+/// linked to one user there never becomes another.
+fn find_or_create_user(
+    db: &Connection,
+    name: &str,
+    upstream_user_id: Option<&str>,
+    role: &str,
+) -> Result<String> {
+    let linked: Option<String> = db
         .query_row(
-            "SELECT id FROM users WHERE name = ?1 AND role <> 'guest'",
-            [name],
+            "SELECT id FROM users WHERE upstream_user_id = ?1",
+            [upstream_user_id],
             |row| row.get(0),
         )
         .optional()?;
-    let user_id = if let Some(id) = known {
-        id
-    } else {
-        let has_owner: bool = db.query_row(
-            "SELECT EXISTS (SELECT 1 FROM users WHERE role = 'owner')",
-            [],
-            |row| row.get(0),
-        )?;
-        create_user(db, name, if has_owner { "friend" } else { "owner" })?
+    if let Some(id) = linked {
+        return Ok(id);
+    }
+    let known: Option<(String, Option<String>)> = db
+        .query_row(
+            "SELECT id, upstream_user_id FROM users WHERE name = ?1 AND role <> 'guest'",
+            [name],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let id = match known {
+        Some((_, Some(_))) if upstream_user_id.is_some() => return Err(NAME_TAKEN),
+        Some((id, _)) => id,
+        None => create_user(db, name, role)?,
     };
+    if upstream_user_id.is_some() {
+        db.execute(
+            "UPDATE users SET upstream_user_id = ?2 WHERE id = ?1",
+            params![id, upstream_user_id],
+        )?;
+    }
+    Ok(id)
+}
+
+fn issue_code(db: &Connection, user_id: &str, expires_at: i64) -> Result<String> {
     let code = random_code();
     db.execute(
         "INSERT INTO sign_in_codes (code_hash, user_id, expires_at) VALUES (?1, ?2, ?3)",
-        params![sha256(code.as_bytes()), user_id, now() + CODE_SECONDS],
+        params![sha256(code.as_bytes()), user_id, expires_at],
     )?;
     let groups: Vec<&str> = (0..CODE_LENGTH)
         .step_by(4)
         .map(|start| &code[start..start + 4])
         .collect();
     Ok(groups.join("-"))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Handoff {
+    name: String,
+    upstream_user_id: String,
+}
+
+/// Lets another program of the same owner send somebody it already knows here,
+/// signed in as the same person on the media server.
+pub async fn viewer_handoff(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Json(body): Json<Handoff>,
+) -> Result<Response> {
+    app.require_gate_secret(&headers)?;
+    let name = body.name.trim().to_owned();
+    let upstream_user_id = upstream_id(&body.upstream_user_id)
+        .filter(|_| !name.is_empty() && name.len() <= 100)
+        .ok_or(Error::bad_request(
+            "bad_viewer",
+            "Give a name and a user of the media server.",
+        ))?;
+    if let Some(upstream) = &app.upstream {
+        upstream.require_user(&upstream_user_id).await?;
+    }
+    let expires_at = now() + HANDOFF_SECONDS;
+    let code = app
+        .db
+        .write(move |db| {
+            let user_id = find_or_create_user(db, &name, Some(&upstream_user_id), "friend")?;
+            issue_code(db, &user_id, expires_at)
+        })
+        .await?;
+    let answer = json!({ "code": code, "expiresAt": expires_at });
+    Ok((StatusCode::CREATED, Json(answer)).into_response())
 }
 
 fn random_code() -> String {
@@ -157,8 +268,9 @@ fn open_session(db: &Connection, user_id: &str) -> Result<String> {
     let token = random_bytes::<32>();
     let created = now();
     db.execute(
-        "INSERT INTO sessions (id, token_hash, user_id, user_epoch, created_at, expires_at)
-         SELECT ?1, ?2, id, revocation_epoch, ?4, ?5 FROM users WHERE id = ?3",
+        "INSERT INTO sessions (id, token_hash, user_id, user_epoch, created_at, expires_at,
+           upstream_device_id)
+         SELECT ?1, ?2, id, revocation_epoch, ?4, ?5, 'strimi-' || ?1 FROM users WHERE id = ?3",
         params![
             random_id(),
             sha256(&token),
@@ -255,6 +367,7 @@ pub async fn sign_out(State(app): State<Arc<App>>, headers: HeaderMap) -> Result
             })
             .await?;
         app.stops.notify_one();
+        app.reports.notify_one();
     }
     signed_out(&app)
 }
@@ -275,6 +388,7 @@ pub async fn sign_out_everywhere(
         })
         .await?;
     app.stops.notify_one();
+    app.reports.notify_one();
     signed_out(&app)
 }
 

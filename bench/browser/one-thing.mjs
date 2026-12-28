@@ -1,4 +1,5 @@
 /** Shorter runs. Each looks at one thing that people do. */
+import { UNLISTED } from '../lib/media-server.mjs'
 import { openPage, time, tooLow, videoIs } from './walk.mjs'
 
 const FILM = 'Harbour Lights'
@@ -574,4 +575,66 @@ export async function darkAndLight(run) {
   await page.reload()
   const night = await themes()
   check('signed out, a dark device gets the dark one', only(night, DARK), night)
+}
+
+/** Two apps, one place. What another app saved is where this one starts, and the other way round. */
+export async function anotherApp({ page, origin, check, media, viewer, shot }) {
+  const TICKS = 10_000_000
+  const { Id: id } = UNLISTED
+  const name = 'Harbour Patrol, S9\u00a0E14'
+  const saved = () => media.placeOf(viewer, id)
+  const { titles } = await page.context().request.get(`${origin}/api/titles`).then((answer) => answer.json())
+  check('the list does not have this title', titles.length > 0 && titles.every((title) => title.id !== id))
+  media.setPlace(viewer, id, { PlaybackPositionTicks: 9 * TICKS, LastPlayedDate: new Date().toISOString() })
+  await page.goto(`${origin}/app/watch/${id}`)
+  await videoIs(page, () => document.querySelector('video').currentTime > 9.1)
+  const start = await time(page)
+  check('it starts where the other app stopped', start < 12, start)
+  await wake(page)
+  check('and is called by its name', await page.locator('.theatre h1').textContent() === name, await page.locator('.theatre h1').textContent())
+  await shot('dark-player-unlisted')
+
+  await press(page, 'Pause')
+  await videoIs(page, () => document.querySelector('video').paused)
+  const paused = await time(page)
+  const arrived = await until(() => Math.abs(saved().PlaybackPositionTicks / TICKS - paused) < 0.05)
+  check('a pause is saved to the media server to the moment', arrived, { paused, saved: saved() })
+  const mine = () => media.reports.filter((report) => report.ItemId === id && media.playsOf(viewer).includes(report.PlaySessionId))
+  check('it was told about the start and the pause', mine()[0].step === 'Start' && await until(() => mine().some((report) => report.EventName === 'pause')), mine())
+
+  // Closed without a pause, the page has only its last breath to say where it was.
+  await wake(page)
+  await page.locator('.theatre').getByRole('button', { name: 'Play', exact: true }).click()
+  await videoIs(page, () => !document.querySelector('video').paused)
+  await page.waitForTimeout(900)
+  const left = await page.evaluate(() => {
+    addEventListener('pagehide', () => sessionStorage.setItem('left', document.querySelector('video').currentTime))
+    return sessionStorage.length
+  })
+  await page.goto(`${origin}/healthz`)
+  const at = Number(await page.evaluate(() => sessionStorage.getItem('left')))
+  check('closing the page saves the place it was closed at', await until(() => Math.abs(saved().PlaybackPositionTicks / TICKS - at) < 0.3), { left, at, saved: saved() })
+  check('and says that it stopped', await until(() => mine().at(-1).step === 'Stopped'), mine().at(-1))
+
+  // The other app goes back a little, later than all of that.
+  media.setPlace(viewer, id, { PlaybackPositionTicks: 6 * TICKS, LastPlayedDate: new Date(Date.now() + 1000).toISOString() })
+  await page.goto(`${origin}/app/watch/${id}`)
+  await videoIs(page, () => document.querySelector('video').currentTime > 6.1)
+  check('the place saved last is the one that counts', await time(page) < 9, await time(page))
+  await page.evaluate(() => (document.querySelector('video').currentTime = 23.2))
+  await page.getByRole('button', { name: 'Play again' }).waitFor()
+  check('the end marks it as watched there', await until(() => saved().Played && saved().PlaybackPositionTicks === 0), saved())
+}
+
+/** A real media server starts an encoding over when its first segment is asked for again. */
+export async function slowStart(run) {
+  const { page, origin, check, media, viewer } = run
+  media.settings.slowFor = viewer
+  await page.goto(`${origin}/app`)
+  await page.locator('.hero .button').click()
+  await page.waitForFunction(() => document.querySelector('video').currentTime > 0.2, undefined, { timeout: 40_000 })
+  const plays = media.playsOf(viewer)
+  const asked = media.requests.filter((request) => request.url.pathname.endsWith('/0.ts') && plays.includes(request.url.searchParams.get('PlaySessionId')))
+  // Automatic quality may step down meanwhile, which is another encoding.
+  check('an encoding that is slow to begin is asked for once', asked.length > 0 && asked.length === plays.length, { plays, asked: asked.map((one) => one.raw) })
 }

@@ -39,10 +39,20 @@ export interface LeaseRef {
   generation: number
 }
 
+/** Where a player is. */
+export interface Place {
+  title: string
+  positionMs: number
+  durationMs: number
+  paused: boolean
+}
+
 export interface Lease extends LeaseRef {
   itemId: string
   title: string
   durationMs: number
+  /** Where this person left off, in any app. */
+  resumeMs: number
   maxBitrate: number | null
   burnInIndex: number | null
   masterUrl: string
@@ -99,17 +109,19 @@ export const api = {
   signOut: () => call<void>('DELETE', '/session'),
   signOutEverywhere: () => call<void>('POST', '/session/everywhere'),
   titles: () => call<{ titles: Title[] }>('GET', '/titles'),
+  /** One title, also when the list does not reach as far as it. */
+  title: (id: string) => call<Pick<Title, 'id' | 'title'>>('GET', `/titles/${id}`),
   activity: () => call<{ rows: ActivityRow[] }>('GET', '/activity'),
   preferences: () => call<Preferences>('GET', '/preferences'),
   savePreferences: (preferences: Preferences) => call<Preferences>('PUT', '/preferences', preferences),
   lease: (request: LeaseRequest) => call<Lease>('POST', '/watch/leases', request),
-  progress: (lease: LeaseRef, title: string, positionMs: number, durationMs: number) =>
-    call<void>('POST', '/watch/progress', { ...ref(lease), title, positionMs, durationMs }, true),
+  progress: (lease: LeaseRef, place: Place) => call<void>('POST', '/watch/progress', { ...ref(lease), ...place }, true),
   /** Keeps a stream open while there is no place to save. */
   heartbeat: (lease: LeaseRef) => call<void>('POST', '/watch/heartbeat', ref(lease)),
   stop: (lease: LeaseRef) => call<void>('POST', '/watch/stop', ref(lease), true),
-  /** For a page that is closing, which cannot wait for an answer. */
-  stopNow: (lease: LeaseRef) => navigator.sendBeacon('/api/watch/stop', JSON.stringify(ref(lease))),
+  /** For a page that is closing, which cannot wait for an answer. So its place goes along. */
+  stopNow: (lease: LeaseRef, place?: Place) =>
+    navigator.sendBeacon('/api/watch/stop', JSON.stringify({ ...ref(lease), progress: place && { ...ref(lease), ...place } })),
 }
 
 function ref({ leaseId, generation }: LeaseRef): LeaseRef {

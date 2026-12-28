@@ -43,7 +43,7 @@ export async function recovery({ page, origin, check, measured, engine, round })
 }
 
 /** Ended from another device while segments are still being fetched. */
-export async function revocation({ page, origin, check, measured, engine, media, signIn, round, shot }) {
+export async function revocation({ page, origin, check, measured, engine, media, viewer, signIn, round, shot }) {
   const urls = []
   page.on('request', (request) => request.url().includes('/segment.') && urls.push(request.url()))
   let lease
@@ -62,6 +62,7 @@ export async function revocation({ page, origin, check, measured, engine, media,
   const other = await signIn()
   const ended = await fetch(`${origin}/api/watch/leases/${lease.leaseId}/revoke`, { method: 'POST', headers: { Cookie: other } })
   const at = performance.now()
+  const play = media.playsOf(viewer).at(-1)
   check('another device can end it', ended.status === 204, ended.status)
   const refused = await Promise.all(urls.map(async (url) => (await fetch(url)).status))
   check('every segment address is refused at once', refused.length > 0 && refused.every((status) => status === 403), refused)
@@ -72,7 +73,7 @@ export async function revocation({ page, origin, check, measured, engine, media,
   const behind = await buttonsBehind(page)
   check('no buttons show behind the notice', behind.length === 0, behind)
   await shot('dark-player-notice')
-  check('no later segment reached the media server', segmentsOf(media, at).filter((request) => request.url.searchParams.get('PlaySessionId') === playOf(media, lease)).length === 0)
+  check('no later segment reached the media server', segmentsOf(media, at).filter((request) => request.url.searchParams.get('PlaySessionId') === play).length === 0, play)
   await page.getByRole('button', { name: 'Play again' }).click()
   await page.waitForFunction(() => document.querySelector('video').currentTime > 0.2 && !document.querySelector('video').paused)
   check('playing again opens a new stream', true)
@@ -82,8 +83,3 @@ export async function revocation({ page, origin, check, measured, engine, media,
   check('signing out everywhere asks this player to sign in', await page.evaluate(() => !document.querySelector('video').hasAttribute('src')))
 }
 
-/** The play session behind a lease, read from what the media server was asked. */
-function playOf(media, lease) {
-  const master = media.requests.find((request) => request.url.searchParams.get('DeviceId') === `strimi-${lease.leaseId}`)
-  return master?.url.searchParams.get('PlaySessionId')
-}
