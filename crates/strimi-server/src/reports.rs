@@ -57,6 +57,7 @@ pub struct Report {
     pub mark_played: bool,
     saves_place: bool,
     at_unix: i64,
+    at_ms: i64,
     /// When it happened, in the form the media server writes its own dates.
     pub at: String,
 }
@@ -68,7 +69,16 @@ pub fn is_watched(position_ms: i64, duration_ms: i64) -> bool {
 
 /// Remembers that a lease opened or ended.
 pub fn queue(db: &Connection, lease_id: &str, step: Step, at: i64) -> Result<()> {
-    insert(db, lease_id, step, "timeupdate", false, false, at)
+    insert(
+        db,
+        lease_id,
+        step,
+        "timeupdate",
+        false,
+        false,
+        at,
+        at.saturating_mul(1000),
+    )
 }
 
 /// Remembers where the player of a lease is. Reaching the credits is written
@@ -80,6 +90,7 @@ pub fn queue_place(
     duration_ms: i64,
     paused: bool,
     at: i64,
+    at_ms: i64,
 ) -> Result<()> {
     let (was_paused, was_watched, linked): (bool, bool, bool) = db.query_row(
         "SELECT paused, watched, upstream_user_id IS NOT NULL FROM watch_leases WHERE lease_id = ?1",
@@ -107,6 +118,7 @@ pub fn queue_place(
         saves_place,
         carried_played,
         at,
+        at_ms,
     )
 }
 
@@ -132,6 +144,7 @@ fn take_over_older(db: &Connection, lease_id: &str) -> Result<bool> {
     Ok(carried_played)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn insert(
     db: &Connection,
     lease_id: &str,
@@ -140,13 +153,14 @@ fn insert(
     saves_place: bool,
     carried_played: bool,
     at: i64,
+    at_ms: i64,
 ) -> Result<()> {
     db.prepare_cached(
         "INSERT INTO playback_reports (lease_id, step, upstream_user_id, device_id, item_id,
            media_source_id, play_session_id, position_ms, paused, event, watched, saves_place,
-           mark_played, at, next_attempt_at)
+           mark_played, at, at_ms, next_attempt_at)
          SELECT lease_id, ?2, upstream_user_id, device_id, item_id, media_source_id,
-           play_session_id, position_ms, paused, ?3, watched, ?4, watched OR ?5, ?6, ?6
+           play_session_id, position_ms, paused, ?3, watched, ?4, watched OR ?5, ?6, ?7, ?6
          FROM watch_leases WHERE lease_id = ?1
          ON CONFLICT (lease_id, step) DO UPDATE SET
            media_source_id = excluded.media_source_id, play_session_id = excluded.play_session_id,
@@ -154,6 +168,7 @@ fn insert(
            watched = excluded.watched, saves_place = excluded.saves_place OR saves_place,
            mark_played = mark_played OR excluded.mark_played,
            at = CASE WHEN excluded.saves_place OR NOT saves_place THEN excluded.at ELSE at END,
+           at_ms = CASE WHEN excluded.saves_place OR NOT saves_place THEN excluded.at_ms ELSE at_ms END,
            revision = revision + 1,
            attempts = CASE WHEN excluded.saves_place OR NOT saves_place THEN 0 ELSE attempts END,
            next_attempt_at = CASE WHEN excluded.saves_place OR NOT saves_place
@@ -165,7 +180,8 @@ fn insert(
         event,
         saves_place,
         carried_played,
-        at
+        at,
+        at_ms
     ])?;
     Ok(())
 }
@@ -211,6 +227,7 @@ async fn send_next(app: &App) -> Result<bool> {
                 let user_id = report.viewer.user_id.clone();
                 let item_id = report.item_id.clone();
                 let at_unix = report.at_unix;
+                let at_ms = report.at_ms;
                 let retry = report.attempts > 0;
                 let newer = app
                     .db
@@ -222,6 +239,7 @@ async fn send_next(app: &App) -> Result<bool> {
                             date.as_deref(),
                             their_ticks,
                             at_unix,
+                            at_ms,
                             retry,
                         )
                     })
@@ -271,6 +289,7 @@ async fn send_next(app: &App) -> Result<bool> {
 
 /// True when the media server already holds a newer place than this report, or
 /// a same-second retry whose upstream value did not come from our own earlier save.
+#[allow(clippy::too_many_arguments)]
 fn superseded(
     db: &Connection,
     upstream_user_id: Option<&str>,
@@ -278,20 +297,24 @@ fn superseded(
     theirs: Option<&str>,
     their_ticks: i64,
     at_unix: i64,
+    at_ms: i64,
     retry: bool,
 ) -> Result<bool> {
     let Some(date) = theirs else {
         return Ok(false);
     };
-    let their_at: Option<f64> =
-        db.query_row("SELECT unixepoch(?1, 'subsec')", [date], |row| row.get(0))?;
-    let Some(t) = their_at else {
+    let their_ms: Option<f64> =
+        db.query_row("SELECT unixepoch(?1, 'subsec') * 1000.0", [date], |row| {
+            row.get(0)
+        })?;
+    let Some(t_ms) = their_ms else {
         return Ok(false);
     };
-    if t > at_unix as f64 {
+    if t_ms > at_ms as f64 {
         return Ok(true);
     }
-    if retry && t == at_unix as f64 {
+    let whole_second_tie = !date.contains('.') && t_ms == (at_unix * 1000) as f64;
+    if retry && (t_ms == at_ms as f64 || whole_second_tie) {
         let ours_earlier: bool = upstream_user_id
             .map(|uid| {
                 db.query_row(
@@ -316,7 +339,7 @@ fn next_due(db: &Connection, at: i64) -> Result<Option<Report>> {
         .prepare_cached(
             "SELECT seq, lease_id, revision, attempts, step, upstream_user_id, device_id, item_id,
                media_source_id, play_session_id, position_ms, paused, event, watched,
-               mark_played, saves_place, at, strftime('%Y-%m-%dT%H:%M:%SZ', at, 'unixepoch')
+               mark_played, saves_place, at, at_ms, strftime('%Y-%m-%dT%H:%M:%SZ', at, 'unixepoch')
              FROM playback_reports r
              WHERE next_attempt_at <= ?1 AND NOT EXISTS (
                SELECT 1 FROM playback_reports earlier
@@ -348,7 +371,8 @@ fn next_due(db: &Connection, at: i64) -> Result<Option<Report>> {
                 mark_played: row.get(14)?,
                 saves_place: row.get(15)?,
                 at_unix: row.get(16)?,
-                at: row.get(17)?,
+                at_ms: row.get(17)?,
+                at: row.get(18)?,
             })
         })
         .optional()?)

@@ -2175,3 +2175,42 @@ async fn unmoved_resumed_tab_close_keeps_a_newer_place_from_another_app() {
         );
     }
 }
+
+#[tokio::test]
+async fn fractional_earlier_other_app_record_does_not_cancel_a_later_local_retry() {
+    let server = Server::start().await;
+    let media = &server.media;
+    let alice = server.sign_in_as("Alice", ALICE).await;
+    let lease = alice.lease(json!({})).await;
+    let start = now();
+    while now() == start {
+        sleep(Duration::from_millis(10)).await;
+    }
+    let earlier_sec = now();
+    let earlier_iso = format!(
+        "{}.001Z",
+        server
+            .app
+            .db
+            .read(move |db| {
+                Ok(db.query_row(
+                    "SELECT strftime('%Y-%m-%dT%H:%M:%S', ?1, 'unixepoch')",
+                    [earlier_sec],
+                    |row| row.get::<_, String>(0),
+                )?)
+            })
+            .await
+            .unwrap()
+    );
+    media.put("jf-alice", ITEM, 8_000, &earlier_iso);
+    sleep(Duration::from_millis(80)).await;
+    media.failing_places.store(1, Ordering::Relaxed);
+    alice.stop_at(&lease, 18_000, true).await;
+
+    let told = media.told(6).await;
+    assert!(told.last().unwrap().0.contains("/Stopped?"), "{told:?}");
+    let key = ("jf-alice".to_owned(), ITEM.to_owned());
+    let kept = media.places.lock().unwrap()[&key].clone();
+    assert_eq!(kept["PlaybackPositionTicks"], 180_000_000);
+    assert_eq!(alice.lease(json!({})).await["resumeMs"], 18_000);
+}

@@ -17,12 +17,12 @@ use crate::{
     auth::Session,
     error::{Error, Result},
     gate::Kind,
-    library::{Progress, find_place, require_item_id, save_progress},
+    library::{Progress, find_place, require_item_id, save_progress_at},
     reports::{self, Step},
     signing::{SigningKey, active_key},
     tracks::{self, SubtitleKind},
     upstream::{MediaAttachment, MediaSource, Trickplay, Upstream},
-    util::{is_url_safe, now, random_id},
+    util::{is_url_safe, now, now_ms, random_id},
 };
 
 /// Longer than any film with its pauses. The address in a lease cannot be
@@ -823,7 +823,8 @@ pub async fn stop(
             if current {
                 if let Some(progress) = &lease.progress {
                     // Too late to keep the place is no reason not to stop.
-                    match save_progress(db, &session.user_id, progress, now()) {
+                    let at_ms = now_ms();
+                    match save_progress_at(db, &session.user_id, progress, at_ms / 1000, at_ms) {
                         Ok(()) | Err(Error::Refused { .. }) => {}
                         Err(error) => return Err(error),
                     }

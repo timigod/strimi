@@ -82,9 +82,11 @@ function build({ root, video, canvas, track }: TheatreElements) {
   let abr: AbrState | undefined
   let choice: Choice = {}
   let savedAt = 0
-  let lastSaved: { itemId: string; positionMs: number; paused: boolean } | undefined
+  let confirmedPause: { itemId: string; positionMs: number } | undefined
   let moved = false
-  let movedSincePause = false
+  let saveSeq = 0
+  let queuedSave: { seq: number; stream: LeaseRef; at: Place; forItem: string } | undefined
+  let saving = false
   /** By the clock on the wall, which goes on while a laptop sleeps. */
   let heardAt = 0
   let timer: ReturnType<typeof setInterval> | undefined
@@ -112,9 +114,10 @@ function build({ root, video, canvas, track }: TheatreElements) {
     opening = true
     startAtMs = 0
     wantsToPlay = true
-    lastSaved = undefined
+    confirmedPause = undefined
     moved = false
-    movedSincePause = false
+    queuedSave = undefined
+    saveSeq += 1
     batch(() => {
       setLease(undefined)
       setSubtitle(undefined)
@@ -267,13 +270,20 @@ function build({ root, video, canvas, track }: TheatreElements) {
   }
 
   /** Sends what keeps the stream open, and sees to it when that comes too late. */
-  function tell(send: (stream: LeaseRef) => Promise<void>): Promise<void> {
-    const stream = held
-    if (!stream) return Promise.resolve()
+  function tellStream(stream: LeaseRef | undefined, send: (stream: LeaseRef) => Promise<void>): Promise<boolean> {
+    if (!stream) return Promise.resolve(false)
     heardAt = Date.now()
-    return send(stream).catch((error: unknown) => {
-      if (held === stream && !swapping && hasLapsed(error)) renew()
-    })
+    return send(stream).then(
+      () => true,
+      (error: unknown) => {
+        if (held === stream && !swapping && hasLapsed(error)) renew()
+        return false
+      },
+    )
+  }
+
+  function tell(send: (stream: LeaseRef) => Promise<void>): Promise<boolean> {
+    return tellStream(held, send)
   }
 
   function fail(message: string): void {
@@ -376,15 +386,33 @@ function build({ root, video, canvas, track }: TheatreElements) {
   }
 
   const unchangedPause = (at: Place): boolean =>
-    !moved || Boolean(lastSaved && at.paused && lastSaved.paused && lastSaved.itemId === itemId && !movedSincePause)
+    !moved || Boolean(confirmedPause && at.paused && confirmedPause.itemId === itemId)
+
+  async function drainSaves(): Promise<void> {
+    try {
+      while (queuedSave) {
+        const next = queuedSave
+        queuedSave = undefined
+        const ok = await tellStream(next.stream, (stream) => api.progress(stream, next.at))
+        if (ok && next.seq === saveSeq && next.at.paused) {
+          confirmedPause = { itemId: next.forItem, positionMs: next.at.positionMs }
+        }
+      }
+    } finally {
+      saving = false
+    }
+  }
 
   function save(): void {
     savedAt = now()
     const at = place()
     if (!at || !held || unchangedPause(at)) return
-    lastSaved = { itemId, positionMs: at.positionMs, paused: at.paused }
-    movedSincePause = false
-    placesSent = Promise.all([placesSent, tell((stream) => api.progress(stream, at))])
+    const seq = ++saveSeq
+    queuedSave = { seq, stream: held, at, forItem: itemId }
+    if (!saving) {
+      saving = true
+      placesSent = drainSaves()
+    }
   }
 
   /** Ends this sitting. The video element stays, empty, for the next one. */
@@ -393,9 +421,9 @@ function build({ root, video, canvas, track }: TheatreElements) {
     clearInterval(timer)
     cancelAnimationFrame(frame)
     save()
-    lastSaved = undefined
+    confirmedPause = undefined
     moved = false
-    movedSincePause = false
+    saveSeq += 1
     void release()
     // Left open, full screen would go on covering the page with an empty player.
     void leaveFullScreen()
@@ -434,7 +462,7 @@ function build({ root, video, canvas, track }: TheatreElements) {
     startAtMs = to
     setPositionMs(to)
     moved = true
-    movedSincePause = true
+    confirmedPause = undefined
     if (over) return restart()
     if (video.readyState > 0) video.currentTime = to / 1000
   }
@@ -579,7 +607,7 @@ function build({ root, video, canvas, track }: TheatreElements) {
   const on = (name: string, run: () => void): void => video.addEventListener(name, run)
   on('playing', () => {
     moved = true
-    movedSincePause = true
+    confirmedPause = undefined
     batch(() => {
       setStatus('playing')
       setWaiting(false)
@@ -600,15 +628,15 @@ function build({ root, video, canvas, track }: TheatreElements) {
   })
   on('seeking', () => feed({ type: 'idle' }))
   on('seeked', () => {
-    if (Math.abs(Math.round(video.currentTime * 1000) - (lastSaved?.positionMs ?? startAtMs)) >= 500) {
+    if (Math.abs(Math.round(video.currentTime * 1000) - (confirmedPause?.positionMs ?? startAtMs)) >= 500) {
       moved = true
-      movedSincePause = true
+      confirmedPause = undefined
     }
     follow()
   })
   on('ended', () => {
     moved = true
-    movedSincePause = true
+    confirmedPause = undefined
     feed({ type: 'idle' })
     clearInterval(timer)
     setPositionMs(durationMs())

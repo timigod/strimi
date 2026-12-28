@@ -19,7 +19,7 @@ use crate::{
     leases::{LIVE_SECONDS, renew},
     reports::{is_watched, queue_place},
     upstream::{Item, Upstream},
-    util::{is_url_safe, now},
+    util::{is_url_safe, now, now_ms},
 };
 
 const TICKS_PER_MS: i64 = 10_000;
@@ -113,13 +113,21 @@ pub fn find_place(db: &Connection, session: &Session, item: &Item) -> Result<Pla
         .prepare_cached(
             "SELECT position_ms, duration_ms FROM watch_progress
              WHERE user_id = ?1 AND item_id = ?2 AND (
-               updated_at > COALESCE(unixepoch(?3, 'subsec'), 0.0)
+               ?3 IS NULL
+               OR unixepoch(?3) IS NULL
+               OR updated_at > unixepoch(?3)
                OR (
-                 updated_at = unixepoch(?3, 'subsec')
-                 AND EXISTS (
-                   SELECT 1 FROM watch_leases
-                   WHERE upstream_user_id = ?4 AND item_id = ?2
-                     AND saved_at = updated_at AND saved_ticks = ?5
+                 updated_at = unixepoch(?3) AND (
+                   (unixepoch(?3, 'subsec') * 1000.0 < updated_at_ms AND instr(?3, '.') > 0)
+                   OR (
+                     unixepoch(?3, 'subsec') * 1000.0 = updated_at * 1000.0
+                     AND instr(?3, '.') = 0
+                     AND EXISTS (
+                       SELECT 1 FROM watch_leases
+                       WHERE upstream_user_id = ?4 AND item_id = ?2
+                         AND saved_at = updated_at AND saved_ticks = ?5
+                     )
+                   )
                  )
                )
              )",
@@ -339,7 +347,10 @@ pub async fn progress(
     let session = app.require_session(&headers).await?;
     body.check()?;
     app.db
-        .write(move |db| save_progress(db, &session.user_id, &body, now()))
+        .write(move |db| {
+            let at_ms = now_ms();
+            save_progress_at(db, &session.user_id, &body, at_ms / 1000, at_ms)
+        })
         .await?;
     app.reports.notify_one();
     Ok(StatusCode::NO_CONTENT)
@@ -347,6 +358,16 @@ pub async fn progress(
 
 /// Keeps the place, and the stream it came from, unless that stream is over.
 pub fn save_progress(db: &Connection, user_id: &str, body: &Progress, at: i64) -> Result<()> {
+    save_progress_at(db, user_id, body, at, at.saturating_mul(1000))
+}
+
+pub fn save_progress_at(
+    db: &Connection,
+    user_id: &str,
+    body: &Progress,
+    at: i64,
+    at_ms: i64,
+) -> Result<()> {
     renew(db, user_id, &body.lease_id, body.generation, at)?;
     let position_ms = body.position_ms.min(body.duration_ms);
     let (was_paused, prev_position_ms, was_watched, has_progress): (bool, i64, bool, bool) = db
@@ -369,12 +390,19 @@ pub fn save_progress(db: &Connection, user_id: &str, body: &Progress, at: i64) -
         return Ok(());
     }
     db.execute(
-        "INSERT INTO watch_progress (user_id, item_id, title, position_ms, duration_ms, updated_at)
-         SELECT user_id, item_id, ?2, ?3, ?4, ?5 FROM watch_leases WHERE lease_id = ?1
+        "INSERT INTO watch_progress (user_id, item_id, title, position_ms, duration_ms, updated_at, updated_at_ms)
+         SELECT user_id, item_id, ?2, ?3, ?4, ?5, ?6 FROM watch_leases WHERE lease_id = ?1
          ON CONFLICT (user_id, item_id) DO UPDATE SET title = excluded.title,
            position_ms = excluded.position_ms, duration_ms = excluded.duration_ms,
-           updated_at = excluded.updated_at",
-        params![body.lease_id, body.title, position_ms, body.duration_ms, at],
+           updated_at = excluded.updated_at, updated_at_ms = excluded.updated_at_ms",
+        params![
+            body.lease_id,
+            body.title,
+            position_ms,
+            body.duration_ms,
+            at,
+            at_ms
+        ],
     )?;
     queue_place(
         db,
@@ -383,5 +411,6 @@ pub fn save_progress(db: &Connection, user_id: &str, body: &Progress, at: i64) -
         body.duration_ms,
         body.paused,
         at,
+        at_ms,
     )
 }
