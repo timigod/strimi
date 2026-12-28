@@ -41,6 +41,7 @@ impl Step {
 
 pub struct Report {
     seq: i64,
+    lease_id: String,
     revision: i64,
     attempts: i64,
     pub step: Step,
@@ -152,8 +153,11 @@ fn insert(
            position_ms = excluded.position_ms, paused = excluded.paused, event = excluded.event,
            watched = excluded.watched, saves_place = excluded.saves_place OR saves_place,
            mark_played = mark_played OR excluded.mark_played,
-           at = excluded.at, revision = revision + 1, attempts = 0,
-           next_attempt_at = excluded.next_attempt_at",
+           at = CASE WHEN excluded.saves_place OR NOT saves_place THEN excluded.at ELSE at END,
+           revision = revision + 1,
+           attempts = CASE WHEN excluded.saves_place OR NOT saves_place THEN 0 ELSE attempts END,
+           next_attempt_at = CASE WHEN excluded.saves_place OR NOT saves_place
+             THEN excluded.next_attempt_at ELSE next_attempt_at END",
     )?
     .execute(params![
         lease_id,
@@ -203,11 +207,24 @@ async fn send_next(app: &App) -> Result<bool> {
             Ok(item) => {
                 let theirs = item.user_data.unwrap_or_default();
                 let date = theirs.last_played_date.clone();
+                let their_ticks = theirs.playback_position_ticks;
+                let user_id = report.viewer.user_id.clone();
+                let item_id = report.item_id.clone();
                 let at_unix = report.at_unix;
                 let retry = report.attempts > 0;
                 let newer = app
                     .db
-                    .read(move |db| superseded(db, date.as_deref(), at_unix, retry))
+                    .read(move |db| {
+                        superseded(
+                            db,
+                            user_id.as_deref(),
+                            &item_id,
+                            date.as_deref(),
+                            their_ticks,
+                            at_unix,
+                            retry,
+                        )
+                    })
                     .await?;
                 if newer {
                     let act = if (report.watched || report.mark_played) && !theirs.played {
@@ -231,12 +248,14 @@ async fn send_next(app: &App) -> Result<bool> {
     } else {
         upstream.report_session(&report).await
     };
+    let saved_full = matches!(action, SaveAction::Full) && lookup_err.is_none();
     let saved = match (lookup_err, action) {
         (Some(error), _) => Err(error),
         (None, SaveAction::None) => Ok(()),
         (None, SaveAction::Full) => upstream.save_place(&report).await,
         (None, SaveAction::MarkPlayed) => upstream.mark_played(&report).await,
     };
+    let recorded_save = saved_full && saved.is_ok();
     let sent = told.and(saved);
     if let Err(error) = &sent {
         eprintln!("a playback report did not arrive: {error}");
@@ -245,33 +264,57 @@ async fn send_next(app: &App) -> Result<bool> {
     // more. And what was refused, for a title now gone, always will be.
     let done = matches!(sent, Ok(()) | Err(Error::Refused { .. })) || report.step == Step::Start;
     app.db
-        .write(move |db| settle(db, &report, done, now()))
+        .write(move |db| settle(db, &report, done, recorded_save, now()))
         .await?;
     Ok(true)
 }
 
-/// True when the media server already holds a newer place than this report,
-/// or a tied place on a retry.
-fn superseded(db: &Connection, theirs: Option<&str>, at_unix: i64, retry: bool) -> Result<bool> {
+/// True when the media server already holds a newer place than this report, or
+/// a same-second retry whose upstream value did not come from our own earlier save.
+fn superseded(
+    db: &Connection,
+    upstream_user_id: Option<&str>,
+    item_id: &str,
+    theirs: Option<&str>,
+    their_ticks: i64,
+    at_unix: i64,
+    retry: bool,
+) -> Result<bool> {
     let Some(date) = theirs else {
         return Ok(false);
     };
     let their_at: Option<f64> =
         db.query_row("SELECT unixepoch(?1, 'subsec')", [date], |row| row.get(0))?;
-    Ok(their_at.is_some_and(|t| {
-        if retry {
-            t >= at_unix as f64
-        } else {
-            t > at_unix as f64
-        }
-    }))
+    let Some(t) = their_at else {
+        return Ok(false);
+    };
+    if t > at_unix as f64 {
+        return Ok(true);
+    }
+    if retry && t == at_unix as f64 {
+        let ours_earlier: bool = upstream_user_id
+            .map(|uid| {
+                db.query_row(
+                    "SELECT EXISTS (
+                       SELECT 1 FROM watch_leases
+                       WHERE upstream_user_id = ?1 AND item_id = ?2
+                         AND saved_at = ?3 AND saved_ticks = ?4)",
+                    params![uid, item_id, at_unix, their_ticks],
+                    |row| row.get(0),
+                )
+            })
+            .transpose()?
+            .unwrap_or(false);
+        return Ok(!ours_earlier);
+    }
+    Ok(false)
 }
 
 /// The reports of one lease go out in order: nothing plays before it started.
 fn next_due(db: &Connection, at: i64) -> Result<Option<Report>> {
     Ok(db
         .prepare_cached(
-            "SELECT seq, revision, attempts, step, upstream_user_id, device_id, item_id,
+            "SELECT seq, lease_id, revision, attempts, step, upstream_user_id, device_id, item_id,
                media_source_id, play_session_id, position_ms, paused, event, watched,
                mark_played, saves_place, at, strftime('%Y-%m-%dT%H:%M:%SZ', at, 'unixepoch')
              FROM playback_reports r
@@ -283,34 +326,52 @@ fn next_due(db: &Connection, at: i64) -> Result<Option<Report>> {
         .query_row([at], |row| {
             Ok(Report {
                 seq: row.get(0)?,
-                revision: row.get(1)?,
-                attempts: row.get(2)?,
-                step: match row.get::<_, String>(3)?.as_str() {
+                lease_id: row.get(1)?,
+                revision: row.get(2)?,
+                attempts: row.get(3)?,
+                step: match row.get::<_, String>(4)?.as_str() {
                     "start" => Step::Start,
                     "progress" => Step::Progress,
                     _ => Step::Stop,
                 },
                 viewer: Viewer {
-                    user_id: row.get(4)?,
-                    device_id: row.get(5)?,
+                    user_id: row.get(5)?,
+                    device_id: row.get(6)?,
                 },
-                item_id: row.get(6)?,
-                media_source_id: row.get(7)?,
-                play_session_id: row.get(8)?,
-                position_ms: row.get(9)?,
-                paused: row.get(10)?,
-                event: row.get(11)?,
-                watched: row.get(12)?,
-                mark_played: row.get(13)?,
-                saves_place: row.get(14)?,
-                at_unix: row.get(15)?,
-                at: row.get(16)?,
+                item_id: row.get(7)?,
+                media_source_id: row.get(8)?,
+                play_session_id: row.get(9)?,
+                position_ms: row.get(10)?,
+                paused: row.get(11)?,
+                event: row.get(12)?,
+                watched: row.get(13)?,
+                mark_played: row.get(14)?,
+                saves_place: row.get(15)?,
+                at_unix: row.get(16)?,
+                at: row.get(17)?,
             })
         })
         .optional()?)
 }
 
-fn settle(db: &Connection, report: &Report, done: bool, at: i64) -> Result<()> {
+fn settle(
+    db: &Connection,
+    report: &Report,
+    done: bool,
+    recorded_save: bool,
+    at: i64,
+) -> Result<()> {
+    if recorded_save {
+        let ticks = if report.watched {
+            0
+        } else {
+            report.position_ms.saturating_mul(10_000)
+        };
+        db.execute(
+            "UPDATE watch_leases SET saved_at = ?2, saved_ticks = ?3 WHERE lease_id = ?1",
+            params![report.lease_id, report.at_unix, ticks],
+        )?;
+    }
     // A newer place that took this row over meanwhile is still to be sent.
     if !done {
         db.execute(

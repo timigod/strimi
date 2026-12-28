@@ -332,24 +332,32 @@ pub async fn progress(
 /// Keeps the place, and the stream it came from, unless that stream is over.
 pub fn save_progress(db: &Connection, user_id: &str, body: &Progress, at: i64) -> Result<()> {
     renew(db, user_id, &body.lease_id, body.generation, at)?;
+    let position_ms = body.position_ms.min(body.duration_ms);
+    let (was_paused, prev_position_ms, was_watched): (bool, i64, bool) = db.query_row(
+        "SELECT paused, position_ms, watched FROM watch_leases WHERE lease_id = ?1",
+        [&body.lease_id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    // Closing or refreshing an unchanged paused tab must not re-date our place over another app's.
+    if was_paused
+        && body.paused
+        && position_ms == prev_position_ms
+        && is_watched(position_ms, body.duration_ms) == was_watched
+    {
+        return Ok(());
+    }
     db.execute(
         "INSERT INTO watch_progress (user_id, item_id, title, position_ms, duration_ms, updated_at)
-         SELECT user_id, item_id, ?2, MIN(?3, ?4), ?4, ?5 FROM watch_leases WHERE lease_id = ?1
+         SELECT user_id, item_id, ?2, ?3, ?4, ?5 FROM watch_leases WHERE lease_id = ?1
          ON CONFLICT (user_id, item_id) DO UPDATE SET title = excluded.title,
            position_ms = excluded.position_ms, duration_ms = excluded.duration_ms,
            updated_at = excluded.updated_at",
-        params![
-            body.lease_id,
-            body.title,
-            body.position_ms,
-            body.duration_ms,
-            at
-        ],
+        params![body.lease_id, body.title, position_ms, body.duration_ms, at],
     )?;
     queue_place(
         db,
         &body.lease_id,
-        body.position_ms.min(body.duration_ms),
+        position_ms,
         body.duration_ms,
         body.paused,
         at,

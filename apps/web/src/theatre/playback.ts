@@ -82,6 +82,7 @@ function build({ root, video, canvas, track }: TheatreElements) {
   let abr: AbrState | undefined
   let choice: Choice = {}
   let savedAt = 0
+  let lastSaved: { leaseId: string; positionMs: number; paused: boolean } | undefined
   /** By the clock on the wall, which goes on while a laptop sleeps. */
   let heardAt = 0
   let timer: ReturnType<typeof setInterval> | undefined
@@ -369,10 +370,15 @@ function build({ root, video, canvas, track }: TheatreElements) {
     return isLook ? undefined : { title, positionMs, durationMs, paused: video.paused }
   }
 
+  const unchangedPause = (at: Place): boolean =>
+    Boolean(held && lastSaved && at.paused && lastSaved.paused && lastSaved.leaseId === held.leaseId && lastSaved.positionMs === at.positionMs)
+
   function save(): void {
     savedAt = now()
     const at = place()
-    if (at) placesSent = Promise.all([placesSent, tell((stream) => api.progress(stream, at))])
+    if (!at || !held || unchangedPause(at)) return
+    lastSaved = { leaseId: held.leaseId, positionMs: at.positionMs, paused: at.paused }
+    placesSent = Promise.all([placesSent, tell((stream) => api.progress(stream, at))])
   }
 
   /** Ends this sitting. The video element stays, empty, for the next one. */
@@ -381,6 +387,7 @@ function build({ root, video, canvas, track }: TheatreElements) {
     clearInterval(timer)
     cancelAnimationFrame(frame)
     save()
+    lastSaved = undefined
     void release()
     // Left open, full screen would go on covering the page with an empty player.
     void leaveFullScreen()
@@ -609,7 +616,9 @@ function build({ root, video, canvas, track }: TheatreElements) {
   new ResizeObserver(measure).observe(video)
 
   addEventListener('pagehide', () => {
-    if (held) api.stopNow(held, place())
+    if (!held) return
+    const at = place()
+    api.stopNow(held, at && !unchangedPause(at) ? at : undefined)
   })
   addEventListener('pageshow', (event) => {
     // Came back from the browser's cache, and its stream was stopped on the way out.
