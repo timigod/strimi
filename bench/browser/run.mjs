@@ -12,7 +12,7 @@ import { startMediaServer } from '../lib/media-server.mjs'
 import { main, round } from '../lib/report.mjs'
 import { client, startStrimi } from '../lib/strimi.mjs'
 import { anotherApp, darkAndLight, edges, endOfFilm, fullScreen, longSilence, lostPicture, mouseDrags, quickChoices, slowStart, subtitlesOnAPhone, timeline } from './one-thing.mjs'
-import { manyTracks, waysOut } from './real-files.mjs'
+import { manyTracks, sessionRanOut, signUnderTheTitle, waysOut, wordsBesideThePanel } from './real-files.mjs'
 import { recovery, revocation } from './slow-network.mjs'
 import { walk } from './walk.mjs'
 
@@ -147,6 +147,9 @@ await main('browser', 240_000, async ({ check, measured }) => {
       [strimi, media, engine, 'phone', manyTracks],
       [strimi, media, engine, 'desktop', manyTracks],
       [strimi, media, engine, 'desktop', waysOut],
+      [strimi, media, engine, 'phone', signUnderTheTitle],
+      [strimi, media, engine, 'desktop', wordsBesideThePanel],
+      [strimi, media, engine, 'phone', sessionRanOut],
     ])
     // Only hls.js has a patience of its own to set. First, because it only waits.
     runs.unshift([strimi, media, 'chromium', 'desktop', slowStart])

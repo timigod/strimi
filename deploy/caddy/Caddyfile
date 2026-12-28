@@ -66,6 +66,8 @@
 			header_up -X-Forwarded-For
 			header_up -X-Forwarded-Host
 			header_up -X-Forwarded-Proto
+			header_up -X-Forwarded-Method
+			header_up -X-Forwarded-Uri
 
 			# What the media server says about its answer is not trusted. The type
 			# comes from the signed address, and nothing it sends can run as a

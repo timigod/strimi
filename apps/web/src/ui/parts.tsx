@@ -1,7 +1,7 @@
-import { For } from 'solid-js'
+import { For, Show } from 'solid-js'
 import type { JSX } from 'solid-js'
 import type { Title } from '../api.ts'
-import { watch } from '../router.ts'
+import { watch, wayOut } from '../router.ts'
 import { raiseToasts } from './toasts.tsx'
 
 /** A colour that belongs to a title for good, made from its name. */
@@ -62,6 +62,11 @@ export function Segments<T extends string>(props: {
       </div>
     </fieldset>
   )
+}
+
+/** Only there when the program that opened this one has a player of its own. */
+export function OtherPlayer(): JSX.Element {
+  return <Show when={wayOut('fallback', '/watch')}>{(path) => <a class="link small" href={path()}>Switch to classic player</a>}</Show>
 }
 
 export interface DialogHandle {

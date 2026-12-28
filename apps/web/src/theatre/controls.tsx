@@ -4,9 +4,9 @@ import {
 import type { GestureEvent, GestureState, Quality } from '@strimi/core'
 import { batch, createEffect, createMemo, createSignal, For, onCleanup, onMount, Show } from 'solid-js'
 import type { JSX } from 'solid-js'
-import { leaveWatching, wayOut } from '../router.ts'
+import { leaveWatching } from '../router.ts'
 import * as icons from '../ui/icons.tsx'
-import { clock, Segments, share } from '../ui/parts.tsx'
+import { clock, OtherPlayer, Segments, share } from '../ui/parts.tsx'
 import { SubtitleControls, SubtitleStage } from '../ui/subtitles.tsx'
 import type { Playback } from './playback.ts'
 
@@ -441,9 +441,4 @@ function QualityPanel(props: { playback: Playback }): JSX.Element {
       <OtherPlayer />
     </div>
   )
-}
-
-/** Only there when the program that opened this one has a player of its own. */
-function OtherPlayer(): JSX.Element {
-  return <Show when={wayOut('fallback', '/watch')}>{(path) => <a class="link small" href={path()}>Switch to classic player</a>}</Show>
 }

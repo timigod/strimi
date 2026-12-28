@@ -1,7 +1,8 @@
 import { createEffect, createResource, createSignal, on, onCleanup, Show, untrack } from 'solid-js'
 import type { Component, JSX } from 'solid-js'
-import { leaveWatching, showPage, watching } from '../router.ts'
+import { leaveWatching, showPage, watching, wayOut } from '../router.ts'
 import { user } from '../store.ts'
+import { OtherPlayer } from '../ui/parts.tsx'
 import type { Playback } from './playback.ts'
 
 export interface TheatreElements {
@@ -76,7 +77,12 @@ export function TheatreHost(): JSX.Element {
   )
 }
 
+/**
+ * Somebody whom another program sent here may have no code to sign in with, so
+ * the ways back to that program are offered too.
+ */
 function Waiting(props: { failed: boolean; retry: () => void }): JSX.Element {
+  const canGoBack = () => props.failed || wayOut('back', '/app') !== undefined
   return (
     <Show when={props.failed || user() === null} fallback={<div class="spinner" role="status" aria-label="Loading" />}>
       <div class="notice">
@@ -85,8 +91,14 @@ function Waiting(props: { failed: boolean; retry: () => void }): JSX.Element {
           <Show when={props.failed}>
             <button class="button primary" type="button" onClick={() => props.retry()}>Try again</button>
           </Show>
-          <button class="button" type="button" onClick={props.failed ? leaveWatching : showPage}>{props.failed ? 'Go back' : 'Sign in'}</button>
+          <Show when={canGoBack()}>
+            <button class="button" classList={{ primary: !props.failed }} type="button" onClick={leaveWatching}>Go back</button>
+          </Show>
+          <Show when={!props.failed}>
+            <button class="button" type="button" onClick={showPage}>Sign in</button>
+          </Show>
         </div>
+        <OtherPlayer />
       </div>
     </Show>
   )

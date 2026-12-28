@@ -408,6 +408,23 @@ impl Server {
         self.enter(&code).await
     }
 
+    /// Another program sends somebody here.
+    async fn hand_over(&self, name: &str, user: &str) -> (u16, Value) {
+        let request = self
+            .http
+            .post(format!("{}/api/internal/viewer-handoff", self.origin))
+            .header("x-strimi-gate-secret", GATE_SECRET)
+            .json(&json!({ "name": name, "upstreamUserId": user }));
+        let answer = request.send().await.unwrap();
+        (answer.status().as_u16(), answer.json().await.unwrap())
+    }
+
+    async fn handed_over(&self, name: &str, user: &str) -> Person {
+        let (status, answer) = self.hand_over(name, user).await;
+        assert_eq!(status, 201, "{answer}");
+        self.enter(answer["code"].as_str().unwrap()).await
+    }
+
     async fn enter(&self, code: &str) -> Person {
         let response = self
             .http
@@ -1616,15 +1633,17 @@ async fn another_program_can_hand_somebody_over() {
         .json(&json!({ "code": code }));
     assert_eq!(again.send().await.unwrap().status(), 401);
 
-    // Known by who they are there, whatever they are called now.
+    // Known by who they are there, and called what they are called now.
     let (_, renamed) = hand(GATE_SECRET, "Alice B", "jf-alice").await;
     let same = server.enter(renamed["code"].as_str().unwrap()).await;
-    assert_eq!(same.json("/api/session").await, me);
+    let me = json!({ "user": { "name": "Alice B", "role": "friend" } });
+    for person in [&same, &alice] {
+        assert_eq!(person.json("/api/session").await, me);
+    }
     alice.lease(json!({})).await;
     assert!(!server.media.requests("/Users/jf-alice/Items/").is_empty());
 
     for (name, user, status, code) in [
-        ("Alice", "jf-bob", 409, "name_taken"),
         ("Carol", "nobody", 404, "viewer_not_found"),
         ("Carol", "a/../b", 400, "bad_viewer"),
         (" ", "jf-carol", 400, "bad_viewer"),
@@ -1638,6 +1657,152 @@ async fn another_program_can_hand_somebody_over() {
         .post(format!("{}/api/internal/viewer-handoff", closed.origin))
         .header("x-strimi-gate-secret", "")
         .json(&json!({ "name": "Alice", "upstreamUserId": "jf-alice" }));
+    assert_eq!(request.send().await.unwrap().status(), 403);
+}
+
+#[tokio::test]
+async fn two_people_with_one_name_stay_two_people() {
+    let server = Server::start().await;
+    let first = server.handed_over("Sam", "jf-sam").await;
+    let second = server.handed_over("Sam", "jf-other-sam").await;
+    let me = json!({ "user": { "name": "Sam", "role": "friend" } });
+    for sam in [&first, &second] {
+        assert_eq!(sam.json("/api/session").await, me);
+    }
+    let users: i64 = server
+        .app
+        .db
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT COUNT(DISTINCT id) FROM users WHERE name = 'Sam'
+                   AND upstream_user_id IN ('jf-sam', 'jf-other-sam')",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(users, 2);
+
+    // Each has a place of their own.
+    let lease = first.lease(json!({})).await;
+    first.at(&lease, 9_000, true).await;
+    let mine = first.json("/api/activity").await;
+    assert_eq!(mine["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(second.json("/api/activity").await["rows"], json!([]));
+    let theirs = second.lease(json!({})).await;
+    assert_eq!(theirs["resumeMs"], 0);
+    assert_eq!(first.lease(json!({})).await["resumeMs"], 9_000);
+    for user in ["jf-sam", "jf-other-sam"] {
+        let asked = server.media.requests(&format!("/Users/{user}/Items/"));
+        assert!(!asked.is_empty(), "{user}");
+    }
+
+    // And streams of their own, that the other one cannot reach.
+    let segment = server.first_segment(&theirs).await;
+    let revoke = format!(
+        "/api/watch/leases/{}/revoke",
+        theirs["leaseId"].as_str().unwrap()
+    );
+    assert_eq!(first.status(Method::POST, &revoke, json!(null)).await, 404);
+    let everywhere = first.status(Method::POST, "/api/session/everywhere", json!(null));
+    assert_eq!(everywhere.await, 204);
+    assert_eq!(server.status(&segment).await, 200);
+    assert_eq!(second.json("/api/session").await, me);
+
+    // From the command line that name alone does not say who is meant.
+    for (user, expected) in [(None, "name_shared"), (Some("jf-third-sam"), "name_taken")] {
+        let made = server
+            .app
+            .db
+            .write(move |db| create_sign_in_code(db, "Sam", user))
+            .await;
+        assert_eq!(code(made), Some(expected));
+    }
+}
+
+#[tokio::test]
+async fn another_program_can_end_everything_of_one_viewer() {
+    let server = Server::start().await;
+    let revoke = |secret: Option<&'static str>, body: Value| {
+        let mut request = server
+            .http
+            .post(format!("{}/api/internal/viewer-revoke", server.origin))
+            .json(&body);
+        if let Some(secret) = secret {
+            request = request.header("x-strimi-gate-secret", secret);
+        }
+        async move { request.send().await.unwrap().status().as_u16() }
+    };
+    let alice = server.handed_over("Alice", "jf-alice").await;
+    let phone = server.handed_over("Alice", "jf-alice").await;
+    let bob = server.handed_over("Bob", "jf-bob").await;
+    let lease = alice.lease(json!({})).await;
+    let segment = server.first_segment(&lease).await;
+    let bobs = bob.lease(json!({})).await;
+    let bobs_segment = server.first_segment(&bobs).await;
+    let (_, waiting) = server.hand_over("Alice", "jf-alice").await;
+
+    let body = json!({ "upstreamUserId": "jf-alice" });
+    for secret in [None, Some(""), Some("wrong")] {
+        assert_eq!(revoke(secret, body.clone()).await, 403);
+    }
+    for (body, status) in [
+        (json!({ "upstreamUserId": "a/../b" }), 400),
+        (
+            json!({ "upstreamUserId": "jf-alice", "name": "Alice" }),
+            422,
+        ),
+        (json!({}), 422),
+        (json!({ "upstreamUserId": "jf-never-here" }), 204),
+    ] {
+        assert_eq!(revoke(Some(GATE_SECRET), body).await, status);
+    }
+    assert_eq!(server.status(&segment).await, 200, "nothing has ended yet");
+
+    // The same answer again when there is nothing left to end.
+    for _ in 0..2 {
+        assert_eq!(revoke(Some(GATE_SECRET), body.clone()).await, 204);
+    }
+    let nobody = json!({ "user": null });
+    for person in [&alice, &phone] {
+        assert_eq!(person.json("/api/session").await, nobody);
+        let beat = person.status(Method::POST, "/api/watch/heartbeat", reference(&lease));
+        assert_eq!(beat.await, 401);
+    }
+    assert_eq!(server.status(&segment).await, 403);
+    assert_eq!(server.gate_status(&segment).await, 403);
+    let stops = server.stops(1).await;
+    assert_eq!(parameter("playSessionId", &stops[0]), "play-1");
+    let late = server
+        .http
+        .post(format!("{}/api/session", server.origin))
+        .json(&json!({ "code": waiting["code"] }));
+    assert_eq!(
+        late.send().await.unwrap().status(),
+        401,
+        "a code from before"
+    );
+
+    // Bob watches on.
+    let me = json!({ "user": { "name": "Bob", "role": "friend" } });
+    assert_eq!(bob.json("/api/session").await, me);
+    let beat = bob.status(Method::POST, "/api/watch/heartbeat", reference(&bobs));
+    assert_eq!(beat.await, 204);
+    assert_eq!(server.status(&bobs_segment).await, 200);
+    assert_eq!(server.stops(1).await.len(), 1);
+
+    // Handed over again, Alice is back, and what was open stays closed.
+    let back = server.handed_over("Alice", "jf-alice").await;
+    assert_ne!(back.json("/api/session").await, nobody);
+    assert_eq!(server.status(&segment).await, 403);
+
+    let closed = Server::with(|config| config.gate_secret = None).await;
+    let request = closed
+        .http
+        .post(format!("{}/api/internal/viewer-revoke", closed.origin))
+        .header("x-strimi-gate-secret", "")
+        .json(&body);
     assert_eq!(request.send().await.unwrap().status(), 403);
 }
 

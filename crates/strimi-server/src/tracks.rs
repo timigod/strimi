@@ -124,11 +124,16 @@ pub struct Subtitle<'a> {
 }
 
 /// The sound a film starts with. Files often mark the dub of whoever made them,
-/// so English comes first where there is any, and commentary comes last.
+/// so English comes first where there is any. A track that describes the picture
+/// only plays by itself when no other tells the film, and commentary comes last.
 pub fn default_audio(source: &MediaSource) -> Option<i32> {
     let marked = source.default_audio_stream_index;
     let all: Vec<_> = audio(&source.media_streams).collect();
-    let films: Vec<_> = all.iter().copied().filter(|one| !commentary(one)).collect();
+    let (described, films): (Vec<_>, Vec<_>) = all
+        .iter()
+        .copied()
+        .filter(|one| !commentary(one))
+        .partition(|one| description(one));
     let english: Vec<_> = films
         .iter()
         .copied()
@@ -143,6 +148,7 @@ pub fn default_audio(source: &MediaSource) -> Option<i32> {
     };
     best(&english)
         .or_else(|| best(&films))
+        .or_else(|| best(&described))
         .or_else(|| best(&all))
         .or(marked)
 }
@@ -156,6 +162,8 @@ pub fn audio_tracks(streams: &[MediaStream]) -> Vec<(&MediaStream, String)> {
             let name = language(stream).unwrap_or_else(|| format!("Audio {}", at + 1));
             let detail = if commentary(stream) {
                 Some("Commentary".to_owned())
+            } else if description(stream) {
+                Some("Audio description".to_owned())
             } else {
                 channels(stream)
             };
@@ -311,6 +319,25 @@ fn channels(stream: &MediaStream) -> Option<String> {
 
 fn commentary(stream: &MediaStream) -> bool {
     mentions(stream, &["commentary", "commentaries"])
+}
+
+/// Whether a voice says what can be seen, for people who cannot see it.
+fn description(stream: &MediaStream) -> bool {
+    names(stream).any(|name| {
+        let all: Vec<_> = words(name).filter(|word| !word.is_empty()).collect();
+        let text = format!(" {} ", all.join(" "));
+        [
+            " audio description ",
+            " audio described ",
+            " audiodescription ",
+            " visually impaired ",
+            " descriptive ",
+        ]
+        .iter()
+        .any(|phrase| text.contains(phrase))
+            // Only in capitals. In small letters it is a word like any other.
+            || name.split(|letter: char| !letter.is_alphanumeric()).any(|word| word == "AD")
+    })
 }
 
 fn purpose(stream: &MediaStream) -> Purpose {
@@ -600,6 +627,43 @@ mod tests {
             let streams: Vec<_> = streams.into_iter().cloned().collect();
             let source = source(marked, &streams);
             assert_eq!(default_audio(&source), expected, "{streams:?}");
+        }
+    }
+
+    #[test]
+    fn a_described_track_is_named_and_never_starts_before_an_ordinary_one() {
+        let described = sound("eng", "Audio Description", 2, "English - Stereo");
+        let surround = sound("eng", "GRP", 6, "English");
+        let stereo = sound("eng", "GRP", 2, "English - Stereo");
+        let korean = sound("kor", "", 2, "Korean");
+        let commentary = sound("eng", "Commentary", 2, "English - Default");
+        for (marked, streams, expected) in [
+            (None, vec![&described, &surround], 2),
+            (None, vec![&described, &stereo, &surround], 2),
+            (Some(1), vec![&described, &surround], 2),
+            (None, vec![&described, &korean], 2),
+            (Some(1), vec![&commentary, &described], 2),
+            (None, vec![&described], 1),
+        ] {
+            let streams: Vec<_> = streams.into_iter().cloned().collect();
+            let source = source(marked, &streams);
+            assert_eq!(default_audio(&source), Some(expected), "{streams:?}");
+        }
+
+        for (title, expected) in [
+            ("Audio Description", "English, Audio description"),
+            ("English [Audio-Described]", "English, Audio description"),
+            ("Audiodescription", "English, Audio description"),
+            ("For the visually impaired", "English, Audio description"),
+            ("Descriptive Video Service", "English, Audio description"),
+            ("GRP (AD) 2.0", "English, Audio description"),
+            ("Commentary, AD", "English, Commentary"),
+            ("Ad free", "English, Stereo"),
+            ("ADR mix", "English, Stereo"),
+            ("Audio, no description", "English, Stereo"),
+        ] {
+            let source = source(None, &[sound("eng", title, 2, "English")]);
+            assert_eq!(sounds(&source), [expected], "{title}");
         }
     }
 

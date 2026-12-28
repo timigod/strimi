@@ -144,6 +144,12 @@ const NAME_TAKEN: Error = Error::new(
     "That name belongs to somebody else on the media server.",
 );
 
+const NAME_SHARED: Error = Error::new(
+    StatusCode::CONFLICT,
+    "name_shared",
+    "More than one person has that name. Say which user of the media server it is.",
+);
+
 /// A single-use code that signs its person in within fifteen minutes.
 /// The first code ever made belongs to the owner.
 pub fn create_sign_in_code(
@@ -180,15 +186,18 @@ fn find_or_create_user(
     if let Some(id) = linked {
         return Ok(id);
     }
-    let known: Option<(String, Option<String>)> = db
-        .query_row(
-            "SELECT id, upstream_user_id FROM users WHERE name = ?1 AND role <> 'guest'",
-            [name],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?;
-    let id = match known {
-        Some((_, Some(_))) if upstream_user_id.is_some() => return Err(NAME_TAKEN),
+    let mut known: Vec<(String, Option<String>)> = db
+        .prepare("SELECT id, upstream_user_id FROM users WHERE name = ?1 AND role <> 'guest'")?
+        .query_map([name], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    if upstream_user_id.is_some() && known.iter().any(|(_, linked)| linked.is_some()) {
+        return Err(NAME_TAKEN);
+    }
+    // People who were handed over can share a name, and then it says nothing.
+    if known.len() > 1 {
+        return Err(NAME_SHARED);
+    }
+    let id = match known.pop() {
         Some((id, _)) => id,
         None => create_user(db, name, role)?,
     };
@@ -198,6 +207,28 @@ fn find_or_create_user(
             params![id, upstream_user_id],
         )?;
     }
+    Ok(id)
+}
+
+/// Another program says who somebody is by their id on the media server, and
+/// nothing else counts. Their name is only what they are called today, so two
+/// people may share one, and nobody is ever found by it.
+fn find_or_create_viewer(db: &Connection, name: &str, upstream_user_id: &str) -> Result<String> {
+    let known: Option<String> = db
+        .query_row(
+            "UPDATE users SET name = ?2 WHERE upstream_user_id = ?1 RETURNING id",
+            [upstream_user_id, name],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(id) = known {
+        return Ok(id);
+    }
+    let id = create_user(db, name, "friend")?;
+    db.execute(
+        "UPDATE users SET upstream_user_id = ?2 WHERE id = ?1",
+        [&id, upstream_user_id],
+    )?;
     Ok(id)
 }
 
@@ -243,12 +274,64 @@ pub async fn viewer_handoff(
     let code = app
         .db
         .write(move |db| {
-            let user_id = find_or_create_user(db, &name, Some(&upstream_user_id), "friend")?;
+            let user_id = find_or_create_viewer(db, &name, &upstream_user_id)?;
             issue_code(db, &user_id, expires_at)
         })
         .await?;
     let answer = json!({ "code": code, "expiresAt": expires_at });
     Ok((StatusCode::CREATED, Json(answer)).into_response())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Revocation {
+    upstream_user_id: String,
+}
+
+/// Lets that program end everything somebody has open here, for when they lose
+/// their place there. Somebody never seen here has nothing to end.
+pub async fn viewer_revoke(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Json(body): Json<Revocation>,
+) -> Result<StatusCode> {
+    app.require_gate_secret(&headers)?;
+    let upstream_user_id = upstream_id(&body.upstream_user_id).ok_or(Error::bad_request(
+        "bad_viewer",
+        "Give a user of the media server.",
+    ))?;
+    app.db
+        .write(move |db| {
+            let user_id: Option<String> = db
+                .query_row(
+                    "SELECT id FROM users WHERE upstream_user_id = ?1",
+                    [upstream_user_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(user_id) = user_id else {
+                return Ok(());
+            };
+            // A code that is still on its way would sign them straight back in.
+            db.execute(
+                "UPDATE sign_in_codes SET used_at = ?2 WHERE user_id = ?1 AND used_at IS NULL",
+                params![user_id, now()],
+            )?;
+            end_everywhere(db, &user_id)
+        })
+        .await?;
+    app.stops.notify_one();
+    app.reports.notify_one();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Ends every session of one person, and everything they are playing.
+fn end_everywhere(db: &Connection, user_id: &str) -> Result<()> {
+    db.execute(
+        "UPDATE users SET revocation_epoch = revocation_epoch + 1 WHERE id = ?1",
+        [user_id],
+    )?;
+    leases::revoke_where(db, "user_id", user_id)
 }
 
 fn random_code() -> String {
@@ -379,13 +462,7 @@ pub async fn sign_out_everywhere(
 ) -> Result<Response> {
     let session = app.require_session(&headers).await?;
     app.db
-        .write(move |db| {
-            db.execute(
-                "UPDATE users SET revocation_epoch = revocation_epoch + 1 WHERE id = ?1",
-                [&session.user_id],
-            )?;
-            leases::revoke_where(db, "user_id", &session.user_id)
-        })
+        .write(move |db| end_everywhere(db, &session.user_id))
         .await?;
     app.stops.notify_one();
     app.reports.notify_one();

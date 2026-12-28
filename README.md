@@ -73,6 +73,20 @@ curl http://127.0.0.1:8640/api/internal/viewer-handoff \
   -d '{"name": "Ada", "upstreamUserId": "4c9505fcd3a342b4b9eb64e957985eb8"}'
 ```
 
+The id alone says who it is. The name is what Strimi calls them from then on, and
+two people can have the same one.
+
+When somebody loses their place in that program, it can end everything they have
+open here. They are signed out on every device and their streams stop:
+
+```sh
+curl http://127.0.0.1:8640/api/internal/viewer-revoke \
+  -H "X-Strimi-Gate-Secret: $STRIMI_GATE_SECRET" -H 'Content-Type: application/json' \
+  -d '{"upstreamUserId": "4c9505fcd3a342b4b9eb64e957985eb8"}'
+```
+
+It answers 204, also for somebody who was never here. They can be handed over again.
+
 Keep `/api/internal` off the public address. The Caddyfile above does.
 
 A page on the same site can open `/app/watch/<id>` with two addresses of its own:
@@ -82,7 +96,9 @@ A page on the same site can open `/app/watch/<id>` with two addresses of its own
 | `?back=/app/...` | Where Back leads |
 | `?fallback=/watch/...` | Another player, offered under Quality and when a film does not play |
 
-Each has to be a plain path that starts as shown. Anything else is ignored.
+Both are offered as well when somebody is no longer signed in. Each has to be a
+plain path that starts as shown, with no slash, backslash or percent sign in code.
+Anything else is ignored.
 
 ### Container
 
@@ -125,11 +141,12 @@ first tap, and lets quality or subtitles change without closing the player.
 code, gzipped. The player arrives when somebody presses play.
 
 **Sound and subtitles to start with.** English sound comes before a dub that the
-file marks, and commentary is never picked while there is anything else. Without
-English, the file decides. Subtitles start in English when the sound is in
-another language. With English sound, only a track of signs and foreign lines is
-on, or an English one that the file marks. Names say the language and what sets
-a track apart, never what the file calls it.
+file marks. A track that describes the picture is only picked when there is no
+ordinary one, and commentary when there is nothing else. Without English, the
+file decides. Subtitles start in English when the sound is in another language.
+With English sound, only a track of signs and foreign lines is on, or an English
+one that the file marks. Names say the language and what sets a track apart,
+never what the file calls it.
 
 **Subtitles.** Plain ones are drawn by the app in the size and style you pick.
 Styled ones (ASS and SSA) are drawn on a canvas with the browser's own text, in

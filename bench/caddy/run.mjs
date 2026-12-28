@@ -108,7 +108,7 @@ await main('caddy', 60_000, async ({ check, measured }) => {
 
     await (await fetch(site + segment, { headers: {
       'X-Strimi-Gate-Secret': 'mine', 'X-Emby-Token': 'mine', 'X-Emby-Authorization': 'mine', 'X-MediaBrowser-Token': 'mine',
-      'X-Forwarded-For': '10.0.0.1', 'X-Forwarded-Host': 'mine', 'X-Forwarded-Proto': 'mine', 'X-Gate-Content-Type': 'text/html',
+      'X-Forwarded-For': '10.0.0.1', 'X-Forwarded-Host': 'mine', 'X-Forwarded-Proto': 'mine', 'X-Forwarded-Method': 'mine', 'X-Forwarded-Uri': '/mine', 'X-Gate-Content-Type': 'text/html',
     } })).arrayBuffer()
     const names = forUpstream().at(-1).headerNames.filter((name) => name.startsWith('x-'))
     check('no header a browser makes up reaches the media server', names.length === 0, names)
@@ -119,6 +119,11 @@ await main('caddy', 60_000, async ({ check, measured }) => {
       check(name, answer.status === status && forUpstream().length === before, answer.status)
     }
     await refusals('the gate cannot be reached from outside', 404, '/api/internal/stream-gate', { headers: { 'X-Strimi-Gate-Secret': GATE_SECRET } })
+    for (const name of ['viewer-handoff', 'viewer-revoke']) {
+      await refusals(`${name} cannot be reached from outside`, 404, `/api/internal/${name}`, {
+        method: 'POST', headers: { 'X-Strimi-Gate-Secret': GATE_SECRET, 'Content-Type': 'application/json' }, body: '{"name":"Ada","upstreamUserId":"jf-ada"}',
+      })
+    }
     await refusals('a changed address is refused', 401, segment.replace(/\/\d+\/([\w-]+)\/segment/, '/99/$1/segment'))
     await refusals('a playlist renamed to look like media is refused', 401, lease.masterUrl.replace('master.m3u8', 'master.ts'))
     await refusals('a write is refused', 403, segment, { method: 'POST' })

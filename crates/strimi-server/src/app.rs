@@ -75,6 +75,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/watch/stop", post(leases::stop).delete(leases::stop))
         .route("/internal/stream-gate", get(gate::stream_gate))
         .route("/internal/viewer-handoff", post(auth::viewer_handoff))
+        .route("/internal/viewer-revoke", post(auth::viewer_revoke))
         .fallback(|| async { Error::new(StatusCode::NOT_FOUND, "not_found", "Not found.") })
         .layer(middleware::from_fn(same_site_writes))
         .layer(DefaultBodyLimit::max(64 * 1024));

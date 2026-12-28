@@ -535,10 +535,12 @@ function build({ root, video, canvas, track }: TheatreElements) {
   }
 
   function measure(): void {
-    setPicture(fitPicture(
+    const inVideo = fitPicture(
       { width: video.clientWidth, height: video.clientHeight },
       { width: video.videoWidth, height: video.videoHeight },
-    ))
+    )
+    // The captions are placed in the player, and the video can start further down in it.
+    setPicture({ ...inVideo, x: inVideo.x + video.offsetLeft, y: inVideo.y + video.offsetTop })
     drawStyled()
   }
 

@@ -127,6 +127,138 @@ export async function manyTracks(run) {
   check('the list opens at the chosen row', chosen.above >= 0 && chosen.below >= 0 && chosen.top === 0, chosen)
 }
 
+/** Holds the film still at a moment with words, and opens the list of tracks. */
+async function heldStill({ page, origin }) {
+  await page.goto(`${origin}/app/watch/${RELEASE.Id}`)
+  await videoIs(page, () => document.querySelector('video').currentTime > 0.1)
+  await page.evaluate(() => {
+    const video = document.querySelector('video')
+    video.pause()
+    video.currentTime = 9.5
+  })
+  await videoIs(page, () => !document.querySelector('video').seeking)
+  await panel(page, 'Subtitles and sound')
+}
+
+/** Where things are on the page, once it has settled. */
+const boxes = (page, names) => page.evaluate(async (selectors) => {
+  await new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)))
+  return Object.fromEntries(Object.entries(selectors).map(([name, selector]) => {
+    const { left, top, right, bottom, width, height } = document.querySelector(selector).getBoundingClientRect()
+    return [name, { left, top, right, bottom, width, height }]
+  }))
+}, names)
+const apart = (a, b) => a.right <= b.left || b.right <= a.left || a.bottom <= b.top || b.bottom <= a.top
+
+/**
+ * How far down the page the first drawn row of the styled subtitles is. Read from
+ * the drawing itself, because the shade behind the title changes its colours.
+ */
+const topOfDrawing = (page) => page.evaluate(() => {
+  const canvas = document.querySelector('canvas')
+  if (canvas.hidden || canvas.width === 0) return undefined
+  const { data } = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height)
+  const at = data.findIndex((value, index) => index % 4 === 3 && value > 0)
+  const box = canvas.getBoundingClientRect()
+  return at < 0 ? undefined : box.top + Math.floor(at / 4 / canvas.width) * box.height / canvas.height
+})
+
+/** A sign at the top of the picture, with a panel open on a phone held upright. */
+export async function signUnderTheTitle(run) {
+  const { page, check, shot } = run
+  await heldStill(run)
+  await choose(page, 'English, Styled')
+  await until(() => page.locator('canvas').isVisible())
+  await until(async () => await topOfDrawing(page) !== undefined)
+  const seen = await boxes(page, { title: '.chrome-top h1', bar: '.chrome-top', video: 'video', canvas: 'canvas', stage: '.over-picture', panel: '.panel' })
+  const sign = await topOfDrawing(page)
+  check('the title and the panel are both on screen', seen.title.width > 0 && seen.panel.height > 0, seen)
+  check('the drawing starts below the title', apart(seen.canvas, seen.title) && seen.canvas.top >= seen.bar.bottom, seen)
+  check('so does the sign in it', sign !== undefined && sign >= seen.bar.bottom && sign < seen.canvas.bottom, { sign, ...seen })
+  check('the drawing ends above the panel', seen.canvas.bottom <= seen.panel.top, seen)
+  const { canvas, video, stage } = seen
+  const middle = (one) => [(one.left + one.right) / 2, (one.top + one.bottom) / 2]
+  const off = middle(canvas).map((at, axis) => Math.abs(at - middle(video)[axis]))
+  check('the drawing lies on the picture', Math.max(...off) <= 1 && canvas.height <= video.height + 1 && Math.abs(canvas.width / canvas.height - 16 / 9) < 0.02, { off, ...seen })
+  check('and plain words would keep to the same picture', Math.abs(stage.left - canvas.left) < 1 && Math.abs(stage.bottom - canvas.bottom) < 1 && Math.abs(stage.width - canvas.width) < 1, seen)
+  await shot('dark-player-sign-under-title')
+
+  await page.keyboard.press('Escape')
+  await page.locator('.panel').waitFor({ state: 'detached' })
+  await videoIs(page, () => document.querySelector('video').clientHeight === innerHeight)
+  const after = await boxes(page, { canvas: 'canvas', video: 'video' })
+  check('without the panel both are back in the middle', after.video.top === 0 && Math.abs(middle(after.canvas)[1] - middle(after.video)[1]) <= 1, after)
+}
+
+/** The largest plain words, with a panel open over the right of a wide picture. */
+export async function wordsBesideThePanel(run) {
+  const { page, check, shot } = run
+  for (const [size, viewport] of [['desktop', { width: 1280, height: 800 }], ['sideways phone', { width: 844, height: 390 }]]) {
+    await page.setViewportSize(viewport)
+    await heldStill(run)
+    await choose(page, 'English, Styled')
+    await choose(page, 'Plain')
+    await page.locator('.over-picture p').first().waitFor()
+    const wide = await boxes(page, { stage: '.over-picture' })
+    await choose(page, 'XL')
+    const seen = await boxes(page, { words: '.over-picture p', stage: '.over-picture', panel: '.panel', video: 'video' })
+    const lines = await page.evaluate(() => {
+      const text = document.createRange()
+      text.selectNodeContents(document.querySelector('.over-picture'))
+      return [...text.getClientRects()].map(({ left, right, top, bottom }) => ({ left, right, top, bottom }))
+    })
+    check(`${size}: no word is under the panel`, lines.length > 0 && lines.every((line) => apart(line, seen.panel)), { lines, ...seen })
+    check(`${size}: every word is on screen`, lines.every((line) => line.left >= 0 && line.top >= 0 && line.bottom <= viewport.height), { lines, ...seen })
+    check(`${size}: the words have room beside it`, seen.stage.width >= viewport.width / 3 && seen.stage.width === wide.stage.width, seen)
+    if (size === 'desktop') await shot('dark-player-largest-beside-panel')
+    await page.keyboard.press('Escape')
+    await page.locator('.panel').waitFor({ state: 'detached' })
+    const after = await boxes(page, { stage: '.over-picture' })
+    check(`${size}: without the panel they have the whole picture`, after.stage.width > seen.stage.width, { after, seen })
+    await panel(page, 'Subtitles and sound')
+    await choose(page, 'M')
+  }
+}
+
+/** Somebody another program sent here a month ago, whose session has run out. */
+export async function sessionRanOut(run) {
+  const { page, context, origin, check, shot } = run
+  await context.clearCookies()
+  const notice = page.locator('.notice')
+  const button = (name) => notice.getByRole('button', { name, exact: true })
+  const link = notice.getByRole('link', { name: 'Switch to classic player' })
+  const start = async (query) => {
+    await page.goto(`${origin}/app/watch/${RELEASE.Id}${query}`)
+    await notice.getByText('Sign in to watch this.').waitFor()
+  }
+  const back = encodeURIComponent('/app/library?from=shelf')
+  const fallback = encodeURIComponent('/watch/42?t=90')
+
+  await start(`?back=${back}&fallback=${fallback}`)
+  check('there is a way back, another player and a way to sign in', await button('Go back').isVisible() && await link.isVisible() && await button('Sign in').isVisible())
+  const low = await tooLow(page, '.notice')
+  check('each is at least 44 px high', low.length === 0, low)
+  await shot('dark-player-session-ran-out')
+  await button('Go back').click()
+  await page.waitForURL(`${origin}/app/library?from=shelf`)
+  check('Go back leads to where they came from', true)
+
+  await start(`?back=${back}&fallback=${fallback}`)
+  await link.click()
+  await page.waitForURL(`${origin}/watch/42?t=90`)
+  check('and the other player opens', true)
+
+  await start(`?fallback=${fallback}`)
+  check('without a way back only the other player is offered', await button('Go back').count() === 0 && await link.isVisible())
+  for (const query of ['', `?back=${encodeURIComponent('//evil.com')}&fallback=${encodeURIComponent('/watch/..;/app')}`]) {
+    await start(query)
+    check(`${query || 'nothing'} offers no way out`, await button('Go back').count() === 0 && await link.count() === 0 && await button('Sign in').isVisible())
+  }
+  await button('Sign in').click()
+  await page.getByRole('heading', { name: 'Sign in' }).waitFor()
+  check('Sign in still leads to the code', new URL(page.url()).pathname === '/app', page.url())
+}
+
 /** Where Back and the other player lead when another program opened this one. */
 export async function waysOut(run) {
   const { page, origin, check, shot } = run
@@ -143,7 +275,7 @@ export async function waysOut(run) {
   await page.waitForURL(`${origin}/app/library?from=shelf`)
   check('Back goes to the page that was asked for, as a new page', !(await at()).samePage, await at())
 
-  for (const bad of ['javascript:alert(1)', '//evil.com', 'https://evil.com', '/\\evil.com', '/app/../healthz', '/healthz']) {
+  for (const bad of ['javascript:alert(1)', '//evil.com', 'https://evil.com', '/\\evil.com', '/app/../healthz', '/healthz', '/application', '/app/..;/healthz', '/app/..%2fhealthz']) {
     const named = encodeURIComponent(bad)
     await start(`?back=${named}&fallback=${named}`)
     await panel(page, 'Quality')
