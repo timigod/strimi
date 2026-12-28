@@ -1,0 +1,54 @@
+# Strimi behind Caddy.
+#
+#   STRIMI_SITE         where people reach it, such as watch.example.com
+#   STRIMI_APP          strimi-server, such as strimi:8640
+#   STRIMI_MEDIA        the media server, such as media:8096
+#   STRIMI_GATE_SECRET  the same secret strimi-server has
+#
+# Segments, fonts and preview pictures go straight from the media server to the
+# browser, after strimi-server has said yes to that one request. Everything
+# else, playlists and subtitles included, goes to strimi-server.
+
+{
+	admin off
+}
+
+{$STRIMI_SITE} {
+	# The gate is for this proxy alone.
+	@internal path /api/internal /api/internal/*
+	respond @internal 404
+
+	@media path_regexp ^/stream/v1/[^?]+\.(ts|m4s|mp4|aac|jpg|ttf|otf|ttc|woff|woff2)$
+
+	# route keeps this order. Left to itself, Caddy would rewrite first.
+	route @media {
+		request_header -X-Gate-Path
+		request_header -X-Gate-Upstream-Auth
+
+		# Asked on every request and never cached. No answer means no media.
+		forward_auth {$STRIMI_APP} {
+			uri /api/internal/stream-gate
+			header_up X-Strimi-Gate-Secret {$STRIMI_GATE_SECRET}
+			header_up -Cookie
+			copy_headers X-Gate-Path X-Gate-Upstream-Auth
+		}
+
+		# Path and query arrive as one value. Two would encode the "?" twice.
+		rewrite * {http.request.header.X-Gate-Path}
+
+		reverse_proxy {$STRIMI_MEDIA} {
+			header_up Authorization {http.request.header.X-Gate-Upstream-Auth}
+			header_up -Cookie
+			header_up -X-Gate-Path
+			header_up -X-Gate-Upstream-Auth
+			header_down -Set-Cookie
+			header_down -Server
+			header_down Cache-Control "private, no-store"
+			header_down X-Content-Type-Options nosniff
+		}
+	}
+
+	reverse_proxy {$STRIMI_APP} {
+		header_up -X-Strimi-Gate-Secret
+	}
+}
