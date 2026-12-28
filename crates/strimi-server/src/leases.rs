@@ -324,10 +324,10 @@ pub async fn create(
         Some(_) => return Err(LEASE_GONE),
         None => random_id(),
     };
-    let generation = request
-        .replaces
-        .as_ref()
-        .map_or(1, |old| old.generation + 1);
+    let generation = match &request.replaces {
+        Some(old) => old.generation.checked_add(1).ok_or(LEASE_GONE)?,
+        None => 1,
+    };
     let expires_at = now() + LEASE_SECONDS;
     let key = app.db.write(|db| active_key(db)).await?;
     let plan = Plan {

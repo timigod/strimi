@@ -1898,3 +1898,21 @@ async fn a_code_from_the_command_line_can_name_the_viewer() {
         assert!(!failed.status.success() && said.contains(reason), "{said}");
     }
 }
+
+#[tokio::test]
+async fn replacing_the_largest_generation_answers_conflict_without_overflow() {
+    let server = Server::start().await;
+    let viewer = server.sign_in("Overflow").await;
+    let response = viewer
+        .send(Method::POST, "/api/watch/leases")
+        .json(&json!({
+            "itemId": ITEM,
+            "replaces": { "leaseId": "aaaaaaaaaaaaaaaa", "generation": i64::MAX }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 409);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["error"]["code"], "lease_replaced");
+}

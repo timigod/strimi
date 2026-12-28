@@ -247,7 +247,16 @@ export async function sessionRanOut(run) {
 
   await start(`?back=${back}&fallback=${fallback}`)
   check('there is a way back and another player', await button('Go back').isVisible() && await link.isVisible())
-  check('and no way to a code they do not have', await button('Sign in').count() === 0)
+  check('and no way to a code they do not have', await button('Sign in').count() === 0 && await page.locator('input').count() === 0)
+  await page.emulateMedia({ colorScheme: 'light' })
+  await page.evaluate(() => window.strimiTheme.use('light'))
+  const colors = await button('Go back').evaluate((el) => {
+    const s = getComputedStyle(el)
+    return { fg: s.color, bg: s.backgroundColor }
+  })
+  check('Go back keeps dark-surface contrast in light theme', colors.fg === 'rgb(243, 240, 234)' && colors.bg === 'rgb(38, 35, 42)', colors)
+  await page.emulateMedia({ colorScheme: 'dark' })
+  await page.evaluate(() => window.strimiTheme.use('dark'))
   const low = await tooLow(page, '.notice')
   check('each is at least 44 px high', low.length === 0, low)
   await shot('dark-player-session-ran-out')

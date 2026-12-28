@@ -57,7 +57,7 @@ export function App(): JSX.Element {
         <main class="app-scroll" ref={scroller}>
           <Switch>
             <Match when={failure()}>{(text) => <Unreachable text={text()} />}</Match>
-            <Match when={user() === null}>
+            <Match when={user() === null && !watching()}>
               <SignIn />
             </Match>
             <Match when={user()}>
