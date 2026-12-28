@@ -1,0 +1,17 @@
+{
+  "name": "@strimi/web",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT OR Apache-2.0",
+  "scripts": {
+    "build": "vite build",
+    "dev": "vite"
+  },
+  "dependencies": {
+    "@strimi/core": "0.1.0",
+    "hls.js": "1.7.5",
+    "jassub": "2.5.40",
+    "solid-js": "1.9.21"
+  }
+}

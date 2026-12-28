@@ -1,0 +1,212 @@
+@layer components {
+  .page {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 30px;
+    max-width: 1180px;
+    margin: 0 auto;
+    padding: 8px calc(var(--gutter) + var(--safe-right)) 40px calc(var(--gutter) + var(--safe-left));
+  }
+  .page.narrow { max-width: 680px; }
+  .section { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
+  .dim { color: var(--text-dim); }
+  .small { font-size: 0.875rem; }
+
+  .button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    min-height: var(--tap);
+    padding: 0 20px;
+    border-radius: 99px;
+    background: var(--surface-2);
+    font-weight: 650;
+    transition: transform 0.15s var(--ease), background 0.15s;
+  }
+  .button svg { width: 18px; height: 18px; }
+  .button:hover { background: var(--line); }
+  .button:active { transform: scale(0.97); }
+  .button.primary { background: var(--accent); color: var(--on-accent); }
+  .button.primary:hover { filter: brightness(1.08); }
+  .button:disabled { opacity: 0.5; cursor: default; }
+  .buttons { display: flex; flex-wrap: wrap; gap: 10px; }
+
+  .card {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 16px;
+    padding: 20px;
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    background: var(--surface);
+  }
+
+  /* Until artwork arrives, each title gets a colour of its own from its name. */
+  .poster {
+    position: relative;
+    display: flex;
+    align-items: flex-end;
+    aspect-ratio: 2 / 3;
+    padding: 9%;
+    overflow: hidden;
+    border-radius: var(--radius-small);
+    background:
+      radial-gradient(120% 80% at 85% 0%, oklch(0.66 0.13 var(--hue)) 0%, transparent 60%),
+      linear-gradient(200deg, oklch(0.4 0.1 calc(var(--hue) + 40)), oklch(0.17 0.04 calc(var(--hue) + 70)));
+    color: #fff;
+    /* Follows the card, so a long word fits a small one whole. */
+    font-size: clamp(0.6875rem, 11cqi, 1.125rem);
+    hyphens: auto;
+    font-weight: 700;
+    line-height: 1.15;
+    letter-spacing: -0.01em;
+    text-shadow: 0 1px 10px rgb(0 0 0 / 0.45);
+    overflow-wrap: anywhere;
+  }
+
+  .title-card { container-type: inline-size; display: grid; gap: 8px; align-content: start; width: 100%; text-align: left; }
+  .title-card .poster { transition: transform 0.25s var(--ease); }
+  .title-card:hover .poster { transform: scale(1.025); }
+  .title-card .small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(104px, 100%), 1fr)); gap: 20px 12px; }
+  @media (min-width: 600px) { .grid { grid-template-columns: repeat(auto-fill, minmax(148px, 1fr)); gap: 26px 18px; } }
+
+  /* The rail runs to the screen's edge, and its first card starts at the gutter. */
+  .rail {
+    display: grid;
+    grid-auto-flow: column;
+    grid-auto-columns: 118px;
+    gap: 12px;
+    margin-inline: calc(-1 * var(--gutter));
+    padding: 4px var(--gutter);
+    scroll-padding-inline: var(--gutter);
+    overflow: auto hidden;
+    overscroll-behavior-x: contain;
+    scroll-snap-type: x proximity;
+    scrollbar-width: none;
+  }
+  .rail::-webkit-scrollbar { display: none; }
+  .rail > * { scroll-snap-align: start; }
+  @media (min-width: 600px) { .rail { grid-auto-columns: 156px; gap: 18px; } }
+
+  .hero {
+    position: relative;
+    display: grid;
+    align-content: end;
+    gap: 10px;
+    min-height: min(56vw, 380px);
+    padding: 22px;
+    overflow: hidden;
+    border-radius: 20px;
+    background:
+      linear-gradient(to top, rgb(0 0 0 / 0.72), transparent 75%),
+      radial-gradient(90% 120% at 82% 8%, oklch(0.68 0.13 var(--hue)) 0%, transparent 58%),
+      linear-gradient(215deg, oklch(0.42 0.1 calc(var(--hue) + 40)), oklch(0.16 0.04 calc(var(--hue) + 70)));
+    color: #fff;
+  }
+  /* The picture is dark in both themes, so what sits on it is too. */
+  .hero { --accent: #f2a65a; --on-accent: #1d1003; --line: rgb(255 255 255 / 0.28); --focus: #ffd3a3; }
+  .hero h1 { font-size: clamp(1.75rem, 5vw, 3rem); }
+  .hero .overview { max-width: 46ch; color: rgb(255 255 255 / 0.85); }
+  .hero .button { justify-self: start; margin-top: 4px; }
+  @media (min-width: 900px) { .hero { padding: 36px; } }
+
+  .progress { height: 4px; overflow: hidden; border-radius: 4px; background: var(--line); }
+  .progress > span { display: block; width: var(--done); height: 100%; border-radius: inherit; background: var(--accent); transition: width 0.4s var(--ease); }
+
+  .rows { display: grid; border-top: 1px solid var(--line); }
+  .row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 4px 16px;
+    padding: 14px 0;
+    border-bottom: 1px solid var(--line);
+  }
+  .row .what { display: grid; gap: 7px; }
+  .row .name { overflow: hidden; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+
+  .field { display: grid; gap: 7px; }
+  .field > span { font-weight: 600; font-size: 0.875rem; }
+  .input {
+    width: 100%;
+    min-height: 48px;
+    padding: 0 16px;
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    background: var(--surface);
+  }
+  .input::placeholder { color: var(--text-dim); }
+  .input.code { text-transform: uppercase; letter-spacing: 0.08em; }
+  .form { display: grid; gap: 14px; justify-items: start; }
+  .form .field { width: 100%; }
+  .error { color: var(--danger); font-size: 0.9375rem; }
+
+  .choices { display: grid; gap: 8px; }
+  .choices legend { padding: 0; margin-bottom: 8px; font-weight: 600; font-size: 0.875rem; }
+  .segments { display: flex; padding: 3px; border-radius: 12px; background: var(--surface-2); }
+  .segments label { position: relative; flex: 1; }
+  .segments input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
+  .segments span { display: grid; place-items: center; min-height: 40px; padding: 0 8px; border-radius: 10px; color: var(--text-dim); font-weight: 600; font-size: 0.9375rem; }
+  .segments input:checked + span { background: var(--bg); color: var(--text); }
+  .segments input:focus-visible + span { outline: 2px solid var(--focus); outline-offset: 1px; }
+
+  .range { width: 100%; height: 28px; margin: 0; accent-color: var(--accent); }
+
+  .facts { display: grid; }
+  .facts > div { display: flex; justify-content: space-between; gap: 16px; padding: 11px 0; border-bottom: 1px solid var(--line); }
+  .facts > div:last-child { border-bottom: 0; }
+  .facts dd { color: var(--text-dim); text-align: right; }
+
+  .dialog {
+    width: min(440px, calc(100vw - 2 * var(--gutter)));
+    max-height: calc(100dvh - 2 * var(--gutter));
+    padding: 24px;
+    overflow: auto;
+    border: 1px solid var(--line);
+    border-radius: 20px;
+    background: var(--surface);
+    color: var(--text);
+  }
+  .dialog::backdrop { background: rgb(0 0 0 / 0.66); }
+  .dialog > div { display: grid; gap: 18px; }
+  .steps { display: grid; gap: 12px; counter-reset: step; }
+  .steps li { display: grid; grid-template-columns: 28px 1fr; gap: 12px; align-items: baseline; counter-increment: step; }
+  .steps li::before { content: counter(step); display: grid; place-items: center; width: 28px; height: 28px; border-radius: 50%; background: var(--surface-2); font-weight: 700; font-size: 0.875rem; }
+
+  .toasts {
+    inset: auto 0 calc(76px + var(--safe-bottom)) 0;
+    width: auto;
+    max-width: none;
+    margin: 0;
+    padding: 0 var(--gutter);
+    border: 0;
+    background: none;
+    pointer-events: none;
+  }
+  .toasts:popover-open { display: grid; justify-items: center; gap: 8px; }
+  .toast {
+    max-width: 420px;
+    padding: 12px 18px;
+    border-radius: 99px;
+    background: #f3f0ea;
+    color: #1b1815;
+    font-weight: 600;
+    box-shadow: 0 8px 30px rgb(0 0 0 / 0.4);
+    animation: toast-in 0.25s var(--ease);
+  }
+  @keyframes toast-in { from { opacity: 0; transform: translateY(10px); } }
+  @media (min-width: 900px) { .toasts { bottom: 32px; } }
+  /* Over a film, clear of the scrub bar and the Skip button. */
+  body:has(.theatre[data-open='true']) .toasts { bottom: calc(172px + var(--safe-bottom)); }
+
+  .subtitle-preview {
+    position: relative;
+    aspect-ratio: 16 / 6;
+    overflow: hidden;
+    border-radius: 12px;
+    background: linear-gradient(160deg, #14283f, #6f3a36 60%, #c47a44);
+  }
+}

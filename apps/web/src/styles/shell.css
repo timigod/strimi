@@ -1,0 +1,76 @@
+/*
+ * Nothing in the shell has a fixed position. The page itself never scrolls:
+ * the bars and the scrolling middle are three rows of one grid, so there is
+ * nothing for iOS to detach when its own toolbars move.
+ */
+@layer shell {
+  #app { height: var(--app-h, 100dvh); }
+
+  .app-shell {
+    display: grid;
+    grid-template-rows: auto minmax(0, 1fr) auto;
+    grid-template-columns: minmax(0, 1fr);
+    height: 100%;
+  }
+
+  .app-topbar {
+    display: flex;
+    align-items: center;
+    gap: 28px;
+    min-height: calc(52px + var(--safe-top));
+    padding: var(--safe-top) calc(var(--gutter) + var(--safe-right)) 0 calc(var(--gutter) + var(--safe-left));
+  }
+  .app-topbar .links { display: none; }
+  .wordmark { display: flex; align-items: center; gap: 8px; min-height: var(--tap); font-weight: 750; letter-spacing: -0.03em; font-size: 1.25rem; }
+  .wordmark svg { width: 20px; height: 20px; color: var(--accent); }
+
+  .app-scroll {
+    overflow: hidden auto;
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .app-tabbar {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    padding: 0 var(--safe-right) var(--safe-bottom) var(--safe-left);
+    background: var(--bg);
+    border-top: 1px solid var(--line);
+  }
+  .app-tabbar a {
+    display: grid;
+    justify-items: center;
+    align-content: center;
+    gap: 3px;
+    min-height: 54px;
+    color: var(--text-dim);
+    font-size: 0.6875rem;
+    font-weight: 600;
+  }
+  .app-tabbar svg { width: 23px; height: 23px; }
+  .app-tabbar a[aria-current='page'] { color: var(--accent); }
+  .app-shell[data-keyboard='open'] .app-tabbar { display: none; }
+
+  @media (min-width: 900px) {
+    .app-tabbar { display: none; }
+    .app-topbar {
+      min-height: calc(64px + var(--safe-top));
+      /* Lines up with the page, which is 1180px at most. */
+      padding-inline: max(var(--gutter) + var(--safe-left), (100% - 1180px) / 2 + var(--gutter));
+    }
+    .app-topbar .links { display: flex; gap: 4px; }
+    .app-topbar .links a {
+      display: grid;
+      place-items: center;
+      min-height: var(--tap);
+      padding: 0 14px;
+      border-radius: 99px;
+      color: var(--text-dim);
+      font-weight: 600;
+      font-size: 0.9375rem;
+    }
+    .app-topbar .links a:hover { color: var(--text); }
+    .app-topbar .links a[aria-current='page'] { color: var(--text); background: var(--surface-2); }
+    .app-topbar .links svg { display: none; }
+  }
+}
