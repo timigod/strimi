@@ -1916,3 +1916,75 @@ async fn replacing_the_largest_generation_answers_conflict_without_overflow() {
     let body: Value = response.json().await.unwrap();
     assert_eq!(body["error"]["code"], "lease_replaced");
 }
+
+#[tokio::test]
+async fn failed_watched_retry_keeps_a_newer_place_from_another_app() {
+    let server = Server::start().await;
+    let media = &server.media;
+    let alice = server.sign_in_as("Alice", ALICE).await;
+    let lease = alice.lease(json!({})).await;
+    media.failing_places.store(1, Ordering::Relaxed);
+    alice.at(&lease, 22_000, false).await;
+    let told = media.told(3).await;
+    let (_, lost) = told
+        .iter()
+        .find(|(line, _)| line.contains("UserData"))
+        .unwrap();
+    assert_eq!(lost["Played"], true);
+    let earlier = lost["LastPlayedDate"].as_str().unwrap().to_owned();
+    let newer = format!("{}Z", {
+        let secs: u64 = earlier[17..19].parse().unwrap();
+        if secs < 59 {
+            format!("{}{:02}", &earlier[..17], secs + 1)
+        } else {
+            "2099-01-01T00:00:00".to_owned()
+        }
+    });
+    media.put("jf-alice", ITEM, 8_500, &newer);
+
+    // Wait for the failed watched write to retry (~4s backoff) and mark Played=true only.
+    let told = media.told(4).await;
+    let saves: Vec<_> = told
+        .iter()
+        .filter(|(line, _)| line.contains("UserData"))
+        .collect();
+    assert_eq!(saves.len(), 2, "{told:?}");
+    assert_eq!(saves[1].1, json!({ "Played": true }));
+    let key = ("jf-alice".to_owned(), ITEM.to_owned());
+    let kept = media.places.lock().unwrap()[&key].clone();
+    assert_eq!(kept["Played"], true);
+    assert_eq!(kept["PlaybackPositionTicks"], 85_000_000);
+    assert_eq!(kept["LastPlayedDate"], newer);
+    assert_eq!(alice.lease(json!({})).await["resumeMs"], 8_500);
+}
+
+#[tokio::test]
+async fn failed_unwatched_retry_skips_writing_over_a_newer_place_from_another_app() {
+    let server = Server::start().await;
+    let media = &server.media;
+    let alice = server.sign_in_as("Alice", ALICE).await;
+    let lease = alice.lease(json!({})).await;
+    media.failing_places.store(1, Ordering::Relaxed);
+    alice.at(&lease, 9_000, false).await;
+    media.told(3).await;
+    media.put("jf-alice", ITEM, 15_000, "2099-01-01T00:00:00Z");
+
+    // Stop the lease so we know when the queued progress retry has drained before Stop arrives.
+    alice.stop(&lease).await;
+    let told = media.told(4).await;
+    let saves: Vec<_> = told
+        .iter()
+        .filter(|(line, _)| line.contains("UserData"))
+        .collect();
+    assert_eq!(
+        saves.len(),
+        1,
+        "superseded unwatched retry must not POST UserData: {told:?}"
+    );
+    assert!(told.last().unwrap().0.contains("/Stopped?"), "{told:?}");
+    let key = ("jf-alice".to_owned(), ITEM.to_owned());
+    let kept = media.places.lock().unwrap()[&key].clone();
+    assert_eq!(kept["Played"], false);
+    assert_eq!(kept["PlaybackPositionTicks"], 150_000_000);
+    assert_eq!(kept["LastPlayedDate"], "2099-01-01T00:00:00Z");
+}

@@ -357,6 +357,13 @@ impl Upstream {
         self.post(&report.viewer, &path, &body).await
     }
 
+    /// Marks a title as watched without touching a newer place or date on it.
+    pub async fn mark_played(&self, report: &Report) -> Result<()> {
+        let path = format!("UserItems/{}/UserData", report.item_id);
+        self.post(&report.viewer, &path, &json!({ "Played": true }))
+            .await
+    }
+
     async fn post(&self, viewer: &Viewer, path: &str, body: &Value) -> Result<()> {
         let request = self.request(viewer, Method::POST, path, &[])?.json(body);
         Self::send(request).await.map(drop)
