@@ -140,8 +140,9 @@ function Problem(props: { name: string; text?: string; retry: () => void }): JSX
 }
 
 /**
- * Each page comes back to where it was left, once it is long enough again. The
- * player never touches this.
+ * Each page comes back to where it was left, once it is long enough again. On a
+ * busy machine that takes more time, or more frames. Somebody who scrolls or
+ * presses a key meanwhile is left alone. The player never touches this.
  */
 function rememberScroll(scroller: () => HTMLElement): void {
   const key = () => pathTo(route()) + query()
@@ -149,21 +150,23 @@ function rememberScroll(scroller: () => HTMLElement): void {
     on(key, (_, before) => {
       const element = scroller()
       const wanted = before === undefined ? 0 : (places.get(placeKey()) ?? 0)
+      const until = performance.now() + 1_500
       let tries = 0
       let frame = 0
       const restore = (): void => {
         element.scrollTop = wanted
-        if (element.scrollTop < wanted - 1 && (tries += 1) < 40) frame = requestAnimationFrame(restore)
+        if (element.scrollTop < wanted - 1 && ((tries += 1) < 90 || performance.now() < until)) frame = requestAnimationFrame(restore)
       }
       restore()
       const save = (): void => void places.set(placeKey(), element.scrollTop)
       const stop = (): void => cancelAnimationFrame(frame)
       element.addEventListener('scroll', save, { passive: true })
-      element.addEventListener('pointerdown', stop, { passive: true })
+      const theirs = ['pointerdown', 'wheel', 'keydown']
+      theirs.forEach((name) => element.addEventListener(name, stop, { passive: true }))
       onCleanup(() => {
         stop()
         element.removeEventListener('scroll', save)
-        element.removeEventListener('pointerdown', stop)
+        theirs.forEach((name) => element.removeEventListener(name, stop))
       })
     }),
   )
