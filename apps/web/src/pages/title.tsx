@@ -66,7 +66,7 @@ export default function TitlePage(): JSX.Element {
   })
   const refresh = () => Promise.all([hub.refresh(), next.refresh(), place.refresh()])
   afterWatching(refresh)
-  every(8_000, hub.refresh, () => ['searching', 'downloading', 'stuck'].includes(hub.value?.request.phase ?? ''))
+  every(8_000, hub.refresh, () => ['searching', 'downloading', 'importing', 'stuck'].includes(hub.value?.request.phase ?? ''))
   const isGone = () => !title() && (hub.error ?? library.error ?? (library.value && 'This title is not here any more.'))
   createMemo(() => setHeading(title()?.title))
   onCleanup(() => setHeading(undefined))

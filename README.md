@@ -52,6 +52,7 @@ shows up as playing something. Places are still saved for everybody.
 | `STRIMI_PUBLIC_URL` | | Address people use, when behind a proxy |
 | `STRIMI_MEDIA_UPSTREAM_URL` | | The media server |
 | `STRIMI_MEDIA_UPSTREAM_TOKEN` | | Its key. Never sent to a browser |
+| `STRIMI_PLAYBACK_SECRET` | | Shared with the media server plugin that reports playback from TVs |
 | `STRIMI_MEDIA_UPSTREAM_USER_ID` | | Whose library to show to people who are not linked. Their places stay in Strimi |
 | `STRIMI_REQUIRE_VIEWER_BINDING` | | `1` refuses people who are not linked |
 | `STRIMI_GATE_SECRET` | | Shared with Caddy, for the setup below, and with programs that hand people over |
@@ -105,6 +106,9 @@ the app only shows what can be used.
 | --- | --- |
 | `STRIMI_REQUESTS_URL`, `STRIMI_REQUESTS_API_KEY` | A server that speaks the Seerr API. It takes requests, and is the catalog of titles that are not in the library |
 | `STRIMI_RADARR_URL`, `STRIMI_RADARR_API_KEY`, `STRIMI_SONARR_URL`, `STRIMI_SONARR_API_KEY` | How far each download is, looking again, cancelling, and removing a title with its files |
+| `STRIMI_CATALOG_PREFER_TMDB` | `1` uses the direct catalog first when a request service is also set |
+| `STRIMI_ACQUIRE_CONFIG` | Path to a private JSON file, such as `/run/secrets/acquire.json` |
+| `STRIMI_ACQUIRE_CONFIG_JSON` | The same settings supplied directly as JSON |
 | `STRIMI_TMDB_API_KEY` | The catalog when there is no requests server, and reviews from TMDB |
 | `STRIMI_MDBLIST_API_KEY` | Scores: 65 parts Metacritic and 35 parts Rotten Tomatoes |
 | `STRIMI_TMDB_URL`, `STRIMI_PICTURES_URL` | Where the catalog and its pictures come from, for a mirror of your own. TMDB's own addresses unless set |
@@ -115,6 +119,53 @@ the app only shows what can be used.
 Continue Watching. A request is then a wish, which comes true when the title appears.
 
 **Who asked for a title** is only ever shown to the owner.
+
+**Native requests** use the direct catalog key and one of the two acquisition
+settings above. Leave both unset to keep using your existing request and
+download services. Strimi refuses invalid settings or two sources at once.
+
+A minimal file for planning library cleanup looks like this.
+
+```json
+{
+  "roots": {
+    "movies_dir": "/media/movies",
+    "tv_dir": "/media/tv",
+    "staging_dir": "/media/staging"
+  },
+  "retention": { "high_pct": 0.8, "low_pct": 0.7, "execute": false }
+}
+```
+
+Use separate absolute folders on one volume. The media server must see the
+same paths. For downloads, add your own `feeds` and matching `sabnzbd` or
+`debrid` settings. Set `subtitles` for subtitle searches. See the
+[field definitions and defaults](crates/strimi-acquire/src/config.rs).
+Keep the file private. The worker keeps its state in `acquire.db` in the
+data directory.
+
+Run `strimi-server acquire status` to see request and transfer counts and
+disk use as JSON. For an offline maintenance pass, use the same environment
+and data directory with the server stopped so only one writer owns the database.
+
+```sh
+strimi-server retention --dry-run
+strimi-server retention --execute
+```
+
+The first command also works as `strimi-server retention`. It lists space
+to reclaim and seasons to fetch early. Neither command starts downloads.
+Deletion requires both `--execute` and `retention.execute: true`. Enabling that
+setting also permits automatic cleanup during regular server ticks. The example
+plans cleanup above 80% use and aims for 70%. An incomplete inventory stops
+cleanup. Favorites, active playback and Keep pins protect files.
+
+While the server runs, use the private admin routes. Read `GET /api/admin/acquire/status`
+or `GET /api/admin/retention/plan`. Send `POST /api/admin/acquire/tick` for a full
+worker pass. `POST /api/admin/retention/run` takes `{}` for a preview or
+`{"execute":true}` to apply an allowed cleanup. Pin a title with
+`POST /api/admin/acquire/keep` and `{"mediaType":"movie","tmdbId":603}`.
+Remove that pin with `DELETE /api/admin/acquire/keep/movie/603`.
 
 **The diary** writes down every film that is watched to nine tenths in Strimi. It leaves
 and comes in as a table that Letterboxd reads and writes too:

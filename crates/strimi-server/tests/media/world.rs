@@ -368,6 +368,7 @@ impl World {
             vapid_subject: None,
             push_relay: None,
             services: Services::default(),
+            acquire: None,
         };
         change(&mut config, &around);
         let app = App::new(config).unwrap();

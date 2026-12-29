@@ -58,6 +58,7 @@ const UNKNOWN_TITLE: Error = Error::new(
     "That title is not in the catalog.",
 );
 
+#[derive(Clone)]
 pub struct Catalog {
     remote: Remote,
     /// The one that takes requests writes everything its own way.
@@ -95,6 +96,12 @@ struct Raw {
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 struct RawDetail {
+    #[serde(alias = "original_language")]
+    original_language: Option<String>,
+    #[serde(alias = "origin_country")]
+    origin_country: Option<Vec<String>>,
+    #[serde(alias = "original_title", alias = "original_name")]
+    original: Option<String>,
     #[serde(flatten)]
     brief: Raw,
     tagline: Option<String>,
@@ -129,6 +136,9 @@ struct RawSeason {
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 struct RawEpisode {
+    id: Option<i64>,
+    #[serde(alias = "anidb_episode_id")]
+    anidb_episode_id: Option<u64>,
     #[serde(alias = "episode_number")]
     episode_number: Option<i64>,
     name: Option<String>,
@@ -248,6 +258,8 @@ pub struct Season {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Episode {
+    pub id: Option<i64>,
+    pub anidb_episode_id: Option<u64>,
     pub number: i64,
     pub title: String,
     pub overview: Option<String>,
@@ -274,6 +286,9 @@ pub struct ExternalIds {
 
 #[derive(Clone)]
 pub struct Detail {
+    pub language: Option<String>,
+    pub country: Option<String>,
+    pub original: Option<String>,
     pub brief: Brief,
     pub runtime: Option<i64>,
     pub genres: Vec<String>,
@@ -375,6 +390,8 @@ impl RawEpisode {
     fn episode(self) -> Option<Episode> {
         let number = self.episode_number.filter(|number| *number > 0)?;
         Some(Episode {
+            id: self.id,
+            anidb_episode_id: self.anidb_episode_id,
             number,
             title: words(self.name, 200).unwrap_or(format!("Episode {number}")),
             overview: words(self.overview, 2_000),
@@ -394,6 +411,9 @@ impl RawDetail {
         let cast = self.credits.and_then(|credits| credits.cast);
         let seasons = self.seasons.unwrap_or_default().into_iter();
         Some(Detail {
+            language: self.original_language,
+            country: self.origin_country.and_then(|v| v.into_iter().next()),
+            original: self.original,
             runtime: self.runtime.filter(minutes).or_else(|| {
                 let lengths = self.episode_run_time?;
                 lengths.into_iter().find(|length| minutes(length))
@@ -585,6 +605,35 @@ impl Catalog {
     pub async fn episode_groups(&self, tmdb_id: i64) -> Result<Vec<EpisodeGroup>> {
         let show = Title::new(MediaType::Tv, tmdb_id)?;
         Ok(self.detail_metadata(show).await?.episode_groups)
+    }
+
+    pub(crate) async fn absolute_order(
+        &self,
+        group: &EpisodeGroup,
+    ) -> Result<Vec<(u32, (u32, u32))>> {
+        let data: Value = self
+            .one(&format!("tv/episode_group/{}", group.id), &[])
+            .await?;
+        let mut groups = data["groups"].as_array().ok_or(UNAVAILABLE)?.clone();
+        groups.sort_by_key(|g| g["order"].as_u64());
+        let mut order = vec![];
+        for g in groups {
+            let mut rows = g["episodes"].as_array().ok_or(UNAVAILABLE)?.clone();
+            rows.sort_by_key(|e| e["order"].as_u64());
+            for ep in rows {
+                let n = |field: &str| {
+                    ep[field]
+                        .as_u64()
+                        .and_then(|v| u32::try_from(v).ok())
+                        .ok_or(UNAVAILABLE)
+                };
+                order.push((
+                    order.len() as u32 + 1,
+                    (n("season_number")?, n("episode_number")?),
+                ));
+            }
+        }
+        Ok(order)
     }
 
     pub async fn external_ids(&self, title: Title) -> Result<ExternalIds> {

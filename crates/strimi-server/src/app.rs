@@ -17,7 +17,7 @@ use tokio::sync::Notify;
 use tower_http::compression::CompressionLayer;
 
 use crate::{
-    auth,
+    acquire, auth,
     bridges::{self, Bridges, Rating},
     catalog::{self, Brief, Catalog, Genre},
     config::{Config, ServiceConfig, Services},
@@ -88,6 +88,8 @@ pub struct App {
     pub catalog: Option<Catalog>,
     /// Takes requests for new titles.
     pub requests: Option<Remote>,
+    /// Native acquisition worker, when configured.
+    pub acquire: Option<acquire::AcquireHandle>,
     pub downloads: Downloads,
     pub bridges: Bridges,
     /// Fetches the pictures of titles that are not in the library.
@@ -124,9 +126,19 @@ impl App {
             movies: keyed("the movies service", &services.movies),
             shows: keyed("the shows service", &services.shows),
         };
-        Ok(Arc::new(Self {
-            catalog: find_catalog(services, &client),
+        let catalog = find_catalog(services, &client, config.acquire.is_some());
+        let worker = config
+            .acquire
+            .as_ref()
+            .map(|cfg| {
+                acquire::Worker::open(&config.data_dir, cfg, catalog.clone(), upstream.clone())
+            })
+            .transpose()?;
+        let acquire = worker.as_ref().map(|(_, handle)| handle.clone());
+        let app = Arc::new(Self {
+            catalog,
             requests,
+            acquire,
             downloads,
             bridges: Bridges::new(services, &client),
             pictures: client,
@@ -141,14 +153,22 @@ impl App {
             stops: Notify::new(),
             reports: Notify::new(),
             push,
-        }))
+        });
+        if let Some((worker, _)) = worker {
+            worker.start(Arc::downgrade(&app))?;
+        }
+        Ok(app)
     }
 }
 
 /// Where titles that are not in the library are looked up. The requests service
 /// knows them too, so nobody needs a key of their own when they have one. With
 /// both, the owner can say that TMDB goes first.
-fn find_catalog(services: &Services, client: &reqwest::Client) -> Option<Catalog> {
+pub(crate) fn find_catalog(
+    services: &Services,
+    client: &reqwest::Client,
+    native: bool,
+) -> Option<Catalog> {
     let remote = |base, key| Remote::new("the catalog", client, base, key);
     let direct = || {
         let key = Key::Query("api_key", services.tmdb_key.clone()?);
@@ -159,7 +179,9 @@ fn find_catalog(services: &Services, client: &reqwest::Client) -> Option<Catalog
         let key = Key::Header("X-Api-Key", key);
         Some(Catalog::new(remote(base.join("api/v1/").ok()?, key), true))
     };
-    if services.prefer_tmdb {
+    if native {
+        direct()
+    } else if services.prefer_tmdb {
         direct().or_else(through_requests)
     } else {
         through_requests().or_else(direct)
@@ -393,7 +415,7 @@ async fn capabilities(State(app): State<Arc<App>>, headers: HeaderMap) -> Result
     let streaming = app.upstream.is_some();
     let services = &app.config.services;
     let provider = app.bridges.ratings_provider();
-    let requests = app.requests.is_some();
+    let requests = app.acquire.is_some() || app.requests.is_some();
     let mut diaries = vec!["csv"];
     if app.bridges.diary.is_some() {
         diaries.insert(0, "letterboxd");

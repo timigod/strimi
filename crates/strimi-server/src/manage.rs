@@ -70,7 +70,18 @@ fn behind(app: &Arc<App>, door: Door) -> Router<Arc<App>> {
     let guard = move |State(app): State<Arc<App>>, request: Request, next: Next| async move {
         authorize(&app, door, request, next).await
     };
-    Router::new()
+    let routes = if matches!(door, Door::Admin) && app.acquire.is_some() {
+        Router::new()
+            .route("/acquire/status", get(acquire_status))
+            .route("/acquire/tick", post(acquire_tick))
+            .route("/acquire/keep", post(pin))
+            .route("/acquire/keep/{media_type}/{tmdb_id}", delete(unpin))
+            .route("/retention/plan", get(retention_plan))
+            .route("/retention/run", post(retention_run))
+    } else {
+        Router::new()
+    };
+    routes
         .route("/friends", get(friends))
         .route("/friends/{id}", patch(change_friend))
         .route("/friends/{id}/revoke", post(revoke_friend))
@@ -618,4 +629,53 @@ async fn health(State(app): State<Arc<App>>) -> Result<Json<Value>> {
         "activeFriends": friends,
         "pendingInvites": invites,
     })))
+}
+
+fn native(app: &App) -> Result<&crate::acquire::AcquireHandle> {
+    app.acquire.as_ref().ok_or(FORBIDDEN)
+}
+async fn acquire_status(State(app): State<Arc<App>>) -> Result<Json<Value>> {
+    Ok(Json(native(&app)?.status_snapshot()))
+}
+async fn acquire_tick(State(app): State<Arc<App>>) -> Result<Json<Value>> {
+    native(&app)?.tick().await.map(Json)
+}
+async fn retention_plan(State(app): State<Arc<App>>) -> Result<Json<Value>> {
+    native(&app)?.retention(None).await.map(Json)
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RetentionRun {
+    #[serde(default)]
+    execute: bool,
+}
+async fn retention_run(
+    State(app): State<Arc<App>>,
+    Json(body): Json<RetentionRun>,
+) -> Result<Json<Value>> {
+    native(&app)?.retention(Some(body.execute)).await.map(Json)
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Keep {
+    media_type: crate::media::MediaType,
+    tmdb_id: i64,
+}
+async fn pin(State(app): State<Arc<App>>, Json(body): Json<Keep>) -> Result<Json<Value>> {
+    native(&app)?
+        .keep(
+            crate::media::Title::new(body.media_type, body.tmdb_id)?,
+            true,
+        )
+        .await
+        .map(Json)
+}
+async fn unpin(
+    State(app): State<Arc<App>>,
+    Path((kind, id)): Path<(String, String)>,
+) -> Result<Json<Value>> {
+    native(&app)?
+        .keep(crate::media::Title::parse(&kind, &id)?, false)
+        .await
+        .map(Json)
 }

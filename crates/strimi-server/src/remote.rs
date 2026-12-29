@@ -36,6 +36,7 @@ pub enum Key {
     None,
 }
 
+#[derive(Clone)]
 pub struct Remote {
     /// What the log calls it.
     name: &'static str,

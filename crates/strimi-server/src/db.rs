@@ -151,7 +151,7 @@ fn migrate(connection: &mut Connection) -> Result<()> {
     Ok(())
 }
 
-fn prepare_data_dir(dir: &Path) -> io::Result<()> {
+pub(crate) fn prepare_data_dir(dir: &Path) -> io::Result<()> {
     if !dir.exists() {
         return fs::DirBuilder::new()
             .recursive(true)
@@ -173,7 +173,7 @@ fn prepare_data_dir(dir: &Path) -> io::Result<()> {
 }
 
 /// SQLite gives its journal files the mode of the database, so set that first.
-fn create_private_file(path: &Path) -> io::Result<()> {
+pub(crate) fn create_private_file(path: &Path) -> io::Result<()> {
     OpenOptions::new()
         .create(true)
         .append(true)

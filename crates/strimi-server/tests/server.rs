@@ -389,6 +389,7 @@ impl Server {
             vapid_subject: None,
             push_relay: None,
             services: Services::default(),
+            acquire: None,
         };
         change(&mut config);
         let app = App::new(config).unwrap();

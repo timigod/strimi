@@ -80,6 +80,7 @@ pub trait Library {
 }
 #[derive(Default, Debug)]
 pub struct TickReport {
+    pub retention: Option<serde_json::Value>,
     pub submitted: usize,
     pub failed: usize,
     pub imported: usize,
@@ -160,6 +161,10 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
             cloud,
         })
     }
+    pub fn feed_health(&self) -> Vec<serde_json::Value> {
+        self.feeds.health()
+    }
+
     pub fn connection(&self) -> &Connection {
         &self.db
     }
@@ -339,7 +344,7 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
         db::put(&self.db, "paused", if paused { "1" } else { "0" }, now)?;
         self.dispatch(now, paused, usage, &mut report).await?;
         if playback_known {
-            self.space(now, paused, usage, &mut report).await?;
+            self.space(now, paused, usage, &mut report, None).await?;
         }
         Ok(report)
     }
@@ -429,6 +434,18 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
                 TransferStatus::Extracting => "extracting",
                 _ => "queued",
             };
+            db::put(
+                &self.db,
+                &format!("progress:{}", j.id),
+                &serde_json::json!([
+                    slot.fraction.map(|v| v.clamp(0.0, 1.0)),
+                    slot.eta_seconds
+                        .filter(|n| *n > 0)
+                        .map(|n| now.saturating_add(n))
+                ])
+                .to_string(),
+                now,
+            )?;
             self.db.execute(
                 "UPDATE acquire_transfers SET status=?,updated_at=? WHERE id=?",
                 params![status, now, j.id],
@@ -953,12 +970,30 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
         tx.commit()?;
         Ok(())
     }
+    /// A manual pass never polls downloads or submits prefetch requests.
+    pub async fn retention(&mut self, execute: bool) -> Result<TickReport> {
+        if execute && !self.cfg.retention.execute {
+            return Err(Error::Config("retention execution disabled".into()));
+        }
+        let usage = retention::disk_usage(&self.cfg.roots.staging_dir)?;
+        let paused = disk_paused(
+            usage.avail_bytes,
+            self.cfg.min_free_gib(),
+            db::get(&self.db, "paused")?.as_deref() == Some("1"),
+        );
+        let mut report = TickReport::default();
+        self.space((self.clock)(), paused, usage, &mut report, Some(execute))
+            .await?;
+        Ok(report)
+    }
+
     async fn space(
         &mut self,
         now: i64,
         paused: bool,
         usage: DiskUsage,
         report: &mut TickReport,
+        manual: Option<bool>,
     ) -> Result<()> {
         let Some(mut inv) = self.library.inventory().await? else {
             return Ok(());
@@ -981,7 +1016,8 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
             &serde_json::json!(inv.viewers).to_string(),
             now,
         )?;
-        let cfg = self.cfg.retention.clone();
+        let mut cfg = self.cfg.retention.clone();
+        cfg.execute &= manual.unwrap_or(true);
         let meta = self
             .db
             .prepare("SELECT key FROM acquire_meta")?
@@ -1011,7 +1047,7 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
                 }
             }
         }
-        for (id, sn) in retention::prefetch_candidates(
+        let candidates = retention::prefetch_candidates(
             &inv.shows,
             &inv.progress,
             paused,
@@ -1020,7 +1056,8 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
             &meta,
             now,
             &cfg,
-        ) {
+        );
+        for &(id, sn) in candidates.iter().filter(|_| manual.is_none()) {
             match self
                 .request(MediaType::Tv, id, &[sn], "prefetch", true)
                 .await
@@ -1114,6 +1151,14 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
                 report.errors.push(e)
             }
         }
+        report.retention = Some(serde_json::json!({
+            "complete":true,"dryRun":!cfg.execute,"bytesToFree":plan.bytes_to_free,
+            "plannedBytes":plan.planned_bytes,"freedBytes":report.freed_bytes,
+            "evictions":plan.evictions().iter().map(|(rank,item)|serde_json::json!({
+                "mediaType":item.media_type.as_str(),"tmdbId":item.tmdb_id,"seasonNumber":item.season_number,
+                "tier":rank.tier,"sizeBytes":item.size_bytes
+            })).collect::<Vec<_>>(),"prefetch":candidates
+        }));
         self.db.execute("INSERT INTO acquire_retention_log(ran_at,dry_run,used_pct,planned_bytes,freed_bytes,summary_json) VALUES(?,?,?,?,?,?)",params![now,!cfg.execute,usage.used_pct(),bytes_sql(plan.planned_bytes)?,bytes_sql(report.freed_bytes)?,serde_json::json!(summary).to_string()])?;
         Ok(())
     }

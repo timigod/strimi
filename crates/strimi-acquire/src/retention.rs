@@ -34,14 +34,24 @@ impl DiskUsage {
         self.used_bytes as f64 / self.total_bytes as f64
     }
 }
-/// Reserved blocks are unavailable to this process.
-pub fn disk_usage(path: &Path) -> Result<DiskUsage> {
+/// Report the same space as df. Reserved space is neither used nor available.
+pub fn filesystem_usage(path: &Path) -> Result<DiskUsage> {
     let v = rustix::fs::statvfs(path).map_err(std::io::Error::from)?;
     let bytes = |n: u64| {
         n.checked_mul(v.f_frsize)
             .ok_or_else(|| Error::Internal("invalid block count".into()))
     };
-    DiskUsage::new(bytes(v.f_blocks)?, bytes(v.f_bavail)?)
+    let mut usage = DiskUsage::new(bytes(v.f_blocks)?, bytes(v.f_bavail)?)?;
+    usage.used_bytes = usage
+        .total_bytes
+        .checked_sub(bytes(v.f_bfree)?)
+        .ok_or_else(|| Error::Internal("invalid free space".into()))?;
+    Ok(usage)
+}
+/// Retention budgets include reserved blocks as unavailable to this process.
+pub fn disk_usage(path: &Path) -> Result<DiskUsage> {
+    let usage = filesystem_usage(path)?;
+    DiskUsage::new(usage.total_bytes, usage.avail_bytes)
 }
 
 /// Bind approval to the observed file, even if the same name is later reused.

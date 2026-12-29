@@ -61,6 +61,8 @@ pub enum TransferStatus {
 pub struct Transfer {
     pub id: String,
     pub status: TransferStatus,
+    pub fraction: Option<f64>,
+    pub eta_seconds: Option<i64>,
     /// Remote files for a completed cloud job. Its path is the staging destination.
     pub files: Vec<CloudFile>,
 }
@@ -173,6 +175,21 @@ impl SabnzbdClient {
         Ok(())
     }
 }
+fn number(v: &Value) -> Option<f64> {
+    v.as_f64()
+        .or_else(|| v.as_str()?.parse().ok())
+        .filter(|n| n.is_finite())
+}
+fn clock_seconds(value: &str) -> Option<i64> {
+    let mut parts = value.split(':');
+    let mut seconds = 0i64;
+    for _ in 0..3 {
+        seconds = seconds
+            .checked_mul(60)?
+            .checked_add(parts.next()?.parse::<i64>().ok()?.max(0))?;
+    }
+    parts.next().is_none().then_some(seconds)
+}
 fn sab_slot(v: &Value) -> Result<Transfer> {
     let id = v["nzo_id"]
         .as_str()
@@ -219,6 +236,8 @@ fn sab_slot(v: &Value) -> Result<Transfer> {
     Ok(Transfer {
         id,
         status,
+        fraction: number(&v["percentage"]).map(|n| n / 100.0),
+        eta_seconds: v["timeleft"].as_str().and_then(clock_seconds),
         files: vec![],
     })
 }
@@ -339,7 +358,13 @@ impl TorBoxClient {
                 } else {
                     TransferStatus::Queued
                 };
-                Ok(Transfer { id, status, files })
+                Ok(Transfer {
+                    id,
+                    status,
+                    files,
+                    fraction: number(&v["progress"]),
+                    eta_seconds: v["eta"].as_i64(),
+                })
             })
             .collect()
     }

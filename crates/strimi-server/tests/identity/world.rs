@@ -137,6 +137,7 @@ pub fn config(dir: &TempDir) -> Config {
         vapid_subject: None,
         push_relay: None,
         services: Services::default(),
+        acquire: None,
     }
 }
 

@@ -132,6 +132,9 @@ fn new_card(item: &LibraryItem, session: &Session, desk: &Desk, ratings: &Rating
         card["totalEpisodes"] = json!(total);
         card["partial"] = json!(ready < total);
     }
+    if let Some(title) = title {
+        desk.card_arrival(&mut card, title, ready);
+    }
     // Only ever set for the owner.
     if let Some(names) = title.and_then(|title| desk.added_by(session, title, false)) {
         card["addedBy"] = json!(names);

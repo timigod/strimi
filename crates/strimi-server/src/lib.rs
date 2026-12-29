@@ -1,6 +1,7 @@
 //! Strimi's companion server: sessions, watch leases and signed streaming.
 
 pub mod accounts;
+pub mod acquire;
 pub mod app;
 pub mod attribution;
 pub mod auth;

@@ -85,11 +85,21 @@ async fn take_out(
     let title = named.or_else(|| item?.title);
     let _turn = title.map(|title| app.turns.title(title)).transpose()?;
     // First whoever would fetch it again, and last the note that it was wanted.
-    let downloads = match title {
-        Some(title) => app.downloads.remove(title).await?,
-        None => false,
+    let downloads = if let Some(native) = &app.acquire {
+        let removed = native.remove(title.ok_or(NOT_FOUND)?).await?;
+        if !removed && item.is_some() {
+            return Err(NOT_FOUND);
+        }
+        removed
+    } else {
+        match title {
+            Some(title) => app.downloads.remove(title).await?,
+            None => false,
+        }
     };
-    if let Some(upstream) = &app.upstream {
+    if app.acquire.is_none()
+        && let Some(upstream) = &app.upstream
+    {
         if let Some(item) = item {
             upstream.delete_item(&item.id).await?;
         } else if downloads && let Err(error) = upstream.refresh_library().await {

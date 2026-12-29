@@ -69,7 +69,7 @@ const NOT_YOURS: Error = Error::new(
     "not_yours",
     "Only the person who asked for this can cancel it.",
 );
-const ALREADY_HERE: Error = Error::new(
+pub(crate) const ALREADY_HERE: Error = Error::new(
     StatusCode::CONFLICT,
     "already_here",
     "This title is already here, so it cannot be cancelled.",
@@ -132,10 +132,35 @@ pub struct Order {
 /// What the other programs said last.
 #[derive(Default)]
 pub struct Board {
+    native: bool,
     /// None when there is no such program, or when it did not answer.
     orders: Option<HashMap<Title, Order>>,
     films: Option<HashMap<i64, Film>>,
     shows: Option<HashMap<i64, Show>>,
+}
+
+impl Board {
+    pub(crate) fn native(
+        orders: HashMap<Title, Order>,
+        films: HashMap<i64, Film>,
+        shows: HashMap<i64, Show>,
+    ) -> Self {
+        Self {
+            native: true,
+            orders: Some(orders),
+            films: Some(films),
+            shows: Some(shows),
+        }
+    }
+}
+impl Order {
+    pub(crate) fn native(requested_at: i64, ready: bool) -> Self {
+        Self {
+            requested_at,
+            status: if ready { AVAILABLE } else { 0 },
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -326,6 +351,9 @@ impl App {
     }
 
     async fn board(&self, fresh: bool) -> Arc<Board> {
+        if let Some(native) = &self.acquire {
+            return native.board_state();
+        }
         if !fresh && let Some(board) = self.caches.board.get(&()) {
             return board;
         }
@@ -340,6 +368,7 @@ impl App {
             self.downloads.all_shows()
         );
         let board = Arc::new(Board {
+            native: false,
             orders,
             films,
             shows,
@@ -447,6 +476,25 @@ fn rows_of(db: &Connection, table: &'static str, column: &'static str) -> Result
 }
 
 impl Desk {
+    fn arrival(&self, row: &mut Value, title: Title, standing: &Standing) {
+        row["percent"] = json!(standing.progress.percent);
+        row["etaSeconds"] = json!(standing.progress.seconds_left);
+        if let Some(show) = self.show(title) {
+            row["episodesReady"] = json!(standing.done);
+            row["episodesTotal"] = json!(standing.total);
+            let seasons: Vec<_> = show
+                .seasons
+                .iter()
+                .map(|s| {
+                    json!({
+                        "seasonNumber":s.number,"episodesReady":s.done,"episodesTotal":s.out
+                    })
+                })
+                .collect();
+            row["seasons"] = json!(seasons);
+        }
+    }
+
     fn order(&self, title: Title) -> Option<&Order> {
         self.board.orders.as_ref()?.get(&title)
     }
@@ -564,6 +612,31 @@ impl Desk {
     /// How far along a title is, or none when nobody asked for it and nothing
     /// of it is on its way.
     pub fn standing(&self, title: Title, shelf: &Shelf, brief: Option<&Brief>) -> Option<Standing> {
+        self.with_library(
+            title,
+            shelf.is_watchable(title),
+            shelf.find(title).map_or(0, |item| item.episodes),
+            brief,
+        )
+    }
+
+    pub(crate) fn card_arrival(&self, card: &mut Value, title: Title, episodes: i64) {
+        if self.board.native
+            && let Some(standing) =
+                self.with_library(title, title.is_movie() || episodes > 0, episodes, None)
+        {
+            card["requestStatus"] = json!(standing.progress.phase);
+            self.arrival(card, title, &standing);
+        }
+    }
+
+    fn with_library(
+        &self,
+        title: Title,
+        watchable: bool,
+        episodes: i64,
+        brief: Option<&Brief>,
+    ) -> Option<Standing> {
         let order = self.order(title);
         let asked_at = self.asks.get(&title);
         let asked_at = asked_at.and_then(|asks| asks.iter().map(|(_, at)| *at).max());
@@ -577,7 +650,6 @@ impl Desk {
         if order.is_none() && asked_at.is_none() && transfers.is_empty() {
             return None;
         }
-        let watchable = shelf.is_watchable(title);
         let seasons = if title.is_movie() {
             Vec::new()
         } else {
@@ -601,7 +673,7 @@ impl Desk {
             released &= out > 0 || planned == 0;
             (done, out)
         } else {
-            (shelf.find(title).map_or(0, |item| item.episodes), 0)
+            (episodes, 0)
         };
         let requested_at = [
             order.map(|order| order.requested_at),
@@ -620,8 +692,20 @@ impl Desk {
             requested_at,
             transfers,
         };
+        let mut progress = progress(&facts, now());
+        if self.board.native
+            && progress.phase == Phase::Downloading
+            && (progress.percent == Some(100)
+                || !facts.transfers.is_empty()
+                    && facts
+                        .transfers
+                        .iter()
+                        .all(|t| t.state == crate::progress::State::Finishing))
+        {
+            progress.phase = Phase::Importing;
+        }
         Some(Standing {
-            progress: progress(&facts, now()),
+            progress,
             requested_at,
             done,
             total,
@@ -871,7 +955,12 @@ impl App {
             Some(_) => !title.is_movie() && more,
         };
         let out = detail.brief.is_out();
-        json!({
+        let enabled = if self.acquire.is_some() {
+            out != Some(false)
+        } else {
+            self.requests.is_some()
+        };
+        let mut result = json!({
             "phase": phase,
             "progress": standing.as_ref().and_then(|standing| standing.progress.percent),
             "done": standing.as_ref().map(|standing| standing.done),
@@ -879,11 +968,17 @@ impl App {
             "canRetry": member && standing.as_ref().is_some_and(can_retry),
             "canCancel": member && standing.as_ref()
                 .is_some_and(|standing| can_cancel(desk, session, title, standing, shelf)),
-            "canRequest": member && self.requests.is_some() && can_request,
+            "canRequest": member && can_request && enabled,
             "notOutYet": phase == Some(Phase::Upcoming) || (phase.is_none() && out == Some(false)),
             "wished": desk.is_wished(&session.user_id, title),
             "message": phase.map(Phase::message),
-        })
+        });
+        if desk.board.native
+            && let Some(standing) = standing
+        {
+            desk.arrival(&mut result, title, &standing);
+        }
+        result
     }
 }
 
@@ -966,6 +1061,9 @@ pub async fn activity(State(app): State<Arc<App>>, headers: HeaderMap) -> Result
                 "canRetry": member && can_retry(&standing),
                 "canCancel": member && can_cancel(&desk, &session, title, &standing, &shelf),
             });
+            if desk.board.native {
+                desk.arrival(&mut row, title, &standing);
+            }
             if let Some(names) = desk.added_by(&session, title, false) {
                 row["addedBy"] = json!(names);
             }
@@ -1042,8 +1140,31 @@ async fn ask_for(
         let answer = json!({ "ok": true, "phase": Phase::Ready });
         return Ok(Json(answer).into_response());
     }
-    if !session.me.is_owner
-        && let Some(waiting) = app.waiting(session, &desk, Some(title)).await?
+    if app.acquire.is_some()
+        && let Some(d) = &detail
+        && (d.brief.is_out() == Some(false)
+            || seasons.as_ref().is_some_and(|wanted| {
+                d.seasons
+                    .iter()
+                    .filter(|s| wanted.contains(&s.number))
+                    .all(|s| {
+                        s.air_date
+                            .as_ref()
+                            .is_some_and(|date| *date > today(now(), "UTC"))
+                    })
+            }))
+    {
+        return Err(NOT_OUT);
+    }
+    let waiting = if session.me.is_owner {
+        None
+    } else {
+        app.waiting(session, &desk, Some(title)).await?
+    };
+    if app.acquire.is_some() && !session.me.is_owner && waiting.is_none() {
+        return Err(UNAVAILABLE);
+    }
+    if let Some(waiting) = waiting
         && waiting.full
     {
         let limit = app.config.services.unwatched_limit;
@@ -1056,7 +1177,25 @@ async fn ask_for(
         });
         return Ok((StatusCode::CONFLICT, Json(answer)).into_response());
     }
-    if let Some(remote) = &app.requests {
+    if let Some(native) = &app.acquire {
+        if title.is_movie() {
+            native
+                .request_movie(title.tmdb_id, &session.user_id)
+                .await?;
+        } else {
+            native
+                .request_tv(
+                    title.tmdb_id,
+                    seasons
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|v| v as u32)
+                        .collect(),
+                    &session.user_id,
+                )
+                .await?;
+        }
+    } else if let Some(remote) = &app.requests {
         place_order(remote, title, seasons.as_deref()).await?;
     }
     let user_id = session.user_id.clone();
@@ -1076,7 +1215,7 @@ async fn ask_for(
     let brief = detail.as_ref().map(|detail| &detail.brief);
     let phase = if brief.and_then(Brief::is_out) == Some(false) {
         Phase::Upcoming
-    } else if app.requests.is_none() {
+    } else if app.requests.is_none() && app.acquire.is_none() {
         Phase::Waiting
     } else {
         Phase::Searching
@@ -1226,7 +1365,11 @@ pub async fn retry(
                 json!({ "ok": true, "phase": standing.progress.phase }),
             ));
         }
-        look_again(&app, &desk, title, &standing).await?;
+        if let Some(native) = &app.acquire {
+            native.retry(title).await?;
+        } else {
+            look_again(&app, &desk, title, &standing).await?;
+        }
         // Only now, so that one that did not get through can be tried again.
         let mut looked = app
             .looked_for
@@ -1295,7 +1438,12 @@ pub async fn cancel(
         let fetched = desk.film(title).is_some() || desk.show(title).is_some();
         // Nobody else can say whether there are files, so this has to do.
         let said_here = !fetched && matches!(status, Some(PARTIAL | AVAILABLE));
-        if shelf.is_watchable(title) || said_here || !app.downloads.cancel(title).await? {
+        if shelf.is_watchable(title) || said_here {
+            return Err(ALREADY_HERE);
+        }
+        if let Some(native) = &app.acquire {
+            native.cancel(title).await?;
+        } else if !app.downloads.cancel(title).await? {
             return Err(ALREADY_HERE);
         }
         app.withdraw(title).await?;
@@ -1308,7 +1456,9 @@ impl App {
     /// Takes a title off the books: there, and here for everybody.
     pub async fn withdraw(&self, title: Title) -> Result<bool> {
         let mut known = false;
-        if let Some(remote) = &self.requests {
+        if self.acquire.is_none()
+            && let Some(remote) = &self.requests
+        {
             let info = media_info(remote, title).await?;
             if let Some(id) = info.and_then(|info| info.id) {
                 remote.delete(&format!("api/v1/media/{id}"), &[]).await?;

@@ -31,6 +31,9 @@ strimi-server sign-in-code NAME        Print a one-time sign-in code
 strimi-server rotate-key [--drop-old]  Sign streams with a new key
 strimi-server migrate-v1 --source FILE Bring people over from the first Strimi
     [--dry-run]                        only say what that would do
+strimi-server acquire status           Show requests, transfers and disk space
+strimi-server retention [--dry-run | --execute]
+                                       Plan or run library cleanup
 strimi-server healthcheck              Ask a running server whether it is well
 
 Options (or the environment):
@@ -56,6 +59,8 @@ Environment only, each also as NAME_FILE:
   STRIMI_V1_CREDENTIAL_KEY         opens the old reviews for migrate-v1
 
 More than the library, all optional:
+  STRIMI_ACQUIRE_CONFIG            path to native acquisition settings
+  STRIMI_ACQUIRE_CONFIG_JSON       the same settings as JSON instead
   STRIMI_TV_HOST                   the name TVs connect to, if it is another one
   STRIMI_REQUESTS_URL, STRIMI_REQUESTS_API_KEY
                                    takes requests and knows other titles
@@ -97,6 +102,24 @@ async fn run() -> Result<(), Failure> {
     }
     match command.as_str() {
         "serve" => serve(Config::load(&args)?).await,
+        "acquire" | "retention" => {
+            let execute = if command == "acquire" {
+                if args.first().map(String::as_str) != Some("status") {
+                    return Err("use acquire status".into());
+                }
+                args.remove(0);
+                None
+            } else {
+                let run = args
+                    .iter()
+                    .position(|v| v == "--execute" || v == "--dry-run")
+                    .map(|i| args.remove(i));
+                Some(run.as_deref() == Some("--execute"))
+            };
+            let result = strimi_server::acquire::cli(Config::load(&args)?, execute).await?;
+            println!("{result}");
+            Ok(())
+        }
         "sign-in-code" => {
             if args.first().is_none_or(|name| name.starts_with("--")) {
                 return Err("say who the code is for: strimi-server sign-in-code NAME".into());

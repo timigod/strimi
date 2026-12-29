@@ -66,6 +66,7 @@ pub struct Viewer {
     pub device_id: String,
 }
 
+#[derive(Clone)]
 pub struct Upstream {
     client: Client,
     config: UpstreamConfig,
@@ -404,6 +405,17 @@ impl Upstream {
             response.error_for_status()?;
         }
         Ok(())
+    }
+
+    pub(crate) async fn inventory_page(&self, path: &str, query: &[(&str, &str)]) -> Result<Value> {
+        let request = self.manage(Method::GET, path, query)?;
+        let response = Self::send(request).await?;
+        if response.status() != StatusCode::OK
+            || response.headers().contains_key(header::CONTENT_RANGE)
+        {
+            return Err(Error::Upstream("incomplete library response".into()));
+        }
+        Ok(response.json().await?)
     }
 
     /// Has the media server look at its folders again.

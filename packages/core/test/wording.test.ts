@@ -11,7 +11,7 @@ describe('how ready a title is', () => {
     expect(availability({ inLibrary: true, readyEpisodes: 0 })).toBe('Ready')
   })
   it.each<[Phase, string]>([
-    ['upcoming', 'Not out yet'], ['searching', 'Getting it'], ['downloading', 'Getting it'], ['stuck', 'Getting it'],
+    ['upcoming', 'Not out yet'], ['searching', 'Getting it'], ['downloading', 'Getting it'], ['importing', 'Adding to the library'], ['stuck', 'Getting it'],
     ['waiting', 'Not found yet'], ['failed', 'Not found yet'], ['ready', 'Ready'],
   ])('%s is %s', (requestStatus, words) => {
     expect(availability({ inLibrary: false, requestStatus })).toBe(words)

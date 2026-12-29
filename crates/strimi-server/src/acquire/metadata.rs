@@ -1,0 +1,133 @@
+use crate::{catalog::Catalog, media::Title, remote::Cache};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use strimi_acquire::{
+    Error, Result,
+    engine::{CatalogueTitle, Metadata},
+    importer::{Details, Sidecars},
+    scoring::{EpisodeMap, Target, Wanted},
+    types::{BoxFuture, MediaType, ProviderIds},
+};
+
+#[derive(Clone)]
+pub(super) struct ServerMetadata {
+    catalog: Option<Catalog>,
+    cache: Arc<Cache<Title, CatalogueTitle>>,
+}
+fn incomplete<T>(_: T) -> Error {
+    Error::NotFound("incomplete catalog information".into())
+}
+
+impl ServerMetadata {
+    pub fn new(catalog: Option<Catalog>) -> Self {
+        Self {
+            catalog,
+            cache: Arc::new(Cache::new(Duration::from_secs(900), 128)),
+        }
+    }
+    async fn load(&self, kind: MediaType, id: i64) -> Result<CatalogueTitle> {
+        let title = Title::parse(kind.as_str(), &id.to_string()).map_err(incomplete)?;
+        if let Some(entry) = self.cache.get(&title) {
+            return Ok(entry);
+        }
+        let catalog = self.catalog.as_ref().ok_or_else(|| incomplete(()))?;
+        // The direct detail response already includes external_ids and episode_groups.
+        let detail = catalog.detail_metadata(title).await.map_err(incomplete)?;
+        let ids = ProviderIds {
+            tmdb: Some(id),
+            tvdb: detail.ids.tvdb,
+            imdb: detail.ids.imdb,
+        };
+        let mut air_times = BTreeMap::new();
+        let mut episodes = BTreeMap::new();
+        let mut anime_ids = BTreeMap::new();
+        let mut dates = vec![];
+        if kind == MediaType::Tv {
+            for season in detail.seasons {
+                let rows = catalog
+                    .season_episodes(id, season.number)
+                    .await
+                    .map_err(incomplete)?;
+                if rows.len() < season.episodes.max(0) as usize {
+                    return Err(incomplete(()));
+                }
+                for episode in rows {
+                    let key = (
+                        u32::try_from(season.number).map_err(incomplete)?,
+                        u32::try_from(episode.number).map_err(incomplete)?,
+                    );
+                    let date = episode.air_date.unwrap_or_default();
+                    let mut at = 0;
+                    if let Ok(d) = date.parse::<jiff::civil::Date>() {
+                        dates.push(((d.year() as u16, d.month() as u8, d.day() as u8), key));
+                        at = crate::util::unix_time(&format!("{date}T00:00:00"))
+                            .ok_or_else(|| incomplete(()))?
+                            .max(1);
+                    }
+                    if air_times.insert(key, at).is_some() {
+                        return Err(incomplete(()));
+                    }
+                    if let Some(eid) = episode.anidb_episode_id.filter(|v| *v > 0) {
+                        anime_ids.insert(key, eid);
+                    }
+                    episodes.insert(
+                        key,
+                        Details {
+                            title: episode.title,
+                            overview: episode.overview.unwrap_or_default(),
+                            air_date: date,
+                            ids: ProviderIds {
+                                tmdb: episode.id,
+                                ..Default::default()
+                            },
+                        },
+                    );
+                }
+            }
+        }
+        let mut episode_map = EpisodeMap::new(air_times.keys().copied()).with_dates(dates);
+        if let Some(group) = detail.episode_groups.iter().find(|g| g.kind == 2)
+            && let Ok(order) = catalog.absolute_order(group).await
+            && order.len() == air_times.len()
+        {
+            episode_map = episode_map.with_absolute(order);
+        }
+        let is_anime = !anime_ids.is_empty()
+            || (detail.language.as_deref() == Some("ja")
+                && detail.genres.iter().any(|g| g == "Animation"));
+        let brief = detail.brief;
+        let target = Target {
+            ids: ids.clone(),
+            title: brief.name.clone(),
+            aliases: detail.original.into_iter().collect(),
+            year: brief.year.and_then(|y| y.parse().ok()),
+            country: detail.country,
+            original_language: detail.language,
+            is_anime,
+            profile: Default::default(),
+            wanted: Wanted::Movie,
+            episode_map,
+        };
+        let details = Sidecars {
+            title: Details {
+                title: brief.name,
+                overview: brief.overview.unwrap_or_default(),
+                air_date: brief.released.unwrap_or_default(),
+                ids,
+            },
+            episodes,
+        };
+        let entry = CatalogueTitle {
+            target,
+            details,
+            air_times,
+            anime_ids,
+        };
+        self.cache.put(title, entry.clone());
+        Ok(entry)
+    }
+}
+impl Metadata for ServerMetadata {
+    fn lookup(&self, kind: MediaType, id: i64) -> BoxFuture<'_, Result<CatalogueTitle>> {
+        Box::pin(self.load(kind, id))
+    }
+}

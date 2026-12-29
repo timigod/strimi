@@ -19,6 +19,7 @@ pub enum Phase {
     Upcoming,
     Searching,
     Downloading,
+    Importing,
     Ready,
     /// Not found yet.
     Waiting,
@@ -32,6 +33,7 @@ impl Phase {
             Self::Upcoming => "Not out yet",
             Self::Searching => "Looking for it",
             Self::Downloading => "Downloading",
+            Self::Importing => "Adding to the library",
             Self::Ready => "Ready to watch",
             Self::Waiting => "Not found yet",
             Self::Stuck => "Taking longer than usual",

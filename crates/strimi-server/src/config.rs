@@ -4,7 +4,7 @@ use url::Url;
 
 use crate::util::{decode_key, upstream_id};
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Config {
     pub bind: SocketAddr,
     pub data_dir: PathBuf,
@@ -33,6 +33,8 @@ pub struct Config {
     /// Sends every alert to this server in place of its push service. For tests.
     pub push_relay: Option<Url>,
     pub services: Services,
+    /// Native acquisition is enabled when this is set by JSON configuration.
+    pub acquire: Option<strimi_acquire::AcquireConfig>,
 }
 
 /// Something that must not be shown, even when all of the settings are.
@@ -286,7 +288,39 @@ impl Config {
                 .transpose()?,
             push_relay: None,
             services: Services::load()?,
+            acquire: load_acquire()?,
         })
+    }
+}
+
+fn load_acquire() -> Result<Option<strimi_acquire::AcquireConfig>, String> {
+    let text = match (
+        env::var_os("STRIMI_ACQUIRE_CONFIG"),
+        env::var_os("STRIMI_ACQUIRE_CONFIG_JSON"),
+    ) {
+        (Some(_), Some(_)) => {
+            return Err(
+                "Set only one of STRIMI_ACQUIRE_CONFIG and STRIMI_ACQUIRE_CONFIG_JSON".into(),
+            );
+        }
+        (Some(path), None) => {
+            fs::read_to_string(path).map_err(|error| format!("STRIMI_ACQUIRE_CONFIG: {error}"))?
+        }
+        (None, Some(text)) => text
+            .into_string()
+            .map_err(|_| "STRIMI_ACQUIRE_CONFIG_JSON needs UTF-8")?,
+        _ => return Ok(None),
+    };
+    strimi_acquire::AcquireConfig::from_json(&text).map(Some).map_err(|_| "Invalid STRIMI_ACQUIRE_CONFIG or STRIMI_ACQUIRE_CONFIG_JSON. Check the JSON, service addresses and absolute media folders.".into())
+}
+
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("bind", &self.bind)
+            .field("data_dir", &self.data_dir)
+            .field("acquire", &self.acquire.is_some())
+            .finish_non_exhaustive()
     }
 }
 

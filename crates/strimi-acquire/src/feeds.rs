@@ -128,6 +128,13 @@ impl FeedSet {
         })
     }
 
+    pub fn health(&self) -> Vec<serde_json::Value> {
+        self.feeds.iter().map(|feed| {
+            let rest = feed.rest.lock().unwrap_or_else(PoisonError::into_inner);
+            serde_json::json!({"id":feed.config.id,"failures":rest.failures,"retryAt":rest.until,"resting":rest.until>(self.clock)()})
+        }).collect()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.feeds.is_empty()
     }

@@ -10,6 +10,7 @@ rust-version.workspace = true
 unsafe_code = "forbid"
 
 [dependencies]
+strimi-acquire = { path = "../strimi-acquire" }
 aes-gcm = "0.11"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
 base64 = "0.22"
