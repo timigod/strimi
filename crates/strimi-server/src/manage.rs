@@ -539,9 +539,11 @@ struct Window {
     before: Option<i64>,
 }
 
-/// Who signed in from where. Admins see all of it, as the owner does.
+/// Who signed in from where. The owner sees everybody. An admin sees themselves
+/// and the friends they look after, the same ones `managed` lets them change.
 async fn activity(
     State(app): State<Arc<App>>,
+    Extension(actor): Extension<Actor>,
     Query(window): Query<Window>,
 ) -> Result<Json<Value>> {
     let events: Vec<Value> = app
@@ -551,10 +553,19 @@ async fn activity(
                 .prepare(
                     "SELECT id, user_id, user_name, at, event, ip, country, region, city, isp
                      FROM access_events
-                     WHERE id < ?1 AND (?2 IS NULL OR user_id = ?2) ORDER BY id DESC LIMIT ?3",
+                     WHERE id < ?1 AND (?2 IS NULL OR user_id = ?2)
+                       AND (?4 OR user_id = ?5 OR user_id IN (SELECT id FROM users
+                         WHERE invited_by = ?5 AND role = 'friend' AND is_admin = 0))
+                     ORDER BY id DESC LIMIT ?3",
                 )?
                 .query_map(
-                    params![window.before.unwrap_or(i64::MAX), window.user_id, EVENTS],
+                    params![
+                        window.before.unwrap_or(i64::MAX),
+                        window.user_id,
+                        EVENTS,
+                        actor.is_owner,
+                        actor.id
+                    ],
                     |row| {
                         let text = |at| row.get::<_, Option<String>>(at);
                         Ok(json!({

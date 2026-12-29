@@ -82,7 +82,7 @@ devices and passkeys are under **Devices**.
 | **Devices** | Friends can be on five at once, browsers and TVs together. A sixth has to replace one of them. The owner has no limit, and can lift it for others |
 | **Another device** | A code from a device that is signed in brings in one more, for 15 minutes, and gives it a passkey of its own |
 | **Owner** | Manages everybody, and can make somebody an admin |
-| **Admins** | Invite friends, and manage only the ones they invited. They see everybody in the list and who signed in from where |
+| **Admins** | Invite friends, and manage only the ones they invited. They see everybody in the list, and the sign-ins of themselves and the ones they manage |
 | **Revoking** | Ends every session and stream at once. An account on the media server goes too if Strimi made it. One that was linked by hand is left alone |
 
 `/api/manage` is for the owner and admins. `/api/admin` has the same routes, for the

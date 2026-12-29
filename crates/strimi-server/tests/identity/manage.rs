@@ -134,10 +134,9 @@ async fn an_admin_looks_after_the_friends_they_invited_and_nobody_else() {
     assert_eq!(friend(&mut aleph, &bob_id).await["canManage"], false);
     assert_eq!(owner.get("/api/manage/friends/nobody/devices").await.0, 404);
 
-    // Both see who came in from where.
+    // The owner sees who came in from where.
     let (_, all) = owner.get("/api/manage/activity").await;
-    assert_eq!(aleph.get("/api/manage/activity").await.1, all);
-    let (_, bobs) = aleph
+    let (_, bobs) = owner
         .get(&format!("/api/manage/activity?userId={bob_id}"))
         .await;
     let bobs = bobs["events"].as_array().unwrap();
@@ -155,6 +154,62 @@ async fn an_admin_looks_after_the_friends_they_invited_and_nobody_else() {
     let (status, answer) = aleph.post(&format!("{theirs}/revoke"), json!({})).await;
     assert_eq!((status, &answer["mediaAccount"]), (200, &json!("removed")));
     assert_eq!(sam.me().await, Value::Null);
+}
+
+/// Whose sign-ins somebody is shown.
+async fn seen_by(browser: &mut Browser, query: &str) -> Vec<String> {
+    let (status, answer) = browser.get(&format!("/api/manage/activity{query}")).await;
+    assert_eq!(status, 200);
+    let events = answer["events"].as_array().unwrap();
+    let mut ids: Vec<String> = events
+        .iter()
+        .map(|event| event["userId"].as_str().unwrap().to_owned())
+        .collect();
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
+#[tokio::test]
+async fn an_admin_sees_the_sign_ins_of_their_own_friends_only() {
+    let world = World::start().await;
+    let mut owner = world.owner().await;
+    let owner_id = owner.id().await;
+    let (mut bob, _) = world.join(&mut owner, "Bob").await;
+    let bob_id = bob.id().await;
+    let (mut aleph, aleph_id) = admin(&world, &mut owner, "Aleph").await;
+    // The owner's own way in is not always noted, and has to be for this.
+    let came_in = "INSERT INTO access_events (user_id, user_name, at, event, ip, city)
+         VALUES (?1, 'Timi', 1, 'sign_in', '203.0.113.9', 'Lagos')";
+    world.db().execute(came_in, [&owner_id]).unwrap();
+
+    // Nobody invited yet, so there is only themselves.
+    assert_eq!(seen_by(&mut aleph, "").await, [aleph_id.as_str()]);
+    for id in [&owner_id, &bob_id] {
+        let nobody: [String; 0] = [];
+        let query = format!("?userId={id}");
+        assert_eq!(seen_by(&mut aleph, &query).await, nobody);
+    }
+
+    let (mut sam, _) = world.join(&mut aleph, "Sam").await;
+    let sam_id = sam.id().await;
+    let mut theirs = [aleph_id.clone(), sam_id.clone()];
+    theirs.sort();
+    assert_eq!(seen_by(&mut aleph, "").await, theirs);
+    assert_eq!(
+        seen_by(&mut aleph, &format!("?userId={sam_id}")).await,
+        [sam_id.as_str()]
+    );
+    let (_, answer) = aleph.get("/api/manage/activity").await;
+    assert!(!answer.to_string().contains("203.0.113.9"));
+
+    let mut all = [owner_id, bob_id, aleph_id.clone(), sam_id.clone()];
+    all.sort();
+    assert_eq!(seen_by(&mut owner, "").await, all);
+    // Once a friend runs things too, only the owner looks after them.
+    let path = format!("/api/manage/friends/{sam_id}");
+    assert_eq!(owner.patch(&path, json!({ "isAdmin": true })).await.0, 200);
+    assert_eq!(seen_by(&mut aleph, "").await, [aleph_id]);
 }
 
 #[tokio::test]
