@@ -252,6 +252,23 @@ fn default_subtitle(tracks: &[Subtitle], spoken: Option<&str>) -> Option<i32> {
             track.language.as_deref() == Some(ENGLISH) && track.purpose != Purpose::Commentary
         })
     };
+    if spoken.is_some_and(|name| name != ENGLISH) {
+        return english()
+            .min_by_key(|track| {
+                let rank = match track.purpose {
+                    Purpose::Everything => 0,
+                    Purpose::HardOfHearing => 1,
+                    Purpose::Signs => 2,
+                    Purpose::Commentary => 3,
+                };
+                (
+                    rank,
+                    track.kind == SubtitleKind::Image,
+                    !track.stream.is_default,
+                )
+            })
+            .map(|track| track.stream.index);
+    }
     let wanted = spoken.map(|name| match name {
         ENGLISH => Purpose::Signs,
         _ => Purpose::Everything,
@@ -738,9 +755,9 @@ mod tests {
             Some("English, Picture")
         );
         assert_eq!(on(&[&chinese, &styled]).as_deref(), Some("English"));
-        // Nothing but signs or captions for the deaf: on only when marked.
+        assert_eq!(on(&[&sdh, &signs]).as_deref(), Some("English, SDH"));
         assert_eq!(on(&[&signs]).as_deref(), Some("English, Signs"));
-        assert_eq!(on(&[&sdh]), None);
+        assert_eq!(on(&[&sdh]).as_deref(), Some("English, SDH"));
         assert_eq!(on(&[&chinese]), None);
     }
 

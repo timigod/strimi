@@ -170,15 +170,13 @@ async fn ask_bridge(remote: &Remote, asks: &[Ask], budget: Duration) -> Option<S
         })
         .collect();
     let body = json!({ "items": items, "budgetMs": budget.as_millis() as u64 });
-    // It keeps to the budget by itself. This is for when it does not.
-    let patience = budget + Duration::from_millis(500);
     let answer = remote
         .send(
             Method::POST,
             "internal/ratings/batch",
             &[],
             Some(&body),
-            patience,
+            budget,
         )
         .await
         .ok()?;
@@ -194,7 +192,12 @@ async fn ask_bridge(remote: &Remote, asks: &[Ask], budget: Duration) -> Option<S
             Rating::new(part("metacritic"), part("rottenTomatoes")),
         ))
     });
-    Some((found.collect(), answer.body["complete"] == true))
+    let complete = answer.body["complete"] == true
+        && answer.body["degraded"] != true
+        && answer.body["inFlight"] != true
+        && answer.body["inFlight"].as_u64().unwrap_or(0) == 0
+        && answer.body["ratings"].is_object();
+    Some((found.collect(), complete))
 }
 
 async fn ask_mdblist(app: &App, asks: &[Ask], budget: Duration) -> Option<Scores> {
@@ -227,7 +230,7 @@ async fn ask_mdblist(app: &App, asks: &[Ask], budget: Duration) -> Option<Scores
             eprintln!("MDBList answered {}", answer.status);
             return None;
         }
-        for row in answer.body.as_array().into_iter().flatten() {
+        for row in answer.body.as_array()? {
             let id = row["ids"]["tmdb"].as_i64().or(row["id"].as_i64());
             let Some(id) = id.filter(|id| ids.contains(id)) else {
                 continue;
@@ -255,6 +258,10 @@ impl App {
     /// The scores of these titles, as far as they are known in time. A page
     /// never waits longer than `budget` for them.
     pub async fn ratings(&self, asks: Vec<Ask>, budget: Duration) -> HashMap<Title, Rating> {
+        self.rating_page(asks, budget).await.0
+    }
+
+    pub async fn rating_page(&self, asks: Vec<Ask>, budget: Duration) -> Scores {
         let mut found = HashMap::new();
         let mut seen = HashSet::new();
         let mut unknown = Vec::new();
@@ -267,16 +274,22 @@ impl App {
                 None => {}
             }
         }
+        let mut resolved = unknown.is_empty();
+        let truncated = unknown.len() > MOST_RATINGS;
         unknown.truncate(MOST_RATINGS);
-        if !unknown.is_empty() {
+        if !unknown.is_empty() && !budget.is_zero() {
             let answer = match &self.bridges.ratings {
                 Some(remote) => ask_bridge(remote, &unknown, budget).await,
                 None => ask_mdblist(self, &unknown, budget).await,
             };
             if let Some((answer, complete)) = answer {
+                resolved = complete
+                    || unknown
+                        .iter()
+                        .all(|ask| answer.get(&ask.title).and_then(|r| r.score).is_some());
                 for ask in &unknown {
                     let rating = answer.get(&ask.title).copied().unwrap_or_default();
-                    if !rating.is_empty() {
+                    if rating.score.is_some() || complete && !rating.is_empty() {
                         self.caches.ratings.put_for(ask.title, rating, RATED);
                     } else if complete {
                         self.caches.ratings.put_for(ask.title, rating, UNRATED);
@@ -286,7 +299,7 @@ impl App {
             }
         }
         found.retain(|_, rating| !rating.is_empty());
-        found
+        (found, resolved && !truncated)
     }
 }
 
@@ -597,6 +610,7 @@ impl App {
     pub async fn sync_diary(
         &self,
         user_id: &str,
+        entry_id: &str,
         remote_id: Option<&str>,
         entry: Option<Value>,
         wanted: bool,
@@ -635,7 +649,7 @@ impl App {
             }
             None => (
                 "undo",
-                json!({ "userId": user_id, "remoteEntryId": remote_id }),
+                json!({ "userId": user_id, "entryId": entry_id, "remoteEntryId": remote_id }),
             ),
         };
         let path = format!("internal/letterboxd/{route}");
@@ -654,7 +668,11 @@ impl App {
         };
         if answer.status.is_success() && answer.body["ok"] != false {
             let id = answer.body["remoteEntryId"].as_str().map(str::to_owned);
-            return Synced::Done(if leaving { None } else { id });
+            return Synced::Done(if leaving {
+                None
+            } else {
+                id.or_else(|| remote_id.map(str::to_owned))
+            });
         }
         let again = if leaving {
             match answer.status.as_u16() {
@@ -667,6 +685,9 @@ impl App {
             }
         } else {
             answer.body["retryable"] == true
+                || (remote_id.is_some()
+                    && answer.body["retryable"] != false
+                    && matches!(answer.status.as_u16(), 408 | 429 | 500..))
         };
         if again {
             return Synced::Later(answer.retry_after);

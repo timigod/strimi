@@ -382,7 +382,7 @@ pub async fn progress(
         })
         .await?;
     app.reports.notify_one();
-    app.finishes.notify_one();
+    app.finishes.notify_waiters();
     Ok(StatusCode::NO_CONTENT)
 }
 

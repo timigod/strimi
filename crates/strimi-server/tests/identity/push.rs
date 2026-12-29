@@ -36,6 +36,9 @@ async fn push_service() -> (Received, String) {
             "gone" => StatusCode::GONE,
             "lost" => StatusCode::NOT_FOUND,
             "broken" => StatusCode::INTERNAL_SERVER_ERROR,
+            "retry" if !received.lock().unwrap().iter().any(|(n, ..)| n == "retry") => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
             _ => StatusCode::CREATED,
         };
         received
@@ -233,4 +236,46 @@ async fn everybody_picks_what_they_hear_about() {
     }
     assert_eq!(owner.patch(path, json!({ "mode": "loud" })).await.0, 422);
     assert_eq!(world.browser().get(path).await.0, 401);
+}
+
+#[tokio::test]
+async fn an_arrival_retries_only_the_browser_that_failed() {
+    use strimi_server::requests::tell_arrivals;
+    let (received, relay) = push_service().await;
+    let world = World::with(|config| config.push_relay = Some(relay.parse().unwrap())).await;
+    let mut owner = world.owner().await;
+    for name in ["phone", "retry"] {
+        subscribe(&mut owner, name).await;
+    }
+    world
+        .db()
+        .execute_batch(
+            "
+        UPDATE users SET alert_mode='all';
+        INSERT INTO wishes (user_id,media_type,tmdb_id,created_at,done_at)
+        SELECT id,'movie',1,1,2 FROM users;
+        INSERT INTO arrival_alerts (user_id,media_type,tmdb_id,title,endpoint,next_attempt_at)
+        SELECT user_id,'movie',1,'Film',endpoint,0 FROM push_subscriptions;
+    ",
+        )
+        .unwrap();
+    tell_arrivals(&world.app).await.unwrap();
+    let remaining = || {
+        world
+            .db()
+            .query_row("SELECT COUNT(*) FROM arrival_alerts", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap()
+    };
+    assert_eq!(remaining(), 1);
+    world
+        .db()
+        .execute("UPDATE arrival_alerts SET next_attempt_at=0", [])
+        .unwrap();
+    tell_arrivals(&world.app).await.unwrap();
+    assert_eq!(remaining(), 0);
+    let sent = received.lock().unwrap();
+    assert_eq!(sent.len(), 3);
+    assert_eq!(sent.iter().filter(|(name, ..)| name == "phone").count(), 1);
 }

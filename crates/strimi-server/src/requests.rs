@@ -30,7 +30,6 @@ use crate::{
         Facts, Phase, Progress, Said, Transfer, at_limit, limit_message, progress, time_span,
         transfer_state,
     },
-    push::Message,
     remote::{Remote, TIMEOUT, UNAVAILABLE},
     shelf::Shelf,
     upstream::Viewer,
@@ -40,7 +39,7 @@ use crate::{
 /// How long one title has to rest before it is looked for again.
 pub const RETRY_SECONDS: i64 = 60;
 const PAGE: usize = 100;
-const MAX_PAGES: usize = 50;
+const MAX_PAGES: usize = 1_000;
 /// A title that has been ready this long is no longer news.
 const NEWS_SECONDS: i64 = 60 * 60 * 24 * 14;
 const SHOWN: usize = 100;
@@ -133,6 +132,9 @@ pub struct Order {
 #[derive(Default)]
 pub struct Board {
     native: bool,
+    orders_complete: bool,
+    films_complete: bool,
+    shows_complete: bool,
     /// None when there is no such program, or when it did not answer.
     orders: Option<HashMap<Title, Order>>,
     films: Option<HashMap<i64, Film>>,
@@ -147,6 +149,9 @@ impl Board {
     ) -> Self {
         Self {
             native: true,
+            orders_complete: true,
+            films_complete: true,
+            shows_complete: true,
             orders: Some(orders),
             films: Some(films),
             shows: Some(shows),
@@ -182,6 +187,7 @@ pub struct Desk {
     /// Who wants to hear about what, and when they were told.
     wishes: HashMap<(String, Title), Option<i64>>,
     looked_for: HashMap<Title, i64>,
+    pending: HashSet<Title>,
 }
 
 #[derive(Clone, Debug)]
@@ -308,46 +314,71 @@ fn orders(rows: Vec<RawOrder>) -> HashMap<Title, Order> {
 }
 
 impl App {
-    async fn order_page(&self, remote: &Remote, skip: usize, sort: &str) -> Result<Vec<Value>> {
-        let (take, skip) = (PAGE.to_string(), skip.to_string());
-        let query = [
-            ("take", take.as_str()),
-            ("skip", skip.as_str()),
-            ("filter", "all"),
-            ("sort", sort),
-        ];
-        let answer: Value = remote.get("api/v1/request", &query).await?;
-        Ok(answer["results"].as_array().cloned().unwrap_or_default())
-    }
-
-    /// Everything ever asked for. The long tail of it hardly changes, so only
-    /// the newest page is asked for every time.
-    async fn load_orders(&self) -> Option<HashMap<Title, Order>> {
-        let remote = self.requests.as_ref()?;
-        let newest = self.order_page(remote, 0, "modified").await.ok()?;
-        let history = match self.caches.history.get(&()) {
-            Some(history) => history,
-            None => {
-                let mut all = Vec::new();
-                for page in 0..MAX_PAGES {
-                    let rows = self.order_page(remote, page * PAGE, "added").await.ok()?;
-                    let last = rows.len() < PAGE;
-                    all.extend(rows);
-                    if last {
-                        break;
-                    }
-                }
-                let all = Arc::new(all);
-                self.caches.history.put((), Arc::clone(&all));
-                all
-            }
+    /// One consistent traversal. A truncated history never becomes evidence
+    /// of absence, even after being cached for display.
+    async fn load_orders(&self) -> (Option<HashMap<Title, Order>>, bool) {
+        let Some(remote) = &self.requests else {
+            return (None, true);
         };
+        let mut rows = Vec::new();
         let mut seen = HashSet::new();
-        let rows = newest.into_iter().chain(history.iter().cloned());
-        let rows = rows
-            .filter_map(|row| serde_json::from_value::<RawOrder>(row).ok())
-            .filter(|row| seen.insert(row.id));
-        Some(orders(rows.collect()))
+        let mut total = None;
+        let mut valid = true;
+        for page in 0..MAX_PAGES {
+            let skip = seen.len().to_string();
+            let take = PAGE.to_string();
+            let query = [
+                ("take", take.as_str()),
+                ("skip", skip.as_str()),
+                ("filter", "all"),
+                ("sort", "added"),
+            ];
+            let Ok(answer) = remote.get::<Value>("api/v1/request", &query).await else {
+                break;
+            };
+            let Some(records) = answer["results"].as_array() else {
+                break;
+            };
+            let advertised = &answer["pageInfo"]["results"];
+            if !advertised.is_null() && advertised.as_u64().is_none() {
+                break;
+            }
+            let expected = advertised.as_u64().map(|n| n as usize);
+            if page > 0 && total != expected {
+                break;
+            }
+            total = expected;
+            for value in records {
+                let Ok(row) = serde_json::from_value::<RawOrder>(value.clone()) else {
+                    valid = false;
+                    continue;
+                };
+                if row.id <= 0
+                    || !seen.insert(row.id)
+                    || row.media_type.is_none()
+                    || row.status <= 0
+                    || row.requested_by.as_ref().is_none_or(|a| a.id <= 0)
+                    || row
+                        .media
+                        .as_ref()
+                        .is_none_or(|m| m.status <= 0 || !crate::media::is_tmdb_id(m.tmdb_id))
+                {
+                    valid = false;
+                    continue;
+                }
+                rows.push(row);
+            }
+            if !valid || total.is_some_and(|n| n < seen.len()) {
+                break;
+            }
+            if total == Some(seen.len()) || total.is_none() && records.len() < PAGE {
+                return (Some(orders(rows)), true);
+            }
+            if records.is_empty() {
+                break;
+            }
+        }
+        (Some(orders(rows)), false)
     }
 
     async fn board(&self, fresh: bool) -> Arc<Board> {
@@ -362,13 +393,16 @@ impl App {
         if !fresh && let Some(board) = self.caches.board.get(&()) {
             return board;
         }
-        let (orders, films, shows) = tokio::join!(
+        let ((orders, orders_complete), films, shows) = tokio::join!(
             self.load_orders(),
             self.downloads.films(),
             self.downloads.all_shows()
         );
         let board = Arc::new(Board {
             native: false,
+            orders_complete,
+            films_complete: self.downloads.movies.is_none() || films.is_some(),
+            shows_complete: self.downloads.shows.is_none() || shows.is_some(),
             orders,
             films,
             shows,
@@ -404,6 +438,10 @@ impl App {
                 let wishes = rows_of(db, "wishes", "done_at")?.into_iter();
                 Ok(Desk {
                     board,
+                    pending: rows_of(db, "pending_requests", "next_attempt_at")?
+                        .into_iter()
+                        .map(|(_, t, _)| t)
+                        .collect(),
                     people: people(db)?,
                     asks,
                     wishes: wishes
@@ -427,7 +465,6 @@ impl App {
     /// What the other programs said before this is out of date.
     pub fn forget_board(&self) {
         self.caches.board.clear();
-        self.caches.history.clear();
     }
 }
 
@@ -476,6 +513,15 @@ fn rows_of(db: &Connection, table: &'static str, column: &'static str) -> Result
 }
 
 impl Desk {
+    fn complete(&self, title: Title) -> bool {
+        self.board.orders_complete
+            && if title.is_movie() {
+                self.board.films_complete
+            } else {
+                self.board.shows_complete
+            }
+    }
+
     fn arrival(&self, row: &mut Value, title: Title, standing: &Standing) {
         row["percent"] = json!(standing.progress.percent);
         row["etaSeconds"] = json!(standing.progress.seconds_left);
@@ -761,7 +807,7 @@ impl Desk {
                     "seasonNumber": season.number,
                     "name": season.name,
                     "episodeCount": season.episodes,
-                    "availableCount": counts.map(|counts| counts.done).or((here > 0).then_some(here)),
+                    "availableCount": counts.map_or(here, |counts| counts.done),
                     "airDate": season.air_date,
                     "released": season.air_date.as_ref().is_some_and(|date| *date <= day)
                         || counts.is_some_and(|counts| counts.out > 0),
@@ -774,7 +820,11 @@ impl Desk {
     /// Whether a title was here, or was let go of, and is not coming. It no
     /// longer waits for anybody.
     fn is_gone(&self, user_id: &str, title: Title, shelf: &Shelf) -> bool {
-        if shelf.is_watchable(title) {
+        if !shelf.complete
+            || !self.complete(title)
+            || self.pending.contains(&title)
+            || shelf.is_watchable(title)
+        {
             return false;
         }
         let on_disk = self.film(title).is_some_and(|film| film.has_file)
@@ -848,8 +898,7 @@ impl App {
                     .collect();
                 let items = db
                     .prepare_cached(
-                        "SELECT item_id FROM watch_progress WHERE user_id = ?1 AND position_ms > 0
-                         ORDER BY updated_at DESC LIMIT 200",
+                        "SELECT item_id FROM watch_progress WHERE user_id = ?1 AND position_ms > 0",
                     )?
                     .query_map([&user_id], |row| row.get(0))?
                     .collect::<rusqlite::Result<_>>()?;
@@ -868,9 +917,16 @@ impl App {
                 None => unknown.push(id),
             }
         }
-        let mut episodes = self.library_items(viewer, &unknown).await?;
+        let mut episodes = Vec::new();
+        for ids in unknown.chunks(100) {
+            episodes.extend(self.library_items(viewer, ids).await?);
+        }
         if linked {
-            episodes.extend(upstream.resumable(viewer).await?);
+            let (resume, complete) = upstream.resume_snapshot(viewer).await?;
+            if !complete {
+                return Err(UNAVAILABLE);
+            }
+            episodes.extend(resume);
         }
         for item in episodes {
             let series = item.series_id.as_ref().and_then(|id| shelf.by_id(id));
@@ -879,38 +935,52 @@ impl App {
         Ok(started)
     }
 
-    /// None when what somebody has seen cannot be told. Nobody is held back
-    /// because another program is down.
+    /// Mutations use the same fresh shelf as the availability check. Reads
+    /// can still show activity if the progress service is unavailable.
     async fn waiting(
         self: &Arc<Self>,
         session: &Session,
         desk: &Desk,
+        shelf: &Shelf,
         adding: Option<Title>,
     ) -> Result<Option<Waiting>> {
         let viewer = self.viewer(session)?;
-        let read = async {
-            let shelf = self.shelf(&viewer, adding.is_some()).await?;
-            let started = self.started(session, &viewer, &shelf).await?;
-            Ok::<_, Error>((shelf, started))
-        };
-        let (shelf, started) = match read.await {
-            Ok(read) => read,
-            Err(error) => {
-                eprintln!("the limit was not checked: {error}");
-                return Ok(None);
-            }
-        };
+        if adding.is_some() && (!shelf.complete || !desk.board.orders_complete) {
+            return Err(UNAVAILABLE);
+        }
         let orders = desk.board.orders.iter().flat_map(HashMap::keys);
         let mut mine: HashSet<Title> = desk.asks.keys().chain(orders).copied().collect();
         mine.retain(|title| {
             desk.is_theirs(&session.user_id, *title)
-                && !desk.is_gone(&session.user_id, *title, &shelf)
+                && !desk.is_gone(&session.user_id, *title, shelf)
         });
+        let limit = self.config.services.unwatched_limit as usize;
+        // Below the cap even zero starts cannot block the request.
+        if adding.is_some() && mine.len() < limit {
+            return Ok(None);
+        }
+        let started = match self.started(session, &viewer, shelf).await {
+            Ok(started) => started,
+            Err(_) if adding.is_none() => return Ok(None),
+            Err(_) => return Err(UNAVAILABLE),
+        };
+        mine.retain(|t| !started.contains(t));
+        if adding.is_some() {
+            if mine.len() < limit {
+                return Ok(None);
+            }
+            if mine.iter().any(|title| !desk.complete(*title)) {
+                return Err(UNAVAILABLE);
+            }
+        }
         let briefs = self.briefs(mine.iter().copied().collect()).await;
         let mut upcoming = HashSet::new();
         let (mut count, mut playable, mut cancellable) = (0, 0, false);
         for title in &mine {
-            let Some(standing) = desk.standing(*title, &shelf, briefs.get(title)) else {
+            if adding.is_some() && self.catalog.is_some() && !briefs.contains_key(title) {
+                return Err(UNAVAILABLE);
+            }
+            let Some(standing) = desk.standing(*title, shelf, briefs.get(title)) else {
                 continue;
             };
             if standing.progress.phase == Phase::Upcoming {
@@ -918,10 +988,9 @@ impl App {
             } else if !started.contains(title) {
                 count += 1;
                 playable += usize::from(shelf.is_watchable(*title));
-                cancellable |= can_cancel(desk, session, *title, &standing, &shelf);
+                cancellable |= can_cancel(desk, session, *title, &standing, shelf);
             }
         }
-        let limit = self.config.services.unwatched_limit as usize;
         let full = |title| at_limit(&title, limit, &mine, &started, &upcoming);
         Ok(Some(Waiting {
             count,
@@ -972,6 +1041,7 @@ impl App {
             "notOutYet": phase == Some(Phase::Upcoming) || (phase.is_none() && out == Some(false)),
             "wished": desk.is_wished(&session.user_id, title),
             "message": phase.map(Phase::message),
+            "secondsLeft": standing.as_ref().and_then(|standing| standing.progress.seconds_left),
         });
         if desk.board.native
             && let Some(standing) = standing
@@ -999,7 +1069,7 @@ fn can_cancel(
     standing: &Standing,
     shelf: &Shelf,
 ) -> bool {
-    standing.done == 0
+    shelf.complete && desk.complete(title) && standing.done == 0
         && standing.progress.phase != Phase::Ready
         // All of it has arrived, and is being put in its place.
         && standing.progress.percent != Some(100)
@@ -1027,7 +1097,7 @@ pub async fn activity(State(app): State<Arc<App>>, headers: HeaderMap) -> Result
     standings.sort_by_key(|(title, standing)| (-standing.requested_at, *title));
     standings.truncate(SHOWN);
     let briefs = app.briefs(standings.iter().map(|(title, _)| *title).collect());
-    let (briefs, waiting) = tokio::join!(briefs, app.waiting(&session, &desk, None));
+    let (briefs, waiting) = tokio::join!(briefs, app.waiting(&session, &desk, &shelf, None));
     let member = session.role != "guest";
     let items: Vec<Value> = standings
         .into_iter()
@@ -1159,11 +1229,8 @@ async fn ask_for(
     let waiting = if session.me.is_owner {
         None
     } else {
-        app.waiting(session, &desk, Some(title)).await?
+        app.waiting(session, &desk, &shelf, Some(title)).await?
     };
-    if app.acquire.is_some() && !session.me.is_owner && waiting.is_none() {
-        return Err(UNAVAILABLE);
-    }
     if let Some(waiting) = waiting
         && waiting.full
     {
@@ -1177,41 +1244,31 @@ async fn ask_for(
         });
         return Ok((StatusCode::CONFLICT, Json(answer)).into_response());
     }
-    if let Some(native) = &app.acquire {
-        if title.is_movie() {
-            native
-                .request_movie(title.tmdb_id, &session.user_id)
-                .await?;
-        } else {
-            native
-                .request_tv(
-                    title.tmdb_id,
-                    seasons
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|v| v as u32)
-                        .collect(),
-                    &session.user_id,
-                )
-                .await?;
-        }
-    } else if let Some(remote) = &app.requests {
-        place_order(remote, title, seasons.as_deref()).await?;
-    }
-    let user_id = session.user_id.clone();
-    app.db
-        .write(move |db| {
-            let row = params![user_id, title.media_type.as_str(), title.tmdb_id, now()];
-            db.execute(
-                "INSERT INTO external_requesters (user_id, media_type, tmdb_id, added_at)
-                 VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT (user_id, media_type, tmdb_id) DO UPDATE SET added_at = excluded.added_at",
-                row,
-            )?;
-            wish(db, &user_id, title)
+    let expected = detail
+        .as_ref()
+        .map(|d| {
+            d.seasons
+                .iter()
+                .filter(|s| s.number > 0)
+                .map(|s| s.number)
+                .collect()
         })
-        .await?;
+        .unwrap_or_default();
+    let pending = Placement {
+        user_id: session.user_id.clone(),
+        title,
+        seasons,
+        expected,
+    };
+    let save = pending.clone();
+    let external = app.acquire.is_some() || app.requests.is_some();
+    let retry = app.db.write(move |db| save.record(db, external)).await?;
     app.forget_board();
+    if external {
+        pending
+            .send(app, retry.then_some(desk.board.as_ref()))
+            .await?;
+    }
     let brief = detail.as_ref().map(|detail| &detail.brief);
     let phase = if brief.and_then(Brief::is_out) == Some(false) {
         Phase::Upcoming
@@ -1224,7 +1281,190 @@ async fn ask_for(
     Ok((StatusCode::CREATED, Json(answer)).into_response())
 }
 
+#[derive(Clone)]
+struct Placement {
+    user_id: String,
+    title: Title,
+    seasons: Option<Vec<i64>>,
+    // Preserve what "all" meant at submission, even if a new season is announced.
+    expected: Vec<i64>,
+}
+
+impl Placement {
+    // Seasons were sorted and deduplicated before the lock was taken.
+    fn key(&self) -> String {
+        json!(self.seasons).to_string()
+    }
+
+    /// Intent, attribution and readiness subscription commit before any send.
+    fn record(&self, db: &Connection, external: bool) -> Result<bool> {
+        let kind = self.title.media_type.as_str();
+        let id = self.title.tmdb_id;
+        if external {
+            let inserted = db.execute(
+                "INSERT INTO pending_requests
+                   (user_id, media_type, tmdb_id, seasons, expected, next_attempt_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT DO NOTHING",
+                params![
+                    self.user_id,
+                    kind,
+                    id,
+                    self.key(),
+                    json!(self.expected).to_string(),
+                    now()
+                ],
+            )?;
+            if inserted == 0 {
+                return Ok(true);
+            }
+        }
+        db.execute(
+            "INSERT INTO external_requesters (user_id, media_type, tmdb_id, added_at)
+             VALUES (?1, ?2, ?3, ?4) ON CONFLICT (user_id, media_type, tmdb_id)
+             DO UPDATE SET added_at = excluded.added_at",
+            params![self.user_id, kind, id, now()],
+        )?;
+        wish(db, &self.user_id, self.title)?;
+        Ok(false)
+    }
+
+    async fn place(&self, app: &App, retry: Option<&Board>) -> Result<()> {
+        let title = self.title;
+        let seasons = self.seasons.as_deref();
+        if let Some(board) = retry {
+            // A lost acknowledgement is common. Reuse an accepted order, and
+            // only replay a missing scope after a complete read.
+            if !board.orders_complete {
+                return Err(UNAVAILABLE);
+            }
+            let wanted = seasons.unwrap_or(&self.expected);
+            if let Some(order) = board.orders.as_ref().and_then(|orders| orders.get(&title))
+                && !order.failed
+                && (title.is_movie() || wanted.iter().all(|n| order.seasons.contains(n)))
+            {
+                return Ok(());
+            }
+        }
+        if let Some(native) = &app.acquire {
+            if title.is_movie() {
+                native.request_movie(title.tmdb_id, &self.user_id).await?;
+            } else {
+                native
+                    .request_tv(
+                        title.tmdb_id,
+                        seasons
+                            .unwrap_or_default()
+                            .iter()
+                            .map(|n| *n as u32)
+                            .collect(),
+                        &self.user_id,
+                    )
+                    .await?;
+            }
+            Ok(())
+        } else {
+            let remote = app.requests.as_ref().ok_or(UNAVAILABLE)?;
+            place_order(remote, title, seasons).await
+        }
+    }
+
+    async fn send(self, app: &App, retry: Option<&Board>) -> Result<()> {
+        let result = self.place(app, retry).await;
+        let done = result.is_ok();
+        app.db
+            .write(move |db| {
+                let key = self.key();
+                let params = params![
+                    self.user_id,
+                    self.title.media_type.as_str(),
+                    self.title.tmdb_id,
+                    key
+                ];
+                let sql = if done {
+                    "DELETE FROM pending_requests
+                 WHERE user_id = ?1 AND media_type = ?2 AND tmdb_id = ?3 AND seasons = ?4"
+                } else {
+                    "UPDATE pending_requests SET attempts = attempts + 1,
+                   next_attempt_at = unixepoch() + (60 << MIN(attempts, 6))
+                 WHERE user_id = ?1 AND media_type = ?2 AND tmdb_id = ?3 AND seasons = ?4"
+                };
+                db.execute(sql, params)?;
+                Ok(())
+            })
+            .await?;
+        app.forget_board();
+        result
+    }
+}
+
+async fn reconcile(app: &Arc<App>) -> Result<()> {
+    let due = app
+        .db
+        .read(|db| {
+            let mut query = db.prepare(
+                "SELECT p.user_id, p.media_type, p.tmdb_id, p.seasons, p.expected
+                 FROM pending_requests p JOIN users u ON u.id = p.user_id
+                 WHERE u.revoked_at IS NULL AND u.role <> 'guest' AND next_attempt_at <= ?1
+                 ORDER BY next_attempt_at LIMIT 20",
+            )?;
+            let mut rows = query.query([now()])?;
+            let mut due = Vec::new();
+            while let Some(row) = rows.next()? {
+                due.push(Placement {
+                    user_id: row.get(0)?,
+                    title: Title::parse(
+                        &row.get::<_, String>(1)?,
+                        &row.get::<_, i64>(2)?.to_string(),
+                    )?,
+                    expected: serde_json::from_str(&row.get::<_, String>(4)?)
+                        .map_err(|_| BAD_SEASONS)?,
+                    seasons: serde_json::from_str(&row.get::<_, String>(3)?)
+                        .map_err(|_| BAD_SEASONS)?,
+                });
+            }
+            Ok(due)
+        })
+        .await?;
+    if due.is_empty() {
+        return Ok(());
+    }
+    let board = app.board(true).await;
+    let mut checked = HashSet::new();
+    for pending in due {
+        // A preceding write for this title would make our snapshot stale.
+        if !checked.insert(pending.title) {
+            continue;
+        }
+        let Ok(_turn) = app.turns.title(pending.title) else {
+            continue;
+        };
+        // Cancellation could have removed this row while another title was sent.
+        let check = pending.clone();
+        let still_due = app
+            .db
+            .read(move |db| {
+                Ok(db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pending_requests p JOIN users u ON u.id = p.user_id
+                 WHERE p.user_id = ?1 AND media_type = ?2 AND tmdb_id = ?3 AND seasons = ?4
+                   AND next_attempt_at <= ?5 AND u.revoked_at IS NULL AND u.role <> 'guest')",
+                params![check.user_id, check.title.media_type.as_str(), check.title.tmdb_id,
+                        check.key(), now()],
+                |row| row.get::<_,bool>(0),
+            )?)
+            })
+            .await?;
+        if still_due && let Err(error) = pending.send(app, Some(&board)).await {
+            eprintln!("a request is still waiting: {error}");
+        }
+    }
+    Ok(())
+}
+
 fn wish(db: &Connection, user_id: &str, title: Title) -> Result<()> {
+    db.execute(
+        "DELETE FROM arrival_alerts WHERE user_id=?1 AND media_type=?2 AND tmdb_id=?3",
+        params![user_id, title.media_type.as_str(), title.tmdb_id],
+    )?;
     db.execute(
         "INSERT INTO wishes (user_id, media_type, tmdb_id, created_at) VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT (user_id, media_type, tmdb_id) DO UPDATE SET
@@ -1425,7 +1665,7 @@ pub async fn cancel(
         let _title = app.turns.title(title)?;
         let desk = app.desk(true).await?;
         let shelf = app.shelf(&viewer, true).await?;
-        if app.requests.is_some() && desk.board.orders.is_none() {
+        if !shelf.complete || !desk.complete(title) {
             return Err(UNAVAILABLE);
         }
         if desk.order(title).is_none() && !desk.asks.contains_key(&title) {
@@ -1522,106 +1762,124 @@ pub async fn notify(
 
 /// Tells people when what they wished for is ready.
 pub async fn run(app: Arc<App>) {
-    if app.upstream.is_none() {
-        return;
-    }
-    loop {
-        if let Err(error) = tell_arrivals(&app).await {
-            eprintln!("error: looking for arrivals: {error}");
+    let placement = async {
+        loop {
+            if let Err(error) = reconcile(&app).await {
+                eprintln!("error: placing requests: {error}");
+            }
+            tokio::time::sleep(ARRIVALS).await;
         }
-        tokio::time::sleep(ARRIVALS).await;
+    };
+    let arrivals = async {
+        loop {
+            if let Err(error) = tell_arrivals(&app).await {
+                eprintln!("error: looking for arrivals: {error}");
+            }
+            tokio::time::sleep(ARRIVALS).await;
+        }
+    };
+    tokio::join!(placement, arrivals);
+}
+
+type Wishes = HashMap<(String, Option<String>), Vec<Title>>;
+
+fn unresolved(db: &Connection) -> Result<Wishes> {
+    let mut wishers = Wishes::new();
+    let mut query = db.prepare(
+        "SELECT w.user_id, u.upstream_user_id, w.media_type, w.tmdb_id
+        FROM wishes w JOIN users u ON u.id = w.user_id
+        WHERE w.done_at IS NULL AND u.revoked_at IS NULL",
+    )?;
+    let mut rows = query.query([])?;
+    while let Some(row) = rows.next()? {
+        let title = Title::parse(
+            &row.get::<_, String>(2)?,
+            &row.get::<_, i64>(3)?.to_string(),
+        )?;
+        wishers
+            .entry((row.get(0)?, row.get(1)?))
+            .or_default()
+            .push(title);
     }
+    Ok(wishers)
 }
 
-struct Wisher {
-    user_id: String,
-    account: Option<String>,
-    wants_alerts: bool,
-    titles: Vec<Title>,
+/// Keep readiness even for a viewer with alerts off. Queue one delivery per
+/// subscribed browser, so a retry does not repeat successful deliveries.
+fn ready(db: &Connection, user: &str, title: Title, name: &str) -> Result<usize> {
+    let changed = db.execute(
+        "UPDATE wishes SET done_at = ?4
+         WHERE user_id = ?1 AND media_type = ?2 AND tmdb_id = ?3 AND done_at IS NULL",
+        params![user, title.media_type.as_str(), title.tmdb_id, now()],
+    )?;
+    if changed > 0 {
+        db.execute(
+            "INSERT INTO arrival_alerts (user_id, media_type, tmdb_id, title, endpoint, next_attempt_at)
+             SELECT u.id, ?2, ?3, ?4, p.endpoint, ?5
+             FROM users u JOIN push_subscriptions p ON p.user_id = u.id
+             WHERE u.id = ?1 AND u.revoked_at IS NULL AND u.alert_mode <> 'off'
+             ON CONFLICT DO NOTHING",
+            params![user, title.media_type.as_str(), title.tmdb_id, name, now()],
+        )?;
+    }
+    Ok(changed)
 }
 
-/// One round of that. Returns how many wishes came true.
 pub async fn tell_arrivals(app: &Arc<App>) -> Result<usize> {
-    let wishers: Vec<Wisher> = app
-        .db
-        .read(|db| {
-            let mut wishers: Vec<Wisher> = db
-                .prepare(
-                    "SELECT id, upstream_user_id, alert_mode <> 'off' FROM users
-                     WHERE revoked_at IS NULL AND id IN
-                       (SELECT user_id FROM wishes WHERE done_at IS NULL)",
-                )?
-                .query_map([], |row| {
-                    Ok(Wisher {
-                        user_id: row.get(0)?,
-                        account: row.get(1)?,
-                        wants_alerts: row.get(2)?,
-                        titles: Vec::new(),
-                    })
-                })?
-                .collect::<rusqlite::Result<_>>()?;
-            for (user, title, done) in rows_of(db, "wishes", "done_at")? {
-                if done.is_none()
-                    && let Some(wisher) = wishers.iter_mut().find(|wisher| wisher.user_id == user)
-                {
-                    wisher.titles.push(title);
-                }
-            }
-            Ok(wishers)
-        })
-        .await?;
-    if wishers.is_empty() {
-        return Ok(0);
-    }
-    let desk = app.desk(false).await?;
+    let _turn = app.turns.wait("arrivals".into()).await;
+    let wishers = app.db.read(unresolved).await?;
     let mut arrived = 0;
-    for wisher in wishers {
-        let shared = app
-            .config
-            .upstream
-            .as_ref()
-            .and_then(|media| media.user_id.clone());
-        let viewer = Viewer {
-            user_id: wisher.account.clone().or(shared),
-            device_id: "strimi".into(),
+    if !wishers.is_empty() {
+        // Standing needs only the live board and the unresolved titles.
+        let board = app.board(false).await;
+        let desk = Desk {
+            board,
+            people: vec![],
+            asks: HashMap::new(),
+            wishes: HashMap::new(),
+            looked_for: app.looked_for(),
+            pending: HashSet::new(),
         };
-        let shelf = app.shelf(&viewer, false).await?;
-        for title in wisher.titles {
-            let Some(item) = shelf.find(title).filter(|_| shelf.is_watchable(title)) else {
-                continue;
+        for ((user, account), titles) in wishers {
+            let viewer = Viewer {
+                user_id: account.or_else(|| app.config.upstream.as_ref()?.user_id.clone()),
+                device_id: "strimi".into(),
             };
-            // Something that is here without anybody asking is as ready as it gets.
-            let standing = desk.standing(title, &shelf, None);
-            if standing.is_some_and(|standing| standing.progress.phase != Phase::Ready) {
-                continue;
-            }
-            let user_id = wisher.user_id.clone();
-            // Written first: hearing nothing is better than hearing it every minute.
-            let told = app
-                .db
-                .write(move |db| {
-                    Ok(db.execute(
-                        "UPDATE wishes SET done_at = ?4 WHERE user_id = ?1 AND media_type = ?2
-                           AND tmdb_id = ?3 AND done_at IS NULL",
-                        params![user_id, title.media_type.as_str(), title.tmdb_id, now()],
-                    )?)
-                })
-                .await?;
-            arrived += told;
-            if told == 0 || !wisher.wants_alerts {
-                continue;
-            }
-            let message = Message {
-                title: format!("{} is ready", item.name),
-                body: "You can watch it now.".into(),
-                url: format!("/app/title/{}/{}", title.media_type.as_str(), title.tmdb_id),
-                tag: title.key(),
+            let shelf = match app.shelf(&viewer, false).await {
+                Ok(shelf) => shelf,
+                Err(error) => {
+                    eprintln!("a viewer's shelf was unavailable: {error}");
+                    continue;
+                }
             };
-            if let Err(error) = app.alert(&wisher.user_id, &message).await {
-                eprintln!("an alert was not sent: {error}");
+            let mut ready_titles = Vec::new();
+            for title in titles {
+                let Some(item) = shelf.find(title).filter(|_| shelf.is_watchable(title)) else {
+                    continue;
+                };
+                if desk
+                    .standing(title, &shelf, None)
+                    .is_some_and(|s| s.progress.phase != Phase::Ready)
+                {
+                    continue;
+                }
+                ready_titles.push((title, item.name.clone()));
+            }
+            if !ready_titles.is_empty() {
+                arrived += app
+                    .db
+                    .write(move |db| {
+                        let mut count = 0;
+                        for (title, name) in ready_titles {
+                            count += ready(db, &user, title, &name)?;
+                        }
+                        Ok(count)
+                    })
+                    .await?;
             }
         }
     }
+    crate::push::deliver_arrivals(app).await?;
     Ok(arrived)
 }
 

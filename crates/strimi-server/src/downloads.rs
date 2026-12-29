@@ -1,17 +1,17 @@
 //! The programs that fetch films and shows: what they have, what is on its way,
 //! and how to have them look again or let go of something.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use axum::http::Method;
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
     error::Result,
     media::{MediaType, Title},
     progress::{Said, Transfer, time_span, transfer_state},
-    remote::Remote,
+    remote::{Remote, UNAVAILABLE},
     util::{now, unix_time},
 };
 
@@ -60,7 +60,6 @@ struct RawFilm {
     id: i64,
     tmdb_id: Option<i64>,
     title: Option<String>,
-    #[serde(default)]
     has_file: bool,
     is_available: Option<bool>,
 }
@@ -71,7 +70,7 @@ struct RawShow {
     id: i64,
     tmdb_id: Option<i64>,
     title: Option<String>,
-    seasons: Option<Vec<RawSeason>>,
+    seasons: Vec<RawSeason>,
 }
 
 #[derive(Deserialize)]
@@ -80,20 +79,25 @@ struct RawSeason {
     season_number: i64,
     #[serde(default)]
     monitored: bool,
-    statistics: Option<Statistics>,
+    statistics: Statistics,
 }
 
 #[derive(Default, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
+#[serde(rename_all = "camelCase")]
 struct Statistics {
     episode_file_count: i64,
+    #[serde(default)]
     episode_count: i64,
+    #[serde(default)]
     total_episode_count: i64,
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Queue {
-    #[serde(default = "Vec::new")]
+    page: Option<usize>,
+    total_records: Option<usize>,
+    page_size: Option<usize>,
     records: Vec<Row>,
 }
 
@@ -150,22 +154,51 @@ impl Row {
     }
 }
 
-/// Rows that make sense, whatever the others look like.
-fn rows<T: DeserializeOwned>(list: Vec<Value>) -> impl Iterator<Item = T> {
-    list.into_iter()
-        .filter_map(|row| serde_json::from_value(row).ok())
-}
-
 async fn queue(remote: &Remote, unknown: &str) -> Result<Vec<Row>> {
-    let queue: Queue = remote
-        .get("api/v3/queue", &[("pageSize", "1000"), (unknown, "false")])
-        .await?;
-    Ok(queue.records)
+    let mut records = Vec::new();
+    let mut seen = HashSet::new();
+    let mut total = None;
+    for n in 1..=100 {
+        let page: Queue = remote
+            .get(
+                "api/v3/queue",
+                &[
+                    ("pageSize", "1000"),
+                    ("page", &n.to_string()),
+                    (unknown, "false"),
+                ],
+            )
+            .await?;
+        if page.page.is_some_and(|number| number != n) || (n > 1 && total != page.total_records) {
+            return Err(UNAVAILABLE);
+        }
+        total = page.total_records;
+        let count = page.records.len();
+        for row in page.records {
+            let owner = if unknown == "includeUnknownMovieItems" {
+                row.movie_id
+            } else {
+                row.series_id
+            };
+            if row.id <= 0 || owner.is_none_or(|id| id <= 0) || !seen.insert(row.id) {
+                return Err(UNAVAILABLE);
+            }
+            records.push(row);
+        }
+        if total == Some(records.len()) || total.is_none() && count < page.page_size.unwrap_or(1000)
+        {
+            return Ok(records);
+        }
+        if count == 0 || total.is_some_and(|v| v < records.len()) {
+            break;
+        }
+    }
+    Err(UNAVAILABLE)
 }
 
 async fn films(remote: &Remote) -> Result<HashMap<i64, Film>> {
     let (list, queue) = tokio::try_join!(
-        remote.get::<Vec<Value>>("api/v3/movie", &[]),
+        remote.get::<Vec<RawFilm>>("api/v3/movie", &[]),
         queue(remote, "includeUnknownMovieItems")
     )?;
     let film = |raw: RawFilm| {
@@ -182,18 +215,20 @@ async fn films(remote: &Remote) -> Result<HashMap<i64, Film>> {
             },
         ))
     };
-    Ok(rows(list).filter_map(film).collect())
+    list.into_iter()
+        .map(|row| film(row).ok_or(UNAVAILABLE))
+        .collect()
 }
 
 async fn shows(remote: &Remote) -> Result<HashMap<i64, Show>> {
     let (list, queue) = tokio::try_join!(
-        remote.get::<Vec<Value>>("api/v3/series", &[]),
+        remote.get::<Vec<RawShow>>("api/v3/series", &[]),
         queue(remote, "includeUnknownSeriesItems")
     )?;
     let show = |raw: RawShow| {
         let tmdb_id = raw.tmdb_id.filter(|id| *id > 0)?;
         let coming = queue.iter().filter(|row| row.series_id == Some(raw.id));
-        let seasons = raw.seasons.unwrap_or_default().into_iter();
+        let seasons = raw.seasons.into_iter();
         Some((
             tmdb_id,
             Show {
@@ -201,7 +236,7 @@ async fn shows(remote: &Remote) -> Result<HashMap<i64, Show>> {
                 name: raw.title,
                 seasons: seasons
                     .map(|season| {
-                        let counts = season.statistics.unwrap_or_default();
+                        let counts = season.statistics;
                         ShowSeason {
                             number: season.season_number,
                             monitored: season.monitored,
@@ -215,7 +250,9 @@ async fn shows(remote: &Remote) -> Result<HashMap<i64, Show>> {
             },
         ))
     };
-    Ok(rows(list).filter_map(show).collect())
+    list.into_iter()
+        .map(|row| show(row).ok_or(UNAVAILABLE))
+        .collect()
 }
 
 impl Downloads {
@@ -243,18 +280,34 @@ impl Downloads {
         };
         let (id, has_files, unknown) = if title.is_movie() {
             let tmdb_id = title.tmdb_id.to_string();
-            let list: Vec<Value> = remote.get("api/v3/movie", &[("tmdbId", &tmdb_id)]).await?;
-            let found = rows::<RawFilm>(list).find(|film| film.tmdb_id == Some(title.tmdb_id));
+            let list: Vec<RawFilm> = remote.get("api/v3/movie", &[("tmdbId", &tmdb_id)]).await?;
+            if list
+                .iter()
+                .any(|row| row.id <= 0 || row.tmdb_id.is_none_or(|id| id <= 0))
+            {
+                return Err(UNAVAILABLE);
+            }
+            let found = list
+                .into_iter()
+                .find(|film| film.tmdb_id == Some(title.tmdb_id));
             let Some(film) = found else { return Ok(None) };
             (film.id, film.has_file, "includeUnknownMovieItems")
         } else {
-            let list: Vec<Value> = remote.get("api/v3/series", &[]).await?;
-            let found = rows::<RawShow>(list).find(|show| show.tmdb_id == Some(title.tmdb_id));
+            let list: Vec<RawShow> = remote.get("api/v3/series", &[]).await?;
+            if list
+                .iter()
+                .any(|row| row.id <= 0 || row.tmdb_id.is_none_or(|id| id <= 0))
+            {
+                return Err(UNAVAILABLE);
+            }
+            let found = list
+                .into_iter()
+                .find(|show| show.tmdb_id == Some(title.tmdb_id));
             let Some(show) = found else { return Ok(None) };
-            let seasons = show.seasons.unwrap_or_default();
-            let files = seasons.iter().any(|season| {
-                (season.statistics.as_ref()).is_some_and(|counts| counts.episode_file_count > 0)
-            });
+            let seasons = show.seasons;
+            let files = seasons
+                .iter()
+                .any(|season| season.statistics.episode_file_count > 0);
             (show.id, files, "includeUnknownSeriesItems")
         };
         let mut coming = queue(remote, unknown).await?;
@@ -289,7 +342,7 @@ impl Downloads {
         entry.stop_transfers().await?;
         // One may have landed while the others were being stopped.
         match self.entry(title).await? {
-            Some(entry) if entry.has_files => Ok(false),
+            Some(entry) if entry.has_files || !entry.coming.is_empty() => Ok(false),
             Some(entry) => entry.delete(false).await.map(|()| true),
             None => Ok(true),
         }

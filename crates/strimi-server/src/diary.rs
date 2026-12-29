@@ -32,6 +32,7 @@ use crate::{
 
 pub const MAX_REVIEW: usize = 10_000;
 const MAX_ROWS: usize = 10_000;
+const EXPORT_PAGE: usize = 1_000;
 /// Films an import may look up in the catalog. Doing it again goes on from there.
 const MAX_LOOKUPS: usize = 300;
 /// How long a film the catalog did not know is not asked for again.
@@ -59,6 +60,23 @@ const BAD_CSV: Error = Error::bad_request(
     "Choose a CSV file with a Name and a Date column.",
 );
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReviewIntent {
+    Keep,
+    Publish,
+    Withdraw,
+}
+
+impl ReviewIntent {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Keep => "keep",
+            Self::Publish => "publish",
+            Self::Withdraw => "withdraw",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Entry {
     id: String,
@@ -83,12 +101,14 @@ pub struct Entry {
     is_automatic: bool,
     created_at: i64,
     dismissed: bool,
+    review_intent: ReviewIntent,
+    restore_exhausted: bool,
 }
 
 const COLUMNS: &str = "id, user_id, media_type, tmdb_id, title, year, poster, item_id, device_name,
   watched_date, rating, liked, rewatch, review_text, contains_spoilers, review_published,
   remote_entry_id, remote_status, remote_error, undone_at IS NOT NULL,
-  play_session_id IS NOT NULL, created_at, dismissed_at IS NOT NULL";
+  play_session_id IS NOT NULL, created_at, dismissed_at IS NOT NULL, review_intent, restore_exhausted";
 
 impl Entry {
     fn from_row(row: &Row) -> rusqlite::Result<Self> {
@@ -119,6 +139,12 @@ impl Entry {
             is_automatic: row.get(20)?,
             created_at: row.get(21)?,
             dismissed: row.get(22)?,
+            review_intent: match row.get::<_, String>(23)?.as_str() {
+                "publish" => ReviewIntent::Publish,
+                "withdraw" => ReviewIntent::Withdraw,
+                _ => ReviewIntent::Keep,
+            },
+            restore_exhausted: row.get(24)?,
         })
     }
 
@@ -157,8 +183,8 @@ impl Entry {
         Ok(db
             .prepare_cached(&format!(
                 "SELECT {COLUMNS} FROM diary_entries
-                 WHERE user_id = ?1 AND undone_at IS NOT NULL AND remote_entry_id IS NOT NULL
-                   AND remote_error IS NOT NULL
+                 WHERE user_id = ?1 AND undone_at IS NOT NULL AND (restore_exhausted OR
+                   (remote_entry_id IS NOT NULL AND remote_error IS NOT NULL))
                  ORDER BY undone_at DESC, id LIMIT 100"
             ))?
             .query_map([user_id], Self::from_row)?
@@ -186,7 +212,9 @@ impl Entry {
             "undone": self.undone,
             "inOtherDiary": self.remote_id.is_some(),
             "remoteStatus": self.remote_status,
-            "remoteError": self.remote_error,
+            "remoteError": if self.restore_exhausted {
+                Some("Your watch history could not be restored.")
+            } else { self.remote_error.as_deref() },
             "createdAt": self.created_at,
         })
     }
@@ -202,10 +230,11 @@ impl Entry {
             "rewatch": self.rewatch,
             "containsSpoilers": self.spoilers,
         });
-        if self.published {
-            entry["review"] = json!(self.review);
-        } else if self.review.is_some() || self.remote_id.is_none() {
-            entry["review"] = Value::Null;
+        entry["entryId"] = json!(self.id);
+        match self.review_intent {
+            ReviewIntent::Keep => {}
+            ReviewIntent::Publish => entry["review"] = json!(self.review),
+            ReviewIntent::Withdraw => entry["review"] = Value::Null,
         }
         entry
     }
@@ -261,7 +290,7 @@ impl App {
                 Ok(())
             })
             .await?;
-        self.finishes.notify_one();
+        self.finishes.notify_waiters();
         Ok(())
     }
 }
@@ -375,6 +404,12 @@ impl Change {
         }
         entry.liked = self.liked.unwrap_or(entry.liked);
         entry.rewatch = self.rewatch.unwrap_or(entry.rewatch);
+        let was_published = entry.published;
+        let changed_spoilers = self.contains_spoilers.is_some_and(|v| v != entry.spoilers);
+        let changed_text = self
+            .review_text
+            .as_ref()
+            .is_some_and(|v| v != &entry.review);
         entry.spoilers = self.contains_spoilers.unwrap_or(entry.spoilers);
         if let Some(text) = self.review_text {
             let text = text.filter(|text| !text.trim().is_empty());
@@ -394,6 +429,11 @@ impl Change {
                 return Err(Error::bad_request("no_review", "Write a review first."));
             }
             entry.published = published;
+        }
+        if entry.published && (!was_published || changed_text || changed_spoilers) {
+            entry.review_intent = ReviewIntent::Publish;
+        } else if was_published && !entry.published {
+            entry.review_intent = ReviewIntent::Withdraw;
         }
         entry.dismissed = self.dismissed.unwrap_or(entry.dismissed);
         Ok(())
@@ -429,9 +469,9 @@ fn insert(
     let added = db.execute(
         "INSERT INTO diary_entries (id, user_id, media_type, tmdb_id, title, year, poster, item_id,
            play_session_id, device_name, watched_date, rating, liked, rewatch, review_text,
-           contains_spoilers, review_published, created_at, updated_at, pre_state_json)
+           contains_spoilers, review_published, created_at, updated_at, pre_state_json, review_intent)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18,
-           ?18, ?19)
+           ?18, ?19, ?20)
          ON CONFLICT DO NOTHING",
         params![
             entry.id,
@@ -452,7 +492,8 @@ fn insert(
             entry.spoilers,
             entry.published,
             entry.created_at,
-            before
+            before,
+            entry.review_intent.as_str()
         ],
     )?;
     Ok(added == 1)
@@ -478,6 +519,8 @@ fn blank(user_id: &str, title: Title, name: String, watched_date: String) -> Ent
         remote_id: None,
         remote_status: "local".into(),
         remote_error: None,
+        review_intent: ReviewIntent::Keep,
+        restore_exhausted: false,
         undone: false,
         is_automatic: false,
         created_at: now(),
@@ -524,7 +567,7 @@ pub async fn create(
             Entry::find(db, &entry.user_id, &entry.id)
         })
         .await?;
-    app.finishes.notify_one();
+    app.finishes.notify_waiters();
     Ok((
         StatusCode::CREATED,
         Json(json!({ "ok": true, "entry": entry.json() })),
@@ -551,8 +594,9 @@ pub async fn change(
             db.execute(
                 "UPDATE diary_entries SET watched_date = ?2, rating = ?3, liked = ?4, rewatch = ?5,
                    review_text = ?6, contains_spoilers = ?7, review_published = ?8,
-                   dismissed_at = CASE WHEN ?9 THEN COALESCE(dismissed_at, ?10) END,
-                   updated_at = ?10
+                   review_intent = ?9,
+                   dismissed_at = CASE WHEN ?10 THEN COALESCE(dismissed_at, ?11) END,
+                   updated_at = ?11
                  WHERE id = ?1",
                 params![
                     entry.id,
@@ -563,6 +607,7 @@ pub async fn change(
                     entry.review,
                     entry.spoilers,
                     entry.published,
+                    entry.review_intent.as_str(),
                     entry.dismissed,
                     now()
                 ],
@@ -574,7 +619,7 @@ pub async fn change(
             Entry::find(db, &session.user_id, &entry.id)
         })
         .await?;
-    app.finishes.notify_one();
+    app.finishes.notify_waiters();
     Ok(Json(json!({ "ok": true, "entry": entry.json() })))
 }
 
@@ -608,7 +653,7 @@ impl App {
                 Entry::find(db, &user_id, &id)
             })
             .await?;
-        self.finishes.notify_one();
+        self.finishes.notify_waiters();
         Ok(entry)
     }
 }
@@ -624,7 +669,7 @@ fn disown(db: &Connection, id: &str, can_restore: bool) -> Result<()> {
         params![id, now()],
     )?;
     db.execute(
-        "UPDATE diary_entries SET restore_pending = 1, restore_attempts = 0, restore_after = 0
+        "UPDATE diary_entries SET restore_pending = 1, restore_exhausted = 0, restore_attempts = 0, restore_after = 0
          WHERE id = ?1 AND ?2 AND item_id IS NOT NULL AND play_session_id IS NOT NULL
            AND pre_state_json IS NOT NULL",
         params![id, can_restore],
@@ -641,7 +686,8 @@ fn own(db: &Connection, id: &str) -> Result<()> {
         [id],
     )?;
     db.execute(
-        "UPDATE diary_entries SET restore_pending = 0 WHERE id = ?1",
+        "UPDATE diary_entries SET restore_pending = 0, restore_exhausted = 0,
+          review_intent = CASE WHEN review_published THEN 'publish' ELSE review_intent END WHERE id = ?1",
         [id],
     )?;
     Ok(())
@@ -671,25 +717,44 @@ pub async fn restore(
 
 pub async fn export(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Response> {
     let session = app.require_session(&headers).await?;
-    let entries = app
+    // A single SQLite cursor pins the read snapshot for all pages, even if
+    // the viewer edits the diary during the export.
+    let table = app
         .db
-        .read(move |db| Entry::all(db, &session.user_id, None))
+        .read(move |db| {
+            let mut query = db.prepare(&format!(
+                "SELECT {COLUMNS} FROM diary_entries
+            WHERE user_id = ?1 AND undone_at IS NULL AND media_type = 'movie'
+            ORDER BY watched_date DESC, created_at DESC, id"
+            ))?;
+            let mut rows = query.query_map([session.user_id], Entry::from_row)?;
+            let mut table = csv::row(&HEADINGS);
+            loop {
+                let page = rows
+                    .by_ref()
+                    .take(EXPORT_PAGE)
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                if page.is_empty() {
+                    break;
+                }
+                for entry in page {
+                    table += &csv::row(&[
+                        entry.watched_date.as_str(),
+                        &entry.name,
+                        entry.year.as_deref().unwrap_or_default(),
+                        &entry
+                            .rating
+                            .map(|stars| stars.to_string())
+                            .unwrap_or_default(),
+                        if entry.rewatch { "Yes" } else { "" },
+                        entry.review.as_deref().unwrap_or_default(),
+                        "",
+                    ]);
+                }
+            }
+            Ok(table)
+        })
         .await?;
-    let mut table = csv::row(&HEADINGS);
-    for entry in entries.iter().filter(|entry| entry.title.is_movie()) {
-        table += &csv::row(&[
-            entry.watched_date.as_str(),
-            &entry.name,
-            entry.year.as_deref().unwrap_or_default(),
-            &entry
-                .rating
-                .map(|stars| stars.to_string())
-                .unwrap_or_default(),
-            if entry.rewatch { "Yes" } else { "" },
-            entry.review.as_deref().unwrap_or_default(),
-            "",
-        ]);
-    }
     let headers = [
         (header::CONTENT_TYPE, "text/csv; charset=utf-8"),
         (
@@ -968,18 +1033,22 @@ pub fn queue_finish(db: &Connection, lease_id: &str, at: i64) -> Result<()> {
 }
 
 pub async fn run(app: Arc<App>) {
-    loop {
-        for work in [
-            restore_places(&app).await,
-            write_down(&app).await,
-            sync(&app).await,
-        ] {
-            if let Err(error) = work {
+    async fn repeat(app: &Arc<App>, work: impl AsyncFn(&Arc<App>) -> Result<()>) {
+        loop {
+            let wake = app.finishes.notified();
+            tokio::pin!(wake);
+            wake.as_mut().enable();
+            if let Err(error) = work(app).await {
                 eprintln!("error: keeping the diary: {error}");
             }
+            let _ = tokio::time::timeout(TICK, wake).await;
         }
-        let _ = tokio::time::timeout(TICK, app.finishes.notified()).await;
     }
+    tokio::join!(
+        repeat(&app, write_down),
+        repeat(&app, restore_places),
+        repeat(&app, sync)
+    );
 }
 
 struct Finish {
@@ -993,9 +1062,9 @@ struct Finish {
 
 /// Writes down the films that were just finished.
 pub async fn write_down(app: &Arc<App>) -> Result<()> {
-    let Some(upstream) = &app.upstream else {
+    if app.upstream.is_none() {
         return Ok(());
-    };
+    }
     let due: Vec<Finish> = app
         .db
         .read(|db| {
@@ -1006,7 +1075,11 @@ pub async fn write_down(app: &Arc<App>) -> Result<()> {
                      FROM diary_finishes f JOIN users u ON u.id = f.user_id
                        LEFT JOIN watch_leases l ON l.lease_id = f.play_session_id
                        LEFT JOIN sessions s ON s.id = l.session_id
-                     WHERE f.next_attempt_at <= ?1 ORDER BY f.finished_at LIMIT 20",
+                     WHERE f.next_attempt_at <= ?1 AND NOT EXISTS (
+                       SELECT 1 FROM diary_finishes older
+                       WHERE older.user_id = f.user_id AND older.item_id = f.item_id
+                         AND (older.finished_at, older.play_session_id) < (f.finished_at, f.play_session_id))
+                     ORDER BY f.finished_at, f.play_session_id LIMIT 20",
                 )?
                 .query_map([now()], |row| {
                     Ok(Finish {
@@ -1021,7 +1094,12 @@ pub async fn write_down(app: &Arc<App>) -> Result<()> {
                 .collect::<rusqlite::Result<_>>()?)
         })
         .await?;
-    for finish in due {
+    crate::worker::deliver(app, due, |app, finish| async move {
+        let upstream = app.require_upstream()?;
+        let _turn = app
+            .turns
+            .wait(format!("finish:{}:{}", finish.user_id, finish.item_id))
+            .await;
         let shared = app
             .config
             .upstream
@@ -1036,7 +1114,7 @@ pub async fn write_down(app: &Arc<App>) -> Result<()> {
         if let Err(error) = &found {
             eprintln!("a finished film could not be looked up: {error}");
         }
-        let shared = Arc::clone(app);
+        let shared = Arc::clone(&app);
         app.db
             .write(move |db| match found {
                 Ok(items) => {
@@ -1054,8 +1132,10 @@ pub async fn write_down(app: &Arc<App>) -> Result<()> {
                 Err(_) => forget_finish(db, &finish, false),
             })
             .await?;
-    }
-    Ok(())
+        app.finishes.notify_waiters();
+        Ok(())
+    })
+    .await
 }
 
 fn forget_finish(db: &Connection, finish: &Finish, done: bool) -> Result<()> {
@@ -1191,9 +1271,9 @@ struct Restore {
 
 /// Has the media server forget the viewings that were taken out.
 pub async fn restore_places(app: &Arc<App>) -> Result<()> {
-    let Some(upstream) = &app.upstream else {
+    if app.upstream.is_none() {
         return Ok(());
-    };
+    }
     let due: Vec<String> = app
         .db
         .read(|db| {
@@ -1208,7 +1288,8 @@ pub async fn restore_places(app: &Arc<App>) -> Result<()> {
                 .collect::<rusqlite::Result<_>>()?)
         })
         .await?;
-    for id in due {
+    crate::worker::deliver(app, due, |app, id| async move {
+        let upstream = app.require_upstream()?;
         // Read only now, because it may have been brought back meanwhile.
         let entry_id = id.clone();
         let restore = app
@@ -1234,7 +1315,9 @@ pub async fn restore_places(app: &Arc<App>) -> Result<()> {
                     .optional()?)
             })
             .await?;
-        let Some(restore) = restore else { continue };
+        let Some(restore) = restore else {
+            return Ok(());
+        };
         let before: Value = serde_json::from_str(&restore.before)
             .map_err(|_| Error::Internal("a kept place cannot be read".into()))?;
         let body = json!({
@@ -1244,12 +1327,23 @@ pub async fn restore_places(app: &Arc<App>) -> Result<()> {
             "playSessionId": restore.play,
         });
         let settled = match upstream.restore_watch_state(&body).await {
-            // Without the film or the person there is nothing to put back.
-            Ok(status) if status.is_success() || matches!(status.as_u16(), 404 | 410) => true,
-            Ok(status) => {
-                eprintln!("a place was not put back: the media server answered {status}");
-                false
+            Ok(reply) if reply.status().is_success() => true,
+            Ok(reply)
+                if matches!(reply.status().as_u16(), 404 | 410)
+                    && reply
+                        .headers()
+                        .get("x-strimi-bridge")
+                        .is_some_and(|v| v == "1") =>
+            {
+                #[derive(Deserialize)]
+                struct Missing {
+                    reason: String,
+                }
+                reply.json::<Missing>().await.is_ok_and(|body| {
+                    matches!(body.reason.as_str(), "item_not_found" | "user_not_found")
+                })
             }
+            Ok(_) => false,
             Err(error) => {
                 eprintln!("a place was not put back: {error}");
                 false
@@ -1260,6 +1354,7 @@ pub async fn restore_places(app: &Arc<App>) -> Result<()> {
                 db.execute(
                     "UPDATE diary_entries SET
                        restore_pending = NOT (?3 OR restore_attempts >= ?4),
+                       restore_exhausted = NOT ?3 AND restore_attempts >= ?4,
                        restore_after = CASE WHEN ?3 THEN 0 ELSE ?5 + (30 << restore_attempts) END,
                        restore_attempts = restore_attempts + NOT ?3
                      WHERE id = ?1 AND undone_at = ?2 AND restore_pending = 1",
@@ -1271,8 +1366,9 @@ pub async fn restore_places(app: &Arc<App>) -> Result<()> {
         if settled {
             app.caches.shelves.clear();
         }
-    }
-    Ok(())
+        Ok(())
+    })
+    .await
 }
 
 /// Brings the other diaries up to date.
@@ -1289,10 +1385,10 @@ async fn sync(app: &Arc<App>) -> Result<()> {
                 .collect::<rusqlite::Result<_>>()?)
         })
         .await?;
-    for id in due {
-        sync_entry(app, id, false).await?;
-    }
-    Ok(())
+    crate::worker::deliver(app, due, |app, id| async move {
+        sync_entry(&app, id, false).await
+    })
+    .await
 }
 
 /// Sends one entry to the other diary. `wanted` is for when somebody asked for
@@ -1328,7 +1424,13 @@ async fn sync_entry(app: &Arc<App>, id: String, wanted: bool) -> Result<()> {
     let content = (!entry.undone && entry.title.is_movie()).then(|| entry.for_bridge());
     let not_yet = content.is_none().then_some(NOT_OUT_YET);
     let result = app
-        .sync_diary(&entry.user_id, entry.remote_id.as_deref(), content, wanted)
+        .sync_diary(
+            &entry.user_id,
+            &entry.id,
+            entry.remote_id.as_deref(),
+            content,
+            wanted,
+        )
         .await;
     app.db
         .write(move |db| {
@@ -1350,6 +1452,12 @@ async fn sync_entry(app: &Arc<App>, id: String, wanted: bool) -> Result<()> {
                         "local"
                     };
                     say(status, None)?;
+                    // A delayed response cannot clear a newer edit.
+                    db.execute(
+                        "UPDATE diary_entries SET review_intent = 'keep' WHERE id = ?1
+                         AND (SELECT revision FROM diary_syncs WHERE entry_id = ?1) IS ?2",
+                        params![id, revision],
+                    )?;
                 }
                 Synced::NotWanted => {
                     say("local", None)?;
@@ -1495,17 +1603,30 @@ mod tests {
     #[test]
     fn a_private_review_stays_here() {
         let mut it = entry();
-        it.review = Some("Mine.".into());
-        assert_eq!(it.for_bridge()["review"], Value::Null);
-        it.published = true;
-        assert_eq!(it.for_bridge()["review"], "Mine.");
-        it.published = false;
-        it.review = None;
         it.remote_id = Some("there".into());
-        assert!(
-            it.for_bridge().get("review").is_none(),
-            "left as it is there"
-        );
+        changed(&mut it, json!({"reviewText":"Mine."})).unwrap();
+        assert!(it.for_bridge().get("review").is_none());
+        changed(&mut it, json!({"publishReview":true})).unwrap();
+        assert_eq!(it.for_bridge()["review"], "Mine.");
+        changed(&mut it, json!({"reviewText":null})).unwrap();
+        changed(
+            &mut it,
+            json!({"reviewText":"Draft", "publishReview":false}),
+        )
+        .unwrap();
+        assert_eq!(it.for_bridge().get("review"), Some(&Value::Null));
+    }
+
+    #[test]
+    fn reviews_count_unicode_scalars() {
+        let mut it = entry();
+        for text in [
+            "🍿".repeat(MAX_REVIEW),
+            format!("{}🍿", "a".repeat(MAX_REVIEW - 1)),
+        ] {
+            changed(&mut it, json!({"reviewText":text})).unwrap();
+            assert!(changed(&mut it, json!({"reviewText":format!("{text}🍿")})).is_err());
+        }
     }
 
     #[test]

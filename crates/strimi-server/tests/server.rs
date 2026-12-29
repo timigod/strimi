@@ -53,6 +53,9 @@ struct Media {
     seen: Mutex<Vec<Seen>>,
     plays: AtomicU16,
     failing_stops: AtomicU16,
+    stop_status: AtomicU16,
+    hold_stop: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    hold_playlist: Mutex<Option<Arc<tokio::sync::Notify>>>,
     /// Everything posted about players and places: path with query, and body.
     told: Mutex<Vec<(String, Value)>>,
     /// The identities that came with those.
@@ -132,6 +135,8 @@ fn title(id: &str) -> Option<Value> {
     if id == UNLISTED {
         item["Name"] = json!("Low Tide");
         item["Type"] = json!("Episode");
+        item["SeriesId"] = json!("patrol");
+        item["Trickplay"]["src"]["160"]["ThumbnailCount"] = json!(5000);
         item["SeriesName"] = json!("Harbour Patrol");
         item["ParentIndexNumber"] = json!(9);
         item["IndexNumber"] = json!(14);
@@ -258,6 +263,14 @@ async fn start_media() -> (Arc<Media>, String) {
             get(|| async { Json(json!({ "Items": [title(ITEM)] })) }),
         )
         .route(
+            "/jf/Shows/patrol/Episodes",
+            get(|| async { Json(json!({"Items":[
+                {"Type":"Episode","Id":"missing","IsMissing":true,"ParentIndexNumber":9,"IndexNumber":15},
+                {"Type":"Episode","Id":"later","ParentIndexNumber":10,"IndexNumber":1},
+                {"Type":"Episode","Id":"near","Name":"High tide","ParentIndexNumber":9,"IndexNumber":16}
+            ]})) }),
+        )
+        .route(
             "/jf/Items/{id}/PlaybackInfo",
             post(|State(media): State<Arc<Media>>| async move {
                 let play = media.plays.fetch_add(1, Ordering::Relaxed) + 1;
@@ -294,7 +307,9 @@ async fn start_media() -> (Arc<Media>, String) {
         )
         .route(
             "/jf/Videos/{id}/master.m3u8",
-            get(|| async {
+            get(|State(media): FromMedia| async move {
+                let wait = media.hold_playlist.lock().unwrap().take();
+                if let Some(wait) = wait { wait.notified().await; }
                 format!(
                     "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nmain.m3u8?ApiKey={TOKEN}&A=b%20c\n"
                 )
@@ -322,6 +337,11 @@ async fn start_media() -> (Arc<Media>, String) {
         .route(
             "/jf/Videos/ActiveEncodings",
             delete(|State(media): State<Arc<Media>>| async move {
+                let wait = media.hold_stop.lock().unwrap().take();
+                if let Some(wait) = wait { wait.notified().await; }
+                if let Ok(status) = StatusCode::from_u16(media.stop_status.load(Ordering::Relaxed)) {
+                    return status;
+                }
                 let left = media.failing_stops.load(Ordering::Relaxed);
                 if left > 0 {
                     media.failing_stops.store(left - 1, Ordering::Relaxed);
@@ -1425,6 +1445,12 @@ async fn a_title_past_the_end_of_the_list_opens_by_its_id() {
     let lease = alice.lease(json!({ "itemId": UNLISTED })).await;
     assert_eq!(lease["title"], title["title"]);
     assert_eq!(lease["resumeMs"], 9_123);
+    assert_eq!(
+        lease["nextEpisode"],
+        json!({"itemId":"near","title":"High tide","seasonNumber":9,"episodeNumber":16})
+    );
+    assert_eq!(lease["trickplay"]["count"], 4000);
+    assert_eq!(lease["trickplay"]["urls"].as_array().unwrap().len(), 1000);
     for (path, status) in [
         ("/api/titles/item-540", 404),
         ("/api/titles/..%2fUsers", 400),
@@ -1520,10 +1546,18 @@ async fn the_media_server_hears_what_a_player_does() {
     // Another quality: the same sitting goes on under the new play session.
     let second = alice.lease(json!({ "replaces": reference(&first) })).await;
     assert_eq!(second["resumeMs"], 8_500);
+    let switched = media.told(seen + 2).await;
+    assert_eq!(switched[seen].0, session("/Stopped"));
+    assert_eq!(switched[seen].1["PlaySessionId"], "play-1");
+    assert_eq!(
+        switched[seen + 1],
+        (session(""), playing("play-2", 85_000_000, false))
+    );
+    seen += 2;
     alice.at(&second, 22_000, false).await;
     let told = media.told(seen + 2).await;
     let expected = progress("play-2", 220_000_000, false, "timeupdate");
-    assert_eq!(told[seen], expected, "no stop and no second start");
+    assert_eq!(told[seen], expected);
     assert_eq!(told[seen + 1].1["Played"], true);
     assert_eq!(told[seen + 1].1["PlaybackPositionTicks"], 0);
     seen += 2;
@@ -1531,6 +1565,14 @@ async fn the_media_server_hears_what_a_player_does() {
     // The credits run on, through one more change. It was watched once.
     let third = alice.lease(json!({ "replaces": reference(&second) })).await;
     assert_eq!(third["resumeMs"], 0);
+    let switched = media.told(seen + 2).await;
+    assert_eq!(switched[seen].0, session("/Stopped"));
+    assert_eq!(switched[seen].1["PlaySessionId"], "play-2");
+    assert_eq!(
+        switched[seen + 1],
+        (session(""), playing("play-3", 220_000_000, false))
+    );
+    seen += 2;
     for ms in [23_000, 24_000] {
         alice.at(&third, ms, false).await;
         let told = media.told(seen + 1).await;
@@ -2246,4 +2288,144 @@ async fn fractional_earlier_other_app_record_does_not_cancel_a_later_local_retry
     let kept = media.places.lock().unwrap()[&key].clone();
     assert_eq!(kept["PlaybackPositionTicks"], 180_000_000);
     assert_eq!(alice.lease(json!({})).await["resumeMs"], 18_000);
+}
+
+#[tokio::test]
+async fn a_playlist_that_returns_after_replacement_cannot_reinsert_old_handles() {
+    let server = Server::start().await;
+    let ada = server.sign_in("Ada").await;
+    let lease = ada.lease(json!({})).await;
+    let wait = Arc::new(tokio::sync::Notify::new());
+    *server.media.hold_playlist.lock().unwrap() = Some(wait.clone());
+    let request = server.http.get(format!(
+        "{}{}",
+        server.origin,
+        lease["masterUrl"].as_str().unwrap()
+    ));
+    let response = tokio::spawn(request.send());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while server.media.hold_playlist.lock().unwrap().is_some() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    ada.lease(json!({"replaces":reference(&lease)})).await;
+    wait.notify_one();
+    assert_eq!(response.await.unwrap().unwrap().status(), 409);
+    let old = server
+        .app
+        .db
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT COUNT(*) FROM lease_resources WHERE generation=1",
+                [],
+                |r| r.get::<_, i64>(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(old, 0);
+}
+
+#[tokio::test]
+async fn redirects_never_confirm_that_an_encoder_stopped() {
+    let server = Server::start().await;
+    let viewer = strimi_server::upstream::Viewer {
+        user_id: None,
+        device_id: "test".into(),
+    };
+    let upstream = server.app.upstream.as_ref().unwrap();
+    for status in [301, 307, 404, 204] {
+        server.media.stop_status.store(status, Ordering::Relaxed);
+        assert_eq!(
+            upstream.stop_encoding(&viewer, "play").await.is_ok(),
+            matches!(status, 204 | 404)
+        );
+    }
+    server.media.stop_status.store(307, Ordering::Relaxed);
+    server
+        .app
+        .db
+        .write(|db| {
+            db.execute(
+                "INSERT INTO encoding_stops(device_id,play_session_id,attempts,next_attempt_at)
+            VALUES ('test','last',7,0)",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    server.app.stops.notify_one();
+    tokio::time::timeout(Duration::from_secs(7), async {
+        loop {
+            let exhausted = server
+                .app
+                .db
+                .read(|db| {
+                    Ok(db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM encoding_stops WHERE attempts=8)",
+                        [],
+                        |r| r.get::<_, bool>(0),
+                    )?)
+                })
+                .await
+                .unwrap();
+            if exhausted {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_stalled_encoder_stop_does_not_delay_a_local_lapse() {
+    let server = Server::start().await;
+    let ada = server.sign_in("Ada").await;
+    let first = ada.lease(json!({})).await;
+    let wait = Arc::new(tokio::sync::Notify::new());
+    *server.media.hold_stop.lock().unwrap() = Some(wait.clone());
+    ada.status(Method::DELETE, "/api/watch/stop", reference(&first))
+        .await;
+    server.stops(1).await;
+    ada.lease(json!({})).await;
+    server
+        .app
+        .db
+        .write(|db| {
+            db.execute(
+                "UPDATE watch_leases SET live_until=unixepoch() WHERE revoked_at IS NULL",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let live = server
+                .app
+                .db
+                .read(|db| {
+                    Ok(db.query_row(
+                        "SELECT COUNT(*) FROM watch_leases WHERE revoked_at IS NULL",
+                        [],
+                        |r| r.get::<_, i64>(0),
+                    )?)
+                })
+                .await
+                .unwrap();
+            if live == 0 {
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    wait.notify_one();
 }

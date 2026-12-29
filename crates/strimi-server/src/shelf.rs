@@ -27,11 +27,15 @@ pub struct Shelf {
     items: Vec<ShelfItem>,
     by_title: HashMap<Title, usize>,
     by_id: HashMap<String, usize>,
+    pub complete: bool,
 }
 
 impl Shelf {
-    fn new(library: Vec<LibraryItem>) -> Self {
-        let mut shelf = Self::default();
+    fn new(library: Vec<LibraryItem>, complete: bool) -> Self {
+        let mut shelf = Self {
+            complete,
+            ..Self::default()
+        };
         for item in library {
             let title = item.title();
             let kept = ShelfItem {
@@ -84,9 +88,13 @@ impl App {
     /// page of the catalog asks for it again and again.
     pub async fn shelf(&self, viewer: &Viewer, fresh: bool) -> Result<Arc<Shelf>> {
         let Some(upstream) = &self.upstream else {
-            return Ok(Arc::default());
+            return Ok(Arc::new(Shelf::new(Vec::new(), true)));
         };
         let key = viewer.user_id.clone().unwrap_or_default();
+        if !fresh && let Some(shelf) = self.caches.shelves.get(&key) {
+            return Ok(shelf);
+        }
+        let _turn = self.turns.wait(format!("shelf:{key}")).await;
         if !fresh && let Some(shelf) = self.caches.shelves.get(&key) {
             return Ok(shelf);
         }
@@ -96,7 +104,8 @@ impl App {
             ("fields", "ProviderIds,RecursiveItemCount"),
             ("enableImages", "false"),
         ];
-        let shelf = Arc::new(Shelf::new(upstream.library(viewer, &query).await?));
+        let (items, complete) = upstream.library_snapshot(viewer, "Items", &query).await?;
+        let shelf = Arc::new(Shelf::new(items, complete));
         self.caches.shelves.put(key, Arc::clone(&shelf));
         Ok(shelf)
     }

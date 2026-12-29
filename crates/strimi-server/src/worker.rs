@@ -8,7 +8,7 @@ use crate::{
     accounts,
     app::App,
     diary,
-    error::Result,
+    error::{Error, Result},
     leases::{self, LEASE_SECONDS},
     reports, requests,
     upstream::Viewer,
@@ -28,16 +28,51 @@ pub async fn run(app: Arc<App>) {
         accounts::run(Arc::clone(&app)),
         diary::run(Arc::clone(&app)),
         requests::run(Arc::clone(&app)),
+        stop_worker(Arc::clone(&app)),
         end_streams(app)
     );
+}
+
+/// Keep a bounded number of independent calls in flight. A batch is always
+/// drained before selecting again, so an outstanding row cannot run twice.
+pub async fn deliver<T: Send + 'static, F: Future<Output = Result<()>> + Send + 'static>(
+    app: &Arc<App>,
+    due: Vec<T>,
+    send: impl Fn(Arc<App>, T) -> F,
+) -> Result<()> {
+    let mut calls = tokio::task::JoinSet::new();
+    let mut pending = due.into_iter();
+    let mut result = Ok(());
+    loop {
+        while calls.len() < 4
+            && let Some(row) = pending.next()
+        {
+            calls.spawn(send(app.clone(), row));
+        }
+        let Some(done) = calls.join_next().await else {
+            return result;
+        };
+        if let Err(error) = done
+            .map_err(|e| Error::Internal(e.to_string()))
+            .and_then(|r| r)
+        {
+            result = Err(error);
+        }
+    }
+}
+
+async fn stop_worker(app: Arc<App>) {
+    loop {
+        if let Err(error) = stop_encodings(&app).await {
+            eprintln!("error: stopping encodings: {error}");
+        }
+        let _ = tokio::time::timeout(TICK, app.stops.notified()).await;
+    }
 }
 
 async fn end_streams(app: Arc<App>) {
     let mut next_cleanup = 0;
     loop {
-        if let Err(error) = stop_encodings(&app).await {
-            eprintln!("error: stopping encodings: {error}");
-        }
         if let Err(error) = end_lapsed(&app).await {
             eprintln!("error: ending abandoned streams: {error}");
         }
@@ -47,8 +82,7 @@ async fn end_streams(app: Arc<App>) {
                 eprintln!("error: cleaning up: {error}");
             }
         }
-        // Either a stream just ended, or it is time to retry an earlier one.
-        let _ = tokio::time::timeout(TICK, app.stops.notified()).await;
+        tokio::time::sleep(TICK).await;
     }
 }
 
@@ -72,8 +106,8 @@ async fn end_lapsed(app: &App) -> Result<()> {
     Ok(())
 }
 
-async fn stop_encodings(app: &App) -> Result<()> {
-    let Some(upstream) = &app.upstream else {
+async fn stop_encodings(app: &Arc<App>) -> Result<()> {
+    if app.upstream.is_none() {
         return Ok(());
     };
     let due: Vec<(Viewer, String)> = app
@@ -82,9 +116,9 @@ async fn stop_encodings(app: &App) -> Result<()> {
             Ok(db
                 .prepare_cached(
                     "SELECT upstream_user_id, device_id, play_session_id FROM encoding_stops
-                     WHERE next_attempt_at <= ?1 ORDER BY next_attempt_at LIMIT 20",
+                     WHERE next_attempt_at <= ?1 AND attempts < ?2 ORDER BY next_attempt_at LIMIT 20",
                 )?
-                .query_map([now()], |row| {
+                .query_map([now(), MAX_ATTEMPTS], |row| {
                     let viewer = Viewer {
                         user_id: row.get(0)?,
                         device_id: row.get(1)?,
@@ -94,16 +128,17 @@ async fn stop_encodings(app: &App) -> Result<()> {
                 .collect::<rusqlite::Result<_>>()?)
         })
         .await?;
-    for (viewer, play) in due {
+    deliver(app, due, |app, (viewer, play)| async move {
+        let upstream = app.require_upstream()?;
         let stopped = upstream.stop_encoding(&viewer, &play).await;
         if let Err(error) = &stopped {
             eprintln!("an encoding did not stop, trying again: {error}");
         }
         app.db
             .write(move |db| settle(db, &viewer.device_id, &play, stopped.is_ok(), now()))
-            .await?;
-    }
-    Ok(())
+            .await
+    })
+    .await
 }
 
 fn settle(db: &Connection, device: &str, play: &str, stopped: bool, at: i64) -> Result<()> {
@@ -117,8 +152,8 @@ fn settle(db: &Connection, device: &str, play: &str, stopped: bool, at: i64) -> 
     }
     db.execute(
         "DELETE FROM encoding_stops
-         WHERE device_id = ?1 AND play_session_id = ?2 AND (?3 OR attempts >= ?4)",
-        params![device, play, stopped, MAX_ATTEMPTS],
+         WHERE device_id = ?1 AND play_session_id = ?2 AND ?3",
+        params![device, play, stopped],
     )?;
     Ok(())
 }

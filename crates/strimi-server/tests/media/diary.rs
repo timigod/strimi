@@ -320,11 +320,8 @@ async fn entries_follow_to_the_other_diary() {
         (&sent.body["entry"]["tmdbId"], &sent.body["entry"]["rating"]),
         (&json!(1), &json!(4.0))
     );
-    assert_eq!(
-        sent.body["entry"]["review"],
-        Value::Null,
-        "not shown to others, so not sent"
-    );
+    assert!(sent.body["entry"].get("review").is_none());
+    assert_eq!(sent.body["entry"]["entryId"], id);
 
     assert_eq!(
         ada.patch(&format!("/api/diary/{id}"), json!({ "liked": true }))
@@ -343,6 +340,7 @@ async fn entries_follow_to_the_other_diary() {
     );
     until(&world, "SELECT remote_entry_id IS NULL FROM diary_entries").await;
     assert_eq!(world.stand.calls_to(undo)[0].body["remoteEntryId"], "far-1");
+    assert_eq!(world.stand.calls_to(undo)[0].body["entryId"], id);
 }
 
 const STATUS: &str = "GET /bridge/internal/letterboxd/status";
@@ -851,4 +849,108 @@ async fn asking_while_signed_out_does_not_forget_the_film() {
     let sign_in = json!({ "username": "ada", "password": "b" });
     assert_eq!(ada.post("/api/letterboxd/connect", sign_in).await.0, 200);
     until(&world, "SELECT remote_status = 'synced' FROM diary_entries").await;
+}
+
+#[tokio::test]
+async fn clearing_a_published_review_retries_null_until_acknowledged() {
+    let world = synced().await;
+    let (ada, id) = copied(&world).await;
+    let path = format!("/api/diary/{id}");
+    let sync = "POST /bridge/internal/letterboxd/sync";
+    let send = async || {
+        ada.post("/api/letterboxd/sync", json!({"entryId":id}))
+            .await
+            .1
+    };
+    let accepted = json!({"ok":true, "remoteEntryId":"far-1"});
+    world.stand.answer(sync, 200, accepted.clone());
+    assert_eq!(
+        ada.patch(&path, json!({"reviewText":"Fine.", "publishReview":true}))
+            .await
+            .0,
+        200
+    );
+    assert_eq!(send().await["ok"], true);
+    assert_eq!(ada.patch(&path, json!({"reviewText":null})).await.0, 200);
+    world.stand.answer(sync, 503, json!({}));
+    assert_eq!(send().await["ok"], false);
+    assert_eq!(world.one::<i64>(WAITING), 1);
+    assert_eq!(
+        world.one::<String>("SELECT review_intent FROM diary_entries"),
+        "withdraw"
+    );
+    assert_eq!(
+        ada.patch(&path, json!({"reviewText":"Private draft"}))
+            .await
+            .0,
+        200
+    );
+    world.stand.answer(sync, 200, accepted);
+    assert_eq!(send().await["ok"], true);
+    assert_eq!(send().await["ok"], true);
+    let sent = world.stand.calls_to(sync);
+    assert_eq!(sent.len(), 4);
+    assert!(sent.iter().all(|call| call.body["entry"]["entryId"] == id));
+    assert_eq!(sent[0].body["entry"]["review"], "Fine.");
+    for call in &sent[1..3] {
+        assert_eq!(call.body["entry"].get("review"), Some(&Value::Null));
+    }
+    assert!(sent[3].body["entry"].get("review").is_none());
+}
+
+#[tokio::test]
+async fn export_keeps_every_entry_in_stable_order_across_page_boundaries() {
+    let world = World::start().await;
+    let [_, ada, _] = world.people().await;
+    world.run("WITH RECURSIVE n(i) AS (VALUES (1) UNION ALL SELECT i+1 FROM n WHERE i<20001)
+        INSERT INTO diary_entries (id,user_id,tmdb_id,title,watched_date,created_at,updated_at)
+        SELECT printf('%05d',i),u.id,i,'Film '||i,'2026-01-01',1,1 FROM n,users u WHERE u.name='Ada'");
+    let csv = ada
+        .request(Method::GET, "/api/diary/export.csv")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(csv.lines().count(), 20002);
+    for (i, line) in csv.lines().skip(1).enumerate() {
+        assert_eq!(line.split(',').nth(1).unwrap(), format!("Film {}", i + 1));
+    }
+}
+
+#[tokio::test]
+async fn a_stalled_bridge_does_not_delay_a_local_finish() {
+    let world = synced().await;
+    let [_, ada, _] = world.people().await;
+    world.stand.add([film("one", "Harbour Lights", 1, 1)]);
+    world
+        .stand
+        .answer(STATUS, 200, json!({"connected":true,"autoLog":true}));
+    let wait = std::sync::Arc::new(tokio::sync::Notify::new());
+    *world.stand.hold_sync.lock().unwrap() = Some(wait.clone());
+    world.work();
+    assert_eq!(
+        ada.post("/api/diary", json!({"tmdbId":2,"title":"A film"}))
+            .await
+            .0,
+        201
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while world.stand.hold_sync.lock().unwrap().is_some() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let lease = world.watching("Ada", "one");
+    assert_eq!(progress(&ada, &lease, 119).await.0, 204);
+    until(
+        &world,
+        "SELECT EXISTS(SELECT 1 FROM diary_entries WHERE tmdb_id=1)",
+    )
+    .await;
+    wait.notify_one();
 }

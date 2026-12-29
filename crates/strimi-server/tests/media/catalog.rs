@@ -97,6 +97,13 @@ async fn a_search_says_each_title_once() {
     let answer = ada.ok("/api/catalog/search?q=HARBOUR").await;
     assert_eq!(each(&answer["items"], "tmdbId"), [1, 77, 2]);
     assert_eq!(each(&answer["items"], "inLibrary"), [true, true, false]);
+    world
+        .stand
+        .answer("GET /seerr/api/v1/search", 503, json!({}));
+    let local = ada.ok("/api/catalog/search?q=Harbour").await;
+    assert_eq!(local["degraded"], true);
+    assert_eq!(local["items"].as_array().unwrap().len(), 2);
+    assert_eq!(each(&local["items"], "partial"), [false, false]);
     let asked = world.stand.calls_to("GET /seerr/api/v1/search");
     assert_eq!(asked[0].query["query"], "harbour & co");
     assert_eq!(
@@ -152,6 +159,18 @@ async fn a_title_has_a_page_with_everything_about_it() {
     world.asked("Ada", "tv", 4, 30);
     world.asked("Ben", "tv", 4, 20);
 
+    stand.answer("GET /seerr/api/v1/search", 503, json!({}));
+    let local = ada.ok("/api/catalog/search?q=Road").await;
+    assert_eq!(local["items"][0]["partial"], true);
+    stand.answer(
+        "GET /seerr/api/v1/search",
+        200,
+        page(json!([found("tv", 4, "Long Road")])),
+    );
+    assert_eq!(
+        ada.ok("/api/catalog/search?q=Road").await["items"][0]["partial"],
+        true
+    );
     let hub = ada.ok("/api/catalog/tv/4").await;
     assert_eq!(
         (&hub["title"], &hub["year"]),
@@ -312,4 +331,59 @@ async fn pictures_and_scores_come_through_this_server() {
         let path = format!("/api/catalog/image/{bad}");
         assert_eq!(ada.send(Method::GET, &path, None).await.0, 400, "{bad}");
     }
+}
+
+#[tokio::test]
+async fn a_rating_timeout_keeps_the_unresolved_page_available() {
+    let world = World::full().await;
+    let [_, ada, _] = world.people().await;
+    let path = "/api/catalog/browse?type=movie&minScore=70";
+    let bridge = "POST /bridge/internal/ratings/batch";
+    world.stand.answer(
+        "GET /seerr/api/v1/discover/movies",
+        200,
+        json!({
+            "totalPages":1,"results":[found("movie",1,"Film")]
+        }),
+    );
+    world.stand.answer(
+        bridge,
+        200,
+        json!({"complete":false,"inFlight":1,"ratings":{}}),
+    );
+    let pending = ada.ok(path).await;
+    assert_eq!(pending["degraded"], true);
+    assert_eq!(pending["nextPage"], 1);
+    world.stand.answer(
+        bridge,
+        200,
+        json!({"complete":true,"ratings":{
+            "movie:1":{"metacritic":90,"rottenTomatoes":90}
+        }}),
+    );
+    let recovered = ada.ok(path).await;
+    assert_eq!(recovered["degraded"], false);
+    assert_eq!(each(&recovered["items"], "tmdbId"), [1]);
+    assert_eq!(recovered["nextPage"], Value::Null);
+}
+
+#[tokio::test]
+async fn an_older_namesake_can_be_on_a_later_page() {
+    let world = World::full().await;
+    let search = "GET /seerr/api/v1/search";
+    world
+        .stand
+        .answer(search, 200, page(json!([found("movie", 1, "Film")])));
+    let mut older = found("movie", 2, "Film");
+    older["releaseDate"] = json!("1972-01-01");
+    world
+        .stand
+        .answer(&format!("{search}?page=2"), 200, page(json!([older])));
+    let matched = world
+        .app
+        .film_named("Film", Some("1972"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(matched.title.tmdb_id, 2);
 }

@@ -488,6 +488,8 @@ const USER_COLUMNS: &[(&str, &str)] = &[
     ("suppressed_sessions", "user_id"),
     ("wishes", "user_id"),
     ("external_requesters", "user_id"),
+    ("pending_requests", "user_id"),
+    ("arrival_alerts", "user_id"),
 ];
 
 fn rename_user(db: &Connection, from: &str, to: &str) -> Result<()> {
