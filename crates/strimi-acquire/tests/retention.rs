@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    os::unix::fs::symlink,
+    os::unix::fs::{MetadataExt, symlink},
 };
 use strimi_acquire::{
     config::RetentionConfig,
@@ -238,9 +238,10 @@ fn preflight_refuses_escape_and_replacement_then_cleans_only_empty_parents() {
     fs::rename(&path, root.join("saved")).unwrap();
     fs::write(&path, "new").unwrap();
     assert!(execute_retention_plan(&valid, false).is_err());
+    let allocated = fs::metadata(&path).unwrap().blocks() * 512;
     let deleted = execute_retention_plan(&plan(vec![&path]), false).unwrap();
     assert_eq!(deleted.deleted, vec![path]);
-    assert_eq!(deleted.freed_bytes, 3);
+    assert_eq!(deleted.freed_bytes, allocated);
     assert!(!root.join("Show").exists() && root.exists() && outside.exists());
 }
 #[test]
@@ -352,4 +353,44 @@ fn priority_and_pause_boundaries() {
     assert!(!disk_paused(150 * GIB, 150, false));
     assert!(disk_paused(175 * GIB, 150, true));
     assert!(!disk_paused(175 * GIB + 1, 150, true));
+}
+
+#[test]
+fn surviving_hardlink_is_never_sacrificed_under_pressure() {
+    let dir = tempdir().unwrap();
+    let source = dir.path().join("staged");
+    let video = dir.path().join("playable.mkv");
+    fs::write(&source, vec![7; 65536]).unwrap();
+    fs::hard_link(&source, &video).unwrap();
+    let plan = || {
+        plan_retention(
+            &[RetentionItem {
+                media_root: dir.path().into(),
+                files: vec![MediaFile::inspect(&video).unwrap()],
+                size_bytes: 65536,
+                ..item()
+            }],
+            DiskUsage::new(100, 1).unwrap(),
+            NOW,
+            &RetentionConfig::default(),
+        )
+        .unwrap()
+    };
+    assert_eq!(plan().planned_bytes, 0);
+    assert!(
+        execute_retention_plan(&plan(), false)
+            .unwrap()
+            .deleted
+            .is_empty()
+    );
+    assert!(video.exists());
+    fs::remove_file(source).unwrap();
+    let allocated = fs::metadata(&video).unwrap().blocks() * 512;
+    assert!(allocated > 0);
+    assert_eq!(plan().planned_bytes, allocated);
+    assert_eq!(
+        execute_retention_plan(&plan(), false).unwrap().freed_bytes,
+        allocated
+    );
+    assert!(!video.exists());
 }

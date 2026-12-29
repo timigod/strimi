@@ -42,6 +42,7 @@ pub mod error;
 pub mod feeds;
 mod http;
 pub mod importer;
+mod media;
 pub mod parser;
 pub mod retention;
 pub mod scoring;

@@ -108,6 +108,7 @@ pub struct ParsedRelease {
     /// Ids that are written in the name itself.
     pub ids: ProviderIds,
     pub conflicting_ids: bool,
+    pub(crate) explicit_episode: bool,
     /// Everything before the year or the technical part. A film called
     /// `Open Season 3` is only recognised by this.
     pub(crate) words_before_year: Vec<String>,
@@ -891,24 +892,32 @@ fn parse_words(name: &str, leading: Option<&str>, rest: &str) -> ParsedRelease {
             .and_then(|year| u16::try_from(year).ok()),
         year_follows_episode: before.is_none() && after.is_some() && marker.is_some(),
         release_group,
+        explicit_episode: marker.as_ref().is_some_and(|m| match m.spec {
+            EpisodeSpec::AbsoluteEpisode(_) => words[m.start].number().is_none(),
+            EpisodeSpec::SeasonPack { .. } => !is_season_name(&words[m.start].text),
+            _ => true,
+        }),
         episode_spec: marker.map(|marker| marker.spec).unwrap_or_default(),
         ..ParsedRelease::default()
     };
     read_technical(&mut parsed, &words, &technical, tail_start);
-    let raw_group = parsed
+    // Only a standalone label or technical marker is evidence about tracks.
+    let explicit_raw = parsed
         .release_group
         .iter()
         .map(String::as_str)
         .chain(leading)
-        .map(fold)
-        .any(|group| group.contains("raws") && !group.contains("erai"));
+        .any(|group| matches!(fold(group).as_str(), "raw" | "raws"))
+        || words[tail_start..words.len().saturating_sub(group_words).max(tail_start)]
+            .iter()
+            .any(|w| matches!(w.text.as_str(), "raw" | "raws"));
     let readable = parsed.is_dual_audio
         || parsed.languages.contains(&"en")
         || words.iter().any(|word| word.text.starts_with("multisub"))
         || words
             .windows(2)
             .any(|pair| pair[0].text == "multi" && pair[1].text.starts_with("sub"));
-    parsed.is_unsubbed_raw = raw_group && !readable;
+    parsed.is_unsubbed_raw = explicit_raw && !readable;
     parsed
 }
 
@@ -1035,11 +1044,14 @@ pub fn is_sample(name: &str) -> bool {
     }
     let technical = technical(&words, words.len());
     if let Some(marker) = find_episode(&words, &technical) {
-        return words.get(marker.end).is_some_and(|w| {
-            matches!(
-                w.text.as_str(),
-                "trailer" | "trailers" | "extras" | "featurette" | "featurettes"
-            )
+        // Supplemental material can occur after technical tokens, codecs, or
+        // release groups. Inspect the complete post-episode region.
+        return words.iter().enumerate().skip(marker.end).any(|(i, w)| {
+            (i == marker.end || technical[marker.end..i].iter().any(|t| *t))
+                && matches!(
+                    w.text.as_str(),
+                    "trailer" | "trailers" | "extras" | "featurette" | "featurettes"
+                )
         });
     }
     let title_end = find_year(&words, 1, words.len())
@@ -1288,7 +1300,9 @@ mod tests {
 
     #[test]
     fn raws_need_subtitles_somebody_can_read() {
-        assert!(parse("[Ohys-Raws] Show - 05 (AT-X 1280x720 x264 AAC)").is_unsubbed_raw);
+        assert!(!parse("[Draws] Show - 05 [1080p]").is_unsubbed_raw);
+        assert!(parse("[RAW] Show - 05 [1080p]").is_unsubbed_raw);
+        assert!(!parse("[Ohys-Raws] Show - 05 (AT-X 1280x720 x264 AAC)").is_unsubbed_raw);
         assert!(!parse("[Erai-raws] Show - 05 [1080p][Multiple Subtitle]").is_unsubbed_raw);
         assert!(!parse("[Some-Raws] Show - 05 [1080p][Dual Audio]").is_unsubbed_raw);
     }

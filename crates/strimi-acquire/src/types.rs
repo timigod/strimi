@@ -70,7 +70,8 @@ impl FromStr for MediaType {
 }
 
 /// How the catalogues know a title.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(default)]
 pub struct ProviderIds {
     pub tmdb: Option<i64>,
     pub tvdb: Option<i64>,

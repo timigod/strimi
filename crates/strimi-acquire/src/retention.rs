@@ -60,10 +60,17 @@ pub struct MediaFile {
     pub path: PathBuf,
     device: u64,
     inode: u64,
-    size: u64,
+    pub(crate) size: u64,
+    allocated: u64,
+    links: u64,
     changed: (i64, i64),
 }
 impl MediaFile {
+    // The unit of cancellation is one path. A shared inode cannot be
+    // credited on the assumption that a later unlink will be allowed.
+    pub(crate) fn reclaimable(&self) -> u64 {
+        if self.links == 1 { self.allocated } else { 0 }
+    }
     pub fn inspect(path: impl Into<PathBuf>) -> Result<Self> {
         let path = path.into();
         let m = fs::symlink_metadata(&path)?;
@@ -75,6 +82,8 @@ impl MediaFile {
             device: m.dev(),
             inode: m.ino(),
             size: m.len(),
+            allocated: m.blocks().saturating_mul(512),
+            links: m.nlink(),
             changed: (m.ctime(), m.ctime_nsec()),
         })
     }
@@ -193,8 +202,22 @@ pub fn plan_retention(
         .filter_map(|i| Some((rank(i, now, cfg)?, i)))
         .collect();
     ranked.sort_by_key(|(r, i)| (*r, i.media_type, i.tmdb_id, i.season_number));
+    let mut inodes = BTreeSet::new();
     for (r, i) in ranked {
-        plan.planned_bytes = plan.planned_bytes.saturating_add(i.size_bytes);
+        // Abstract estimates (no paths) are not executable, see preflight.
+        let bytes = if i.files.is_empty() {
+            i.size_bytes
+        } else {
+            i.files
+                .iter()
+                .filter(|f| inodes.insert((f.device, f.inode)))
+                .map(MediaFile::reclaimable)
+                .fold(0u64, u64::saturating_add)
+        };
+        if bytes == 0 {
+            continue;
+        }
+        plan.planned_bytes = plan.planned_bytes.saturating_add(bytes);
         plan.evictions.push((r, i.clone()));
         if plan.planned_bytes >= plan.bytes_to_free {
             break;
@@ -334,11 +357,11 @@ pub fn execute_retention_plan(plan: &RetentionPlan, dry_run: bool) -> Result<Del
         for file in &item.files {
             verify(file, &item.media_root)?;
             let path = &file.path;
-            let meta = fs::metadata(path)?;
-            fs::remove_file(path)?;
-            if meta.nlink() == 1 {
-                result.freed_bytes = result.freed_bytes.saturating_add(meta.len());
+            if file.reclaimable() == 0 {
+                continue;
             }
+            fs::remove_file(path)?;
+            result.freed_bytes = result.freed_bytes.saturating_add(file.reclaimable());
             result.deleted.push(path.clone());
             for dir in path
                 .ancestors()

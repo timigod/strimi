@@ -7,6 +7,8 @@ use crate::{
     scoring::{Target, Wanted, matches_target},
     types::{EpisodeKey, MIB, ProviderIds},
 };
+use serde::{Deserialize, Serialize};
+use std::os::unix::fs::MetadataExt;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -27,13 +29,13 @@ pub struct Sidecars {
     pub title: Details,
     pub episodes: BTreeMap<EpisodeKey, Details>,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ImportedFile {
     pub path: PathBuf,
     pub size_bytes: u64,
     pub episodes: Vec<EpisodeKey>,
 }
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct ImportResult {
     pub files: Vec<ImportedFile>,
     pub sidecars: Vec<PathBuf>,
@@ -92,30 +94,201 @@ pub(crate) fn atomic_write(dest: &Path, data: &[u8]) -> Result<()> {
     let mut tmp = NamedTempFile::new_in(dest.parent().ok_or_else(invalid)?)?;
     tmp.write_all(data)?;
     tmp.as_file().sync_all()?;
-    tmp.persist(dest).map_err(|e| e.error)?;
+    tmp.persist_noclobber(dest).map_err(|e| e.error)?;
     Ok(())
 }
-fn install(src: &Path, dest: &Path) -> Result<()> {
-    match fs::hard_link(src, dest) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == io::ErrorKind::CrossesDevices => {
-            let mut tmp = NamedTempFile::new_in(dest.parent().ok_or_else(invalid)?)?;
-            io::copy(&mut fs::File::open(src)?, &mut tmp)?;
-            tmp.as_file().sync_all()?;
-            tmp.persist_noclobber(dest).map_err(|e| e.error)?;
-            Ok(())
+pub(crate) fn digest(path: &Path) -> Result<Vec<u8>> {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    use std::io::Read;
+    let mut file = fs::File::open(path)?;
+    let mut bytes = [0; 65536];
+    loop {
+        let n = file.read(&mut bytes)?;
+        if n == 0 {
+            break;
         }
-        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-            use std::os::unix::fs::MetadataExt;
-            let a = fs::metadata(src)?;
-            let b = fs::symlink_metadata(dest)?;
-            if a.dev() == b.dev() && a.ino() == b.ino() {
-                Ok(())
-            } else {
-                Err(invalid())
+        hash.update(&bytes[..n]);
+    }
+    Ok(hash.finalize().to_vec())
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Source {
+    pub path: PathBuf,
+    device: u64,
+    inode: u64,
+    modified: (i64, i64),
+    size: u64,
+}
+impl Source {
+    pub fn inspect(path: &Path) -> Result<Self> {
+        let m = fs::symlink_metadata(path)?;
+        if !m.is_file() || path.canonicalize()? != path {
+            return Err(invalid());
+        }
+        Ok(Self {
+            path: path.into(),
+            device: m.dev(),
+            inode: m.ino(),
+            modified: (m.mtime(), m.mtime_nsec()),
+            size: m.len(),
+        })
+    }
+    pub fn same(&self, path: &Path) -> bool {
+        Self::inspect(path).is_ok_and(|s| {
+            (s.device, s.inode, s.modified, s.size)
+                == (self.device, self.inode, self.modified, self.size)
+        })
+    }
+    pub fn retire(&self) -> Result<()> {
+        if self.same(&self.path) {
+            fs::remove_file(&self.path)?
+        }
+        Ok(())
+    }
+}
+enum Contents {
+    Video(PathBuf),
+    Xml(String),
+}
+impl Contents {
+    fn matches(&self, dest: &Path, m: &fs::Metadata) -> Result<bool> {
+        if !m.is_file() {
+            return Ok(false);
+        }
+        match self {
+            Self::Video(src) => {
+                let a = src.metadata()?;
+                Ok((a.dev() == m.dev() && a.ino() == m.ino())
+                    || (a.len() == m.len() && digest(src)? == digest(dest)?))
+            }
+            Self::Xml(text) => {
+                Ok(m.len() == text.len() as u64 && fs::read(dest)? == text.as_bytes())
             }
         }
-        Err(err) => Err(err.into()),
+    }
+    fn stage(self, path: &Path) -> Result<()> {
+        match self {
+            Self::Video(src) => match fs::hard_link(&src, path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {
+                    let mut out = fs::File::create_new(path)?;
+                    io::copy(&mut fs::File::open(&src)?, &mut out)?;
+                    out.sync_all()?;
+                    if digest(path)? != digest(&src)? {
+                        return Err(invalid());
+                    }
+                }
+                Err(e) => return Err(e.into()),
+            },
+            Self::Xml(data) => {
+                let mut out = fs::File::create_new(path)?;
+                out.write_all(data.as_bytes())?;
+                out.sync_all()?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+pub(crate) struct Manifest {
+    pub result: ImportResult,
+    pub sources: Vec<Source>,
+    pub installed: Vec<Source>,
+    #[serde(default)]
+    private: Vec<(Source, PathBuf)>,
+}
+impl Manifest {
+    pub fn discard_staging(&self) -> Result<()> {
+        for (part, _) in &self.private {
+            if part.same(&part.path) {
+                part.retire()?;
+                let _ = fs::remove_dir(part.path.parent().ok_or_else(invalid)?);
+            }
+        }
+        Ok(())
+    }
+    pub fn recover_publication(&self) -> Result<()> {
+        // A process can die between two no-clobber links. Finish only the
+        // journaled batch, or retire just its own links on a new collision.
+        if !self.private.iter().any(|(part, _)| part.same(&part.path)) {
+            return Ok(());
+        }
+        for (part, dest) in &self.private {
+            if part.same(dest) {
+                continue;
+            }
+            if !part.same(&part.path)
+                || dest.try_exists()?
+                || dest
+                    .parent()
+                    .is_none_or(|p| p.canonicalize().ok().as_deref() != Some(p))
+            {
+                for (owned, published) in &self.private {
+                    if owned.same(published) {
+                        fs::remove_file(published)?
+                    }
+                }
+                self.discard_staging()?;
+                return Ok(());
+            }
+            fs::hard_link(&part.path, dest)?;
+        }
+        self.discard_staging()
+    }
+}
+pub(crate) struct Batch {
+    pub manifest: Manifest,
+    staged: Vec<(tempfile::TempDir, PathBuf)>,
+}
+impl Batch {
+    fn prepare(mut manifest: Manifest, outputs: Vec<(PathBuf, Contents)>) -> Result<Self> {
+        let mut pending = Vec::new();
+        let mut names = BTreeSet::new();
+        for (dest, data) in outputs {
+            if !names.insert(dest.clone()) {
+                return Err(invalid());
+            }
+            match fs::symlink_metadata(&dest) {
+                Ok(m) if data.matches(&dest, &m)? => {
+                    manifest.installed.push(Source::inspect(&dest)?)
+                }
+                Ok(_) => return Err(invalid()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => pending.push((dest, data)),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let mut staged = Vec::new();
+        for (dest, data) in pending {
+            let dir = tempfile::Builder::new()
+                .prefix(".import-")
+                .tempdir_in(dest.parent().ok_or_else(invalid)?)?;
+            let path = dir.path().join("part");
+            data.stage(&path)?;
+            manifest
+                .private
+                .push((Source::inspect(&path)?, dest.clone()));
+            let mut expected = Source::inspect(&path)?;
+            expected.path = dest.clone();
+            manifest.installed.push(expected);
+            staged.push((dir, dest));
+        }
+        Ok(Self { manifest, staged })
+    }
+    pub fn publish(self) -> Result<Manifest> {
+        for (index, (dir, dest)) in self.staged.iter().enumerate() {
+            if let Err(e) = fs::hard_link(dir.path().join("part"), dest) {
+                for (prior, path) in self.staged[..index].iter().rev() {
+                    if Source::inspect(&prior.path().join("part")).is_ok_and(|s| s.same(path)) {
+                        let _ = fs::remove_file(path);
+                    }
+                }
+                return Err(e.into());
+            }
+        }
+        Ok(self.manifest)
     }
 }
 pub(crate) fn is_video(path: &Path) -> bool {
@@ -163,6 +336,18 @@ pub fn import_completed(
     target: &Target,
     metadata: &Sidecars,
 ) -> Result<ImportResult> {
+    Ok(prepare(roots, source_root, job, target, metadata, None)?
+        .publish()?
+        .result)
+}
+pub(crate) fn prepare(
+    roots: &MediaRoots,
+    source_root: &Path,
+    job: &Path,
+    target: &Target,
+    metadata: &Sidecars,
+    budget: Option<u64>,
+) -> Result<Batch> {
     roots.validate()?;
     if !source_root.is_absolute()
         || source_root.parent().is_none()
@@ -189,6 +374,14 @@ pub fn import_completed(
     let folder = root.join(&title);
     let mut files = vec![];
     scan(job, &mut files)?;
+    if let Some(limit) = budget
+        && files
+            .iter()
+            .try_fold(limit, |remaining, (_, len)| remaining.checked_sub(*len))
+            .is_none()
+    {
+        return Err(Error::NotImportable("videos exceed reserved bytes".into()));
+    }
     files.sort();
     if files.iter().any(|(_, size)| *size >= 15 * MIB) {
         files.retain(|(_, size)| *size >= 15 * MIB)
@@ -203,6 +396,7 @@ pub fn import_completed(
             .file_name()
             .and_then(|s| s.to_str())
             .ok_or_else(invalid)?;
+        crate::media::validate(&path)?;
         let parsed = parser::parse(name);
         let mut check = target.clone();
         if let Wanted::Season { season, episodes } = &target.wanted {
@@ -240,17 +434,50 @@ pub fn import_completed(
             stem += &format!(" - S{sn:02}");
             for &key in &keys {
                 stem += &format!("E{:02}", key.1);
-                let fallback = Details {
-                    title: format!("Episode {}", key.1),
-                    ..Details::default()
-                };
-                let details = metadata.episodes.get(&key).unwrap_or(&fallback);
-                episode_xml += &nfo(
-                    "episodedetails",
-                    &details.title,
-                    &details.ids,
-                    details,
-                    Some(key),
+            }
+            // Jellyfin MediaBrowser.XbmcMetadata/Savers/EpisodeNfoSaver.cs
+            // WriteCustomElements and Parsers/EpisodeNfoParser.cs
+            // FetchDataFromXmlNode use episode + episodenumberend. Its Fetch
+            // also accepts Kodi fragments but keeps only the first identity.
+            // Emit a single XML document with the first ID and combined text.
+            let first = keys[0];
+            let mut details = metadata.episodes.get(&first).cloned().unwrap_or_default();
+            details.title = keys
+                .iter()
+                .map(|k| {
+                    metadata
+                        .episodes
+                        .get(k)
+                        .map(|d| d.title.clone())
+                        .unwrap_or_else(|| format!("Episode {}", k.1))
+                })
+                .collect::<Vec<_>>()
+                .join(" / ");
+            details.overview = keys
+                .iter()
+                .filter_map(|k| metadata.episodes.get(k))
+                .map(|d| d.overview.as_str())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" / ");
+            episode_xml = nfo(
+                "episodedetails",
+                &details.title,
+                &details.ids,
+                &details,
+                Some(first),
+            );
+            if keys.len() > 1 {
+                if !keys
+                    .windows(2)
+                    .all(|w| w[0].0 == w[1].0 && w[0].1.checked_add(1) == Some(w[1].1))
+                {
+                    return Err(invalid());
+                }
+                let end = keys.last().unwrap().1;
+                episode_xml = episode_xml.replace(
+                    "</episode>",
+                    &format!("</episode><episodenumberend>{end}</episodenumberend>"),
                 );
             }
         }
@@ -275,23 +502,79 @@ pub fn import_completed(
     }
     directory(root)?;
     directory(&folder)?;
-    let mut result = ImportResult::default();
+    let mut manifest = Manifest::default();
+    let mut outputs = Vec::new();
     for (src, file, episode_xml) in work {
         directory(file.path.parent().ok_or_else(invalid)?)?;
-        install(&src, &file.path)?;
+        manifest.sources.push(Source::inspect(&src)?);
+        outputs.push((file.path.clone(), Contents::Video(src)));
         if !episode_xml.is_empty() {
             let path = file.path.with_extension("nfo");
-            atomic_write(&path, episode_xml.as_bytes())?;
-            result.sidecars.push(path);
+            outputs.push((path.clone(), Contents::Xml(episode_xml)));
+            manifest.result.sidecars.push(path);
         }
-        result.files.push(file);
+        manifest.result.files.push(file);
     }
     let tag = if movie { "movie" } else { "tvshow" };
     let sidecar = folder.join(format!("{tag}.nfo"));
-    atomic_write(
-        &sidecar,
-        nfo(tag, &target.title, &target.ids, &metadata.title, None).as_bytes(),
-    )?;
-    result.sidecars.push(sidecar);
-    Ok(result)
+    outputs.push((
+        sidecar.clone(),
+        Contents::Xml(nfo(tag, &target.title, &target.ids, &metadata.title, None)),
+    ));
+    manifest.result.sidecars.push(sidecar);
+    Batch::prepare(manifest, outputs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_late_collision_rolls_back_only_new_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("existing.nfo");
+        let first = dir.path().join("first.nfo");
+        let last = dir.path().join("last.nfo");
+        fs::write(&existing, "shared").unwrap();
+        let batch = Batch::prepare(
+            Manifest::default(),
+            vec![
+                (existing.clone(), Contents::Xml("shared".into())),
+                (first.clone(), Contents::Xml("first".into())),
+                (last.clone(), Contents::Xml("last".into())),
+            ],
+        )
+        .unwrap();
+        fs::write(&last, "someone else").unwrap();
+        assert!(batch.publish().is_err());
+        assert!(!first.exists());
+        assert_eq!(fs::read(existing).unwrap(), b"shared");
+        assert_eq!(fs::read(last).unwrap(), b"someone else");
+    }
+
+    #[test]
+    fn recovering_a_half_published_batch_leaves_no_private_hardlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first.nfo");
+        let last = dir.path().join("last.nfo");
+        let batch = Batch::prepare(
+            Manifest::default(),
+            vec![
+                (first.clone(), Contents::Xml("first".into())),
+                (last.clone(), Contents::Xml("last".into())),
+            ],
+        )
+        .unwrap();
+        let journal = serde_json::to_string(&batch.manifest).unwrap();
+        fs::hard_link(batch.staged[0].0.path().join("part"), &first).unwrap();
+        for (private, _) in batch.staged {
+            let _ = private.keep();
+        }
+        let recovered: Manifest = serde_json::from_str(&journal).unwrap();
+        recovered.recover_publication().unwrap();
+        recovered.recover_publication().unwrap();
+        assert_eq!(first.metadata().unwrap().nlink(), 1);
+        assert_eq!(fs::read(last).unwrap(), b"last");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
 }

@@ -38,8 +38,12 @@ pub fn compute_opensubtitles_hash(path: &Path) -> Result<String> {
     Ok(format!("{sum:016x}"))
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct SubtitleMetadata {
+    /// Full span of the file. For more than one episode only a verified
+    /// whole-file match is sufficient. Older single-episode requests omit it.
+    pub episodes: Vec<EpisodeKey>,
     pub ids: ProviderIds,
     pub episode: Option<EpisodeKey>,
     pub hash: Option<String>,
@@ -139,13 +143,34 @@ impl OpenSubtitlesClient {
             {
                 continue;
             }
-            let score = u64::from(a["moviehash_match"] == true) * 1_000_000_000
+            let hash_match = m.hash.is_some() && a["moviehash_match"] == true;
+            let identified = m.ids.tmdb.is_some_and(|v| details[id].as_i64() == Some(v))
+                || m.ids.imdb_number().is_some_and(|v| {
+                    details[if m.episode.is_some() {
+                        "parent_imdb_id"
+                    } else {
+                        "imdb_id"
+                    }]
+                    .as_u64()
+                        == Some(v)
+                });
+            let episode_match = m.episode.is_none_or(|(s, e)| {
+                details["season_number"] == s && details["episode_number"] == e
+            });
+            if !hash_match && (!identified || !episode_match || m.episodes.len() > 1) {
+                continue;
+            }
+            let score = u64::from(hash_match) * 1_000_000_000
                 + u64::from(!m.release.is_empty() && a["release"] == m.release) * 100_000_000
                 + a["download_count"]
                     .as_u64()
                     .unwrap_or_default()
                     .min(99_999_999);
-            for f in rows(&a["files"]) {
+            let files = rows(&a["files"]);
+            if files.len() != 1 {
+                continue;
+            }
+            for f in files {
                 if let Some(file_id) = f["file_id"].as_u64() {
                     result.push(Subtitle {
                         file_id,
@@ -212,6 +237,9 @@ impl AnimeToshoClient {
         })
     }
     async fn lookup(&self, m: &SubtitleMetadata, lang: &str) -> Result<Vec<Subtitle>> {
+        if m.episodes.len() > 1 {
+            return Ok(vec![]);
+        }
         let Some(eid) = m.anidb_episode_id else {
             return Ok(vec![]);
         };
@@ -241,8 +269,9 @@ impl AnimeToshoClient {
                 .await?;
                 files = rows(&details["files"]).to_vec();
             }
+            let single = files.len() == 1 && entry["anidb_eid"] == eid;
             for file in files {
-                if file["anidb_eid"].as_u64().is_some_and(|v| v != eid) {
+                if file["anidb_eid"].as_u64().map_or(!single, |v| v != eid) {
                     continue;
                 }
                 for a in rows(&file["attachments"]) {
@@ -323,26 +352,111 @@ impl SubtitleProvider for AnimeToshoClient {
     }
 }
 
-fn format_of(bytes: &[u8]) -> Result<&'static str> {
-    let text = std::str::from_utf8(bytes)
-        .unwrap_or_default()
-        .trim_start_matches('\u{feff}')
+fn timestamp(value: &str, kind: &str) -> Option<u64> {
+    let (time, fraction) = value
         .trim()
-        .to_ascii_lowercase();
-    if !text.is_empty()
-        && !text.contains('\0')
-        && !text.starts_with('<')
-        && !text.contains("<html")
-        && !text.contains("<!doctype")
+        .split_once(if kind == "srt" { ',' } else { '.' })?;
+    let num = |s: &str, n: usize| {
+        (s.len() == n && s.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| s.parse::<u64>().ok())
+            .flatten()
+    };
+    let ms = if kind == "ass" {
+        num(fraction, 2)? * 10
+    } else {
+        num(fraction, 3)?
+    };
+    let mut clock = time.rsplit(':');
+    let sec = num(clock.next()?, 2)?;
+    let min = num(clock.next()?, 2)?;
+    let hour = match clock.next() {
+        None if kind == "vtt" => 0,
+        Some(h) if kind == "ass" && h.len() == 1 => num(h, 1)?,
+        Some(h) => num(h, 2)?,
+        _ => return None,
+    };
+    (clock.next().is_none() && min < 60 && sec < 60)
+        .then_some(((hour * 60 + min) * 60 + sec) * 1000 + ms)
+}
+fn format_of(bytes: &[u8]) -> Result<&'static str> {
+    let bad = || Error::unexpected("subtitles", "expected timed text");
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| bad())?
+        .trim_start_matches('\u{feff}')
+        .trim();
+    if text.contains('\0') || text.starts_with('<') || text.to_ascii_lowercase().contains("<html") {
+        return Err(bad());
+    }
+    let kind = if text
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().next())
+        == Some("WEBVTT")
     {
-        if text.contains("[events]") && text.contains("dialogue:") {
-            return Ok("ass");
+        "vtt"
+    } else {
+        "srt"
+    };
+    let timed = |a: &str, b: &str, k: &str| matches!((timestamp(a,k),timestamp(b,k)),(Some(start),Some(end)) if end>start);
+    let mut events = false;
+    let mut lines = text.lines().map(str::trim).peekable();
+    while let Some(line) = lines.next() {
+        if line.starts_with('[') {
+            events = line.eq_ignore_ascii_case("[events]")
         }
-        if text.lines().any(|l| l.contains("-->") && l.contains(':')) {
-            return Ok("srt");
+        if events
+            && let Some((key, data)) = line.split_once(':')
+            && key.eq_ignore_ascii_case("Dialogue")
+        {
+            let parts = data.splitn(10, ',').collect::<Vec<_>>();
+            if parts.len() == 10 && timed(parts[1], parts[2], "ass") && !parts[9].trim().is_empty()
+            {
+                return Ok("ass");
+            }
+        }
+        if let Some((a, b)) = line.split_once("-->") {
+            let end = if kind == "vtt" {
+                b.split_whitespace().next().unwrap_or_default()
+            } else {
+                b
+            };
+            if timed(a, end, kind)
+                && lines
+                    .peek()
+                    .is_some_and(|l| !l.is_empty() && !l.contains("-->"))
+            {
+                return Ok(kind);
+            }
         }
     }
-    Err(Error::unexpected("subtitles", "expected timed text"))
+    Err(bad())
+}
+pub(crate) fn present(video: &Path, lang: &str) -> bool {
+    ["ass", "srt", "vtt", "ssa"].iter().any(|ext| {
+        let path = video.with_extension(format!("{lang}.{ext}"));
+        path.symlink_metadata()
+            .is_ok_and(|m| m.is_file() && m.len() <= 16 * 1024 * 1024)
+            && std::fs::read(path)
+                .ok()
+                .and_then(|v| format_of(&v).ok())
+                .is_some_and(|k| k == *ext || (k == "ass" && *ext == "ssa"))
+    })
+}
+#[test]
+fn needs_timed_dialogue() {
+    for bad in [
+        "Status: waiting --> retry",
+        "[Events]\nDialogue: error",
+        "00:70:01,000 --> 00:80:01,000\nhello",
+        "01:01:01,000 --> 01:01:00,000\nno",
+        "00:00:01,000 --> 00:00:02,000",
+    ] {
+        assert!(format_of(bad.as_bytes()).is_err());
+    }
+    assert_eq!(
+        format_of(b"WEBVTT\n\n00:01.000 --> 00:02.000\nHi").unwrap(),
+        "vtt"
+    );
 }
 
 /// Returns newly installed files. Provider failures do not hide another
@@ -371,18 +485,12 @@ pub async fn ensure_subtitles(
     }
     let mut meta = metadata.clone();
     let mut written = vec![];
+    let mut last_failure = None;
     for lang in &cfg.languages {
         if lang.len() != 2 || !lang.bytes().all(|b| b.is_ascii_lowercase()) {
             return Err(Error::Config("invalid language".into()));
         }
-        if providers.is_empty()
-            || ["ass", "srt", "vtt", "ssa"].iter().any(|ext| {
-                video
-                    .with_extension(format!("{lang}.{ext}"))
-                    .metadata()
-                    .is_ok_and(|m| m.is_file() && m.len() > 0)
-            })
-        {
+        if providers.is_empty() || present(video, lang) {
             continue;
         }
         if meta.hash.is_none() {
@@ -414,15 +522,18 @@ pub async fn ensure_subtitles(
                     }
                 };
                 let dest = video.with_extension(format!("{lang}.{ext}"));
-                atomic_write(&dest, &data)?;
+                if let Err(e) = atomic_write(&dest, &data) {
+                    failure = Some(e);
+                    continue;
+                }
                 written.push(dest);
                 failure = None;
                 break 'provider;
             }
         }
         if let Some(err) = failure {
-            return Err(err);
+            last_failure = Some(err);
         }
     }
-    Ok(written)
+    last_failure.map_or(Ok(written), Err)
 }

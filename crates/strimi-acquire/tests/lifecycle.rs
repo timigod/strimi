@@ -21,6 +21,7 @@ use strimi_acquire::{
 };
 use tempfile::tempdir;
 
+const VIDEO: &[u8] = include_bytes!("data/video.mkv");
 const SRT: &str = "1\n00:00:00,000 --> 00:00:03,000\nHello\n";
 const ASS: &str = "[Script Info]\n[Events]\nDialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,Hi";
 const HASH: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -30,6 +31,11 @@ struct Mock {
     seen: Arc<Mutex<Vec<String>>>,
     streaming: Arc<AtomicBool>,
     completed: Arc<AtomicBool>,
+    delayed: Arc<AtomicBool>,
+    indexed: Arc<AtomicBool>,
+    label: Arc<Mutex<String>>,
+    fail_delete: Arc<AtomicBool>,
+    fail_language: Arc<AtomicBool>,
 }
 impl Mock {
     async fn new(root: &Path) -> Self {
@@ -39,13 +45,23 @@ impl Mock {
             seen: Default::default(),
             streaming: Default::default(),
             completed: Default::default(),
+            delayed: Default::default(),
+            indexed: Arc::new(AtomicBool::new(true)),
+            label: Default::default(),
+            fail_delete: Default::default(),
+            fail_language: Default::default(),
         };
         let state = service.clone();
         let root = root.to_owned();
         let app = Router::new().fallback(move |uri: Uri, headers: HeaderMap, body: Bytes| {
             let state = state.clone();
             let root = root.clone();
-            async move { Self::answer(state, root, uri, headers, body) }
+            async move {
+                if uri.path() == "/movie" && state.delayed.load(Ordering::SeqCst) {
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                }
+                Self::answer(state, root, uri, headers, body)
+            }
         });
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         service
@@ -73,6 +89,18 @@ impl Mock {
         }
         let response=match uri.path(){
                     "/rest"=>{status=StatusCode::TOO_MANY_REQUESTS;extra.insert("retry-after","10".parse().unwrap());String::new()}
+                    "/pages"=>{
+                        let offset=q["offset"].parse::<usize>().unwrap();
+                        let items=if offset==0{"<item/>".repeat(100)}else{format!("<item><title>River.2020.1080p.WEB-DL</title><guid>good</guid><link>{url}/nzb2</link></item>")};
+                        format!("<rss><channel><response total='101' offset='{offset}'/>{items}</channel></rss>")
+                    }
+                    "/alternatives"=>{
+                        let mut text=String::from("<rss><channel>");
+                        for id in ["bad","good"]{
+                            text+=&format!("<item><title>River.2020.1080p.WEB-DL</title><guid>{id}</guid><link>{url}/{id}</link></item>");
+                        }
+                        text+"</channel></rss>"
+                    }
                     "/broken"=>{status=StatusCode::SERVICE_UNAVAILABLE;String::new()}
                     "/usenet"|"/torrent"=>{
                         let tor=uri.path()=="/torrent";
@@ -89,8 +117,10 @@ impl Mock {
                         xml+"</channel></rss>"
                     }
                     "/api"=>match q["mode"].as_str(){
-                        "addurl"=>json!({"status":true,"nzo_ids":[if q["name"].ends_with('2'){"two"}else if q["name"].ends_with('3'){"three"}else{"one"}]}).to_string(),
-                        "queue" if !q.contains_key("name")=>json!({"queue":{"slots":[{"nzo_id":"one","status":"Paused","labels":["ENCRYPTED"]},{"nzo_id":"two","status":"Downloading"},{"nzo_id":"stale","status":"Paused","fail_message":"Aborted, cannot be completed"}]}}).to_string(),
+                        "addurl" if q["name"].ends_with("/bad")=>{status=StatusCode::GONE;String::new()}
+                        "addurl"=>{*state.label.lock().unwrap()=q["nzbname"].clone();json!({"status":true,"nzo_ids":[if q["name"].ends_with('2'){"two"}else if q["name"].ends_with('3'){"three"}else{"one"}]}).to_string()},
+                        _ if q.get("name").is_some_and(|name|name=="delete") && state.fail_delete.load(Ordering::SeqCst)=>{status=StatusCode::SERVICE_UNAVAILABLE;String::new()}
+                        "queue" if !q.contains_key("name")=>json!({"queue":{"slots":[{"nzo_id":"one","filename":state.label.lock().unwrap().clone(),"status":"Paused","labels":["ENCRYPTED"]},{"nzo_id":"two","status":"Downloading"},{"nzo_id":"stale","status":"Paused","fail_message":"Aborted, cannot be completed"}]}}).to_string(),
                         "history" if state.completed.load(Ordering::SeqCst)=>json!({"history":{"slots":[{"nzo_id":"two","status":"Completed","storage":root.join("done/job")}]}}).to_string(),
                         "history"=>json!({"history":{"slots":[]}}).to_string(),
                         _=>json!({"status":true}).to_string()
@@ -100,21 +130,23 @@ impl Mock {
                         assert!(String::from_utf8_lossy(&body).contains("magnet:")||String::from_utf8_lossy(&body).contains("release.torrent"));
                         success(json!({"torrent_id":7}))
                     }
-                    "/torrents/mylist"=>success(json!([{"id":7,"download_finished":true,"download_present":true,"files":[{"id":9,"name":"River.S01E01.mkv","size":5}]}])),
+                    "/torrents/mylist"=>success(json!([{"id":7,"download_finished":true,"download_present":true,"files":[{"id":9,"name":"River.S01E01.mkv","size":VIDEO.len()}]}])),
                     "/torrents/requestdl"=>success(json!(format!("{url}/movie"))),
                     "/torrents/controltorrent"=>{assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["operation"],"delete");success(Value::Null)}
-                    "/movie"=>{assert!(!headers.contains_key("authorization"));"video".into()}
+                    "/movie"=>{assert!(!headers.contains_key("authorization"));return (status,extra,VIDEO.to_vec())}
                     "/empty"=>String::new(),
-                    "/sub/subtitles"=>json!({"data":[{"attributes":{"language":"en","moviehash_match":true,"files":[{"file_id":12,"file_name":"good.srt"}]}},{"attributes":{"language":"en","files":[{"file_id":11}]}}]}).to_string(),
+                    "/sub/subtitles" if q["languages"]=="en" && state.fail_language.load(Ordering::SeqCst)=>{status=StatusCode::SERVICE_UNAVAILABLE;String::new()}
+                    "/sub/subtitles"=>json!({"data":[{"attributes":{"language":q["languages"],"feature_details":{"parent_tmdb_id":10,"season_number":1,"episode_number":q.get("episode_number").and_then(|n|n.parse::<u32>().ok())},"moviehash_match":true,"files":[{"file_id":12,"file_name":"good.srt"}]}},{"attributes":{"language":"en","files":[{"file_id":11}]}}]}).to_string(),
                     "/sub/download"=>{assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["file_id"],12);json!({"link":format!("{url}/words")}).to_string()}
                     "/words"=>{assert!(!headers.contains_key("api-key"));SRT.into()}
+                    "/pack"=>json!([{"anidb_eid":42,"files":[{"attachments":[{"id":15,"filename":"English.ass","language":"eng"}]},{"anidb_eid":43,"attachments":[{"id":16,"filename":"English.ass","language":"eng"}]}]}]).to_string(),
                     "/anime"=>json!([{"anidb_eid":42,"files":[{"attachments":[{"id":15,"filename":"English.ass","info":{"lang":"eng"}}]}]}]).to_string(),
                     "/attach/0000000f/English.ass.xz"=>{
                 // The ASS fixture above in a single XZ stream.
                 let data=hex::decode("fd377a585a000004e6d6b4460200210116000000742fe5a3e0004a00405d002d94c8cb4789f2ebe724c9c5e6c21d2cd3ef0a7fc3d6eabd5abcfea0b3504d7d56112bf7bd5d98f6dcab0fced45ffa5720e2b5f9c92f94fc277d5980a016acdc005ade4c2459a00b8b00015c4b6b3f86d71fb6f37d010000000004595a").unwrap();
                 return (status,extra,data)
             },
-                    "/bad/subtitles"=>json!({"data":[{"attributes":{"language":"en","files":[{"file_id":1}]}}]}).to_string(),
+                    "/bad/subtitles"=>json!({"data":[{"attributes":{"language":"en","moviehash_match":true,"files":[{"file_id":1}]}}]}).to_string(),
                     "/bad/download"=>json!({"link":format!("{url}/html")}).to_string(),
                     "/html"=>"<!DOCTYPE html><html>error</html>".into(),
                     other=>panic!("unexpected route {other}")
@@ -176,6 +208,17 @@ impl Metadata for Catalogue {
     }
 }
 impl Library for Mock {
+    fn indexed<'a>(
+        &'a self,
+        _: MediaType,
+        _: i64,
+        _: u32,
+        files: &'a [ImportedFile],
+    ) -> BoxFuture<'a, Result<bool>> {
+        Box::pin(async move {
+            Ok(self.indexed.load(Ordering::SeqCst) && files.iter().all(|file| file.path.is_file()))
+        })
+    }
     fn streaming(&self) -> BoxFuture<'_, Result<bool>> {
         Box::pin(async { Ok(self.streaming.load(Ordering::SeqCst)) })
     }
@@ -276,7 +319,10 @@ async fn clients_normalize_control_and_download_without_credentials() {
     );
     let url = cloud.request_download_link(7, 9).await.unwrap();
     let dest = d.path().join("cloud/file");
-    assert_eq!(cloud.download_file_to(&url, &dest).await.unwrap(), 5);
+    assert_eq!(
+        cloud.download_file_to(&url, &dest).await.unwrap(),
+        VIDEO.len() as u64
+    );
     for bad in [
         "http://cloud.example/file".into(),
         format!("{}/empty", m.base),
@@ -287,7 +333,7 @@ async fn clients_normalize_control_and_download_without_credentials() {
                 .await
                 .is_err()
         );
-        assert_eq!(fs::read(&dest).unwrap(), b"video");
+        assert_eq!(fs::read(&dest).unwrap(), VIDEO);
     }
     assert_eq!(fs::read_dir(dest.parent().unwrap()).unwrap().count(), 1);
     cloud.delete_transfer(7).await.unwrap();
@@ -364,7 +410,8 @@ async fn restart_encrypted_failure_cloud_fallback_and_ready_while_remainder_down
     drop(engine);
     let mut engine = open();
     let src = d.path().join("done/job/River.S01E02.mkv");
-    fs::write(&src, "second").unwrap();
+    fs::write(&src, VIDEO).unwrap();
+    let inode = src.metadata().unwrap().ino();
     m.completed.store(true, Ordering::SeqCst);
     m.streaming.store(false, Ordering::SeqCst);
     let second = engine.tick().await.unwrap();
@@ -390,18 +437,16 @@ async fn restart_encrypted_failure_cloud_fallback_and_ready_while_remainder_down
             "River (2020) [tmdbid-10]/Season 01/River (2020) [tmdbid-10] - S01E{e:02}.mkv"
         ))
     };
-    assert_eq!(
-        src.metadata().unwrap().ino(),
-        video(2).metadata().unwrap().ino()
-    );
+    assert_eq!(inode, video(2).metadata().unwrap().ino());
     assert_eq!(
         fs::read_to_string(video(2).with_extension("en.srt")).unwrap(),
         SRT
     );
+    assert!(!src.exists());
     let third = engine.tick().await.unwrap();
     assert!(third.errors.is_empty(), "{third:?}");
     assert_eq!((third.imported, third.submitted), (1, 1));
-    assert_eq!(fs::read(video(1)).unwrap(), b"video");
+    assert_eq!(fs::read(video(1)).unwrap(), VIDEO);
     assert!(video(1).with_extension("nfo").exists());
     assert_eq!(m.hits("refresh"), 2);
     assert_eq!(m.hits("mode=addurl"), 3);
@@ -459,7 +504,13 @@ async fn movie_xml_escaping_sample_and_ambiguity() {
     let root = d.path().join("done");
     let job = root.join("job");
     let src = job.join("River.2020.mkv");
-    fs::File::create(&src).unwrap().set_len(16 * MIB).unwrap();
+    fs::write(&src, VIDEO).unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&src)
+        .unwrap()
+        .set_len(16 * MIB)
+        .unwrap();
     fs::write(job.join("clip.mp4"), "tiny").unwrap();
     fs::create_dir(job.join("sub")).unwrap();
     fs::File::create(job.join("sub/River.2020.[Sample].mkv"))
@@ -517,7 +568,7 @@ async fn wrong_show_duplicate_episodes_and_symlinks_fall_closed() {
     let job = root.join("job");
     let run = || import_completed(&cfg.roots, &root, &job, &target(), &Sidecars::default());
     let other = job.join("Other.S01E01.mkv");
-    fs::write(&other, "video").unwrap();
+    fs::write(&other, VIDEO).unwrap();
     assert!(run().is_err());
     fs::rename(&other, job.join("River.S01E01.mkv")).unwrap();
     let dup = job.join("River.S01E01.mp4");
@@ -549,13 +600,14 @@ fn cross_device_import_preserves_source_and_never_replaces_an_existing_video() {
         staging_dir: local.path().join("stage"),
     };
     let src = remote.path().join("River.S01E01.mkv");
-    fs::write(&src, "original").unwrap();
+    fs::write(&src, VIDEO).unwrap();
     let run = || import_completed(&roots, remote.path(), &src, &target(), &Sidecars::default());
     let dest = run().unwrap().files.remove(0).path;
     assert_eq!(fs::read(&dest).unwrap(), fs::read(&src).unwrap());
+    assert!(run().is_ok());
     fs::write(&src, "replaced").unwrap();
     assert!(run().is_err());
-    assert_eq!(fs::read(dest).unwrap(), b"original");
+    assert_eq!(fs::read(dest).unwrap(), VIDEO);
 }
 
 #[tokio::test]
@@ -606,6 +658,7 @@ async fn waterline_rechecks_active_playback_and_writes_tombstones_only_after_del
     fs::create_dir(&root).unwrap();
     let path = root.join("video.mkv");
     fs::write(&path, "video").unwrap();
+    let allocated = path.metadata().unwrap().blocks() * 512;
     let i = RetentionItem {
         tmdb_id: 10,
         season_number: 2,
@@ -650,7 +703,7 @@ async fn waterline_rechecks_active_playback_and_writes_tombstones_only_after_del
                 |r| r.get::<_, i64>(0)
             )
             .unwrap(),
-        5
+        allocated as i64
     );
     cfg.retention.execute = true;
     let mut engine =
@@ -668,7 +721,7 @@ async fn waterline_rechecks_active_playback_and_writes_tombstones_only_after_del
     assert_eq!(engine.tick().await.unwrap().freed_bytes, 0);
     assert!(path.exists());
     shelves.snapshot.lock().unwrap().items[0].playing = false;
-    assert_eq!(engine.tick().await.unwrap().freed_bytes, 5);
+    assert_eq!(engine.tick().await.unwrap().freed_bytes, allocated);
     assert!(!path.exists());
     assert_eq!(
         engine
@@ -758,6 +811,13 @@ async fn restart_reconciles_an_interrupted_deletion_without_unlinking_a_replacem
         if sn == 2 {
             fs::write(&path, "replacement").unwrap()
         }
+        engine
+            .connection()
+            .execute(
+                "INSERT INTO acquire_evictions(kind,title,season,path) VALUES('tv',10,?,?)",
+                rusqlite::params![sn, path.to_str().unwrap()],
+            )
+            .unwrap();
         let value = json!(["tv", 10, sn, path]).to_string();
         engine
             .connection()
@@ -798,7 +858,7 @@ async fn an_episode_pack_skips_already_ready_episodes_and_writes_episode_metadat
     let root = d.path().join("done");
     let job = root.join("job");
     for ep in 1..=3 {
-        fs::write(job.join(format!("River.S01E{ep:02}.mkv")), "episode").unwrap()
+        fs::write(job.join(format!("River.S01E{ep:02}.mkv")), VIDEO).unwrap()
     }
     let mut wanted = target();
     wanted.wanted = Wanted::Season {
@@ -836,4 +896,586 @@ async fn an_episode_pack_skips_already_ready_episodes_and_writes_episode_metadat
         );
     }
     assert!(result.sidecars.iter().any(|p| p.ends_with("tvshow.nfo")));
+}
+
+fn scalar<T: rusqlite::types::FromSql>(db: &Connection, sql: &str) -> T {
+    db.query_row(sql, [], |r| r.get(0)).unwrap()
+}
+
+#[tokio::test]
+async fn interrupted_ack_is_correlated_and_failure_survives_failed_cleanup() {
+    let d = tempdir().unwrap();
+    let m = Mock::new(d.path()).await;
+    let mut cfg = m.config(d.path());
+    cfg.feeds.truncate(1);
+    let open = || {
+        AcquireEngine::new(
+            Connection::open(d.path().join("state")).unwrap(),
+            cfg.clone(),
+            Catalogue,
+            m.clone(),
+        )
+        .unwrap()
+    };
+    let mut engine = open();
+    engine.request_movie(10, "viewer").await.unwrap();
+    // Model a crash between a successful HTTP response and the SQLite ack.
+    engine.connection().execute_batch("CREATE TRIGGER crash BEFORE UPDATE OF remote_id ON acquire_transfers BEGIN SELECT RAISE(ABORT,'interrupted'); END;").unwrap();
+    assert!(!engine.tick().await.unwrap().errors.is_empty());
+    assert_eq!(
+        scalar::<String>(engine.connection(), "SELECT status FROM acquire_transfers"),
+        "submitting"
+    );
+    let key: String = scalar(
+        engine.connection(),
+        "SELECT correlation FROM acquire_transfers",
+    );
+    assert!(m.label.lock().unwrap().starts_with(&key));
+    engine
+        .connection()
+        .execute_batch("DROP TRIGGER crash; DELETE FROM acquire_reservations")
+        .unwrap();
+    drop(engine);
+    let mut engine = open();
+    assert_eq!(
+        scalar::<i64>(
+            engine.connection(),
+            "SELECT sum(bytes) FROM acquire_reservations"
+        ),
+        2 * GIB as i64
+    );
+    m.fail_delete.store(true, Ordering::SeqCst);
+    let r = engine.tick().await.unwrap();
+    assert_eq!(r.failed, 1);
+    assert_eq!(
+        scalar::<String>(engine.connection(), "SELECT reason FROM acquire_blocklist"),
+        "encrypted"
+    );
+    assert_eq!(
+        scalar::<i64>(engine.connection(), "SELECT cleanup FROM acquire_transfers"),
+        1
+    );
+    drop(engine);
+    m.fail_delete.store(false, Ordering::SeqCst);
+    let mut engine = open();
+    engine.tick().await.unwrap();
+    assert_eq!(m.hits("mode=addurl"), 1);
+    assert_eq!(m.hits("name=delete"), 2);
+    assert_eq!(
+        scalar::<i64>(engine.connection(), "SELECT cleanup FROM acquire_transfers"),
+        0
+    );
+}
+
+#[tokio::test]
+async fn three_absences_release_capacity_and_allow_a_replacement_on_both_backends() {
+    for protocol in [FeedProtocol::Newznab, FeedProtocol::Torznab] {
+        let d = tempdir().unwrap();
+        let m = Mock::new(d.path()).await;
+        let mut cfg = m.config(d.path());
+        cfg.feeds.retain(|f| f.protocol == protocol);
+        let open = || {
+            AcquireEngine::new(
+                Connection::open(d.path().join("state")).unwrap(),
+                cfg.clone(),
+                Catalogue,
+                m.clone(),
+            )
+            .unwrap()
+        };
+        let mut engine = open();
+        engine.request_movie(10, "viewer").await.unwrap();
+        assert_eq!(engine.tick().await.unwrap().submitted, 1);
+        engine
+            .connection()
+            .execute(
+                "UPDATE acquire_transfers SET remote_id='987',updated_at=1",
+                [],
+            )
+            .unwrap();
+        for n in 1..=2 {
+            drop(engine);
+            engine = open();
+            assert_eq!(engine.tick().await.unwrap().submitted, 0);
+            assert_eq!(
+                scalar::<i64>(
+                    engine.connection(),
+                    "SELECT absences FROM acquire_transfers WHERE status='reconciling'"
+                ),
+                n
+            );
+        }
+        assert_eq!(engine.tick().await.unwrap().submitted, 1);
+        assert_eq!(
+            scalar::<i64>(
+                engine.connection(),
+                "SELECT count(*) FROM acquire_transfers WHERE status='lost'"
+            ),
+            1
+        );
+        assert_eq!(
+            scalar::<i64>(
+                engine.connection(),
+                "SELECT count(*) FROM acquire_reservations"
+            ),
+            1
+        );
+    }
+}
+
+#[tokio::test]
+async fn outage_pagination_and_runner_up_have_distinct_outcomes() {
+    for path in ["broken", "pages", "alternatives"] {
+        let d = tempdir().unwrap();
+        let m = Mock::new(d.path()).await;
+        let mut cfg = m.config(d.path());
+        cfg.feeds.truncate(1);
+        cfg.feeds[0].url = format!("{}/{path}", m.base).parse().unwrap();
+        let mut engine = AcquireEngine::with_clock(
+            Connection::open_in_memory().unwrap(),
+            cfg,
+            Catalogue,
+            m.clone(),
+            Arc::new(|| 100),
+        )
+        .unwrap();
+        engine.request_movie(10, "viewer").await.unwrap();
+        let report = engine.tick().await.unwrap();
+        match path {
+            "broken" => {
+                assert_eq!(
+                    (
+                        report.submitted,
+                        report.feeds.failed,
+                        report.feeds.cooling_down
+                    ),
+                    (0, 1, 1)
+                );
+                assert!(!report.errors.is_empty());
+                assert_eq!(
+                    scalar::<i64>(
+                        engine.connection(),
+                        "SELECT next_check_at FROM acquire_titles"
+                    ),
+                    160
+                );
+            }
+            "pages" => {
+                assert_eq!(
+                    (
+                        report.submitted,
+                        report.feeds.answered,
+                        report.feeds.malformed
+                    ),
+                    (1, 1, 100)
+                );
+                assert_eq!(m.hits("offset=100"), 1);
+                assert_eq!(
+                    scalar::<i64>(engine.connection(), "SELECT budget FROM acquire_transfers"),
+                    45 * GIB as i64
+                );
+            }
+            _ => {
+                assert_eq!((report.failed, report.submitted), (1, 1), "{report:?}");
+                assert_eq!(m.hits("mode=addurl"), 2);
+                assert_eq!(
+                    scalar::<i64>(
+                        engine.connection(),
+                        "SELECT count(*) FROM acquire_blocklist"
+                    ),
+                    1
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn slow_cloud_download_does_not_stop_sab_throttling_or_cancellation() {
+    let d = tempdir().unwrap();
+    let m = Mock::new(d.path()).await;
+    let mut cfg = m.config(d.path());
+    cfg.feeds.remove(0);
+    let mut engine = AcquireEngine::new(
+        Connection::open_in_memory().unwrap(),
+        cfg,
+        Catalogue,
+        m.clone(),
+    )
+    .unwrap();
+    m.delayed.store(true, Ordering::SeqCst);
+    engine.request_tv(10, &[1], "viewer").await.unwrap();
+    assert_eq!(engine.tick().await.unwrap().submitted, 1);
+    assert_eq!(engine.tick().await.unwrap().imported, 0);
+    m.streaming.store(true, Ordering::SeqCst);
+    engine.cancel(MediaType::Tv, 10).unwrap();
+    engine.tick().await.unwrap();
+    assert_eq!(m.hits("value=15M"), 1);
+    assert_eq!(m.hits("/movie"), 0);
+    assert_eq!(m.hits("controltorrent"), 1);
+    assert_eq!(fs::read_dir(d.path().join("cloud")).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn scan_then_owned_source_retirement_then_language_retry_without_video() {
+    let d = tempdir().unwrap();
+    let m = Mock::new(d.path()).await;
+    let mut cfg = m.config(d.path());
+    cfg.feeds.truncate(1);
+    cfg.subtitles.languages = vec!["en".into(), "fr".into()];
+    let clock = Arc::new(AtomicI64::new(100));
+    let open = || {
+        let t = clock.clone();
+        AcquireEngine::with_clock(
+            Connection::open(d.path().join("state")).unwrap(),
+            cfg.clone(),
+            Catalogue,
+            m.clone(),
+            Arc::new(move || t.load(Ordering::SeqCst)),
+        )
+        .unwrap()
+    };
+    let mut engine = open();
+    engine.request_tv(10, &[1], "viewer").await.unwrap();
+    engine.tick().await.unwrap();
+    let source = d.path().join("done/job/River.S01E02.mkv");
+    fs::write(&source, VIDEO).unwrap();
+    m.completed.store(true, Ordering::SeqCst);
+    m.indexed.store(false, Ordering::SeqCst);
+    assert_eq!(engine.tick().await.unwrap().imported, 0);
+    assert_eq!(source.metadata().unwrap().nlink(), 2);
+    assert_eq!(
+        scalar::<i64>(engine.connection(), "SELECT count(*) FROM acquire_files"),
+        0
+    );
+    drop(engine);
+    let mut engine = open();
+    m.indexed.store(true, Ordering::SeqCst);
+    m.fail_language.store(true, Ordering::SeqCst);
+    assert_eq!(engine.tick().await.unwrap().imported, 1);
+    assert!(!source.exists());
+    let video = std::path::PathBuf::from(scalar::<String>(
+        engine.connection(),
+        "SELECT path FROM acquire_files",
+    ));
+    assert_eq!(video.metadata().unwrap().nlink(), 1);
+    assert!(video.metadata().unwrap().blocks() > 0);
+    assert!(video.with_extension("fr.srt").exists());
+    assert!(!video.with_extension("en.srt").exists());
+    assert_eq!(
+        scalar::<String>(
+            engine.connection(),
+            "SELECT status FROM acquire_subtitles WHERE lang='en'"
+        ),
+        "retry"
+    );
+    clock.store(160, Ordering::SeqCst);
+    m.fail_language.store(false, Ordering::SeqCst);
+    assert_eq!(engine.tick().await.unwrap().imported, 0);
+    assert!(video.with_extension("en.srt").exists());
+    assert_eq!(m.hits("languages=fr"), 1);
+    assert_eq!(m.hits("languages=en"), 2);
+    assert_eq!(
+        scalar::<i64>(
+            engine.connection(),
+            "SELECT count(*) FROM acquire_subtitles WHERE status='ready'"
+        ),
+        2
+    );
+}
+
+#[tokio::test]
+async fn pruning_work_by_deadline_and_settling_complete_or_unaired_seasons() {
+    let d = tempdir().unwrap();
+    let m = Mock::new(d.path()).await;
+    let mut engine = AcquireEngine::with_clock(
+        Connection::open_in_memory().unwrap(),
+        m.config(d.path()),
+        Catalogue,
+        m.clone(),
+        Arc::new(|| 3),
+    )
+    .unwrap();
+    let db = engine.connection();
+    db.execute_batch("WITH RECURSIVE n(x) AS (VALUES(100) UNION ALL SELECT x+1 FROM n WHERE x<599)
+        INSERT INTO acquire_titles(media_type,tmdb_id,title,status,requested_by,created_at,updated_at,quality_profile)
+        SELECT 'tv',x,'deferred','ready','viewer',1,1,'tv' FROM n;
+        INSERT INTO acquire_seasons(tmdb_id,season_number,total_episodes,aired_episodes,updated_at,status,next_check_at)
+        SELECT tmdb_id,1,1,1,1,'ready',1000 FROM acquire_titles;
+        INSERT INTO acquire_files VALUES('tv',10,1,1,'one',1),('tv',10,1,2,'two',1),('tv',10,1,3,'three',1);").unwrap();
+    for _ in 0..2 {
+        engine.request_tv(10, &[1, 2], "viewer").await.unwrap();
+        let r = engine.tick().await.unwrap();
+        // Catalogue returns ID 10 only. Any lookup of a deferred show fails.
+        assert!(r.errors.is_empty() && r.submitted == 0, "{r:?}");
+        assert_eq!(
+            scalar::<String>(
+                engine.connection(),
+                "SELECT status FROM acquire_seasons WHERE tmdb_id=10 AND season_number=1"
+            ),
+            "ready"
+        );
+        assert_eq!(
+            scalar::<String>(
+                engine.connection(),
+                "SELECT status FROM acquire_seasons WHERE tmdb_id=10 AND season_number=2"
+            ),
+            "scheduled"
+        );
+        assert_eq!(
+            scalar::<i64>(
+                engine.connection(),
+                "SELECT next_check_at FROM acquire_titles WHERE tmdb_id=10"
+            ),
+            4
+        );
+    }
+}
+
+#[tokio::test]
+async fn pack_collision_and_bad_media_publish_nothing_and_range_nfo_is_one_document() {
+    let d = tempdir().unwrap();
+    let m = Mock::new(d.path()).await;
+    let cfg = m.config(d.path());
+    let root = d.path().join("done");
+    let job = root.join("job");
+    let mut tv = target();
+    tv.wanted = Wanted::Season {
+        season: 1,
+        episodes: vec![2, 3],
+    };
+    let run = || import_completed(&cfg.roots, &root, &job, &tv, &Sidecars::default());
+    let second = job.join("River.S01E02.mkv");
+    let third = job.join("River.S01E03.mkv");
+    fs::write(&second, b"oops").unwrap();
+    assert!(run().is_err());
+    fs::rename(&second, job.join("River.S01E02.Trailer.mkv")).unwrap();
+    assert!(run().is_err());
+    fs::write(&second, VIDEO).unwrap();
+    fs::write(&third, VIDEO).unwrap();
+    let dir = cfg.roots.tv_dir.join("River (2020) [tmdbid-10]/Season 01");
+    fs::create_dir_all(&dir).unwrap();
+    for ext in ["mkv", "nfo"] {
+        let clash = dir.join(format!("River (2020) [tmdbid-10] - S01E03.{ext}"));
+        fs::write(&clash, b"existing").unwrap();
+        assert!(run().is_err());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        assert_eq!(fs::read(&clash).unwrap(), b"existing");
+        fs::remove_file(clash).unwrap();
+    }
+    fs::remove_file(third).unwrap();
+    fs::rename(second, job.join("River.S01E02-E03.mkv")).unwrap();
+    let result = run().unwrap();
+    assert_eq!(result.files[0].episodes, [(1, 2), (1, 3)]);
+    let xml = fs::read_to_string(result.files[0].path.with_extension("nfo")).unwrap();
+    let doc = roxmltree::Document::parse(&xml).unwrap();
+    assert!(doc.root_element().has_tag_name("episodedetails"));
+    for (tag, value) in [("season", "1"), ("episode", "2"), ("episodenumberend", "3")] {
+        assert_eq!(
+            doc.root_element()
+                .children()
+                .find(|n| n.has_tag_name(tag))
+                .unwrap()
+                .text(),
+            Some(value)
+        );
+    }
+}
+
+#[tokio::test]
+async fn anime_pack_needs_positive_file_identity_and_multi_episode_span() {
+    let d = tempdir().unwrap();
+    let m = Mock::new(d.path()).await;
+    let client = |path: &str| {
+        AnimeToshoClient::new(
+            format!("{}/{path}", m.base).parse().unwrap(),
+            m.base.parse().unwrap(),
+        )
+        .unwrap()
+    };
+    let meta = SubtitleMetadata {
+        anidb_episode_id: Some(42),
+        episode: Some((1, 1)),
+        ..Default::default()
+    };
+    assert!(client("pack").search(&meta, "en").await.unwrap().is_empty());
+    assert_eq!(client("anime").search(&meta, "en").await.unwrap().len(), 1);
+    let meta = SubtitleMetadata {
+        episodes: vec![(1, 1), (1, 2)],
+        ..meta
+    };
+    assert!(
+        client("anime")
+            .search(&meta, "en")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[derive(Clone)]
+struct ReservedShelves {
+    view: Inventory,
+    veto: Arc<AtomicBool>,
+}
+impl Library for ReservedShelves {
+    fn reserve_eviction<'a>(
+        &'a self,
+        path: &'a Path,
+    ) -> BoxFuture<'a, Result<Option<Box<dyn Send>>>> {
+        Box::pin(async move {
+            if self.veto.load(Ordering::SeqCst) && path.ends_with("two.mkv") {
+                Ok(None)
+            } else {
+                Ok(Some(Box::new(()) as Box<dyn Send>))
+            }
+        })
+    }
+    fn streaming(&self) -> BoxFuture<'_, Result<bool>> {
+        Box::pin(async { Ok(false) })
+    }
+    fn refresh(&self, _: MediaType, _: i64) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn inventory(&self) -> BoxFuture<'_, Result<Option<Inventory>>> {
+        let mut inv = self.view.clone();
+        inv.items[0].files.retain(|f| f.path.exists());
+        Box::pin(async move { Ok(Some(inv)) })
+    }
+}
+
+#[tokio::test]
+async fn interrupted_season_is_partial_until_last_reserved_path_is_removed() {
+    use strimi_acquire::retention::*;
+    let dir = tempdir().unwrap();
+    let m = Mock::new(dir.path()).await;
+    let mut cfg = m.config(dir.path());
+    cfg.retention.execute = true;
+    cfg.retention.high_pct = 0.000001;
+    cfg.retention.low_pct = 0.0;
+    let root = cfg.roots.tv_dir.clone();
+    fs::create_dir(&root).unwrap();
+    let paths = [root.join("one.mkv"), root.join("two.mkv")];
+    for path in &paths {
+        fs::write(path, VIDEO).unwrap()
+    }
+    let shelf = ReservedShelves {
+        veto: Arc::new(AtomicBool::new(true)),
+        view: Inventory {
+            viewers: ["a".into()].into(),
+            items: vec![RetentionItem {
+                media_type: MediaType::Tv,
+                tmdb_id: 10,
+                season_number: 2,
+                media_root: root,
+                files: paths
+                    .iter()
+                    .map(|p| MediaFile::inspect(p).unwrap())
+                    .collect(),
+                size_bytes: 2 * VIDEO.len() as u64,
+                added_at: 1,
+                last_played_at: 0,
+                started: false,
+                finished: false,
+                first_season: None,
+                series_started: false,
+                active_seasons: vec![],
+                favorite: false,
+                keep_pinned: false,
+                playing: false,
+                active_intent: false,
+            }],
+            ..Default::default()
+        },
+    };
+    let open = || {
+        AcquireEngine::new(
+            Connection::open(dir.path().join("state")).unwrap(),
+            cfg.clone(),
+            Catalogue,
+            shelf.clone(),
+        )
+        .unwrap()
+    };
+    let mut engine = open();
+    engine.connection().execute_batch("INSERT INTO acquire_seasons(tmdb_id,season_number,status,total_episodes,aired_episodes,updated_at) VALUES(10,2,'ready',2,2,1)").unwrap();
+    for _ in 0..3 {
+        engine.retention(false).await.unwrap();
+    }
+    assert_eq!(
+        scalar::<i64>(
+            engine.connection(),
+            "SELECT count(*) FROM acquire_retention_log"
+        ),
+        1
+    );
+    engine.retention(true).await.unwrap();
+    assert!(!paths[0].exists() && paths[1].exists());
+    assert_eq!(
+        scalar::<String>(engine.connection(), "SELECT status FROM acquire_seasons"),
+        "partial"
+    );
+    assert_eq!(
+        scalar::<i64>(
+            engine.connection(),
+            "SELECT count(*) FROM acquire_meta WHERE key='evicted:10:2'"
+        ),
+        0
+    );
+    assert_eq!(
+        scalar::<i64>(
+            engine.connection(),
+            "SELECT sum(removed) FROM acquire_evictions"
+        ),
+        1
+    );
+    drop(engine);
+    shelf.veto.store(false, Ordering::SeqCst);
+    let mut engine = open();
+    engine.retention(true).await.unwrap();
+    assert!(!paths[1].exists());
+    assert_eq!(
+        scalar::<String>(engine.connection(), "SELECT status FROM acquire_seasons"),
+        "evicted"
+    );
+    assert_eq!(
+        scalar::<i64>(
+            engine.connection(),
+            "SELECT count(*) FROM acquire_meta WHERE key='evicted:10:2'"
+        ),
+        1
+    );
+}
+
+#[tokio::test]
+async fn capacity_refusal_precedes_remote_submission() {
+    let dir = tempdir().unwrap();
+    let m = Mock::new(dir.path()).await;
+    let mut cfg = m.config(dir.path());
+    cfg.sabnzbd.as_mut().unwrap().min_free_gib = u64::MAX;
+    let mut engine = AcquireEngine::new(
+        Connection::open_in_memory().unwrap(),
+        cfg,
+        Catalogue,
+        m.clone(),
+    )
+    .unwrap();
+    engine.request_movie(10, "viewer").await.unwrap();
+    let report = engine.tick().await.unwrap();
+    assert_eq!(report.submitted, 0);
+    assert_eq!(m.hits("mode=addurl"), 0);
+    assert_eq!(
+        scalar::<i64>(
+            engine.connection(),
+            "SELECT count(*) FROM acquire_transfers"
+        ),
+        0
+    );
+    assert_eq!(
+        scalar::<i64>(
+            engine.connection(),
+            "SELECT count(*) FROM acquire_reservations"
+        ),
+        0
+    );
 }

@@ -79,8 +79,26 @@ pub struct SearchOutcome {
     pub failures: Vec<FeedFailure>,
     /// How many feeds gave an answer, even an empty one.
     pub answered: usize,
+    pub cooling_down: usize,
+    pub malformed: usize,
+    pub truncated: usize,
+    pub retry_at: Option<i64>,
 }
 
+impl SearchOutcome {
+    pub(crate) fn merge(&mut self, other: Self) {
+        self.releases.extend(other.releases);
+        self.failures.extend(other.failures);
+        self.answered += other.answered;
+        self.cooling_down += other.cooling_down;
+        self.malformed += other.malformed;
+        self.truncated += other.truncated;
+        self.retry_at = self.retry_at.into_iter().chain(other.retry_at).min();
+    }
+    pub fn degraded(&self) -> bool {
+        !self.failures.is_empty() || self.cooling_down + self.malformed + self.truncated > 0
+    }
+}
 #[derive(Debug)]
 pub struct FeedFailure {
     pub feed_id: String,
@@ -173,9 +191,6 @@ impl FeedSet {
     async fn search(&self, media: Option<MediaType>, wanted: Parameters) -> SearchOutcome {
         let mut running = JoinSet::new();
         for (index, feed) in self.feeds.iter().enumerate() {
-            if feed.is_resting((self.clock)()) {
-                continue;
-            }
             let (feed, http, clock) = (feed.clone(), self.http.clone(), self.clock.clone());
             let wanted = wanted.clone();
             running.spawn(async move {
@@ -193,16 +208,18 @@ impl FeedSet {
         answers.sort_by_key(|(index, _)| *index);
         let mut outcome = SearchOutcome::default();
         for (index, answer) in answers {
-            let Some(answer) = answer else { continue };
-            match answer {
-                Ok(releases) => {
-                    outcome.answered += 1;
-                    outcome.releases.extend(releases);
-                }
-                Err(error) => outcome.failures.push(FeedFailure {
-                    feed_id: self.feeds[index].config.id.clone(),
-                    error,
-                }),
+            if let Some(answer) = answer {
+                outcome.merge(answer);
+            } else {
+                outcome.cooling_down += 1;
+            }
+            let until = self.feeds[index]
+                .rest
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .until;
+            if until > (self.clock)() {
+                outcome.retry_at = Some(outcome.retry_at.map_or(until, |v| v.min(until)));
             }
         }
         outcome
@@ -241,24 +258,52 @@ impl Feed {
         clock: &Clock,
         media: Option<MediaType>,
         wanted: &Parameters,
-    ) -> Result<Vec<Release>> {
-        let answer = self.request(http, media, wanted, clock).await;
-        let mut rest = self.rest.lock().unwrap_or_else(PoisonError::into_inner);
-        match answer {
-            Ok(releases) => {
-                *rest = Rest::default();
-                Ok(releases)
-            }
-            Err((error, pause)) => {
-                if let Some(pause) = pause {
-                    let doubled = pause.seconds << rest.failures.min(8);
-                    let seconds = pause.asked.unwrap_or(doubled).clamp(1, LONGEST_REST);
-                    rest.failures += 1;
-                    rest.until = rest.until.max(clock().saturating_add(seconds));
+    ) -> SearchOutcome {
+        let mut out = SearchOutcome::default();
+        let mut offset = 0;
+        for _ in 0..5 {
+            let mut params = wanted.clone();
+            params.push(("offset", offset.to_string()));
+            let answer = self.request(http, media, &params, clock).await;
+            let mut rest = self.rest.lock().unwrap_or_else(PoisonError::into_inner);
+            match answer {
+                Ok(page) => {
+                    *rest = Rest::default();
+                    out.answered = 1;
+                    if page.offset.is_some_and(|v| v != offset) {
+                        break;
+                    }
+                    out.malformed += page.count - page.releases.len();
+                    out.releases.extend(page.releases);
+                    offset += page.count;
+                    if page.total.is_none_or(|total| offset >= total) {
+                        return out;
+                    }
+                    if page.count == 0 {
+                        break;
+                    }
                 }
-                Err(error)
+                Err((error, pause)) => {
+                    if let Some(pause) = pause {
+                        let doubled = pause.seconds << rest.failures.min(8);
+                        let seconds = pause.asked.unwrap_or(doubled).clamp(1, LONGEST_REST);
+                        rest.failures += 1;
+                        rest.until = rest.until.max(clock().saturating_add(seconds));
+                    }
+                    if matches!(error, Error::Unexpected { .. }) {
+                        out.malformed += 1
+                    }
+                    out.failures.push(FeedFailure {
+                        feed_id: self.config.id.clone(),
+                        error,
+                    });
+                    out.truncated = out.answered;
+                    return out;
+                }
             }
         }
+        out.truncated = 1;
+        out
     }
 
     fn categories(&self, media: Option<MediaType>) -> String {
@@ -288,7 +333,7 @@ impl Feed {
         media: Option<MediaType>,
         wanted: &Parameters,
         clock: &Clock,
-    ) -> Result<Vec<Release>, (Error, Option<Pause>)> {
+    ) -> Result<Page, (Error, Option<Pause>)> {
         let mut url = self.config.url.url().clone();
         {
             let mut query = url.query_pairs_mut();
@@ -383,7 +428,14 @@ enum FeedError {
     Broken(String),
 }
 
-fn parse_feed(xml: &str, feed: &FeedConfig) -> Result<Vec<Release>, FeedError> {
+#[derive(Debug)]
+struct Page {
+    releases: Vec<Release>,
+    count: usize,
+    total: Option<usize>,
+    offset: Option<usize>,
+}
+fn parse_feed(xml: &str, feed: &FeedConfig) -> Result<Page, FeedError> {
     // Entities are off, so a small answer cannot grow into a large one.
     let document = Document::parse(xml.trim_start_matches('\u{feff}').trim_start())
         .map_err(|error| FeedError::Broken(format!("XML at {}", error.pos())))?;
@@ -405,11 +457,26 @@ fn parse_feed(xml: &str, feed: &FeedConfig) -> Result<Vec<Release>, FeedError> {
     if root.tag_name().name() != "rss" {
         return Err(FeedError::Broken("not an RSS feed".into()));
     }
-    Ok(root
+    let response = root
         .descendants()
-        .filter(|node| node.tag_name().name() == "item")
-        .filter_map(|item| parse_item(item, feed))
-        .collect())
+        .find(|node| node.tag_name().name() == "response");
+    let attr = |key: &str| {
+        response
+            .and_then(|n| n.attribute(key))
+            .map(|s| {
+                s.parse::<usize>()
+                    .map_err(|_| FeedError::Broken("invalid pagination".into()))
+            })
+            .transpose()
+    };
+    let items = root.descendants().filter(|n| n.tag_name().name() == "item");
+    let count = items.clone().count();
+    Ok(Page {
+        count,
+        total: attr("total")?,
+        offset: attr("offset")?,
+        releases: items.filter_map(|item| parse_item(item, feed)).collect(),
+    })
 }
 
 fn parse_item(item: Node, feed: &FeedConfig) -> Option<Release> {
@@ -570,7 +637,7 @@ mod tests {
             <newznab:attr name="tvdbid" value="0"/>
             <newznab:attr name="grabs" value="12"/>
           </item></channel></rss>"#;
-        let releases = parse_feed(xml, &feed("newznab")).unwrap();
+        let releases = parse_feed(xml, &feed("newznab")).unwrap().releases;
         let release = &releases[0];
         assert_eq!(
             release.title,
@@ -605,7 +672,10 @@ mod tests {
             <torznab:attr name="seeders" value="0"/><torznab:attr name="peers" value="4"/>
             </item></channel></rss>"#
         );
-        let release = parse_feed(&xml, &feed("torznab")).unwrap().remove(0);
+        let release = parse_feed(&xml, &feed("torznab"))
+            .unwrap()
+            .releases
+            .remove(0);
         assert_eq!(release.infohash, Some(HASH.to_lowercase()));
         assert_eq!(release.guid.expose(), HASH.to_lowercase());
         assert_eq!((release.seeders, release.peers), (Some(0), Some(4)));

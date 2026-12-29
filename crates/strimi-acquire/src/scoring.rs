@@ -386,7 +386,11 @@ pub fn matches_target(
     {
         return Err(RejectReason::ConflictingId);
     }
-    let by_id = target.ids.agrees_with(ids) || target.ids.agrees_with(&parsed.ids);
+    // Feed attributes may echo the query. Keep them separate from IDs
+    // embedded in the release. Neither overrides contrary format or year.
+    let feed_match = target.ids.agrees_with(ids);
+    let embedded_match = target.ids.agrees_with(&parsed.ids);
+    let by_id = feed_match || embedded_match;
     let is_movie = target.wanted == Wanted::Movie;
     let accepted = match compare_titles(parsed, target, is_movie) {
         TitleMatch::Same => true,
@@ -410,7 +414,7 @@ pub fn matches_target(
             by_id,
         });
     }
-    if show_year_contradicts(parsed, target) && !by_id {
+    if show_year_contradicts(parsed, target) {
         return Err(RejectReason::WrongYear);
     }
     let episodes = target.episode_map.resolve(&parsed.episode_spec)?;
@@ -445,10 +449,10 @@ fn movie_matches(parsed: &ParsedRelease, target: &Target, by_id: bool) -> Result
     let is_whole_title = std::iter::once(&target.title)
         .chain(&target.aliases)
         .any(|title| title_key(&title_words(title)) == whole);
-    if parsed.episode_spec != EpisodeSpec::Movie && !is_whole_title {
+    if parsed.explicit_episode || (parsed.episode_spec != EpisodeSpec::Movie && !is_whole_title) {
         return Err(RejectReason::NotAMovie);
     }
-    let Some(known) = target.year.filter(|_| !by_id) else {
+    let Some(known) = target.year else {
         return Ok(());
     };
     // `Blade.Runner.2049` has a number that is no year of release.
@@ -458,6 +462,7 @@ fn movie_matches(parsed: &ParsedRelease, target: &Target, by_id: bool) -> Result
             && year.abs_diff(known) > 1
     });
     match parsed.year.filter(|_| !is_in_title) {
+        None if by_id => Ok(()),
         None => Err(RejectReason::MissingYear),
         Some(year) if year.abs_diff(known) > 1 => Err(RejectReason::WrongYear),
         Some(_) => Ok(()),
@@ -609,7 +614,7 @@ fn refuse(
     (size > largest).then_some(RejectReason::TooLarge)
 }
 
-fn size_bounds(target: &Target, resolution: Resolution, episodes: usize) -> (u64, u64) {
+pub(crate) fn size_bounds(target: &Target, resolution: Resolution, episodes: usize) -> (u64, u64) {
     let is_uhd = resolution == Resolution::Uhd2160;
     if target.wanted == Wanted::Movie {
         return (250 * MIB, if is_uhd { 100 * GIB } else { 45 * GIB });
@@ -626,8 +631,7 @@ fn size_bounds(target: &Target, resolution: Resolution, episodes: usize) -> (u64
 /// Standard categories are below 10000. Films are 2000 and shows are 5000.
 fn is_other_media(release: &Release) -> bool {
     const OTHER: &[&str] = &[
-        ".epub", ".mobi", ".azw3", ".pdf", ".mp3", ".flac", ".aac", ".ogg", ".wav", ".cbr", ".cbz",
-        ".exe", ".iso", ".zip", ".rar",
+        ".epub", ".mobi", ".azw3", ".pdf", ".cbr", ".cbz", ".exe", ".iso", ".zip", ".rar",
     ];
     let title = release.title.trim().to_ascii_lowercase();
     let standard = || release.categories.iter().filter(|number| **number < 10_000);
@@ -825,7 +829,10 @@ mod tests {
             check("Halloween.1080p.BluRay", &film),
             Err(RejectReason::MissingYear)
         );
-        assert!(check_by_id("Halloween.1978.1080p", &film).is_ok());
+        assert_eq!(
+            check_by_id("Halloween.1978.1080p", &film),
+            Err(RejectReason::WrongYear)
+        );
         assert_eq!(
             check("Halloween.Kills.2018.1080p", &film),
             Err(RejectReason::WrongTitle)
@@ -1067,7 +1074,7 @@ mod tests {
             ("Movie.2019.1080p.HDCAM.x264", RejectReason::LowQuality),
             ("Movie.2019.TS.x264", RejectReason::LowQuality),
             ("Movie 2019.epub", RejectReason::NotVideo),
-            ("[Some-Raws] Movie 2019 1080p", RejectReason::UnsubbedRaw),
+            ("[RAW] Movie 2019 1080p", RejectReason::UnsubbedRaw),
         ] {
             assert_eq!(rejected(name, &target), Some(reason), "{name}");
             assert_eq!(points(name, &target), REJECTED);
@@ -1167,5 +1174,27 @@ mod tests {
                 (FeedProtocol::Torznab, 25)
             ]
         );
+    }
+
+    #[test]
+    fn format_evidence_and_feed_suffixes() {
+        for name in ["Dune.2021.S01E01.1080p", "Dune.2021.1x01.1080p"] {
+            assert!(check_by_id(name, &film("Dune", 2021)).is_err());
+        }
+        assert!(check_by_id("It.1990.S01E01.1080p", &film("It", 2017)).is_err());
+        for (title, year, name) in [
+            ("2001", 1968, "2001.1968.1080p"),
+            ("1917", 2019, "1917.2019.1080p"),
+            ("Amélie", 2001, "Amelie.2001.1080p"),
+            ("Trailer Park Boys", 2006, "Trailer.Park.Boys.2006.1080p"),
+        ] {
+            assert!(check(name, &film(title, year)).is_ok(), "{name}");
+        }
+        let tv = show("River", Wanted::Episode((1, 1)));
+        for (end, ok) in [("Trailer.mkv", false), ("AAC", true)] {
+            let mut r = release(&format!("River.S01E01.1080p.WEB-DL.{end}"));
+            r.size_bytes = None;
+            assert_eq!(evaluate(&r, &tv).is_ok(), ok);
+        }
     }
 }

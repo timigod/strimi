@@ -43,8 +43,9 @@ pub fn disk_paused(free: u64, min: u64, paused: bool) -> bool {
         !bulk_pack_allowed(free, min)
     }
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum TransferStatus {
+    #[default]
     Queued,
     Downloading,
     Extracting,
@@ -57,8 +58,9 @@ pub enum TransferStatus {
         incomplete: bool,
     },
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Transfer {
+    pub name: String,
     pub id: String,
     pub status: TransferStatus,
     pub fraction: Option<f64>,
@@ -102,6 +104,16 @@ impl SabnzbdClient {
             .query(args);
         let v: Value = http::json(SAB, req).await?;
         if v["status"] == false || !v["error"].is_null() {
+            if mode == "addurl"
+                && v["error"].as_str().is_some_and(|s| {
+                    matches!(
+                        s.trim().to_ascii_lowercase().as_str(),
+                        "invalid nzb" | "invalid nzb file" | "invalid url" | "empty nzb"
+                    )
+                })
+            {
+                return Err(Error::NotImportable("invalid release".into()));
+            }
             return Err(Error::refused(SAB, "command failed"));
         }
         Ok(v)
@@ -132,12 +144,13 @@ impl SabnzbdClient {
     }
     async fn slots(&self, mode: &str) -> Result<Vec<Transfer>> {
         let v = self.request(mode, &[("limit", "0")]).await?;
-        v[mode]["slots"]
+        let slots = v[mode]["slots"]
             .as_array()
-            .ok_or_else(|| Error::unexpected(SAB, "missing slots"))?
-            .iter()
-            .map(sab_slot)
-            .collect()
+            .ok_or_else(|| Error::unexpected(SAB, "missing slots"))?;
+        if number(&v[mode]["noofslots"]).is_some_and(|n| n > slots.len() as f64) {
+            return Err(Error::unexpected(SAB, "incomplete listing"));
+        }
+        slots.iter().map(sab_slot).collect()
     }
     pub async fn queue(&self) -> Result<Vec<Transfer>> {
         self.slots("queue").await
@@ -199,11 +212,24 @@ fn sab_slot(v: &Value) -> Result<Transfer> {
         .as_str()
         .unwrap_or_default()
         .to_ascii_lowercase();
-    let msg = format!("{state} {} {}", v["fail_message"], v["labels"]).to_ascii_lowercase();
-    let encrypted = msg.contains("encrypt") || msg.contains("password");
-    let incomplete = msg.contains("not-complete")
-        || msg.contains("cannot be completed")
-        || msg.contains("incomplete");
+    let labels = &v["labels"];
+    let has = |token: &str| {
+        labels
+            .as_array()
+            .into_iter()
+            .flatten()
+            .chain(std::iter::once(labels))
+            .filter_map(Value::as_str)
+            .flat_map(|s| s.split(','))
+            .any(|s| s.trim().eq_ignore_ascii_case(token))
+    };
+    let encrypted = state == "encrypted" || has("encrypted") || has("password");
+    let incomplete = matches!(state.as_str(), "incomplete" | "not-complete")
+        || has("not-complete")
+        || has("incomplete")
+        || v["fail_message"]
+            .as_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("Aborted, cannot be completed"));
     let status = if encrypted || incomplete || state == "failed" {
         let reason = if encrypted {
             "encrypted"
@@ -234,6 +260,11 @@ fn sab_slot(v: &Value) -> Result<Transfer> {
         }
     };
     Ok(Transfer {
+        name: v["filename"]
+            .as_str()
+            .or_else(|| v["name"].as_str())
+            .unwrap_or_default()
+            .to_owned(),
         id,
         status,
         fraction: number(&v["percentage"]).map(|n| n / 100.0),
@@ -246,6 +277,7 @@ pub enum Torrent<'a> {
     Magnet(&'a str),
     Bytes(&'a [u8]),
 }
+#[derive(Clone)]
 pub struct TorBoxClient {
     cfg: DebridConfig,
     http: Client,
@@ -268,6 +300,12 @@ impl TorBoxClient {
     async fn data(&self, req: RequestBuilder) -> Result<Value> {
         let mut v: Value = http::json(CLOUD, req.bearer_auth(self.cfg.api_key.expose())).await?;
         if v["success"] != true {
+            if matches!(
+                v["error"].as_str(),
+                Some("INVALID_MAGNET" | "INVALID_TORRENT" | "INVALID_TORRENT_FILE")
+            ) {
+                return Err(Error::NotImportable("invalid torrent".into()));
+            }
             return Err(Error::refused(CLOUD, "command failed"));
         }
         Ok(v["data"].take())
@@ -304,7 +342,7 @@ impl TorBoxClient {
                 "file",
                 Part::bytes(bytes.to_vec()).file_name("release.torrent"),
             ),
-            _ => return Err(Error::refused(CLOUD, "invalid torrent")),
+            _ => return Err(Error::NotImportable("invalid torrent".into())),
         };
         let data = self
             .data(
@@ -318,16 +356,29 @@ impl TorBoxClient {
             .ok_or_else(|| Error::unexpected(CLOUD, "missing transfer id"))
     }
     pub async fn list_transfers(&self) -> Result<Vec<Transfer>> {
-        let data = self
-            .data(
-                self.http
-                    .get(self.endpoint("mylist"))
-                    .query(&[("bypass_cache", "true")]),
-            )
-            .await?;
-        data.as_array()
-            .ok_or_else(|| Error::unexpected(CLOUD, "missing list"))?
-            .iter()
+        // A full page alone cannot prove that a transfer is missing.
+        let mut rows = Vec::new();
+        let mut ids = BTreeSet::new();
+        loop {
+            let data = self
+                .data(self.http.get(self.endpoint("mylist")).query(&[
+                    ("bypass_cache", "true"),
+                    ("limit", "100"),
+                    ("offset", &rows.len().to_string()),
+                ]))
+                .await?;
+            let page = data
+                .as_array()
+                .ok_or_else(|| Error::unexpected(CLOUD, "missing list"))?;
+            if rows.len() >= 10_000 || page.iter().any(|v| !ids.insert(v["id"].as_u64())) {
+                return Err(Error::unexpected(CLOUD, "incomplete transfer listing"));
+            }
+            rows.extend(page.iter().cloned());
+            if page.len() < 100 {
+                break;
+            }
+        }
+        rows.iter()
             .map(|v| {
                 let id = v["id"]
                     .as_u64()
@@ -359,6 +410,7 @@ impl TorBoxClient {
                     TransferStatus::Queued
                 };
                 Ok(Transfer {
+                    name: v["name"].as_str().unwrap_or_default().to_owned(),
                     id,
                     status,
                     files,
@@ -396,8 +448,23 @@ impl TorBoxClient {
     /// Write to a private file on the same volume. Dropping it on cancellation
     /// removes incomplete bytes. Do not forward API headers to the file host.
     pub async fn download_file_to(&self, url: &Link, dest: &Path) -> Result<u64> {
+        self.download_bounded(url, dest, 100 * GIB, None).await
+    }
+    pub(crate) async fn download_bounded(
+        &self,
+        url: &Link,
+        dest: &Path,
+        limit: u64,
+        expected: Option<u64>,
+    ) -> Result<u64> {
         self.check_url(url.expose())?;
         let mut response = http::send(CLOUD, self.files.get(url.expose())).await?;
+        if response
+            .content_length()
+            .is_some_and(|n| n > limit || expected.is_some_and(|size| size != n))
+        {
+            return Err(Error::NotImportable("invalid download length".into()));
+        }
         let parent = dest
             .parent()
             .ok_or_else(|| Error::UnsafePath("no parent".into()))?;
@@ -415,15 +482,18 @@ impl TorBoxClient {
             .await
             .map_err(|e| Error::unreachable(CLOUD, e))?
         {
-            file.write_all(&chunk).await?;
+            if chunk.len() as u64 > limit - count {
+                return Err(Error::NotImportable("download exceeds reservation".into()));
+            }
             count += chunk.len() as u64;
+            file.write_all(&chunk).await?;
         }
-        if count == 0 {
+        if count == 0 || expected.is_some_and(|size| size != count) {
             return Err(Error::unexpected(CLOUD, "empty download"));
         }
         file.flush().await?;
         file.sync_all().await?;
-        tmp.persist(dest).map_err(|e| e.error)?;
+        tmp.persist_noclobber(dest).map_err(|e| e.error)?;
         Ok(count)
     }
     pub async fn delete_transfer(&self, id: u64) -> Result<()> {
@@ -435,4 +505,56 @@ impl TorBoxClient {
         .await?;
         Ok(())
     }
+}
+
+#[test]
+fn only_structured_labels_are_terminal() {
+    for (label, failed) in [
+        ("ENCRYPTED", true),
+        ("not-complete", true),
+        ("unencrypted", false),
+        ("password-free", false),
+        ("not encrypted", false),
+    ] {
+        let slot=sab_slot(&json!({"nzo_id":"a","status":"Completed","storage":"file","labels":[label],"fail_message":"check password"})).unwrap();
+        assert_eq!(matches!(slot.status, TransferStatus::Failed { .. }), failed);
+    }
+}
+
+#[tokio::test]
+async fn streaming_limit_rejects_chunked_overrun_without_publishing() {
+    use tokio::io::AsyncReadExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = [0; 1024];
+        assert!(socket.read(&mut request).await.unwrap() > 0);
+        // Deliberately omit the terminator. The byte limit must fire before EOF.
+        socket
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\ntest\r\n4\r\nmore\r\n",
+            )
+            .await
+            .unwrap();
+        let _ = socket.read(&mut request).await;
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = DebridConfig {
+        url: url.parse().unwrap(),
+        api_key: crate::types::Secret::default(),
+        provider: crate::config::DebridProvider::TorBox,
+        download_dir: dir.path().into(),
+    };
+    let client = TorBoxClient::new(cfg).unwrap();
+    let dest = dir.path().join("video");
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        client.download_bounded(&Link::new(url), &dest, 5, Some(5)),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(result, Err(Error::NotImportable(_))));
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    server.abort();
 }

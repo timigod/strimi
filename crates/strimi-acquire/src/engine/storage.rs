@@ -1,0 +1,197 @@
+use super::*;
+use crate::transfers::CloudFile;
+use std::{fs, os::unix::fs::MetadataExt, path::Path};
+
+fn volume(path: &Path) -> Result<(u64, u64)> {
+    let existing = path
+        .ancestors()
+        .find(|p| p.exists())
+        .ok_or_else(|| Error::UnsafePath("missing volume".into()))?;
+    Ok((
+        existing.metadata()?.dev(),
+        retention::disk_usage(existing)?.avail_bytes,
+    ))
+}
+
+/// One copy for incoming data, another during extraction and, if needed,
+/// a copy on the library volume. Hard links need no additional payload.
+pub(super) fn reserve(db: &Connection, cfg: &AcquireConfig, j: &Job, admit: bool) -> Result<bool> {
+    let library = if j.kind == MediaType::Movie {
+        &cfg.roots.movies_dir
+    } else {
+        &cfg.roots.tv_dir
+    };
+    let staging = &cfg.roots.staging_dir;
+    let source = if j.backend == "sabnzbd" {
+        cfg.sabnzbd.as_ref().map(|c| &c.complete_dir)
+    } else {
+        cfg.debrid.as_ref().map(|c| &c.download_dir)
+    }
+    .unwrap_or(staging);
+    let mut needs = BTreeMap::<u64, (u64, u64)>::new();
+    let mut add = |dir: &Path| -> Result<()> {
+        let (dev, available) = volume(dir)?;
+        let entry = needs.entry(dev).or_insert((0, available));
+        entry.0 = entry.0.saturating_add(j.budget);
+        Ok(())
+    };
+    if j.backend == "sabnzbd" {
+        add(staging)?
+    }
+    add(source)?;
+    if volume(library)?.0 != volume(source)?.0 {
+        add(library)?
+    }
+    for (dev, (bytes, available)) in needs {
+        let dev = bytes_sql(dev)?;
+        let reserved: i64 = db.query_row(
+            "SELECT coalesce(sum(bytes),0) FROM acquire_reservations WHERE device=? AND job!=?",
+            params![dev, j.id],
+            |r| r.get(0),
+        )?;
+        let floor = cfg.min_free_gib().saturating_mul(GIB);
+        if admit
+            && available
+                .saturating_sub(floor)
+                .saturating_sub(reserved as u64)
+                < bytes
+        {
+            return Ok(false);
+        }
+        db.execute(
+            "INSERT OR REPLACE INTO acquire_reservations VALUES(?,?,?)",
+            params![j.id, dev, bytes_sql(bytes)?],
+        )?;
+    }
+    Ok(true)
+}
+
+pub(super) struct Worker(pub tokio::task::JoinHandle<Result<importer::Batch>>);
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.0.abort()
+    }
+}
+pub(super) fn cloud_path(cfg: &AcquireConfig, j: &Job) -> Result<PathBuf> {
+    if !j.correlation.starts_with("strimi-")
+        || j.correlation.len() != 39
+        || !j.correlation[7..].bytes().all(|c| c.is_ascii_hexdigit())
+    {
+        return Err(Error::UnsafePath("invalid staging key".into()));
+    }
+    Ok(cfg
+        .debrid
+        .as_ref()
+        .ok_or_else(|| Error::Config("cloud disabled".into()))?
+        .download_dir
+        .join(&j.correlation))
+}
+pub(super) fn remove_stage(cfg: &AcquireConfig, j: &Job) -> Result<()> {
+    if j.backend == "torbox" && cfg.debrid.is_some() {
+        let root = cloud_path(cfg, j)?;
+        if root.try_exists()? && root.canonicalize()? == root {
+            // Only this randomly named, private transfer directory is owned.
+            fs::remove_dir_all(root)?;
+        }
+    }
+    Ok(())
+}
+
+fn file_map(files: &[CloudFile], budget: u64, root: &Path) -> Result<Vec<(u64, u64, PathBuf)>> {
+    let mut plan = Vec::new();
+    let mut remaining = budget;
+    let mut ids = BTreeSet::new();
+    for f in files {
+        let path = Path::new(&f.name);
+        if path.is_absolute()
+            || f.name.contains(['\\', '\0'])
+            || path
+                .components()
+                .any(|p| !matches!(p, std::path::Component::Normal(_)))
+            || !ids.insert(f.id)
+        {
+            return Err(Error::UnsafePath("invalid cloud file".into()));
+        }
+        if !importer::is_video(path)
+            || path
+                .iter()
+                .any(|p| crate::parser::is_sample(&p.to_string_lossy()))
+        {
+            continue;
+        }
+        let name = path
+            .file_name()
+            .and_then(|v| v.to_str())
+            .ok_or_else(|| Error::UnsafePath("missing filename".into()))?;
+        if f.size == 0 || f.size > remaining {
+            return Err(Error::NotImportable("pack exceeds reservation".into()));
+        }
+        remaining -= f.size;
+        plan.push((
+            f.id,
+            f.size,
+            root.join(f.id.to_string()).join(importer::safe_name(name)?),
+        ));
+    }
+    if plan.is_empty() {
+        return Err(Error::NotImportable("no videos".into()));
+    }
+    Ok(plan)
+}
+async fn hash(path: PathBuf) -> Result<Vec<u8>> {
+    tokio::task::spawn_blocking(move || importer::digest(&path))
+        .await
+        .map_err(|_| Error::Internal("hash interrupted".into()))?
+}
+pub(super) async fn download(
+    client: TorBoxClient,
+    id: u64,
+    files: Vec<CloudFile>,
+    budget: u64,
+    root: PathBuf,
+) -> Result<()> {
+    let plan = file_map(&files, budget, &root)?;
+    importer::directory(&root)?;
+    for (file, size, path) in plan {
+        let dir = path.parent().unwrap();
+        importer::directory(dir)?;
+        let receipt = dir.join(".sha256");
+        if path
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file() && m.len() == size)
+            && receipt
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file() && m.len() == 32)
+            && fs::read(&receipt)? == hash(path.clone()).await?
+        {
+            continue;
+        }
+        for p in [&path, &receipt] {
+            if p.try_exists()? {
+                fs::remove_file(p)?
+            }
+        }
+        let url = client.request_download_link(id, file).await?;
+        client
+            .download_bounded(&url, &path, size, Some(size))
+            .await?;
+        importer::atomic_write(&receipt, &hash(path).await?)?;
+    }
+    Ok(())
+}
+#[test]
+fn pack_paths_separate_identical_names_before_io() {
+    let file = |id, name: &str| CloudFile {
+        id,
+        name: name.into(),
+        size: 10,
+    };
+    let mut files = vec![file(1, "a/Episode.mkv"), file(2, "b/Episode.mkv")];
+    let root = Path::new("private");
+    let map = file_map(&files, 20, root).unwrap();
+    assert_ne!(map[0].2, map[1].2);
+    assert!(map[0].2.ends_with("Episode.mkv"));
+    assert!(file_map(&files, 19, root).is_err());
+    files.push(file(3, "../unsafe.mkv"));
+    assert!(file_map(&files, 30, root).is_err());
+}

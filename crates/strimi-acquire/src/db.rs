@@ -39,6 +39,60 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
         media_type TEXT NOT NULL,tmdb_id INTEGER NOT NULL,season_number INTEGER NOT NULL,
         episode_number INTEGER NOT NULL,path TEXT NOT NULL,size_bytes INTEGER NOT NULL,
         PRIMARY KEY(media_type,tmdb_id,season_number,episode_number));")?;
+    // Keep the original search deadline for existing hosts and databases.
+    for (table, column, definition) in [
+        (
+            "acquire_titles",
+            "next_check_at",
+            "INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "acquire_seasons",
+            "next_check_at",
+            "INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "acquire_transfers",
+            "correlation",
+            "TEXT NOT NULL DEFAULT ''",
+        ),
+        (
+            "acquire_transfers",
+            "absences",
+            "INTEGER NOT NULL DEFAULT 0",
+        ),
+        ("acquire_transfers", "bulk", "INTEGER NOT NULL DEFAULT 1"),
+        ("acquire_transfers", "cleanup", "INTEGER NOT NULL DEFAULT 0"),
+        ("acquire_transfers", "budget", "INTEGER NOT NULL DEFAULT 0"),
+    ] {
+        if !tx.column_exists(None, table, column)? {
+            tx.execute_batch(&format!(
+                "ALTER TABLE {table} ADD COLUMN {column} {definition}"
+            ))?;
+        }
+    }
+    tx.execute_batch("
+        CREATE INDEX IF NOT EXISTS acquire_due_title ON acquire_titles(next_check_at,tmdb_id)
+            WHERE status IN ('pending','ready','scheduled');
+        CREATE INDEX IF NOT EXISTS acquire_due_season ON acquire_seasons(next_check_at,tmdb_id,season_number)
+            WHERE status IN ('pending','ready','active','scheduled');
+        CREATE TABLE IF NOT EXISTS acquire_reservations(
+            job INTEGER NOT NULL, device INTEGER NOT NULL, bytes INTEGER NOT NULL, PRIMARY KEY(job,device));
+        CREATE TABLE IF NOT EXISTS acquire_imports(
+            job INTEGER PRIMARY KEY, manifest TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS acquire_subtitles(
+            path TEXT NOT NULL,lang TEXT NOT NULL,metadata TEXT NOT NULL,status TEXT NOT NULL,
+            next_check_at INTEGER NOT NULL, PRIMARY KEY(path,lang));
+        CREATE INDEX IF NOT EXISTS acquire_due_subtitles ON acquire_subtitles(next_check_at);
+        CREATE TABLE IF NOT EXISTS acquire_evictions(
+            kind TEXT NOT NULL, title INTEGER NOT NULL, season INTEGER NOT NULL, path TEXT NOT NULL,
+            removed INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(kind,title,season,path));
+        CREATE INDEX IF NOT EXISTS acquire_cleanup ON acquire_transfers(cleanup) WHERE cleanup=1;
+        UPDATE acquire_transfers SET budget=coalesce(nullif(size_bytes,0),107374182400)
+            WHERE budget=0 AND status IN ('queued','downloading','extracting','stopping');
+        UPDATE acquire_transfers SET correlation='strimi-'||lower(hex(randomblob(16)))
+            WHERE correlation='' AND status IN ('queued','downloading','extracting','stopping');
+    ")?;
     tx.commit()?;
     Ok(())
 }
