@@ -71,6 +71,7 @@ export async function startMediaServer({ port = 0 } = {}) {
   const stops = []
   /** What was said about players: which of the three calls, from which device, and the body. */
   const reports = []
+  const configurations = new Map()
   /** What each viewer has seen, by viewer and title. */
   const places = new Map()
   const placeOf = (viewer, id) => places.get(`${viewer} ${id}`) ?? { PlaybackPositionTicks: 0, Played: false }
@@ -181,10 +182,16 @@ export async function startMediaServer({ port = 0 } = {}) {
       if (url.pathname === '/Library/Refresh') return send(204, '')
       if (url.pathname === '/System/Info') return json({})
       if (url.pathname === '/Users/New') return json({ Id: `jf-new-${requests.length}`, Policy: { IsAdministrator: false }, Configuration: {} })
+      if (url.pathname === '/Users/Configuration' && request.method === 'POST') {
+        configurations.set(viewer, await sent())
+        return send(204, '')
+      }
       if (parts[0] === 'Users' && request.method !== 'GET') return send(204, '')
       // A key belongs to nobody, so there is no `Me`.
       if (url.pathname === '/Users/Me') return send(400, '')
-      if (parts[0] === 'Users' && parts.length === 2) return parts[1].startsWith('jf-') ? json({ Id: parts[1], Name: parts[1].slice(3) }) : send(404, '')
+      if (parts[0] === 'Users' && parts.length === 2) return parts[1].startsWith('jf-') ? json({
+        Id: parts[1], Name: parts[1].slice(3), Configuration: configurations.get(parts[1]) ?? { AudioLanguagePreference: 'eng' },
+      }) : send(404, '')
       if (parts[0] === 'Users' && parts[2] === 'Items') {
         const item = [...library, UNLISTED, RELEASE].find((one) => one.Id === parts[3])
         return item ? json({ ...item, UserData: placeOf(parts[1], item.Id) }) : send(404, '')
@@ -259,6 +266,7 @@ export async function startMediaServer({ port = 0 } = {}) {
     requests,
     stops,
     reports,
+    configurations,
     placeOf,
     setPlace,
     /** Signs a TV in for somebody, and for others who use the same one. */

@@ -6,7 +6,7 @@ import { ApiError, call } from '../api.ts'
 import type { Refusal } from '../api.ts'
 import { back, go, route, watch } from '../router.ts'
 import { capabilities, messageOf, setHeading, user } from '../store.ts'
-import { Art, Done, Failed, Score, Waiting } from '../ui/cards.tsx'
+import { Art, Done, Failed, gapWords, labelOf, Score, Waiting } from '../ui/cards.tsx'
 import { attempt, refreshTitles, every, today, useApi } from '../ui/data.ts'
 import type { Answer } from '../ui/data.ts'
 import { Dialog } from '../ui/dialog.tsx'
@@ -17,7 +17,7 @@ import * as icons from '../ui/icons.tsx'
 import { share as portion } from '../ui/parts.tsx'
 import { play } from '../ui/play.ts'
 import { send } from '../ui/share.ts'
-import type { Card, Diary, Episode, Hub, Kind, Season } from '../ui/shapes.ts'
+import type { Card, Diary, Hub, Kind, NextAnswer, Season, SeasonAnswer } from '../ui/shapes.ts'
 import { toast } from '../ui/toasts.tsx'
 import { Reviews } from './reviews.tsx'
 import '../styles/title.css'
@@ -38,14 +38,14 @@ const NO_REQUEST: Hub['request'] = {
 }
 
 /** A page about something in the library that no catalog tells more about. */
-function fromLibrary(card: Card, about: Playable | undefined, playableItemId: string | null): Hub {
+function fromLibrary(card: Card, about: Playable | undefined, playableItemId: string | null, nextGap: NextAnswer['nextGap']): Hub {
   const itemId = card.itemId ?? null
   return {
     mediaType: card.mediaType ?? 'movie', tmdbId: card.tmdbId ?? 0, title: card.title, year: card.year ? String(card.year) : null, released: null,
     runtime: about?.runtimeMs ? about.runtimeMs / 60_000 : null, genres: [], overview: about?.overview ?? null, tagline: null,
     backdropUrl: itemId && `/api/library/image/${itemId}?kind=Backdrop&w=1280`, posterUrl: card.posterUrl ?? null, trailerKey: null, cast: [], ratings: card.ratings ?? null,
     ...(card.addedBy && { addedBy: card.addedBy }),
-    library: { available: true, itemId, playableItemId, partial: card.partial ?? false, readyEpisodes: card.readyEpisodes ?? null, totalEpisodes: card.totalEpisodes ?? null, seasons: [] },
+    library: { available: true, itemId, playableItemId, nextGap: nextGap ?? null, partial: card.partial ?? false, readyEpisodes: card.readyEpisodes ?? null, totalEpisodes: card.totalEpisodes ?? null, seasons: [] },
     request: NO_REQUEST, diarySummary: null,
   }
 }
@@ -57,12 +57,12 @@ export default function TitlePage(): JSX.Element {
   // The library knows less, and answers when the catalog cannot.
   const library = useApi<{ items: Card[] }>(() => (capabilities() && (!inCatalog() || hub.error) ? '/library/items' : undefined))
   const card = () => library.value?.items.find((one) => (at.kind === 'item' ? one.itemId === at.id : one.mediaType === at.kind && String(one.tmdbId) === at.id))
-  const next = useApi<{ itemId: string | null }>(() => (card()?.mediaType === 'tv' ? `/library/shows/${card()?.itemId}/next` : undefined))
+  const next = useApi<NextAnswer>(() => (card()?.mediaType === 'tv' ? `/library/shows/${card()?.itemId}/next` : undefined))
   const playableId = () => (hub.value ? hub.value.library.playableItemId : card()?.mediaType === 'tv' ? next.value?.itemId : card()?.itemId)
   const place = useApi<Playable>(() => (playableId() ? `/titles/${playableId()}` : undefined))
   const title = createMemo((): Hub | undefined => {
     const found = card()
-    return hub.value ?? (found && fromLibrary(found, place.value, playableId() ?? null))
+    return hub.value ?? (found && fromLibrary(found, place.value, playableId() ?? null, next.value?.nextGap))
   })
   every(8_000, hub.refresh, () => ['searching', 'downloading', 'importing', 'stuck'].includes(hub.value?.request.phase ?? ''))
   const isGone = () => !title() && (hub.error ?? library.error ?? (library.value && 'This title is not here any more.'))
@@ -184,6 +184,7 @@ function Actions(props: { title: Hub; place: Playable | undefined }): JSX.Elemen
   const here = () => props.title.library.available
   const asks = () => capabilities()?.requests.available === true
 
+  const gap = () => props.title.library.playableItemId ? undefined : props.title.library.nextGap
   const verb = () => {
     const at = props.place
     const episode = props.title.mediaType === 'tv' && at?.seasonNumber ? ` S${at.seasonNumber} E${at.episodeNumber}` : ''
@@ -231,7 +232,10 @@ function Actions(props: { title: Hub; place: Playable | undefined }): JSX.Elemen
   }
   return (
     <>
-      <Show when={here()}>
+      <Show when={gap()}>
+        {(at) => <div class="coming" role="status"><b>{at().phase === 'acquiring' ? `Getting ${labelOf(at())}` : `${labelOf(at())} is not ready yet`}</b></div>}
+      </Show>
+      <Show when={here() && !gap()}>
         <button class="button primary main" type="button" onClick={start}><icons.Play /> {verb()}</button>
         <Show when={props.place?.resumeMs && props.place.runtimeMs ? props.place : undefined}>
           {(at) => (
@@ -256,7 +260,7 @@ function Actions(props: { title: Hub; place: Playable | undefined }): JSX.Elemen
         <div class="coming"><b>Not out yet</b><Show when={props.title.released}>{(day) => <span class="dim">{dayWords(day(), today())}</span>}</Show></div>
       </Show>
       <div class="tools">
-        <Show when={request().canRetry}>
+        <Show when={request().canRetry || gap()?.canRetry}>
           <button type="button" disabled={busy()} onClick={() => void act(() => call('POST', '/requests/retry', which()), 'Looking for it again')}><icons.Again /><span>Check again</span></button>
         </Show>
         <Show when={request().canCancel}>
@@ -303,15 +307,16 @@ function Seasons(props: { title: Hub; place: Playable | undefined }): JSX.Elemen
   })
   const [chosen, setChosen] = createSignal<number>()
   const season = () => {
-    const wanted = chosen() ?? props.place?.seasonNumber
+    const wanted = chosen() ?? props.place?.seasonNumber ?? props.title.library.nextGap?.seasonNumber
     return seasons().find((one) => one.seasonNumber === wanted)
       ?? seasonToOpen(seasons().map((one) => ({ ...one, availableCount: one.availableCount ?? 0, watchedCount: one.watchedCount ?? 0 })))
   }
   /** One season that can neither be watched nor told about says nothing. */
-  const hasSomething = () => seasons().length > 1 || (season()?.availableCount ?? 0) > 0 || season()?.released === false || season()?.status === 'requested' || (season()?.status === 'none' && props.title.library.available && capabilities()?.requests.available)
-  const episodes = useApi<{ episodes: Episode[] }>(() => {
+  const listEpisodes = () => Boolean(season()?.availableCount || (props.title.library.nextGap && props.title.library.nextGap.seasonNumber === season()?.seasonNumber))
+  const hasSomething = () => seasons().length > 1 || listEpisodes() || season()?.released === false || season()?.status === 'requested' || (season()?.status === 'none' && props.title.library.available && capabilities()?.requests.available)
+  const episodes = useApi<SeasonAnswer>(() => {
     const at = season()
-    return seriesId() && at?.availableCount ? `/library/shows/${seriesId()}/seasons/${at.seasonNumber}` : undefined
+    return seriesId() && at && listEpisodes() ? `/library/shows/${seriesId()}/seasons/${at.seasonNumber}` : undefined
   })
   return (
     <Show when={hasSomething() ? season() : undefined}>
@@ -326,7 +331,7 @@ function Seasons(props: { title: Hub; place: Playable | undefined }): JSX.Elemen
             </div>
           </Show>
           <SeasonState title={props.title} season={open()} />
-          <Show when={(open().availableCount ?? 0) > 0}><Episodes of={props.title.title} answer={episodes} /></Show>
+          <Show when={listEpisodes()}><Episodes of={props.title.title} answer={episodes} /></Show>
         </section>
       )}
     </Show>
@@ -351,13 +356,17 @@ function SeasonState(props: { title: Hub; season: Season }): JSX.Element {
   )
 }
 
-function Episodes(props: { of: string; answer: Answer<{ episodes: Episode[] }> }): JSX.Element {
+function Episodes(props: { of: string; answer: Answer<SeasonAnswer> }): JSX.Element {
   return (
     <Show when={props.answer.value} fallback={props.answer.error ? <Failed text={props.answer.error} retry={props.answer.refresh} /> : <Waiting shape="rows" count={3} />}>
       {(value) => (
         <ol class="episodes">
-          <For each={value().episodes}>
-            {(episode) => (
+          <For each={[...value().episodes, ...(value().missingEpisodes ?? [])].sort((a, b) => (a.episodeNumber ?? 0) - (b.episodeNumber ?? 0))}>
+            {(episode) => 'phase' in episode ? (
+              <li class="episode-gap">
+                <b>{episode.episodeNumber}. {episode.name || `Episode ${episode.episodeNumber}`}</b> · {gapWords(episode.phase)}
+              </li>
+            ) : (
               <li>
                 <button type="button" class="episode" aria-label={`${episode.positionMs ? 'Resume' : 'Watch'} episode ${episode.episodeNumber}, ${episode.name}`} onClick={() => watch(episode.itemId, props.of)}>
                   <div class="wide">

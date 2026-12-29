@@ -1,11 +1,15 @@
 import { describe, expect, it } from 'vitest'
 import { episodeToPlay, seasonToOpen, swipe, turn } from '../src/choosing.ts'
 
-const season = (seasonNumber: number, availableCount: number, watchedCount: number) => ({ seasonNumber, availableCount, watchedCount })
+const season = (seasonNumber: number, availableCount: number, watchedCount: number) => ({ seasonNumber, availableCount, watchedCount, episodeCount: availableCount })
 
 describe('the season to open', () => {
   it('has something left to see', () => {
     expect(seasonToOpen([season(0, 3, 0), season(1, 8, 8), season(2, 2, 1), season(3, 4, 0)])?.seasonNumber).toBe(2)
+  })
+  it('stays on the partially available first season', () => {
+    const partial = { ...season(1, 2, 2), episodeCount: 12 }
+    expect(seasonToOpen([partial, season(2, 2, 0)])).toBe(partial)
   })
   it('is the last one here when all are seen', () => {
     expect(seasonToOpen([season(1, 8, 8), season(2, 1, 1), season(3, 0, 0)])?.seasonNumber).toBe(2)
@@ -18,12 +22,22 @@ describe('the season to open', () => {
 })
 
 describe('the episode to play', () => {
-  const [seen, begun, fresh, again] = [{ positionMs: 0, played: true }, { positionMs: 5, played: false }, { positionMs: 0, played: false }, { positionMs: 5, played: true }]
-  it('is the one begun, then the next, then the first', () => {
-    expect(episodeToPlay([again, fresh, begun])).toBe(begun)
-    expect(episodeToPlay([seen, again, fresh, { ...fresh }])).toBe(fresh)
-    expect(episodeToPlay([seen, again])).toBe(seen)
+  const first = { episodeNumber: 1, played: true }
+  const second = { episodeNumber: 2, played: true }
+  const third = { episodeNumber: 3, played: false }
+  const later = [{ episodeNumber: 4, played: false, positionMs: 8000 }, { episodeNumber: 12, played: false }]
+  it('resumes the next episode, or replays from the beginning', () => {
+    expect(episodeToPlay([first, second, third, ...later])).toBe(third)
+    expect(episodeToPlay([first, second])).toBe(first)
     expect(episodeToPlay([])).toBeUndefined()
+  })
+  it('requires every earlier number, even before a resume', () => {
+    expect(episodeToPlay([first, second, ...later])).toBeUndefined()
+    expect(episodeToPlay(later)).toBeUndefined()
+    expect(episodeToPlay([{ ...first, episodeNumber: null }])).toBeUndefined()
+    expect(episodeToPlay([{ ...first, episodeNumberEnd: 2 }, third])).toBe(third)
+    expect(episodeToPlay([{ ...first, episodeNumberEnd: 0 }, second, third])).toBe(third)
+    expect(episodeToPlay([{ ...first, episodeNumberEnd: 2 }, ...later])).toBeUndefined()
   })
 })
 

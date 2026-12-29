@@ -57,7 +57,7 @@ function enter(next: User | null): void {
   if (next) {
     const version = ++preferenceVersion
     void api.preferences().then((saved) => {
-      if (version === preferenceVersion) setPreferences(saved)
+      if (version === preferenceVersion) setPreferences({ ...DEFAULT_PREFERENCES, ...saved })
     }).catch(() => undefined)
     void refreshActivity().catch(() => undefined)
     // Days in the diary are days where this person is.
@@ -103,7 +103,7 @@ let saving: ReturnType<typeof setTimeout> | undefined
 
 export function changePreferences(change: (draft: Preferences) => Preferences): void {
   preferenceVersion += 1
-  setPreferences(change(preferences()))
+  setPreferences((current) => ({ ...current, ...change(current) }))
   clearTimeout(saving)
   if (!user()) return
   saving = setTimeout(() => {

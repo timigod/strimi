@@ -1,12 +1,15 @@
 import {
-  allowedFonts, cuesAt, fitPicture, parseCues, planSubtitles, skipAt, startAbr, stepAbr,
+  allowedFonts, cuesAt, fitPicture, parseCues, planSubtitles, startAbr, stepAbr,
 } from '@strimi/core'
 import type { AbrEvent, AbrState, Bitrate, Cue, Engine, Quality, SubtitleTrack } from '@strimi/core'
+import { activeSkipMarker, ARMED, matchTrackCarryover, stepUpNext, terminalOutro } from '@strimi/core/up-next'
+import type { TrackChoice, UpNextState } from '@strimi/core/up-next'
 import type Hls from 'hls.js'
 import { batch, createMemo, createRoot, createSignal } from 'solid-js'
 import { api, ApiError } from '../api.ts'
 import type { Lease, LeaseRef, LeaseRequest, Place } from '../api.ts'
-import { activity, messageOf, refreshActivity, titleOf, user } from '../store.ts'
+import { replaceWatching, watching } from '../router.ts'
+import { activity, messageOf, preferences, refreshActivity, titleOf, user } from '../store.ts'
 import { settleWatch } from '../ui/data.ts'
 import { toast } from '../ui/toasts.tsx'
 import type { StyledTrack } from './styled.ts'
@@ -62,7 +65,9 @@ function build({ root, video, canvas, track }: TheatreElements) {
   const [canFullScreen, setCanFullScreen] = createSignal(false)
 
   const durationMs = () => lease()?.durationMs ?? 0
-  const skip = createMemo(() => skipAt(lease()?.segments ?? [], positionMs()), undefined, {
+  const [upNext, setUpNext] = createSignal<UpNextState>(ARMED)
+  const [tapToPlay, setTapToPlay] = createSignal('')
+  const skip = createMemo(() => activeSkipMarker(lease()?.segments ?? [], positionMs(), durationMs(), Boolean(lease()?.nextEpisode)), undefined, {
     equals: (a, b) => a?.toMs === b?.toMs && a?.label === b?.label,
   })
   const cues = createMemo(() => (nativeCaptions() ? [] : cuesAt(allCues(), positionMs())), [], {
@@ -111,7 +116,100 @@ function build({ root, video, canvas, track }: TheatreElements) {
   const phone = video as AirPlayVideo
   const device = matchMedia('(pointer: coarse)').matches ? 'mobile' : 'desktop'
 
+  let handsFree = 0
+  let carried: TrackChoice | undefined
+  let episodeLabel = ''
+  let advancing = false
+  let warmed = false
+  let interrupted = false
+  let countdown: ReturnType<typeof setInterval> | undefined
+  let lastTick = 0
+
+  function interact(): void {
+    handsFree = 0
+  }
+
+  function updateOffer(dismiss = false): void {
+    const current = lease()
+    if (!current || advancing || status() === 'failed') return
+    if (upNext().phase === 'binge-guard' && !dismiss) return
+    const { nextEpisode, nextEpisodeGap, finale, segments, durationMs } = current
+    const ended = status() === 'ended'
+    const time = now()
+    const step = stepUpNext(upNext(), {
+      offer: nextEpisodeGap ? 'gap' : finale ? 'finale' : nextEpisode ? 'next' : undefined,
+      positionMs: positionMs(), durationMs, outro: terminalOutro(segments, durationMs), ended,
+      autoPlayNext: preferences().autoPlayNext, handsFree, warmed, dismiss,
+      nativeFullscreen: Boolean(phone.webkitDisplayingFullscreen), documentHidden: document.hidden,
+      paused: interrupted || swapping || (upNext().phase !== 'hidden' && Boolean(root.querySelector('.up-next :focus, .scrub-preview')))
+        || (!ended && (waiting() || video.paused || video.seeking || status() !== 'playing')),
+      elapsedMs: time - lastTick,
+    })
+    lastTick = time
+    if (step.action === 'prewarm-image') {
+      warmed = true
+      if (nextEpisode?.stillUrl) new Image().src = nextEpisode.stillUrl
+    }
+    if (step.action === 'advance' && nextEpisode) return void advanceTo(nextEpisode.itemId, { handsFree: true })
+    if (step.state.phase !== upNext().phase || step.state.remainingMs !== upNext().remainingMs) setUpNext(step.state)
+  }
+
+  // A hidden tab may stop running timers until it is visible again.
+  document.addEventListener('visibilitychange', () => updateOffer())
+
+  function pauseOffer(value: boolean): void {
+    interrupted = value
+    updateOffer()
+  }
+
+  function finish(): void {
+    const current = lease()
+    if (current) save({ title: current.title, durationMs: current.durationMs, positionMs: current.durationMs, paused: false })
+  }
+
+  async function advanceTo(id: string, options: { handsFree: boolean }): Promise<void> {
+    const current = lease()
+    const next = current?.nextEpisode
+    if (!current || !next || current.itemId === id || next.itemId !== id || current.nextEpisodeGap || current.finale || advancing) return
+    advancing = true
+    const mine = ++run
+    const tracks = { audio: current.audio.find((one) => one.selected), subtitle: subtitle(), plain: plain() }
+    clearInterval(countdown)
+    clearInterval(timer)
+    cancelAnimationFrame(frame)
+    cancelStartup()
+    setUpNext(ARMED)
+    finish()
+    const stopped = release()
+    video.pause()
+    setStatus('loading')
+    setWaiting(true)
+    await stopped
+    if (mine !== run || watching() !== current.itemId) return
+    handsFree = options.handsFree ? handsFree + 1 : 0
+    carried = tracks
+    episodeLabel = `S${next.seasonNumber} E${next.episodeNumber}`
+    settleWatch(true)
+    // The host observes the replacement and opens the new ID on this same element.
+    replaceWatching(id, [next.seriesTitle, episodeLabel, next.title].filter(Boolean).join(' · '))
+  }
+
   async function open(id: string): Promise<void> {
+    if (itemId === id) return
+    if (itemId && !advancing) {
+      save()
+      void release()
+      interact()
+    }
+    advancing = false
+    clearInterval(countdown)
+    clearInterval(timer)
+    cancelAnimationFrame(frame)
+    cancelStartup()
+    clearCaptions()
+    warmed = false
+    setUpNext(ARMED)
+    setTapToPlay('')
     run += 1
     itemId = id
     choice = {}
@@ -197,11 +295,29 @@ function build({ root, video, canvas, track }: TheatreElements) {
         startAtMs = next.resumeMs > RESUME_AFTER_MS ? next.resumeMs : 0
         setPositionMs(startAtMs)
       }
+      if (carried) {
+        const matched = matchTrackCarryover(carried, next)
+        const selected = matched.subtitle ?? (carried.subtitle ? next.subtitles.find((one) => one.isDefault) : undefined)
+        carried = undefined
+        setSubtitle(selected)
+        setPlain(matched.plain && selected?.kind === 'styled' && Boolean(selected.captionsUrl))
+        // Audio and picture subtitles are baked into the stream. Resolve the
+        // new file's indexes before attaching even the first frame.
+        if (matched.audio && !matched.audio.selected) choice.audioIndex = matched.audio.index
+        if (selected?.kind === 'image') choice.burnInIndex = selected.index
+        setLease(next)
+        if (choice.audioIndex !== undefined || choice.burnInIndex !== undefined) return load()
+      } else if (first) setSubtitle(next.subtitles.find((one) => one.isDefault))
       setTitle(next.title)
       setLease(next)
+      clearInterval(countdown)
+      if (next.nextEpisode || next.nextEpisodeGap || next.finale) {
+        lastTick = now()
+        countdown = setInterval(updateOffer, 100)
+      }
       await attach(next.masterUrl)
       if (mine !== run) return
-      await showSubtitle(subtitle() ?? (first ? next.subtitles.find((one) => one.isDefault) : undefined))
+      await showSubtitle(subtitle())
       if (mine !== run || !held) return
       clearInterval(timer)
       timer = setInterval(tick, TICK_MS)
@@ -255,6 +371,7 @@ function build({ root, video, canvas, track }: TheatreElements) {
       if (mediaRecovered && mine === run && wantsToPlay && video.paused) void play()
     })
     player.on(Player.Events.FRAG_BUFFERED, (_, { stats }) => {
+      if (mine !== run) return
       const ms = stats.loading.end - stats.loading.start
       if (ms <= 0 || stats.loaded === 0) return
       feed({ type: 'throughput', bitsPerSecond: (stats.loaded * 8000) / ms, bufferAheadS: bufferAhead() })
@@ -328,6 +445,8 @@ function build({ root, video, canvas, track }: TheatreElements) {
     run += 1
     startAtMs = placeMs()
     clearInterval(timer)
+    clearInterval(countdown)
+    setUpNext(ARMED)
     void release()
     detach()
     batch(() => {
@@ -359,7 +478,7 @@ function build({ root, video, canvas, track }: TheatreElements) {
    * With nothing playing, the choice is kept for when something does.
    */
   function reload(): void {
-    if (!itemId || status() === 'ended' || status() === 'failed') return
+    if (advancing || !itemId || status() === 'ended' || status() === 'failed') return
     startAtMs = placeMs()
     save()
     run += 1
@@ -437,10 +556,10 @@ function build({ root, video, canvas, track }: TheatreElements) {
     }
   }
 
-  function save(): void {
+  function save(completed?: Place): void {
     savedAt = now()
-    const at = place()
-    if (!at || !held || unchangedPause(at)) return
+    const at = completed ?? place()
+    if (!at || !held || (!completed && unchangedPause(at))) return
     const seq = ++saveSeq
     queuedSave = { seq, stream: held, at, forItem: itemId }
     if (!saving) {
@@ -450,7 +569,16 @@ function build({ root, video, canvas, track }: TheatreElements) {
   }
 
   /** Ends this sitting. The video element stays, empty, for the next one. */
-  async function close(continuing = false): Promise<void> {
+  async function close(): Promise<void> {
+    if (!itemId) return
+    clearInterval(countdown)
+    advancing = false
+    carried = undefined
+    episodeLabel = ''
+    interrupted = false
+    interact()
+    setUpNext(ARMED)
+    setTapToPlay('')
     const viewer = user()
     run += 1
     clearInterval(timer)
@@ -460,10 +588,8 @@ function build({ root, video, canvas, track }: TheatreElements) {
     moved = false
     saveSeq += 1
     const stopped = release()
-    if (!continuing) {
-      void leaveFullScreen()
-      detach()
-    } else cancelStartup()
+    void leaveFullScreen()
+    detach()
     itemId = ''
     abr = undefined
     batch(() => {
@@ -473,21 +599,28 @@ function build({ root, video, canvas, track }: TheatreElements) {
     })
     await Promise.allSettled([stopped, ...pending])
     if (!viewer || viewer.id !== user()?.id) return
-    settleWatch(continuing)
+    settleWatch(false)
     void refreshActivity().catch(() => undefined)
   }
 
   async function play(): Promise<void> {
+    const mine = run
     wantsToPlay = true
     try {
       await video.play()
     } catch (error) {
       // The browser wants a tap first. Loading something else also lands here.
-      if (error instanceof DOMException && error.name === 'NotAllowedError') setStatus('paused')
+      if (mine === run && error instanceof DOMException && error.name === 'NotAllowedError') {
+        setWaiting(false)
+        setStatus('paused')
+        setTapToPlay(episodeLabel)
+      }
     }
   }
 
   function togglePlay(): void {
+    if (advancing) return
+    interact()
     if (status() === 'ended') return seek(0)
     if (startup) return
     if (video.paused) return void play()
@@ -496,6 +629,8 @@ function build({ root, video, canvas, track }: TheatreElements) {
   }
 
   function seek(ms: number): void {
+    if (advancing) return
+    interact()
     const last = Math.max(0, durationMs() - 250)
     const to = Math.min(Math.max(0, ms), last)
     const over = status() === 'ended'
@@ -504,7 +639,10 @@ function build({ root, video, canvas, track }: TheatreElements) {
     setPositionMs(to)
     moved = true
     confirmedPause = undefined
-    if (over) return restart()
+    if (over) {
+      setUpNext(ARMED)
+      return restart()
+    }
     if (video.readyState > 0) video.currentTime = to / 1000
   }
 
@@ -647,6 +785,8 @@ function build({ root, video, canvas, track }: TheatreElements) {
 
   const on = (name: string, run: () => void): void => video.addEventListener(name, run)
   on('playing', () => {
+    if (advancing || !held) return
+    setTapToPlay('')
     moved = true
     confirmedPause = undefined
     batch(() => {
@@ -663,7 +803,8 @@ function build({ root, video, canvas, track }: TheatreElements) {
   on('canplay', () => setWaiting(false))
   on('pause', () => {
     feed({ type: 'idle' })
-    if (!lease() || video.ended || video.readyState === 0) return
+    if (!held || swapping || video.ended || video.readyState === 0) return
+    if (status() === 'playing' && !startup) interact()
     setStatus('paused')
     save()
   })
@@ -677,15 +818,16 @@ function build({ root, video, canvas, track }: TheatreElements) {
     follow()
   })
   on('ended', () => {
+    if (!held || swapping || advancing || !video.ended) return
     moved = true
     confirmedPause = undefined
     feed({ type: 'idle' })
     clearInterval(timer)
     setPositionMs(durationMs())
     setStatus('ended')
-    // Watched, and no longer playing. Watching more of it opens a new stream.
-    save()
+    finish()
     void release()
+    updateOffer()
   })
   on('error', () => {
     if (retryCodec()) return
@@ -700,10 +842,13 @@ function build({ root, video, canvas, track }: TheatreElements) {
     checkFullScreen()
   })
   on('resize', measure)
-  on('webkitbeginfullscreen', () => captionsBelongToTheBrowser(true))
-  on('webkitendfullscreen', () => captionsBelongToTheBrowser(false))
+  on('webkitbeginfullscreen', () => {
+    captionsBelongToTheBrowser(true)
+    updateOffer()
+  })
+  on('webkitendfullscreen', () => captionsBelongToTheBrowser(Boolean(phone.webkitCurrentPlaybackTargetIsWireless)))
   on('webkitcurrentplaybacktargetiswirelesschanged', () =>
-    captionsBelongToTheBrowser(Boolean(phone.webkitCurrentPlaybackTargetIsWireless)))
+    captionsBelongToTheBrowser(Boolean(phone.webkitCurrentPlaybackTargetIsWireless || phone.webkitDisplayingFullscreen)))
   new ResizeObserver(measure).observe(video)
 
   addEventListener('pagehide', () => {
@@ -724,7 +869,8 @@ function build({ root, video, canvas, track }: TheatreElements) {
   return {
     video, status, waiting, failure, lease, title, positionMs, bufferedMs, durationMs, skip, quality, bitrate, subtitle, plain, cues,
     picture, open, close, togglePlay, seek, setQuality, setAudio, setSubtitles, setPlainSubtitles, holdSpeed, canFullScreen,
-    toggleFullScreen, retry: restart,
+    toggleFullScreen, retry: restart, upNext, advanceTo, interact, pauseOffer, dismiss: () => updateOffer(true),
+    tapToPlay, play,
   }
 }
 

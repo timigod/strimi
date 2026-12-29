@@ -2,16 +2,23 @@ import { episodeToPlay, seasonToOpen } from '@strimi/core/choosing'
 import { call } from '../api.ts'
 import { watch } from '../router.ts'
 import { attempt } from './data.ts'
-import type { Card, Episode, Season } from './shapes.ts'
+import type { Card, Episode, NextAnswer, Season } from './shapes.ts'
 import { toast } from './toasts.tsx'
 
 /** Where somebody goes on in a show that is in the library. */
-export async function nextEpisode(seriesId: string): Promise<Episode | undefined> {
+export async function nextEpisode(seriesId: string): Promise<Pick<Episode, 'itemId'> | undefined> {
+  const next = await call<NextAnswer>('GET', `/library/shows/${seriesId}/next`)
+  if (next.nextGap || !next.itemId) return undefined
+  if ('nextGap' in next) return { itemId: next.itemId }
+  // Older servers only sent an ID. Verify their choice against the episode list.
   const base = `/library/shows/${seriesId}/seasons`
   const { seasons } = await call<{ seasons: (Season & { watchedCount: number })[] }>('GET', base)
   const season = seasonToOpen(seasons.map((one) => ({ ...one, availableCount: one.availableCount ?? 0 })))
-  if (!season) return undefined
-  return episodeToPlay((await call<{ episodes: Episode[] }>('GET', `${base}/${season.seasonNumber}`)).episodes)
+  if (!season || !season.availableCount || !season.seasonNumber) return undefined
+  const { episodes } = await call<{ episodes: Episode[] }>('GET', `${base}/${season.seasonNumber}`)
+  const candidate = episodeToPlay(episodes)
+  if (candidate?.played && season.watchedCount < season.episodeCount) return undefined
+  return candidate
 }
 
 /** Plays a film, or the right episode of a show. Call it inside a tap. */

@@ -7,6 +7,7 @@
   "sideEffects": false,
   "exports": {
     ".": "./src/index.ts",
+    "./up-next": "./src/up-next.ts",
     "./abr": "./src/abr.ts",
     "./subtitles": "./src/subtitles.ts",
     "./interaction-contract": "./src/interaction-contract.ts",

@@ -5,7 +5,7 @@ import type { JSX } from 'solid-js'
 import { call } from '../api.ts'
 import { go, watch, watching } from '../router.ts'
 import { capabilities } from '../store.ts'
-import { Art, Empty, Failed, GoingCard, Rail, routeOf, Score, TitleCard, Waiting } from '../ui/cards.tsx'
+import { Art, blocked, Empty, Failed, GoingCard, Rail, routeOf, Score, TitleCard, Waiting } from '../ui/cards.tsx'
 import { attempt, refreshTitles, every, useApi } from '../ui/data.ts'
 import type { Answer } from '../ui/data.ts'
 import { Dialog } from '../ui/dialog.tsx'
@@ -25,7 +25,7 @@ export default function Home(): JSX.Element {
   every(60_000, home.refresh)
   const films = () => home.value?.recentlyAdded.filter((card) => card.mediaType !== 'tv') ?? []
   const shows = () => home.value?.recentlyAdded.filter((card) => card.mediaType === 'tv') ?? []
-  const isEmpty = () => home.value && !home.value.recentlyAdded.length && !home.value.continueWatching.length
+  const isEmpty = () => home.value && !home.value.recentlyAdded.length && !home.value.continueWatching.length && !home.value.nextUp.length
   return (
     <div class="home" classList={{ 'on-art': Boolean(home.value?.hero.length) }}>
       <Show when={home.value?.hero.length ? home.value : undefined}>{(value) => <Hero cards={value().hero} going={[...value().continueWatching, ...value().nextUp]} />}</Show>
@@ -81,7 +81,8 @@ function Hero(props: { cards: HeroCard[]; going: Going[] }): JSX.Element {
   }
   const start = (): void => {
     const going = begun()
-    if (going) watch(going.itemId, card().title)
+    if (blocked(going)) return go(routeOf(card()))
+    if (going?.itemId) watch(going.itemId, card().title)
     else void play(card())
   }
   const facts = () => [
@@ -116,8 +117,10 @@ function Hero(props: { cards: HeroCard[]; going: Going[] }): JSX.Element {
             <p class="facts"><Score of={one.ratings} /><For each={facts()}>{(fact) => <span>{fact}</span>}</For></p>
             <Show when={one.overview}>{(text) => <p class="overview">{text()}</p>}</Show>
             <div class="buttons">
-              <button class="button primary" type="button" onClick={start}><Play /> {verb()}</button>
-              <button class="button" type="button" onClick={() => go(routeOf(one))}>Details</button>
+              <Show when={!blocked(begun())} fallback={<button class="button primary" type="button" onClick={start}>See episodes</button>}>
+                <button class="button primary" type="button" onClick={start}><Play /> {verb()}</button>
+                <button class="button" type="button" onClick={() => go(routeOf(one))}>Details</button>
+              </Show>
             </div>
           </div>
         )}
@@ -175,7 +178,7 @@ function KeepWatching(props: { home: Answer<HomeAnswer> }): JSX.Element {
     label: 'Undo',
     run: () => void attempt(() => call('POST', '/me/continue-watching/undo', { operationId })).then(refreshTitles),
   })
-  const remove = async (going: Going): Promise<void> => {
+  const remove = async (going: HomeAnswer['continueWatching'][number]): Promise<void> => {
     const { itemId, title } = going
     const done = await attempt(() => call<{ operationId: string | null }>('POST', `/me/continue-watching/${itemId}/remove`, {}))
     if (!done) return

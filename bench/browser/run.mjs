@@ -18,8 +18,10 @@ import { atHome, catalogUpdates, connecting, onItsOwn, roomForOneMore, runningIt
 import { manyTracks, sessionRanOut, signUnderTheTitle, waysOut, wordsBesideThePanel } from './real-files.mjs'
 import { recovery, revocation } from './slow-network.mjs'
 import { walk } from './walk.mjs'
+import { upNext, handsFree, missingEpisode, autoplaySetting, terminalCredits } from './up-next.mjs'
 import { nativePlayback } from './native.mjs'
 
+const episodes = [upNext, handsFree, missingEpisode, autoplaySetting, terminalCredits]
 const ENGINES = { chromium, webkit }
 /**
  * Chromium plays nothing on a page that nobody has touched. Looking at a page
@@ -82,7 +84,7 @@ await main('browser', 480_000, async ({ check, measured }) => {
     const tryInPage = async (attempt, server, mediaServer, engine, size, run) => {
       const name = `${engine}-${size}`
       const label = run === walk ? name : `${name}-${run.name}`
-      if (only && !label.startsWith(only)) return
+      if (only === 'episodes' ? !episodes.includes(run) : only && !label.startsWith(only)) return
       const viewport = VIEWPORTS[size]
       const context = await browsers[engine].newContext({
         viewport, hasTouch: size !== 'desktop', isMobile: size !== 'desktop', colorScheme: 'dark',
@@ -107,7 +109,7 @@ await main('browser', 480_000, async ({ check, measured }) => {
       })
       // WebKit screenshots insert exactly this empty rule to synchronise animations.
       // Permit only that rule on test documents, keeping every console error visible.
-      if (engine === 'webkit' && (run === walk || run === onItsOwn)) {
+      if (engine === 'webkit' && [walk, onItsOwn, ...episodes].includes(run)) {
         await page.route(/\/app(?:\/|$)/, async (route) => {
           if (route.request().resourceType() !== 'document') return route.continue()
           const response = await route.fetch()
@@ -163,6 +165,11 @@ await main('browser', 480_000, async ({ check, measured }) => {
       }
     }
     const runs = Object.keys(ENGINES).flatMap((engine) => [
+      [strimi, media, engine, 'desktop', upNext],
+      [strimi, media, engine, 'desktop', handsFree],
+      [strimi, media, engine, 'desktop', terminalCredits],
+      [strimi, media, engine, 'phone', missingEpisode],
+      [strimi, media, engine, 'phone', autoplaySetting],
       ...Object.keys(VIEWPORTS).map((size) => [strimi, media, engine, size, walk]),
       [slowStrimi, slowMedia, engine, 'desktop', recovery],
       [slowStrimi, slowMedia, engine, 'phone', revocation],

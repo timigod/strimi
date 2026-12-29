@@ -7,8 +7,51 @@ export interface LeaseRef {
   generation: number
 }
 
+interface Coordinate {
+  seasonNumber: number
+  episodeNumber: number
+}
+
+interface Series {
+  seriesId?: string | null
+  tmdbId?: number | null
+}
+
+export interface NextEpisode extends Coordinate, Series {
+  itemId: string
+  title: string
+  seriesTitle?: string
+  durationMs?: number
+  stillUrl?: string | null
+}
+
+export interface NextEpisodeGap extends Coordinate, Series {
+  title?: string | null
+  phase: 'acquiring' | 'missing' | 'upcoming'
+  airDate?: string | null
+  canRetry?: boolean
+}
+
+export interface NextAnswer {
+  itemId: string | null
+  nextGap?: NextEpisodeGap | null
+}
+
+export interface Finale {
+  kind: 'season' | 'series'
+  completedSeason: number
+  tmdbId?: number | null
+  nextSeason?: {
+    seasonNumber: number
+    phase: 'acquiring' | 'requestable' | 'upcoming'
+    airDate?: string | null
+  } | null
+}
+
 export interface Lease extends LeaseRef {
-  nextEpisode?: { itemId: string; title: string; seasonNumber: number; episodeNumber: number }
+  nextEpisode?: NextEpisode | null
+  nextEpisodeGap?: NextEpisodeGap | null
+  finale?: Finale | null
   itemId: string
   title: string
   durationMs: number
@@ -60,22 +103,24 @@ export interface HeroCard extends Card {
 
 /** Something to go on with, or the episode after it. */
 export interface Going {
-  itemId: string
+  playable?: boolean
+  gap?: Pick<NextEpisodeGap, 'seasonNumber' | 'episodeNumber' | 'phase'> | null
+  itemId?: string
   tmdbId: number | null
   seriesId: string | null
   mediaType: Kind
   title: string
   label: string | null
-  episodeName: string | null
+  episodeName?: string | null
   imageUrl: string | null
-  durationMs: number
+  durationMs?: number
   resumeMs?: number
   progress?: number
 }
 
 export interface HomeAnswer {
   hero: HeroCard[]
-  continueWatching: Going[]
+  continueWatching: (Going & { itemId: string; durationMs: number })[]
   recentlyAdded: Card[]
   nextUp: Going[]
 }
@@ -94,12 +139,18 @@ export interface Season {
 export interface Episode {
   itemId: string
   episodeNumber: number | null
+  episodeNumberEnd?: number | null
   name: string | null
   overview: string | null
   durationMs: number
   positionMs: number
   played: boolean
   stillUrl: string | null
+}
+
+export interface SeasonAnswer {
+  episodes: Episode[]
+  missingEpisodes?: (Pick<NextEpisodeGap, 'episodeNumber' | 'phase' | 'airDate'> & { name?: string | null })[]
 }
 
 export interface TitleRequest {
@@ -137,6 +188,7 @@ export interface Hub {
     available: boolean
     itemId: string | null
     playableItemId: string | null
+    nextGap?: NextEpisodeGap | null
     partial?: boolean
     readyEpisodes: number | null
     totalEpisodes: number | null

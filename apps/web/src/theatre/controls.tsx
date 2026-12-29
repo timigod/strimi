@@ -4,9 +4,15 @@ import {
   captionRoom, GESTURE_IDLE, GESTURES, pictureTier, stepGesture, trickplayFrame,
 } from '@strimi/core'
 import type { GestureEvent, GestureState, Quality } from '@strimi/core'
-import { batch, createEffect, createMemo, createSignal, For, onCleanup, onMount, Show } from 'solid-js'
+import { batch, createEffect, createMemo, createSignal, For, onCleanup, onMount, Show, untrack } from 'solid-js'
 import type { JSX } from 'solid-js'
-import { leaveWatching, showWatching } from '../router.ts'
+import { pathTo } from '@strimi/core/routes'
+import { dayWords } from '@strimi/core/wording'
+import { call } from '../api.ts'
+import { land, leaveWatching, route } from '../router.ts'
+import { capabilities, messageOf } from '../store.ts'
+import { Art, labelOf, routeOf } from '../ui/cards.tsx'
+import { refreshTitles, today } from '../ui/data.ts'
 import * as icons from '../ui/icons.tsx'
 import { clock, OtherPlayer, Segments, share } from '../ui/parts.tsx'
 import { SubtitleControls, SubtitleStage } from '../ui/subtitles.tsx'
@@ -23,6 +29,16 @@ export function Controls(props: { playback: Playback; root: HTMLElement }): JSX.
   const { playback } = props
   const [shown, setShown] = createSignal(true)
   const [panel, setPanel] = createSignal<Panel>()
+  const [closed, setClosed] = createSignal(false)
+  const phase = () => playback.upNext().phase
+  const cardOpen = () => phase() !== 'hidden' && !closed() && !panel()
+  createEffect(() => {
+    const busy = Boolean(panel())
+    untrack(() => playback.pauseOffer(busy))
+  })
+  createEffect(() => {
+    if (phase() === 'hidden') setClosed(false)
+  })
   const [speed, setSpeed] = createSignal<number>()
   const [stage, setStage] = createSignal({ height: 0, middleEndsAt: 0 })
   let middle!: HTMLDivElement
@@ -57,8 +73,13 @@ export function Controls(props: { playback: Playback; root: HTMLElement }): JSX.
     const target = event.target as HTMLElement
     if (event.metaKey || event.ctrlKey || event.altKey) return
     if (event.key === 'Escape') {
+      playback.interact()
       if (panel()) setPanel(undefined)
-      else if (!document.fullscreenElement) leaveWatching()
+      else if (cardOpen() && phase() !== 'dismissed') {
+        event.preventDefault()
+        if (playback.lease()?.nextEpisode) playback.dismiss()
+        else setClosed(true)
+      } else if (!document.fullscreenElement) leaveWatching()
       return
     }
     // Leave the keys of a focused button or slider to that control.
@@ -73,6 +94,14 @@ export function Controls(props: { playback: Playback; root: HTMLElement }): JSX.
     wake()
   }
   onMount(() => {
+    props.root.addEventListener('click', playback.interact)
+    props.root.addEventListener('pointerdown', playback.interact)
+    props.root.addEventListener('change', playback.interact)
+    onCleanup(() => {
+      props.root.removeEventListener('click', playback.interact)
+      props.root.removeEventListener('pointerdown', playback.interact)
+      props.root.removeEventListener('change', playback.interact)
+    })
     addEventListener('keydown', onKey)
     onCleanup(() => removeEventListener('keydown', onKey))
   })
@@ -173,10 +202,16 @@ export function Controls(props: { playback: Playback; root: HTMLElement }): JSX.
         <SubtitleStage cues={playback.cues()} height={playback.picture().height} place="over-picture" />
       </div>
 
-      <Show when={playback.status() === 'ended' && playback.lease()?.nextEpisode}>
-        {(next) => <button class="button primary skip" type="button" onClick={() => showWatching(next().itemId)}>Next episode</button>}
+      <Show when={cardOpen() && !failed()}>
+        <UpNextCard playback={playback} />
       </Show>
-      <Show when={!panel() && !failed() && playback.status() !== 'ended' && playback.skip()}>
+      <Show when={playback.tapToPlay() && !failed()}>
+        <div class="notice">
+          <button class="button primary" type="button" onClick={() => void playback.play()}><icons.Play /> Tap to play {playback.tapToPlay()}</button>
+          <button class="button" type="button" onClick={leaveWatching}>Go back</button>
+        </div>
+      </Show>
+      <Show when={!cardOpen() && !panel() && !failed() && playback.status() !== 'ended' && playback.skip()}>
         {(skip) => <button class="button skip" type="button" onClick={() => playback.seek(skip().toMs)}>{skip().label}</button>}
       </Show>
       <Show when={panel() === 'subtitles' && !failed()}><SubtitlePanel playback={playback} /></Show>
@@ -192,6 +227,108 @@ export function Controls(props: { playback: Playback; root: HTMLElement }): JSX.
         </div>
       </Show>
     </>
+  )
+}
+
+function UpNextCard(props: { playback: Playback }): JSX.Element {
+  const { playback } = props
+  const state = playback.upNext
+  const gap = () => playback.lease()?.nextEpisodeGap
+  const finale = () => playback.lease()?.finale
+  const next = () => gap() || finale() ? undefined : playback.lease()?.nextEpisode
+  const season = () => finale()?.nextSeason
+  const guard = () => state().phase === 'binge-guard'
+  const ended = () => playback.status() === 'ended'
+  const number = () => next() ?? gap()
+  const name = createMemo(() => {
+    const at = number()
+    if (at) return [labelOf(at), at.title].filter(Boolean).join(' · ')
+    return finale()?.kind === 'series' ? 'Series complete' : `Season ${finale()?.completedSeason} complete`
+  })
+  const [announcement, setAnnouncement] = createSignal('')
+  onMount(() => setAnnouncement(`${guard() ? 'Still watching? ' : ''}${name()}`))
+  const eyebrow = () => {
+    if (guard()) return 'Still watching?'
+    const premiere = next()?.episodeNumber === 1
+    const left = state().remainingMs
+    if (left) return `${premiere ? 'Next season · ' : ''}Next in ${Math.ceil(left / 1000)}s`
+    return premiere ? 'Next season' : 'Next episode'
+  }
+  const advance = () => {
+    const episode = next()
+    if (episode) void playback.advanceTo(episode.itemId, { handsFree: false })
+  }
+  const backToShow = () => {
+    const tmdbId = gap()?.tmdbId ?? finale()?.tmdbId
+    const itemId = gap()?.seriesId
+    if (!tmdbId && !itemId) return leaveWatching()
+    const path = pathTo(routeOf({ mediaType: 'tv', itemId: itemId ?? null, tmdbId: tmdbId ?? null }))
+    if (path === pathTo(route())) leaveWatching()
+    else land(path)
+  }
+  const [request, setRequest] = createSignal<'sending' | 'sent'>()
+  const [error, setError] = createSignal('')
+  const getSeason = async () => {
+    setRequest('sending')
+    setError('')
+    try {
+      await call('POST', '/requests', { mediaType: 'tv', tmdbId: finale()?.tmdbId, seasons: [season()?.seasonNumber] })
+      setRequest('sent')
+      refreshTitles()
+    } catch (reason) {
+      setRequest(undefined)
+      setError(messageOf(reason))
+    }
+  }
+  const status = () => {
+    const later = season()
+    if (gap()) return gap()?.phase === 'acquiring' ? 'On its way, not ready yet' : 'Not ready yet'
+    if (!later) return
+    if (later.phase === 'acquiring' || request() === 'sent') return `Season ${later.seasonNumber} is on its way`
+    if (later.phase === 'upcoming' && later.airDate) return `Season ${later.seasonNumber} starts ${dayWords(later.airDate, today())}`
+    return error()
+  }
+  const fill = () => share((state().totalMs ?? 0) - (state().remainingMs ?? 0), state().totalMs ?? 0)
+  return (
+    <Show when={state().phase !== 'dismissed'} fallback={
+      <Show when={next()}>{(at) => <button type="button" class="button skip next-pill" onClick={advance}>Next: {labelOf(at())}</button>}</Show>
+    }>
+      <section class="up-next" aria-label={name()}>
+        <span class="visually-hidden" aria-live="polite">{announcement()}</span>
+        <Show when={next()} fallback={
+          <>
+            <h2>{name()}</h2>
+            <Show when={status()}>{(words) => <p role="status">{words()}</p>}</Show>
+            <div class="next-actions">
+              <Show when={season()?.phase === 'requestable' && finale()?.tmdbId && capabilities()?.requests.available && request() !== 'sent'}>
+                <button type="button" class="button primary" disabled={Boolean(request())} onClick={getSeason}>Get Season {season()?.seasonNumber}</button>
+              </Show>
+              <button class="button" type="button" onClick={backToShow}>Back to show</button>
+            </div>
+          </>
+        }>
+          {(episode) => (
+            <>
+              <div class="next-info">
+                <div class="wide"><Art src={episode().stillUrl} name={episode().title} words={false} eager /></div>
+                <div>
+                  <p>{eyebrow()}</p>
+                  <h2 title={name()}>{name()}</h2>
+                </div>
+              </div>
+              <div class="next-actions">
+                <button class="button primary" type="button" onClick={advance} style={{ '--fill': fill() }}>
+                  <Show when={!guard()}><icons.Play /></Show>{guard() ? 'Continue watching' : 'Play next'}
+                </button>
+                <button class="button" type="button" onClick={() => guard() ? leaveWatching() : playback.dismiss()}>
+                  {guard() ? 'Done for now' : ended() ? 'Stay here' : 'Watch credits'}
+                </button>
+              </div>
+            </>
+          )}
+        </Show>
+      </section>
+    </Show>
   )
 }
 

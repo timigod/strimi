@@ -73,16 +73,29 @@ export function TitleCard(props: { card: Card; plain?: boolean; eager?: boolean 
   )
 }
 
-/** Something to go on with. The picture plays it. */
+export const blocked = (going: Going | undefined): boolean => Boolean(going && (!going.itemId || going.playable === false || going.gap))
+export const gapWords = (phase?: string): string => phase === 'acquiring' ? 'Getting it' : 'Not ready yet'
+export const labelOf = (at: { seasonNumber: number; episodeNumber: number }): string => `S${at.seasonNumber} E${at.episodeNumber}`
+
+/** A missing episode opens the series without starting a stream. */
 export function GoingCard(props: { going: Going; extra?: JSX.Element }): JSX.Element {
-  const left = () => (props.going.resumeMs ? timeLeft(props.going.resumeMs, props.going.durationMs) : undefined)
-  const under = () => [props.going.label, left() ?? props.going.episodeName].filter(Boolean).join(' · ')
+  const left = () => (props.going.resumeMs && props.going.durationMs ? timeLeft(props.going.resumeMs, props.going.durationMs) : undefined)
+  const under = () => {
+    const { gap, label, episodeName } = props.going
+    const parts = blocked(props.going) ? [gap ? labelOf(gap) : label, gapWords(gap?.phase)] : [label, left() ?? episodeName]
+    return parts.filter(Boolean).join(' · ')
+  }
+  const open = () => {
+    const { itemId, seriesId, title } = props.going
+    if (itemId && !blocked(props.going)) watch(itemId, title)
+    else go(routeOf({ ...props.going, itemId: seriesId ?? itemId ?? null }))
+  }
   return (
     <div class="going">
-      <button class="going-play" type="button" aria-label={`${left() ? 'Resume' : 'Play'} ${props.going.title}${props.going.label ? `, ${props.going.label}` : ''}`} onClick={() => watch(props.going.itemId, props.going.title)}>
+      <button class="going-play" type="button" aria-label={blocked(props.going) ? `${props.going.title}, ${under()}, See episodes` : `${left() ? 'Resume' : 'Play'} ${props.going.title}${props.going.label ? `, ${props.going.label}` : ''}`} onClick={open}>
         <div class="wide">
           <Art src={props.going.imageUrl} name={props.going.title} words={false} />
-          <span class="glyph"><Play /></span>
+          <Show when={!blocked(props.going)}><span class="glyph"><Play /></span></Show>
           <Show when={props.going.progress}>{(progress) => <Done share={share(progress(), 100)} />}</Show>
         </div>
         <span class="name">{props.going.title}</span>
