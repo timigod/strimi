@@ -42,9 +42,11 @@ export function useWayIn(done?: () => void) {
   const [error, setError] = createSignal<string>()
   const [full, setFull] = createSignal<Full>()
 
-  const enter = async (way: () => Promise<boolean>): Promise<void> => {
+  /** `offer` is the choice that is still open when this does not work. */
+  const enter = async (way: () => Promise<boolean>, offer?: Full): Promise<void> => {
     setBusy(true)
     setError(undefined)
+    setFull(offer)
     try {
       if (await way()) {
         // The address first, so what opens is already the right page.
@@ -56,19 +58,25 @@ export function useWayIn(done?: () => void) {
       if (reason instanceof ApiError && reason.code === 'device_limit_reached') {
         setFull(answer as Full)
         sheet.open()
-      } else setError(messageOf(reason))
+      } else {
+        // The offer itself has run out.
+        if (reason instanceof ApiError && reason.status === 401) setFull(undefined)
+        setError(messageOf(reason))
+      }
     } finally {
       setBusy(false)
     }
   }
   const replace = (device: Device) => async (): Promise<void> => {
-    const pending = full()?.pending
+    const offer = full()
     sheet.close()
-    await enter(async () => (await call('POST', '/passkeys/login/replace', { pending, removeDeviceId: device.id }), true))
+    await enter(async () => (await call('POST', '/passkeys/login/replace', { pending: offer?.pending, removeDeviceId: device.id }), true), offer)
   }
   const Rest = (): JSX.Element => (
     <>
       <Show when={error()}>{(text) => <p class="error" role="alert">{text()}</p>}</Show>
+      {/* A code works only once, so somebody who closed the list needs a way back to it. */}
+      <Show when={full()}><button class="link" type="button" disabled={busy()} onClick={() => sheet.open()}>Choose a device to sign out</button></Show>
       <Dialog label="Too many devices" ref={(handle) => (sheet = handle)}>
         <p>You can be on {full()?.limit} at once. Which one should make room?</p>
         <div class="lines">

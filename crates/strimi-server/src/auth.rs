@@ -12,7 +12,7 @@ use serde_json::json;
 
 use crate::{
     app::App,
-    devices::{self, Caller},
+    devices::{self, Caller, Entry},
     error::{Error, Result},
     leases,
     upstream::Viewer,
@@ -526,7 +526,25 @@ pub async fn sign_in(
     Json(body): Json<SignIn>,
 ) -> Result<Response> {
     let hash = code_hash(&body.code);
-    let token = app
+    let typed = hash.clone();
+    // Only looked at for now. The code still works if the devices cannot be counted.
+    let user_id: String = app
+        .db
+        .read(move |db| {
+            let found = db
+                .query_row(
+                    "SELECT c.user_id FROM sign_in_codes c JOIN users u ON u.id = c.user_id
+                     WHERE c.code_hash = ?1 AND c.used_at IS NULL AND c.expires_at > ?2
+                       AND u.revoked_at IS NULL",
+                    params![typed, now()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            found.ok_or(CODE_REFUSED)
+        })
+        .await?;
+    let tvs = app.counted_tvs(&user_id).await?;
+    let entry = app
         .db
         .write(move |db| {
             let user_id: Option<String> = db
@@ -539,12 +557,16 @@ pub async fn sign_in(
                 )
                 .optional()?;
             let user_id = user_id.ok_or(CODE_REFUSED)?;
-            let token = open_session(db, &user_id, &caller.label)?.ok_or(CODE_REFUSED)?;
-            devices::record(db, &user_id, "sign_in", Some(&caller))?;
-            Ok(token)
+            devices::enter(db, &user_id, &caller, &tvs, "sign_in")
         })
         .await?;
-    signed_in(&app, &token)
+    match entry {
+        Entry::Open { token, .. } => {
+            app.streams_ended();
+            signed_in(&app, &token)
+        }
+        full @ Entry::Full(_) => Ok(app.entered(full)),
+    }
 }
 
 #[derive(Deserialize)]

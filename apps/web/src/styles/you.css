@@ -1,10 +1,6 @@
 @layer components {
   .you-head { display: flex; align-items: center; justify-content: space-between; gap: 16px; min-width: 0; }
   .you-head h1 { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-  .line.with-glyph { grid-template-columns: 28px minmax(0, 1fr) auto; }
-  .line-glyph { color: var(--text-dim); }
-  .line-glyph svg { width: 24px; height: 24px; }
-  .line .button { min-height: var(--tap); padding: 0 18px; }
   .centre { justify-content: center; text-align: center; }
   .qr { width: min(240px, 70%); aspect-ratio: 1; margin: 0 auto; border-radius: 14px; background: #fff; }
 

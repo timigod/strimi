@@ -448,3 +448,66 @@ async fn people_remove_their_own_devices_and_nobody_elses() {
     assert!(ada.cookie.is_none());
     assert_eq!(ada.get("/api/devices").await.0, 401);
 }
+
+#[tokio::test]
+async fn a_code_counts_devices_as_a_passkey_does() {
+    let world = World::start().await;
+    let mut owner = world.owner().await;
+    // Signing in again on the same browser takes the place of what was there.
+    let before = owner.session().await;
+    let lease = world.watching(&before);
+    assert_eq!(world.code_for("Timi", None, &mut owner).await.0, 204);
+    assert_ne!(owner.session().await, before);
+    assert!(!world.is_playing(&lease));
+    let open = "SELECT COUNT(*) FROM sessions WHERE revoked_at IS NULL";
+    assert_eq!(world.one::<i64>(open), 1);
+
+    let mut first = world.browser();
+    assert_eq!(world.code_for("Ada", None, &mut first).await.0, 204);
+    for _ in 0..4 {
+        let mut more = world.browser();
+        assert_eq!(world.code_for("Ada", None, &mut more).await.0, 204);
+    }
+    assert_eq!(world.code_for("Ada", None, &mut first).await.0, 204);
+    let (_, list) = first.get("/api/devices").await;
+    assert_eq!(list["devices"].as_array().unwrap().len(), 5);
+
+    let mut sixth = world.browser();
+    let (status, full) = world.code_for("Ada", None, &mut sixth).await;
+    assert_eq!(
+        (status, code(&full), &full["limit"]),
+        (409, "device_limit_reached", &json!(5))
+    );
+    assert!(sixth.cookie.is_none());
+    assert_eq!(full["devices"].as_array().unwrap().len(), 5);
+    let body = json!({ "pending": full["pending"], "removeDeviceId": first.session().await });
+    let (status, answer) = sixth.post("/api/passkeys/login/replace", body).await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(sixth.me().await["name"], "Ada");
+    assert_eq!(first.me().await, Value::Null);
+
+    // The owner has no limit.
+    for _ in 0..7 {
+        world.owner().await;
+    }
+}
+
+#[tokio::test]
+async fn a_code_is_not_used_up_when_the_devices_cannot_be_counted() {
+    let world = World::start().await;
+    world.owner().await;
+    let code = world.app.db.write(|db| {
+        strimi_server::auth::create_sign_in_code(
+            db,
+            "Ada",
+            Some("0000000000000000000000000000ada0"),
+        )
+    });
+    let body = json!({ "code": code.await.unwrap() });
+    world.media.silent.store(true, Ordering::Relaxed);
+    let mut ada = world.browser();
+    assert!(ada.post("/api/session", body.clone()).await.0 >= 500);
+    world.media.silent.store(false, Ordering::Relaxed);
+    assert_eq!(ada.post("/api/session", body.clone()).await.0, 204);
+    assert_eq!(world.browser().post("/api/session", body).await.0, 401);
+}

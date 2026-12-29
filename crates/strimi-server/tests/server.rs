@@ -199,6 +199,11 @@ fn personal_routes() -> Router<Arc<Media>> {
                 },
             ),
         )
+        // Nobody has a TV. Signing in asks, since those count as devices too.
+        .route(
+            "/jf/Devices",
+            get(|| async { Json(json!({ "Items": [], "TotalRecordCount": 0 })) }),
+        )
         .route("/jf/Sessions/Playing", post(tell))
         .route("/jf/Sessions/Playing/{step}", post(tell))
         .route("/jf/UserItems/{id}/UserData", post(save))

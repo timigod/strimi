@@ -35,6 +35,8 @@ pub struct Media {
     pub devices: Mutex<Vec<[&'static str; 4]>>,
     pub failing_deletes: AtomicU16,
     pub makes_administrators: AtomicBool,
+    /// It does not say who is signed in.
+    pub silent: AtomicBool,
     made: AtomicU16,
 }
 
@@ -60,6 +62,9 @@ fn media_routes(media: Arc<Media>) -> Router {
         StatusCode::NO_CONTENT
     };
     let devices = |State(media): FromMedia| async move {
+        if media.silent.load(Ordering::Relaxed) {
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        }
         let rows = media.devices.lock().unwrap();
         let rows: Vec<Value> = rows
             .iter()
@@ -68,7 +73,9 @@ fn media_routes(media: Arc<Media>) -> Router {
                     "DateLastActivity": "2026-12-01T10:00:00.0000000Z" })
             })
             .collect();
-        Json(json!({ "TotalRecordCount": rows.len(), "Items": rows }))
+        Ok(Json(
+            json!({ "TotalRecordCount": rows.len(), "Items": rows }),
+        ))
     };
     let sign_out = |State(media): FromMedia, Query(query): Query<Vec<(String, String)>>| async move {
         let id = query.into_iter().find(|(name, _)| name == "id").unwrap().1;
@@ -81,7 +88,14 @@ fn media_routes(media: Arc<Media>) -> Router {
     };
     Router::new()
         .route("/Users/New", post(make))
-        .route("/Users/{id}", get(|| async { "{}" }).delete(remove))
+        .route(
+            "/Users/{id}",
+            get(|| async { r#"{"Name":"timi"}"# }).delete(remove),
+        )
+        .route(
+            "/Users/{id}/Password",
+            post(|| async { StatusCode::NO_CONTENT }),
+        )
         .route(
             "/Users/{id}/Configuration",
             post(|| async { StatusCode::NO_CONTENT }),
@@ -176,14 +190,24 @@ impl World {
 
     /// The owner, signed in with the code the program prints.
     pub async fn owner(&self) -> Browser {
+        let mut browser = self.browser();
+        assert_eq!(self.code_for("Timi", None, &mut browser).await.0, 204);
+        browser
+    }
+
+    /// Signs a browser in with a new code, as the program prints them.
+    pub async fn code_for(
+        &self,
+        name: &'static str,
+        account: Option<&'static str>,
+        browser: &mut Browser,
+    ) -> (u16, Value) {
         let code = self
             .app
             .db
-            .write(|db| create_sign_in_code(db, "Timi", None));
-        let mut browser = self.browser();
+            .write(move |db| create_sign_in_code(db, name, account));
         let body = json!({ "code": code.await.unwrap() });
-        assert_eq!(browser.post("/api/session", body).await.0, 204);
-        browser
+        browser.post("/api/session", body).await
     }
 
     /// Somebody new, who used an invite made by `host`.

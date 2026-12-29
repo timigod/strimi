@@ -143,6 +143,10 @@
   .line .what { display: grid; gap: 1px; min-width: 0; }
   .line .what > b { overflow: hidden; font-weight: 700; text-overflow: ellipsis; white-space: nowrap; }
   .line .what > span { color: var(--text-dim); font-size: 0.875rem; }
+  .line.with-glyph { grid-template-columns: 28px minmax(0, 1fr) auto; }
+  .line-glyph { color: var(--text-dim); }
+  .line-glyph svg { width: 24px; height: 24px; }
+  .line .button { min-height: var(--tap); padding: 0 18px; }
   .switch { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 14px; min-height: 52px; cursor: pointer; font-weight: 650; }
   .switch small { display: block; color: var(--text-dim); font-size: 0.875rem; font-weight: 400; }
   .switch input { appearance: none; width: 52px; height: var(--tap); margin: 0; background: radial-gradient(circle at 16px 50%, #fff 11px, transparent 11.5px) no-repeat, var(--line); background-size: 100% 100%; border: solid transparent; border-width: 7px 0; background-clip: padding-box; border-radius: 22px; cursor: pointer; }
