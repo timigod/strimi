@@ -242,7 +242,7 @@ async fn a_show_has_a_whole_page_with_the_seasons_that_are_here() {
     let seasons = &library["seasons"];
     assert_eq!(each(seasons, "seasonNumber"), [1, 2, 3]);
     assert_eq!(each(seasons, "status"), ["available", "partial", "none"]);
-    let counts = [json!(2), json!(3), json!(null)];
+    let counts = [json!(2), json!(3), json!(0)];
     assert_eq!(each(seasons, "availableCount"), counts.each_ref());
     assert_eq!(each(seasons, "released"), [true, true, false]);
     let asked = &world.stand.calls_to("GET /tmdb/tv/4")[0].query;

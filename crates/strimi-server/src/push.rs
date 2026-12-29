@@ -305,6 +305,7 @@ pub struct Message {
 pub struct Tally {
     pub sent: usize,
     pub removed: usize,
+    pub failed: usize,
 }
 
 impl App {
@@ -372,7 +373,7 @@ impl App {
             match done.map_err(|error| Error::Internal(error.to_string()))? {
                 (Delivery::Sent, _) => tally.sent += 1,
                 (Delivery::Gone, endpoint) => gone.push(endpoint),
-                (Delivery::Failed, _) => {}
+                (Delivery::Failed, _) => tally.failed += 1,
             }
         }
         tally.removed = gone.len();
@@ -391,6 +392,89 @@ impl App {
         }
         Ok(tally)
     }
+}
+
+/// Resolve the receiver at send time. An opt-out or account change while
+/// earlier deliveries were in flight must not send an old alert to a new user.
+fn arrival(db: &Connection, id: i64) -> Result<Option<(Receiver, Message)>> {
+    Ok(db
+        .prepare_cached(
+            "SELECT a.media_type, a.tmdb_id, a.title, p.endpoint, p.p256dh, p.auth
+         FROM arrival_alerts a JOIN users u ON u.id = a.user_id
+         JOIN push_subscriptions p ON p.endpoint = a.endpoint AND p.user_id = a.user_id
+         WHERE a.delivery_id = ?1 AND u.revoked_at IS NULL AND u.alert_mode <> 'off'",
+        )?
+        .query_row([id], |row| {
+            let kind: String = row.get(0)?;
+            let title_id: i64 = row.get(1)?;
+            let name: String = row.get(2)?;
+            let receiver = Receiver {
+                endpoint: row.get(3)?,
+                p256dh: row.get(4)?,
+                auth: row.get(5)?,
+            };
+            let message = Message {
+                title: format!("{name} is ready"),
+                body: "You can watch it now.".into(),
+                url: format!("/app/title/{kind}/{title_id}"),
+                tag: format!("{kind}:{title_id}"),
+            };
+            Ok((receiver, message))
+        })
+        .optional()?)
+}
+
+fn settle_arrival(db: &Connection, id: i64, outcome: Delivery) -> Result<()> {
+    let sql = match outcome {
+        Delivery::Sent => "DELETE FROM arrival_alerts WHERE delivery_id = ?1",
+        Delivery::Gone => {
+            "DELETE FROM push_subscriptions WHERE (user_id, endpoint) =
+            (SELECT user_id, endpoint FROM arrival_alerts WHERE delivery_id = ?1)"
+        }
+        Delivery::Failed => {
+            "UPDATE arrival_alerts SET attempts = attempts + 1,
+            next_attempt_at = unixepoch() + (60 << attempts) WHERE delivery_id = ?1"
+        }
+    };
+    db.execute(sql, [id])?;
+    Ok(())
+}
+
+pub(crate) async fn deliver_arrivals(app: &Arc<App>) -> Result<()> {
+    let due = app
+        .db
+        .read(|db| {
+            Ok(db
+                .prepare_cached(
+                    "SELECT delivery_id FROM arrival_alerts
+             WHERE attempts < 8 AND next_attempt_at <= ?1 ORDER BY next_attempt_at LIMIT 100",
+                )?
+                .query_map([now()], |row| row.get::<_, i64>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await?;
+    if due.is_empty() {
+        return Ok(());
+    }
+    let vapid = Arc::new(app.vapid().await?);
+    crate::worker::deliver(app, due, |app, id| {
+        let vapid = vapid.clone();
+        async move {
+            let current = app.db.read(move |db| arrival(db, id)).await?;
+            let outcome = if let Some((receiver, message)) = current {
+                let text =
+                    serde_json::to_vec(&message).map_err(|e| Error::Internal(e.to_string()))?;
+                app.push.deliver(&vapid, &receiver, &text).await
+            } else {
+                // Already removed, or no longer eligible for delivery.
+                Delivery::Sent
+            };
+            app.db
+                .write(move |db| settle_arrival(db, id, outcome))
+                .await
+        }
+    })
+    .await
 }
 
 pub async fn public_key(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Json<Value>> {
@@ -428,6 +512,10 @@ pub async fn subscribe(
     seal(&receiver, b"", &random_key(), &random_bytes())?;
     app.db
         .write(move |db| {
+            db.execute(
+                "DELETE FROM arrival_alerts WHERE endpoint = ?1 AND user_id <> ?2",
+                params![receiver.endpoint, session.user_id],
+            )?;
             db.execute(
                 "INSERT INTO push_subscriptions (endpoint, user_id, session_id, p256dh, auth,
                    created_at)
@@ -531,6 +619,12 @@ pub async fn change_alerts(
                 "UPDATE users SET alert_mode = ?2 WHERE id = ?1",
                 [&session.user_id, mode],
             )?;
+            if mode == "off" {
+                db.execute(
+                    "DELETE FROM arrival_alerts WHERE user_id = ?1",
+                    [&session.user_id],
+                )?;
+            }
             Ok(())
         })
         .await?;

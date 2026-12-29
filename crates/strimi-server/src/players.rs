@@ -146,7 +146,7 @@ pub async fn playback(
     let Some(id) = id else {
         return Ok(Json(refused));
     };
-    app.finishes.notify_one();
+    app.finishes.notify_waiters();
     Ok(Json(json!({ "accepted": true, "id": id })))
 }
 

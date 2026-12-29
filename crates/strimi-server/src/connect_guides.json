@@ -659,7 +659,7 @@
               "text": "Open **{site}** in Safari on your iPhone or iPad."
             },
             {
-              "text": "Sign in with your Passkey and select **Watch in Browser**, or **Watch Now** on any title. No app or code needed."
+              "text": "Sign in with your Passkey and select **Watch** or **Resume** on a title. No app or code needed."
             },
             {
               "text": "Add Strimi to your iPhone or iPad Home Screen to get alerts when something is ready."
@@ -793,7 +793,7 @@
               "text": "Open **{site}** in Chrome on your Android phone."
             },
             {
-              "text": "Sign in with your Passkey and select **Watch in Browser**, or **Watch Now** on any title. No app or code needed."
+              "text": "Sign in with your Passkey and select **Watch** or **Resume** on a title. No app or code needed."
             },
             {
               "text": "Add Strimi to your phone's Home Screen to get alerts when something is ready."
@@ -899,7 +899,7 @@
               "text": "Open **{site}** in Safari, Chrome, Edge, or Firefox on your Mac, Windows PC, or Chromebook."
             },
             {
-              "text": "Sign in with your Passkey and select **Watch in Browser**, or **Watch Now** on any title. No app or code needed."
+              "text": "Sign in with your Passkey and select **Watch** or **Resume** on a title. No app or code needed."
             }
           ]
         },

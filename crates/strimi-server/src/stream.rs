@@ -16,7 +16,7 @@ use crate::{
     error::{Error, Result},
     gate::{Grant, Kind, authorize},
     leases::{Minter, save_resources},
-    manifest::{self, Refused},
+    manifest::{self, Child, Refused},
     upstream::Upstream,
     util::now,
 };
@@ -80,11 +80,11 @@ async fn playlist(app: &App, upstream: &Upstream, grant: Grant) -> Result<Respon
         lease_id: &grant.path.lease_id,
         generation: grant.path.generation,
         expires_at: grant.path.expires_at,
-        rows: Vec::new(),
+        rows: Default::default(),
     };
     let rewritten = manifest::rewrite::<Error>(&text, |kind, uri| {
         let leaf = child_leaf(kind, uri).ok_or(Refused("a segment has an unknown type"))?;
-        minter.mint(kind, &grant.upstream_path, uri, leaf)
+        minter.mint(kind.kind(), &grant.upstream_path, uri, leaf)
     })?;
     // Nothing should be left to find. If something is, nobody receives it.
     if rewritten.contains(upstream.token()) || rewritten.contains(&upstream.origin()) {
@@ -98,12 +98,16 @@ async fn playlist(app: &App, upstream: &Upstream, grant: Grant) -> Result<Respon
     respond(StatusCode::OK, "m3u8", Body::from(rewritten))
 }
 
-fn child_leaf(kind: Kind, uri: &str) -> Option<&'static str> {
-    if kind == Kind::Playlist {
+fn child_leaf(kind: Child, uri: &str) -> Option<&'static str> {
+    if kind == Child::Playlist {
         return Some("media.m3u8");
     }
     let path = uri.split(['?', '#']).next()?.to_ascii_lowercase();
-    match path.rsplit('.').next()? {
+    let file = path.rsplit('/').next()?;
+    if kind == Child::Map && !file.is_empty() && !file.contains('.') {
+        return Some("segment.mp4");
+    }
+    match file.rsplit_once('.')?.1 {
         "ts" => Some("segment.ts"),
         "m4s" => Some("segment.m4s"),
         "mp4" => Some("segment.mp4"),
@@ -181,4 +185,13 @@ pub fn content_type(extension: &str) -> &'static str {
         "woff2" => "font/woff2",
         _ => "application/octet-stream",
     }
+}
+
+#[test]
+fn only_maps_can_name_extensionless_initialization_segments() {
+    for uri in ["init", "init?version=2", "dir.v1/init"] {
+        assert_eq!(child_leaf(Child::Map, uri), Some("segment.mp4"));
+        assert_eq!(child_leaf(Child::Segment, uri), None);
+    }
+    assert_eq!(child_leaf(Child::Map, "init.unknown?file=.mp4"), None);
 }

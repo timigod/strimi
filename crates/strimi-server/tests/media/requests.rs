@@ -36,6 +36,12 @@ async fn five_unwatched_titles_are_enough_for_a_friend() {
             "{answer}"
         );
     }
+    assert_eq!(world.stand.calls_to("GET /jf/Items").len(), 5);
+    world
+        .stand
+        .answer("GET /jf/UserItems/Resume", 503, json!({}));
+    assert!(ada.post("/api/requests", ask(6)).await.0 >= 500);
+    world.stand.answer_as_usual("GET /jf/UserItems/Resume");
     let sent = &world.stand.calls_to("POST /seerr/api/v1/request")[0].body;
     assert_eq!(
         *sent,
@@ -167,6 +173,7 @@ async fn a_request_can_be_followed_to_the_end() {
         (&request["phase"], &request["progress"]),
         (&json!("downloading"), &json!(75))
     );
+    assert!((598..=600).contains(&request["secondsLeft"].as_i64().unwrap()));
     assert_eq!(request["canRetry"], false);
     world
         .stand
@@ -336,4 +343,118 @@ async fn saying_a_film_was_seen_does_not_make_room() {
     world.run("DELETE FROM watch_progress");
     assert_eq!(count().await, 4);
     assert_eq!(ada.post("/api/requests", ask(6)).await.0, 201);
+}
+
+#[tokio::test]
+async fn partial_reads_cannot_authorize_a_cancellation() {
+    let world = world().await;
+    let [_, ada, _] = world.people().await;
+    world.asked("Ada", "movie", 1, 30);
+    for (path, answer) in [
+        ("GET /jf/Items", json!({"Items":[],"TotalRecordCount":1})),
+        (
+            "GET /seerr/api/v1/request",
+            json!({"results":[],"pageInfo":{"results":1}}),
+        ),
+        (
+            "GET /radarr/api/v3/queue",
+            json!({"records":[],"totalRecords":1}),
+        ),
+    ] {
+        world.stand.answer(path, 200, answer);
+        let (status, body) = ada.post("/api/requests/cancel", ask(1)).await;
+        assert!(status >= 500, "{path} {status} {body}");
+        assert_eq!(
+            world.one::<i64>("SELECT COUNT(*) FROM external_requesters"),
+            1
+        );
+        world.stand.answer_as_usual(path);
+        if path.contains("seerr") {
+            world
+                .stand
+                .answer(path, 200, json!({"results":[],"pageInfo":{"results":0}}));
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_accepted_request_without_a_reply_keeps_its_requester() {
+    let world = world().await;
+    let [owner, ada, _] = world.people().await;
+    let post = "POST /seerr/api/v1/request";
+    world.stand.answer(post, 503, json!({}));
+    assert!(ada.post("/api/requests", ask(1)).await.0 >= 500);
+    for table in ["pending_requests", "external_requesters", "wishes"] {
+        assert_eq!(
+            world.one::<i64>(&format!("SELECT COUNT(*) FROM {table}")),
+            1
+        );
+    }
+    let order = json!({"id":9,"status":2,"type":"movie","media":{"tmdbId":1,"status":3},"requestedBy":{"id":1}});
+    world.stand.answer(
+        "GET /seerr/api/v1/request",
+        200,
+        json!({"results":[order],"pageInfo":{"results":1}}),
+    );
+    assert_eq!(ada.post("/api/requests", ask(1)).await.0, 201);
+    assert_eq!(world.stand.calls_to(post).len(), 1);
+    assert_eq!(world.one::<i64>("SELECT COUNT(*) FROM pending_requests"), 0);
+    let activity = owner.ok("/api/requests/activity").await;
+    assert!(
+        activity["items"][0]["addedBy"]
+            .as_str()
+            .unwrap()
+            .contains("Ada")
+    );
+}
+
+#[tokio::test]
+async fn an_unavailable_shelf_does_not_block_another_viewers_arrival() {
+    let world = world().await;
+    let [_, ada, ben] = world.people().await;
+    for viewer in [&ada, &ben] {
+        let wish = json!({"mediaType":"movie","tmdbId":1,"enabled":true});
+        assert_eq!(viewer.post("/api/requests/notify", wish).await.0, 200);
+    }
+    world.stand.add([film("one", "Film 1", 1, 1)]);
+    let broken = format!("GET /jf/Items?userId={ADA}");
+    world.stand.answer(&broken, 503, json!({}));
+    assert_eq!(tell_arrivals(&world.app).await.unwrap(), 1);
+    assert_eq!(
+        world.one::<String>(
+            "SELECT name FROM users JOIN wishes ON users.id=wishes.user_id WHERE done_at IS NULL"
+        ),
+        "Ada"
+    );
+    world.stand.answer_as_usual(&broken);
+    assert_eq!(tell_arrivals(&world.app).await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn an_import_on_queue_page_two_prevents_cancellation() {
+    let world = world().await;
+    let [_, ada, _] = world.people().await;
+    world.asked("Ada", "movie", 1, 10);
+    world.stand.answer(
+        "GET /radarr/api/v3/movie",
+        200,
+        json!([{"id":70,"tmdbId":1,"hasFile":false}]),
+    );
+    let queue = "GET /radarr/api/v3/queue";
+    for (page, movie) in [(1, 71), (2, 70)] {
+        world.stand.answer(&format!("{queue}?page={page}"),200,json!({
+            "page":page,"totalRecords":2,"records":[{"id":page,"movieId":movie,"trackedDownloadState":"importing"}]
+        }));
+    }
+    assert_eq!(ada.post("/api/requests/cancel", ask(1)).await.0, 409);
+    assert!(
+        world
+            .stand
+            .calls_to("DELETE /radarr/api/v3/movie/70")
+            .is_empty()
+    );
+    assert_eq!(
+        world.one::<i64>("SELECT COUNT(*) FROM external_requesters"),
+        1
+    );
 }

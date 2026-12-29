@@ -49,6 +49,7 @@ pub struct Report {
     pub item_id: String,
     pub media_source_id: String,
     pub play_session_id: String,
+    pub play_method: Option<String>,
     pub position_ms: i64,
     pub paused: bool,
     pub event: String,
@@ -158,11 +159,11 @@ fn insert(
     db.prepare_cached(
         "INSERT INTO playback_reports (lease_id, step, upstream_user_id, device_id, item_id,
            media_source_id, play_session_id, position_ms, paused, event, watched, saves_place,
-           mark_played, at, at_ms, next_attempt_at)
+           mark_played, at, at_ms, next_attempt_at, generation, play_method)
          SELECT lease_id, ?2, upstream_user_id, device_id, item_id, media_source_id,
-           play_session_id, position_ms, paused, ?3, watched, ?4, watched OR ?5, ?6, ?7, ?6
+           play_session_id, position_ms, paused, ?3, watched, ?4, watched OR ?5, ?6, ?7, ?6, generation, play_method
          FROM watch_leases WHERE lease_id = ?1
-         ON CONFLICT (lease_id, step) DO UPDATE SET
+         ON CONFLICT (lease_id, generation, step) DO UPDATE SET
            media_source_id = excluded.media_source_id, play_session_id = excluded.play_session_id,
            position_ms = excluded.position_ms, paused = excluded.paused, event = excluded.event,
            watched = excluded.watched, saves_place = excluded.saves_place OR saves_place,
@@ -339,7 +340,7 @@ fn next_due(db: &Connection, at: i64) -> Result<Option<Report>> {
         .prepare_cached(
             "SELECT seq, lease_id, revision, attempts, step, upstream_user_id, device_id, item_id,
                media_source_id, play_session_id, position_ms, paused, event, watched,
-               mark_played, saves_place, at, at_ms, strftime('%Y-%m-%dT%H:%M:%SZ', at, 'unixepoch')
+               mark_played, saves_place, at, at_ms, strftime('%Y-%m-%dT%H:%M:%SZ', at, 'unixepoch'), play_method
              FROM playback_reports r
              WHERE next_attempt_at <= ?1 AND NOT EXISTS (
                SELECT 1 FROM playback_reports earlier
@@ -373,6 +374,7 @@ fn next_due(db: &Connection, at: i64) -> Result<Option<Report>> {
                 at_unix: row.get(16)?,
                 at_ms: row.get(17)?,
                 at: row.get(18)?,
+                play_method: row.get(19)?,
             })
         })
         .optional()?)

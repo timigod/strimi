@@ -1,6 +1,6 @@
 //! Watch leases: who is watching what, and the signed addresses they may use.
 
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use axum::{
     Json,
@@ -21,7 +21,7 @@ use crate::{
     reports::{self, Step},
     signing::{SigningKey, active_key},
     tracks::{self, SubtitleKind},
-    upstream::{MediaAttachment, MediaSource, Trickplay, Upstream},
+    upstream::{Item, LibraryItem, MediaAttachment, MediaSource, Trickplay, Upstream},
     util::{is_url_safe, now, now_ms, random_id},
 };
 
@@ -77,6 +77,47 @@ pub struct Lease {
     fonts: Vec<Font>,
     trickplay: Option<Tiles>,
     segments: Vec<Marker>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_episode: Option<NextEpisode>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NextEpisode {
+    item_id: String,
+    title: String,
+    season_number: i64,
+    episode_number: i64,
+}
+
+fn following(current: &Item, episodes: Vec<LibraryItem>) -> Option<NextEpisode> {
+    let here = (i64::from(current.season?), i64::from(current.episode?));
+    episodes
+        .into_iter()
+        .filter_map(|item| {
+            let at = (item.season?, item.number?);
+            if !item.is_episode()
+                || at <= here
+                || at.0 <= 0
+                || at.1 <= 0
+                || item.id == current.id
+                || !is_url_safe(&item.id, 64)
+                || item.is_missing == Some(true)
+                || item.is_virtual_item == Some(true)
+                || item.location_type.as_deref() == Some("Virtual")
+                || item.series_id.is_some() && item.series_id != current.series_id
+                || item.run_time_ticks.is_some_and(|ticks| ticks <= 0)
+            {
+                return None;
+            }
+            Some(NextEpisode {
+                item_id: item.id,
+                title: item.name.unwrap_or_else(|| format!("Episode {}", at.1)),
+                season_number: at.0,
+                episode_number: at.1,
+            })
+        })
+        .min_by_key(|next| (next.season_number, next.episode_number))
 }
 
 #[derive(Serialize)]
@@ -134,11 +175,10 @@ pub struct Minter<'a> {
     pub lease_id: &'a str,
     pub generation: i64,
     pub expires_at: i64,
-    pub rows: Vec<Resource>,
+    pub rows: HashMap<String, Resource>,
 }
 
 pub struct Resource {
-    handle: String,
     kind: Kind,
     upstream_path: String,
 }
@@ -156,8 +196,7 @@ impl Minter<'_> {
             self.expires_at,
             leaf,
         );
-        self.rows.push(Resource {
-            handle,
+        self.rows.entry(handle).or_insert(Resource {
             kind,
             upstream_path,
         });
@@ -169,17 +208,27 @@ pub fn save_resources(
     db: &Connection,
     lease_id: &str,
     generation: i64,
-    rows: &[Resource],
+    rows: &HashMap<String, Resource>,
 ) -> Result<()> {
+    // The playlist may have been fetched before a replacement or stop.
+    let current: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM watch_leases
+        WHERE lease_id = ?1 AND generation = ?2 AND revoked_at IS NULL AND live_until > ?3)",
+        params![lease_id, generation, now()],
+        |row| row.get(0),
+    )?;
+    if !current {
+        return Err(LEASE_GONE);
+    }
     let mut insert = db.prepare_cached(
         "INSERT OR IGNORE INTO lease_resources (lease_id, generation, handle, kind, upstream_path)
          VALUES (?1, ?2, ?3, ?4, ?5)",
     )?;
-    for row in rows {
+    for (handle, row) in rows {
         insert.execute(params![
             lease_id,
             generation,
-            row.handle,
+            handle,
             row.kind.as_str(),
             row.upstream_path
         ])?;
@@ -218,6 +267,105 @@ fn font_extension(attachment: &MediaAttachment) -> Option<&'static str> {
     (unnamed || FONT_TYPES.contains(&mime.as_str())).then_some(extension)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Video {
+    Avc,
+    Hevc,
+    Encode,
+    ToneMap,
+}
+
+fn video(source: &MediaSource, hevc: bool) -> Video {
+    let Some(v) = source.media_streams.iter().find(|s| s.kind == "Video") else {
+        return Video::Encode;
+    };
+    let codec = v.codec.as_deref().unwrap_or_default().to_ascii_lowercase();
+    let profile = v
+        .profile
+        .as_deref()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let hdr = [&v.video_range, &v.video_range_type]
+        .into_iter()
+        .flatten()
+        .any(|range| !matches!(range.to_ascii_lowercase().as_str(), "" | "sdr" | "unknown"));
+    if hdr
+        || v.dv_profile_number.is_some_and(|n| n > 0)
+        || [
+            &v.codec_tag,
+            &v.codec,
+            &v.profile,
+            &v.display_title,
+            &v.title,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|name| {
+            let tag = name.to_ascii_lowercase();
+            ["dvh1", "dvhe", "dolby vision", "dovi"]
+                .iter()
+                .any(|key| tag.contains(key))
+        })
+    {
+        return Video::ToneMap;
+    }
+    let depth = v.bit_depth.unwrap_or(8);
+    match codec.as_str() {
+        "h264" | "avc"
+            if depth <= 8
+                && matches!(
+                    profile.as_str(),
+                    "" | "baseline" | "constrained baseline" | "main" | "high"
+                ) =>
+        {
+            Video::Avc
+        }
+        "hevc" | "h265"
+            if hevc
+                && depth <= 10
+                && matches!(profile.as_str(), "" | "main" | "main 10" | "main10") =>
+        {
+            Video::Hevc
+        }
+        _ => Video::Encode,
+    }
+}
+
+fn select_source<'a>(
+    request: &LeaseRequest,
+    sources: &'a [MediaSource],
+) -> Option<&'a MediaSource> {
+    sources
+        .iter()
+        .filter(|source| {
+            let has = |index: Option<i32>, kind: &str| {
+                index.is_none_or(|i| {
+                    source
+                        .media_streams
+                        .iter()
+                        .any(|s| s.index == i && s.kind == kind)
+                })
+            };
+            has(request.audio_index, "Audio") && has(request.burn_in_index, "Subtitle")
+        })
+        .min_by_key(|source| {
+            let mode = video(source, request.hevc);
+            let must_encode = mode >= Video::Encode
+                || request.burn_in_index.is_some()
+                || source.supports_direct_stream == Some(false)
+                || request.max_bitrate.is_some();
+            (
+                must_encode && source.supports_transcoding == Some(false),
+                mode == Video::ToneMap,
+                mode == Video::Encode,
+                source.supports_direct_stream == Some(false),
+            )
+        })
+}
+
+const VIDEO_FLOOR: u32 = 200_000;
+const AUDIO_FLOOR: u32 = 100_000;
+
 struct Plan<'a> {
     request: &'a LeaseRequest,
     source: &'a MediaSource,
@@ -227,7 +375,46 @@ struct Plan<'a> {
 }
 
 impl Plan<'_> {
+    fn copy_video(&self) -> bool {
+        self.request.burn_in_index.is_none()
+            && video(self.source, self.request.hevc) < Video::Encode
+            && self.source.supports_direct_stream != Some(false)
+            && self.request.max_bitrate.is_none_or(|max| {
+                self.source
+                    .bitrate
+                    .is_some_and(|b| b > 0 && b <= i64::from(max))
+            })
+    }
+
+    fn play_method(&self) -> Option<&'static str> {
+        if !self.copy_video() || self.request.max_bitrate.is_some() {
+            return Some("Transcode");
+        }
+        let audio = self
+            .source
+            .media_streams
+            .iter()
+            .find(|s| s.kind == "Audio" && Some(s.index) == self.audio_index);
+        if audio.is_some_and(|s| {
+            !s.codec
+                .as_deref()
+                .is_some_and(|c| c.eq_ignore_ascii_case("aac"))
+        }) {
+            return Some("Transcode");
+        }
+        if self.source.transcoding_url.is_some() && self.source.supports_direct_stream != Some(true)
+        {
+            return None;
+        }
+        Some("DirectStream")
+    }
+
     fn master_query(&self) -> String {
+        let audio = self
+            .request
+            .max_bitrate
+            .map_or(AUDIO_BITRATE, |max| AUDIO_BITRATE.min(max - VIDEO_FLOOR));
+        let surround = self.request.max_bitrate.is_none();
         let mut query = form_urlencoded::Serializer::new(String::new());
         query
             .append_pair("MediaSourceId", &self.source.id)
@@ -238,15 +425,18 @@ impl Plan<'_> {
             .append_pair("StartTimeTicks", "0")
             .append_pair("EnableAdaptiveBitrateStreaming", "false")
             .append_pair("AudioCodec", "aac")
-            .append_pair("TranscodingMaxAudioChannels", "2")
-            .append_pair("AudioBitrate", &AUDIO_BITRATE.to_string())
+            .append_pair(
+                "TranscodingMaxAudioChannels",
+                if surround { "6" } else { "2" },
+            )
+            .append_pair("AudioBitrate", &audio.to_string())
             .append_pair("BreakOnNonKeyFrames", "true");
-        let hevc = self.request.hevc;
+        let hevc = self.copy_video() && video(self.source, true) == Video::Hevc;
         query
             .append_pair("VideoCodec", if hevc { "hevc,h264" } else { "h264" })
             .append_pair("SegmentContainer", if hevc { "mp4" } else { "ts" });
         if let Some(bitrate) = self.request.max_bitrate {
-            let video = bitrate.saturating_sub(AUDIO_BITRATE).max(200_000);
+            let video = bitrate - audio;
             query.append_pair("VideoBitrate", &video.to_string());
         }
         if let Some(index) = self.audio_index {
@@ -257,8 +447,13 @@ impl Plan<'_> {
         if burn_in.is_some() {
             query
                 .append_pair("SubtitleMethod", "Encode")
-                .append_pair("AlwaysBurnInSubtitleWhenTranscoding", "true")
-                .append_pair("AllowVideoStreamCopy", "false");
+                .append_pair("AlwaysBurnInSubtitleWhenTranscoding", "true");
+        }
+        if !self.copy_video() {
+            query.append_pair("AllowVideoStreamCopy", "false");
+        }
+        if self.request.max_bitrate.is_some() {
+            query.append_pair("AllowAudioStreamCopy", "false");
         }
         query.finish()
     }
@@ -275,7 +470,7 @@ pub async fn create(
     require_item_id(&request.item_id)?;
     if request
         .max_bitrate
-        .is_some_and(|rate| !(300_000..=200_000_000).contains(&rate))
+        .is_some_and(|rate| !(VIDEO_FLOOR + AUDIO_FLOOR..=200_000_000).contains(&rate))
     {
         return Err(Error::bad_request(
             "bad_bitrate",
@@ -292,32 +487,30 @@ pub async fn create(
             Ok(markers.unwrap_or_default())
         },
     )?;
-    let source = info
-        .media_sources
-        .first()
-        .ok_or_else(|| Error::Upstream("the title has no playable file".into()))?;
-
+    if info.media_sources.is_empty() {
+        return Err(Error::Upstream("the title has no playable file".into()));
+    }
+    let source = select_source(&request, &info.media_sources)
+        .ok_or_else(|| Error::bad_request("bad_track", "That track is not in this title."))?;
     let streams = &source.media_streams;
     let audio_index = request
         .audio_index
         .or_else(|| tracks::default_audio(source));
-    let has = |index: i32, kind: &str| {
-        streams
-            .iter()
-            .any(|stream| stream.index == index && stream.kind == kind)
-    };
-    if request
-        .audio_index
-        .is_some_and(|index| !has(index, "Audio"))
-        || request
-            .burn_in_index
-            .is_some_and(|index| !has(index, "Subtitle"))
+    let next_episode = if item.kind == "Episode"
+        && let Some(series) = item.series_id.as_deref().filter(|id| is_url_safe(id, 64))
     {
-        return Err(Error::bad_request(
-            "bad_track",
-            "That track is not in this title.",
-        ));
-    }
+        // An optional suggestion must never hold playback for a full remote timeout.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            upstream.episodes(&viewer, series, None),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .and_then(|items| following(&item, items))
+    } else {
+        None
+    };
 
     let lease_id = match &request.replaces {
         Some(old) if is_url_safe(&old.lease_id, 32) => old.lease_id.clone(),
@@ -347,7 +540,7 @@ pub async fn create(
         lease_id: &lease_id,
         generation,
         expires_at,
-        rows: Vec::new(),
+        rows: HashMap::new(),
     };
     let base = upstream.video_base(item_id);
     let master_url = minter.mint(
@@ -410,6 +603,7 @@ pub async fn create(
         fonts,
         trickplay,
         segments,
+        next_episode,
     };
     let row = LeaseRow {
         session,
@@ -417,6 +611,7 @@ pub async fn create(
         generation,
         item_id,
         media_source_id: source.id.clone(),
+        play_method: plan.play_method(),
         position_ms: place.resume_ms,
         resource_map: resource_map(&lease),
         device_id: plan.device_id.clone(),
@@ -451,13 +646,14 @@ struct LeaseRow {
     generation: i64,
     item_id: String,
     media_source_id: String,
+    play_method: Option<&'static str>,
     position_ms: i64,
     resource_map: String,
     device_id: String,
     play_session_id: String,
     expires_at: i64,
     replaces: bool,
-    rows: Vec<Resource>,
+    rows: HashMap<String, Resource>,
 }
 
 impl LeaseRow {
@@ -482,9 +678,9 @@ impl LeaseRow {
                 "INSERT INTO watch_leases (lease_id, user_id, session_id, user_epoch,
                    session_epoch, item_id, generation, resource_map_json, device_id,
                    play_session_id, created_at, expires_at, live_until, upstream_user_id,
-                   media_source_id, position_ms)
+                   media_source_id, position_ms, play_method)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, MIN(?12, ?11 + ?13),
-                   ?14, ?15, ?16)",
+                   ?14, ?15, ?16, ?17)",
                 params![
                     self.lease_id,
                     self.session.user_id,
@@ -502,6 +698,7 @@ impl LeaseRow {
                     self.session.upstream_user_id,
                     self.media_source_id,
                     self.position_ms,
+                    self.play_method,
                 ],
             )?;
             reports::queue(db, &self.lease_id, Step::Start, now())?;
@@ -526,6 +723,7 @@ impl LeaseRow {
         if !live {
             return Err(if ended { LEASE_ENDED } else { LEASE_GONE });
         }
+        reports::queue(db, &self.lease_id, Step::Stop, at)?;
         if old_play != self.play_session_id {
             queue_stop(db, &self.lease_id)?;
         }
@@ -536,7 +734,7 @@ impl LeaseRow {
         db.execute(
             "UPDATE watch_leases
              SET generation = ?2, resource_map_json = ?3, play_session_id = ?4, expires_at = ?5,
-               live_until = MIN(?5, ?6 + ?7), media_source_id = ?8
+               live_until = MIN(?5, ?6 + ?7), media_source_id = ?8, play_method = ?9
              WHERE lease_id = ?1",
             params![
                 self.lease_id,
@@ -547,9 +745,10 @@ impl LeaseRow {
                 at,
                 LIVE_SECONDS,
                 self.media_source_id,
+                self.play_method,
             ],
         )?;
-        Ok(())
+        reports::queue(db, &self.lease_id, Step::Start, at)
     }
 }
 
@@ -656,7 +855,7 @@ fn trickplay(minter: &mut Minter, base: &str, source_id: &str, tiles: &Trickplay
         height: tiles.height,
         columns: tiles.tile_width,
         rows: tiles.tile_height,
-        count: tiles.thumbnail_count,
+        count: tiles.thumbnail_count.min(sheets.saturating_mul(per_sheet)),
         interval_ms: tiles.interval,
         urls,
     })
@@ -836,13 +1035,58 @@ pub async fn stop(
         .await?;
     app.stops.notify_one();
     app.reports.notify_one();
-    app.finishes.notify_one();
+    app.finishes.notify_waiters();
     Ok(StatusCode::NO_CONTENT)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hevc_decoder_is_not_a_dolby_vision_decoder() {
+        use serde_json::json;
+        let mut request: LeaseRequest =
+            serde_json::from_value(json!({"itemId":"one","hevc":true})).unwrap();
+        let sources: Vec<MediaSource> = serde_json::from_value(json!([
+            {"Id":"dv","MediaStreams":[{"Type":"Video","Index":0,"Codec":"hevc","CodecTag":"dvh1.05"}]},
+            {"Id":"hdr","MediaStreams":[{"Type":"Video","Index":0,"Codec":"hevc","VideoRangeType":"HDR10"}]},
+            {"Id":"sdr","Bitrate":250000,"MediaStreams":[
+                {"Type":"Video","Index":0,"Codec":"hevc","Profile":"Main 10","VideoRange":"SDR"},
+                {"Type":"Audio","Index":1,"Codec":"aac","Channels":6}]}
+        ])).unwrap();
+        let plan = |req: &LeaseRequest, sources: &[MediaSource]| {
+            let source = select_source(req, sources).unwrap();
+            let plan = Plan {
+                request: req,
+                source,
+                audio_index: Some(1),
+                device_id: "tv".into(),
+                play_session_id: "play".into(),
+            };
+            let query: HashMap<String, String> =
+                form_urlencoded::parse(plan.master_query().as_bytes())
+                    .into_owned()
+                    .collect();
+            (plan.play_method(), query)
+        };
+        let (method, query) = plan(&request, &sources);
+        assert_eq!(query["MediaSourceId"], "sdr");
+        assert_eq!(query["TranscodingMaxAudioChannels"], "6");
+        assert_eq!(query["SegmentContainer"], "mp4");
+        assert_eq!(method, Some("DirectStream"));
+        for source in &sources[..2] {
+            let (method, query) = plan(&request, std::slice::from_ref(source));
+            assert_eq!(method, Some("Transcode"));
+            assert_eq!(query["AllowVideoStreamCopy"], "false");
+            assert_eq!(query["VideoCodec"], "h264");
+        }
+        request.max_bitrate = Some(300_000);
+        let (method, query) = plan(&request, &sources);
+        assert_eq!(method, Some("Transcode"));
+        assert_eq!(query["AudioBitrate"], "100000");
+        assert_eq!(query["VideoBitrate"], "200000");
+    }
 
     #[test]
     fn only_font_files_pass() {

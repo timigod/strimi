@@ -293,27 +293,71 @@ impl Upstream {
         Ok(page.items)
     }
 
-    /// Everything this person is part way through, last watched first.
-    pub async fn resumable(&self, viewer: &Viewer) -> Result<Vec<LibraryItem>> {
-        const PAGE: usize = 100;
-        let mut all: Vec<LibraryItem> = Vec::new();
-        loop {
-            let start = all.len().to_string();
-            let limit = PAGE.to_string();
-            let query = [
+    /// An interrupted or inconsistent listing is usable for display, never for
+    /// proving that a title is absent. Follow server-side page caps too.
+    pub async fn library_snapshot(
+        &self,
+        viewer: &Viewer,
+        path: &str,
+        query: &[(&str, &str)],
+    ) -> Result<(Vec<LibraryItem>, bool)> {
+        const SIZE: usize = 500;
+        let mut items = Vec::new();
+        let mut ids = std::collections::HashSet::new();
+        let mut total = None;
+        for _ in 0..100 {
+            let start = items.len().to_string();
+            let limit = SIZE.to_string();
+            let mut params = query.to_vec();
+            params.extend([("startIndex", start.as_str()), ("limit", limit.as_str())]);
+            let request = self.request(viewer, Method::GET, path, &params)?;
+            let page =
+                async { Ok::<Page<LibraryItem>, Error>(Self::send(request).await?.json().await?) }
+                    .await;
+            let page = match page {
+                Ok(page) => page,
+                Err(e) if items.is_empty() => return Err(e),
+                Err(_) => break,
+            };
+            if page.start.is_some_and(|v| v != items.len())
+                || (!items.is_empty() && total != page.total)
+            {
+                break;
+            }
+            total = page.total;
+            let count = page.items.len();
+            let before = items.len();
+            items.extend(page.items.into_iter().filter(|row| {
+                !row.id.is_empty() && !row.kind.is_empty() && ids.insert(row.id.clone())
+            }));
+            if items.len() != before + count || total.is_some_and(|n| items.len() > n) {
+                break;
+            }
+            if total == Some(items.len()) || total.is_none() && count < SIZE {
+                return Ok((items, true));
+            }
+            if count == 0 {
+                break;
+            }
+        }
+        Ok((items, false))
+    }
+
+    pub async fn resume_snapshot(&self, viewer: &Viewer) -> Result<(Vec<LibraryItem>, bool)> {
+        self.library_snapshot(
+            viewer,
+            "UserItems/Resume",
+            &[
                 ("mediaTypes", "Video"),
                 ("includeItemTypes", "Movie,Episode"),
                 ("fields", "ProviderIds"),
-                ("startIndex", start.as_str()),
-                ("limit", limit.as_str()),
-            ];
-            let page = self.library_at(viewer, "UserItems/Resume", &query).await?;
-            let last = page.len() < PAGE;
-            all.extend(page);
-            if last || all.len() >= 20 * PAGE {
-                return Ok(all);
-            }
-        }
+            ],
+        )
+        .await
+    }
+
+    pub async fn resumable(&self, viewer: &Viewer) -> Result<Vec<LibraryItem>> {
+        Ok(self.resume_snapshot(viewer).await?.0)
     }
 
     /// The next episode of each show this person has started.
@@ -357,7 +401,11 @@ impl Upstream {
         if let Some(season) = season {
             query.push(("season", season));
         }
-        self.library_at(viewer, &path, &query).await
+        let (episodes, complete) = self.library_snapshot(viewer, &path, &query).await?;
+        if !complete {
+            return Err(Error::Upstream("incomplete episode list".into()));
+        }
+        Ok(episodes)
     }
 
     /// What one person is watching right now, in any app: items and their shows.
@@ -659,8 +707,11 @@ impl Upstream {
         let request = self.request(viewer, Method::DELETE, "Videos/ActiveEncodings", &query)?;
         let response = request.send().await?;
         // Not found means it already ended.
-        if response.status() != StatusCode::NOT_FOUND {
-            response.error_for_status()?;
+        if !response.status().is_success() && response.status() != StatusCode::NOT_FOUND {
+            return Err(Error::Upstream(format!(
+                "stopping encoding: {}",
+                response.status()
+            )));
         }
         Ok(())
     }
@@ -685,7 +736,9 @@ impl Upstream {
         if report.step != Step::Stop {
             body["IsPaused"] = json!(report.paused);
             body["CanSeek"] = json!(true);
-            body["PlayMethod"] = json!("Transcode");
+            if let Some(method) = &report.play_method {
+                body["PlayMethod"] = json!(method);
+            }
         }
         let path = match report.step {
             Step::Start => "Sessions/Playing",
@@ -725,7 +778,7 @@ impl Upstream {
 
     /// Asks the plugin there to undo one viewing. What it answers says whether
     /// it is worth asking again.
-    pub async fn restore_watch_state(&self, body: &Value) -> Result<StatusCode> {
+    pub async fn restore_watch_state(&self, body: &Value) -> Result<Response> {
         let path = format!("{}Strimi/RestoreWatchState", self.config.base.path());
         let request = self
             .client
@@ -733,7 +786,7 @@ impl Upstream {
             .timeout(RESTORE_TIMEOUT)
             .header(header::AUTHORIZATION, self.authorization())
             .json(body);
-        Ok(request.send().await?.status())
+        Ok(request.send().await?)
     }
 
     async fn post(&self, viewer: &Viewer, path: &str, body: &Value) -> Result<()> {
@@ -803,8 +856,12 @@ fn names_token(pair: &str) -> bool {
 
 #[derive(Deserialize)]
 struct Page<T> {
-    #[serde(rename = "Items", default = "Vec::new")]
+    #[serde(rename = "Items")]
     items: Vec<T>,
+    #[serde(rename = "TotalRecordCount")]
+    total: Option<usize>,
+    #[serde(rename = "StartIndex")]
+    start: Option<usize>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -814,6 +871,7 @@ pub struct Item {
     pub name: String,
     #[serde(rename = "Type", default)]
     pub kind: String,
+    pub series_id: Option<String>,
     pub series_name: Option<String>,
     #[serde(rename = "ParentIndexNumber")]
     pub season: Option<i32>,
@@ -863,6 +921,9 @@ pub struct LibraryItem {
     pub season: Option<i64>,
     #[serde(rename = "IndexNumber")]
     pub number: Option<i64>,
+    pub is_missing: Option<bool>,
+    pub is_virtual_item: Option<bool>,
+    pub location_type: Option<String>,
     pub production_year: Option<i64>,
     pub overview: Option<String>,
     pub run_time_ticks: Option<i64>,
@@ -978,6 +1039,9 @@ pub struct MediaSource {
     #[serde(default)]
     pub media_attachments: Option<Vec<MediaAttachment>>,
     pub default_audio_stream_index: Option<i32>,
+    pub supports_direct_stream: Option<bool>,
+    pub supports_transcoding: Option<bool>,
+    pub transcoding_url: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -987,6 +1051,13 @@ pub struct MediaStream {
     #[serde(rename = "Type")]
     pub kind: String,
     pub codec: Option<String>,
+    pub profile: Option<String>,
+    pub video_range: Option<String>,
+    pub video_range_type: Option<String>,
+    pub codec_tag: Option<String>,
+    pub bit_depth: Option<i32>,
+    #[serde(alias = "DvProfile", alias = "DolbyVisionProfile")]
+    pub dv_profile_number: Option<i32>,
     pub language: Option<String>,
     /// What the file calls the track. Often a note between the people who made it.
     pub title: Option<String>,

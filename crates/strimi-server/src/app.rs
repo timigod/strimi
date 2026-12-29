@@ -48,7 +48,6 @@ pub struct Caches {
     pub shelves: Cache<String, Arc<Shelf>>,
     pub briefs: Cache<Title, Brief>,
     pub genres: Cache<MediaType, Arc<Vec<Genre>>>,
-    pub history: Cache<(), Arc<Vec<Value>>>,
     pub board: Cache<(), Arc<Board>>,
     pub ratings: Cache<Title, Rating>,
     /// Set while the service with the scores wants to be left alone.
@@ -65,7 +64,6 @@ impl Caches {
             shelves: Cache::new(MINUTE / 2, 200),
             briefs: Cache::new(DAY, 2_000),
             genres: Cache::new(DAY, 2),
-            history: Cache::new(5 * MINUTE, 1),
             board: Cache::new(MINUTE / 12, 1),
             ratings: Cache::new(DAY, 5_000),
             resting: Cache::new(MINUTE, 1),

@@ -414,18 +414,34 @@ async fn a_place_is_put_back_later_when_it_does_not_work_now() {
         world.run("UPDATE diary_entries SET restore_after = 0");
     }
     assert_eq!(world.one::<i64>(PENDING), 0, "it was tried often enough");
+    let diary = ada.ok("/api/diary").await;
+    assert_eq!(diary["leftBehind"][0]["id"], id);
+    assert!(diary["leftBehind"][0]["remoteError"].is_string());
 }
 
 #[tokio::test]
 async fn a_place_that_is_gone_is_let_go_of() {
-    for status in [404, 410] {
+    for (status, header, reason, pending) in [
+        (404, false, "", 1),
+        (404, false, "item_not_found", 1),
+        (404, true, "route_missing", 1),
+        (410, false, "user_not_found", 1),
+        (404, true, "item_not_found", 0),
+        (410, true, "user_not_found", 0),
+    ] {
         let world = world().await;
         let (ada, id) = not_hers(&world).await;
-        world.stand.answer(RESTORE, status, json!({}));
+        world
+            .stand
+            .bridge_header
+            .store(header, std::sync::atomic::Ordering::Relaxed);
+        world
+            .stand
+            .answer(RESTORE, status, json!({"reason":reason}));
         ada.post(&format!("/api/diary/{id}/undo"), json!({})).await;
         restore_places(&world.app).await.unwrap();
         assert_eq!(world.stand.calls_to(RESTORE).len(), 1);
-        assert_eq!(world.one::<i64>(PENDING), 0, "{status}");
+        assert_eq!(world.one::<i64>(PENDING), pending, "{status}");
     }
 }
 

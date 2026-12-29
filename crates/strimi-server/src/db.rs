@@ -31,6 +31,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0011_owner_device_limit.sql"),
     include_str!("../migrations/0012_migrate_v1_invites.sql"),
     include_str!("../migrations/0013_other_players.sql"),
+    include_str!("../migrations/0014_delivery.sql"),
 ];
 const READERS: usize = 4;
 

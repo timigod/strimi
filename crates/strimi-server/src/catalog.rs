@@ -550,18 +550,28 @@ impl Catalog {
         Ok(listing)
     }
 
-    async fn search(&self, text: &str) -> Result<Vec<Brief>> {
+    async fn search_page(&self, text: &str, year: Option<&str>, page: i64) -> Result<Listing> {
+        let movie = !self.is_requests && year.is_some();
         let path = if self.is_requests {
             "search"
+        } else if movie {
+            "search/movie"
         } else {
             "search/multi"
         };
-        let mut query = vec![("query", text), ("page", "1")];
+        let page = page.to_string();
+        let mut query = vec![("query", text), ("page", page.as_str())];
         if !self.is_requests {
             query.push(("include_adult", "false"));
         }
+        if let Some(year) = year {
+            query.push(("year", year));
+        }
         let answer: Value = self.remote.get(path, &query).await?;
-        Ok(listing(&answer, None).items)
+        if !answer["results"].is_array() {
+            return Err(UNAVAILABLE);
+        }
+        Ok(listing(&answer, movie.then_some(MediaType::Movie)))
     }
 
     /// Whether TMDB itself is asked, and nobody in between.
@@ -714,12 +724,18 @@ impl App {
                     known.insert(title, brief);
                 } else if self.catalog.is_some() {
                     let app = Arc::clone(self);
-                    under_way.spawn(async move { app.detail(title).await.ok() });
+                    under_way.spawn(async move {
+                        let _turn = app.turns.wait(format!("brief:{}", title.key())).await;
+                        if let Some(brief) = app.caches.briefs.get(&title) {
+                            return Some(brief);
+                        }
+                        Some(app.detail(title).await.ok()?.brief)
+                    });
                 }
             }
             match under_way.join_next().await {
-                Some(Ok(Some(detail))) => {
-                    known.insert(detail.brief.title, detail.brief);
+                Some(Ok(Some(brief))) => {
+                    known.insert(brief.title, brief);
                 }
                 Some(_) => {}
                 None => return known,
@@ -729,13 +745,32 @@ impl App {
 
     /// Titles whose name and year are exactly these.
     pub async fn film_named(&self, name: &str, year: Option<&str>) -> Result<Option<Brief>> {
-        let found = self.require_catalog()?.search(name).await?;
-        Ok(found.into_iter().find(|item| {
-            item.title.is_movie()
-                && item.name.to_lowercase() == name.to_lowercase()
-                && (year.is_none() || item.year.as_deref() == year)
-        }))
+        let catalog = self.require_catalog()?;
+        let mut page = 1;
+        let name_key = name.to_lowercase();
+        loop {
+            let found = catalog.search_page(name, year, page).await?;
+            if let Some(item) = found.items.into_iter().find(|item| {
+                item.title.is_movie()
+                    && item.name.to_lowercase() == name_key
+                    && (year.is_none() || item.year.as_deref() == year)
+            }) {
+                return Ok(Some(item));
+            }
+            if page >= found.total_pages {
+                return Ok(None);
+            }
+            // Do not cache a negative match for a search that ran out of budget.
+            if page >= 5 {
+                return Err(UNAVAILABLE);
+            }
+            page += 1;
+        }
     }
+}
+
+fn partial(ready: i64, total: Option<i64>) -> bool {
+    ready > 0 && total.is_some_and(|count| count > ready)
 }
 
 /// One title in a list, with where it stands here.
@@ -743,6 +778,7 @@ pub fn card(
     brief: &Brief,
     shelf: &Shelf,
     standing: Option<&Standing>,
+    episodes_out: Option<i64>,
     rating: Option<&Rating>,
     added_by: Option<String>,
 ) -> Value {
@@ -759,6 +795,7 @@ pub fn card(
         "inLibrary": shelf.is_watchable(brief.title),
         "itemId": item.map(|item| &item.id),
         "readyEpisodes": item.filter(|_| !brief.title.is_movie()).map(|item| item.episodes),
+        "partial": !brief.title.is_movie() && item.is_some_and(|i| partial(i.episodes, episodes_out.or_else(|| standing.map(|s| s.total)))),
         "requestStatus": standing.map(|standing| standing.progress.phase),
         "ratings": rating,
     });
@@ -850,6 +887,7 @@ pub async fn browse(
     let mut found = catalog.browse(query.kind, genre, page).await?;
     let (mut last, mut total) = (page, found.total_pages);
     let mut ratings = HashMap::new();
+    let mut retry_page = None;
     if let Some(min_score) = min_score {
         if !app.has_ratings() {
             return Err(Error::new(
@@ -862,7 +900,14 @@ pub async fn browse(
         let mut good = Vec::new();
         loop {
             let asks = found.items.iter().map(Ask::from).collect();
-            ratings.extend(app.ratings(asks, GOOD_TIME).await);
+            let remaining = until.saturating_duration_since(Instant::now());
+            let (scores, complete) = app.rating_page(asks, remaining).await;
+            ratings.extend(scores);
+            if !complete {
+                // Do not consume a page whose filter could not be evaluated.
+                retry_page = Some(last);
+                break;
+            }
             good.extend(found.items.into_iter().filter(|item| {
                 let rating: Option<&Rating> = ratings.get(&item.title);
                 rating.and_then(|rating| rating.score) >= Some(min_score)
@@ -872,7 +917,11 @@ pub async fn browse(
                 break;
             }
             // What was found so far is still worth showing.
-            let Ok(next) = catalog.browse(query.kind, genre, last + 1).await else {
+            let remaining = until.saturating_duration_since(Instant::now());
+            let Ok(Ok(next)) =
+                tokio::time::timeout(remaining, catalog.browse(query.kind, genre, last + 1)).await
+            else {
+                retry_page = Some(last + 1);
                 break;
             };
             last += 1;
@@ -893,7 +942,8 @@ pub async fn browse(
         "page": page,
         "totalPages": total,
         // A page of good titles can use up several, so the next one is not always one on.
-        "nextPage": (last < total).then_some(last + 1),
+        "nextPage": retry_page.or((last < total).then_some(last + 1)),
+        "degraded": retry_page.is_some(),
         "items": cards(&app, &session, &found.items, &ratings).await?,
     })))
 }
@@ -907,25 +957,38 @@ async fn cards(
     let viewer = app.viewer(session)?;
     let shelf = app.shelf(&viewer, false).await?;
     let desk = app.desk(false).await?;
-    Ok(items
+    Ok(draw_cards(session, items, ratings, &shelf, &desk))
+}
+
+fn draw_cards(
+    session: &Session,
+    items: &[Brief],
+    ratings: &HashMap<Title, Rating>,
+    shelf: &Shelf,
+    desk: &Desk,
+) -> Vec<Value> {
+    items
         .iter()
         .map(|brief| {
-            let standing = desk.standing(brief.title, &shelf, Some(brief));
+            let standing = desk.standing(brief.title, shelf, Some(brief));
             card(
                 brief,
-                &shelf,
+                shelf,
                 standing.as_ref(),
+                desk.episodes_out(brief.title),
                 ratings.get(&brief.title),
                 desk.added_by(session, brief.title, false),
             )
         })
-        .collect())
+        .collect()
 }
 
 #[derive(Deserialize)]
 pub struct SearchQuery {
     #[serde(default)]
     q: String,
+    #[serde(default)]
+    page: String,
 }
 
 /// Looks in the library and in the catalog, and says each title once. What is
@@ -945,15 +1008,20 @@ pub async fn search(
     }
     let viewer = app.viewer(&session)?;
     let shelf = app.shelf(&viewer, false).await?;
-    let found = match &app.catalog {
-        Some(catalog) => catalog.search(text).await?,
-        None => Vec::new(),
+    let page = optional(&query.page, 1..=MAX_PAGES)?.unwrap_or(1);
+    let (found, degraded) = match &app.catalog {
+        Some(catalog) => match catalog.search_page(text, None, page).await {
+            Ok(found) => (found.items, false),
+            Err(_) => (Vec::new(), true),
+        },
+        None => (Vec::new(), false),
     };
+    let desk = app.desk_within(Duration::from_millis(1200)).await?;
     let wanted = text.to_lowercase();
     let mut seen: HashSet<Title> = found.iter().map(|item| item.title).collect();
     let mut here: Vec<Value> = Vec::new();
     for item in shelf.items() {
-        if here.len() >= 20 || !item.name.to_lowercase().contains(&wanted) {
+        if page > 1 || here.len() >= 20 || !item.name.to_lowercase().contains(&wanted) {
             continue;
         }
         if let Some(title) = item.title
@@ -973,18 +1041,21 @@ pub async fn search(
             "inLibrary": true,
             "itemId": item.id,
             "readyEpisodes": item.title.filter(|title| !title.is_movie()).map(|_| item.episodes),
+            "partial": item.title.is_some_and(|t| !t.is_movie() && partial(item.episodes, desk.episodes_out(t))),
             "requestStatus": null,
             "ratings": null,
         }));
     }
     let asks = found.iter().map(Ask::from).collect();
     let ratings = app.ratings(asks, Duration::from_millis(1_200)).await;
-    let mut items = cards(&app, &session, &found, &ratings).await?;
+    let mut items = draw_cards(&session, &found, &ratings, &shelf, &desk);
     // What can be played now comes first. The catalog's own order is kept otherwise.
     items.sort_by_key(|item| item["inLibrary"] != true);
     let playable = items.partition_point(|item| item["inLibrary"] == true);
     items.splice(playable..playable, here);
-    Ok(Json(json!({ "items": items })))
+    Ok(Json(
+        json!({ "items": items, "degraded": degraded || !shelf.complete }),
+    ))
 }
 
 pub async fn title(

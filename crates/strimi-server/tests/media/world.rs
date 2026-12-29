@@ -59,6 +59,8 @@ pub struct Stand {
     pub sessions: Mutex<Vec<Value>>,
     pub devices: Mutex<Vec<Value>>,
     pub answers: Mutex<HashMap<String, (u16, Value)>>,
+    pub hold_sync: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    pub bridge_header: std::sync::atomic::AtomicBool,
     pub calls: Mutex<Vec<Call>>,
 }
 
@@ -251,7 +253,20 @@ async fn stand_in(
         body: serde_json::from_slice(&body).unwrap_or(Value::Null),
     };
     stand.calls.lock().unwrap().push(call.clone());
-    let set = stand.answers.lock().unwrap().get(&call.what).cloned();
+    if call.what == "POST /bridge/internal/letterboxd/sync" {
+        let wait = stand.hold_sync.lock().unwrap().take();
+        if let Some(wait) = wait {
+            wait.notified().await;
+        }
+    }
+    let set = {
+        let answers = stand.answers.lock().unwrap();
+        call.query
+            .iter()
+            .find_map(|(key, value)| answers.get(&format!("{}?{key}={value}", call.what)))
+            .or_else(|| answers.get(&call.what))
+            .cloned()
+    };
     let (status, body) = match set {
         Some(answer) => answer,
         None if call.what.contains(" /jf/") => stand.media(&call),
@@ -261,7 +276,16 @@ async fn stand_in(
     if status == StatusCode::NO_CONTENT {
         return status.into_response();
     }
-    (status, axum::Json(body)).into_response()
+    let mut response = (status, axum::Json(body)).into_response();
+    if stand
+        .bridge_header
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        response
+            .headers_mut()
+            .insert("x-strimi-bridge", "1".parse().unwrap());
+    }
+    response
 }
 
 async fn listen(app: Router) -> String {

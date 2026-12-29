@@ -5,6 +5,24 @@
 
 use crate::gate::Kind;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Child {
+    Playlist,
+    Map,
+    Segment,
+    Text,
+}
+
+impl Child {
+    pub fn kind(self) -> Kind {
+        match self {
+            Self::Playlist => Kind::Playlist,
+            Self::Map | Self::Segment => Kind::Segment,
+            Self::Text => Kind::Text,
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 #[error("playlist refused: {0}")]
 pub struct Refused(pub &'static str);
@@ -31,7 +49,7 @@ const PLAIN: &[&str] = &[
 /// `mint` gives the signed address for an upstream one, or refuses it.
 pub fn rewrite<E: From<Refused>>(
     text: &str,
-    mut mint: impl FnMut(Kind, &str) -> Result<String, E>,
+    mut mint: impl FnMut(Child, &str) -> Result<String, E>,
 ) -> Result<String, E> {
     let mut lines = text.trim_start_matches('\u{feff}').lines().map(str::trim);
     if lines.next() != Some("#EXTM3U") {
@@ -44,7 +62,7 @@ pub fn rewrite<E: From<Refused>>(
     for line in lines.filter(|line| !line.is_empty()) {
         if !line.starts_with('#') {
             let kind = if std::mem::take(&mut next_is_playlist) {
-                Kind::Playlist
+                Child::Playlist
             } else {
                 segment_kind(line)
             };
@@ -70,9 +88,9 @@ pub fn rewrite<E: From<Refused>>(
                 out.push_str(line);
             }
             "#EXT-X-MEDIA" | "#EXT-X-I-FRAME-STREAM-INF" => {
-                push_with_uri(&mut out, tag, value, Kind::Playlist, &mut mint)?;
+                push_with_uri(&mut out, tag, value, Child::Playlist, &mut mint)?;
             }
-            "#EXT-X-MAP" => push_with_uri(&mut out, tag, value, Kind::Segment, &mut mint)?,
+            "#EXT-X-MAP" => push_with_uri(&mut out, tag, value, Child::Map, &mut mint)?,
             "#EXT-X-KEY" if value.trim() == "METHOD=NONE" => out.push_str(line),
             "#EXT-X-KEY" | "#EXT-X-SESSION-KEY" => {
                 return Err(Refused("encrypted streams are not supported").into());
@@ -84,12 +102,12 @@ pub fn rewrite<E: From<Refused>>(
     Ok(out)
 }
 
-fn segment_kind(uri: &str) -> Kind {
+fn segment_kind(uri: &str) -> Child {
     let path = uri.split(['?', '#']).next().unwrap_or_default();
     if path.to_ascii_lowercase().ends_with(".vtt") {
-        Kind::Text
+        Child::Text
     } else {
-        Kind::Segment
+        Child::Segment
     }
 }
 
@@ -97,8 +115,8 @@ fn push_with_uri<E: From<Refused>>(
     out: &mut String,
     tag: &str,
     value: &str,
-    kind: Kind,
-    mint: &mut impl FnMut(Kind, &str) -> Result<String, E>,
+    kind: Child,
+    mint: &mut impl FnMut(Child, &str) -> Result<String, E>,
 ) -> Result<(), E> {
     out.push_str(tag);
     for (index, (name, value)) in attributes(value)?.into_iter().enumerate() {
@@ -145,7 +163,7 @@ mod tests {
 
     fn run(text: &str) -> Result<String, Refused> {
         rewrite(text, |kind, uri| {
-            Ok(format!("/signed/{}/{}", kind.as_str(), uri.len()))
+            Ok(format!("/signed/{}/{}", kind.kind().as_str(), uri.len()))
         })
     }
 
@@ -171,6 +189,18 @@ mod tests {
             "#EXTM3U\n#EXT-X-MAP:URI=\"/signed/segment/8\"\n#EXTINF:3.0,\n/signed/segment/5\n\
              #EXTINF:3,\n/signed/text/9\n#EXT-X-ENDLIST\n"
         );
+    }
+
+    #[test]
+    fn only_a_map_tag_marks_an_initialization_segment() {
+        let playlist = "#EXTM3U\n#EXT-X-MAP:URI=\"init?version=2\"\n#EXTINF:1,\ninit\n";
+        let mut children = vec![];
+        rewrite::<Refused>(playlist, |kind, uri| {
+            children.push(kind);
+            Ok(uri.to_string())
+        })
+        .unwrap();
+        assert!(children == [Child::Map, Child::Segment]);
     }
 
     #[test]
