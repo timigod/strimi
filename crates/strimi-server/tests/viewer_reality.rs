@@ -1261,6 +1261,349 @@ async fn pending_only_partial_season_refill_can_cancel_and_withdraw_without_down
 }
 
 #[tokio::test]
+async fn pending_only_arrivals_retry_multiuser_and_external_cancel_hold() {
+    // Part 1: Native mode - tell_arrivals stays silent while pending-only partial refill waits,
+    // manual retry ("Check again") after 90s submits the saved pending scope without HTTP 500,
+    // multi-user Season 2 after Ada's Season 1 lets Ben cancel cleanly without leaking quota or
+    // transferring to Ada, and active Season 1 refill + pending Season 2 cancels both cleanly.
+    let d = tempfile::tempdir().unwrap();
+    let w = native(d.path()).await;
+    let [owner, ada, ben] = w.people().await;
+    let db = Connection::open(w.app.config.data_dir.join("acquire.db")).unwrap();
+    let mut rows = show("ferry", "Night Ferry", 9102, 1, 3);
+    let paths: Vec<_> = (1..=3)
+        .map(|ep| {
+            d.path()
+                .join(format!("tv/Night Ferry [tmdbid-9102]/Season 01/ep{ep}.mkv"))
+        })
+        .collect();
+    for (row, path) in rows[2..].iter_mut().zip(&paths) {
+        *row = disk_item(row.clone(), path);
+    }
+    w.stand.add(rows);
+    w.stand.answer(
+        "GET /tmdb/tv/9102",
+        200,
+        json!({
+            "id": 9102,
+            "name": "Night Ferry",
+            "first_air_date": "2020-01-01",
+            "seasons": [
+                {"season_number": 1, "episode_count": 8, "air_date": "2020-01-01"},
+                {"season_number": 2, "episode_count": 6, "air_date": "2021-01-01"}
+            ]
+        }),
+    );
+    w.stand.answer("GET /tmdb/tv/9102/season/1", 503, json!({}));
+    assert!(
+        ada.post(
+            "/api/requests",
+            json!({"mediaType":"tv","tmdbId":9102,"seasons":[1]})
+        )
+        .await
+        .0 >= 500
+    );
+    // 1. tell_arrivals must NOT mark Ada's wish done while pending_requests waits.
+    assert_eq!(
+        strimi_server::requests::tell_arrivals(&w.app)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        w.one::<i64>("SELECT count(*) FROM wishes WHERE tmdb_id=9102 AND done_at IS NULL"),
+        1
+    );
+    // 2. After SEARCH_SECONDS, "Check again" retries pending_requests cleanly without HTTP 500.
+    w.run("UPDATE external_requesters SET added_at=added_at-300 WHERE tmdb_id=9102");
+    let eps: Vec<_> = (1..=8)
+        .map(|ep| json!({"id":91020+ep,"episode_number":ep,"air_date":"2020-01-01"}))
+        .collect();
+    w.stand
+        .answer("GET /tmdb/tv/9102/season/1", 200, json!({"episodes": eps}));
+    let s2_eps: Vec<_> = (1..=6)
+        .map(|ep| json!({"id":910200+ep,"episode_number":ep,"air_date":"2021-01-01"}))
+        .collect();
+    w.stand.answer(
+        "GET /tmdb/tv/9102/season/2",
+        200,
+        json!({"episodes": s2_eps}),
+    );
+    assert_eq!(
+        ada.post(
+            "/api/requests/retry",
+            json!({"mediaType":"tv","tmdbId":9102})
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        w.one::<i64>("SELECT count(*) FROM pending_requests WHERE tmdb_id=9102"),
+        0
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM acquire_seasons WHERE tmdb_id=9102 AND season_number=1",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
+    );
+    // 3. Ada's Season 1 finishes on disk (all 8 episodes ready, done_at set). Ben requests Season 2 during 503.
+    let mut full_rows = show("ferry", "Night Ferry", 9102, 1, 8);
+    for ep in 1..=8 {
+        let p = d
+            .path()
+            .join(format!("tv/Night Ferry [tmdbid-9102]/Season 01/ep{ep}.mkv"));
+        full_rows[ep + 1] = disk_item(full_rows[ep + 1].clone(), &p);
+    }
+    w.stand.items.lock().unwrap().clear();
+    w.stand.add(full_rows);
+    assert_eq!(
+        owner.post("/api/admin/acquire/tick", json!({})).await.0,
+        200
+    );
+    assert_eq!(
+        strimi_server::requests::tell_arrivals(&w.app)
+            .await
+            .unwrap(),
+        1
+    );
+    // 3b. On a show where Ada's Season 1 is already ready (done_at set), Ben requests Season 2 during 503.
+    let mut s1_ready = show("ridge", "Blue Ridge", 9105, 1, 8);
+    let ridge_paths: Vec<_> = (1..=8)
+        .map(|ep| {
+            d.path()
+                .join(format!("tv/Blue Ridge [tmdbid-9105]/Season 01/ep{ep}.mkv"))
+        })
+        .collect();
+    for (row, path) in s1_ready[2..].iter_mut().zip(&ridge_paths) {
+        *row = disk_item(row.clone(), path);
+    }
+    w.stand.add(s1_ready);
+    db.execute_batch(
+        "INSERT INTO acquire_titles(media_type,tmdb_id,title,quality_profile,status,requested_by,created_at,updated_at)
+         VALUES('tv',9105,'Blue Ridge','default','ready','Ada',1,1);
+         INSERT INTO acquire_seasons(tmdb_id,season_number,status,total_episodes,aired_episodes,ready_episodes,updated_at)
+         VALUES(9105,1,'ready',8,8,8,1);",
+    )
+    .unwrap();
+    w.asked("Ada", "tv", 9105, 500);
+    w.run("INSERT INTO wishes SELECT id,'tv',9105,100,200 FROM users WHERE name='Ada'");
+    assert_eq!(
+        owner.post("/api/admin/acquire/tick", json!({})).await.0,
+        200
+    );
+    w.stand.answer(
+        "GET /tmdb/tv/9105",
+        200,
+        json!({
+            "id": 9105,
+            "name": "Blue Ridge",
+            "first_air_date": "2020-01-01",
+            "seasons": [
+                {"season_number": 1, "episode_count": 8, "air_date": "2020-01-01"},
+                {"season_number": 2, "episode_count": 6, "air_date": "2021-01-01"}
+            ]
+        }),
+    );
+    w.stand
+        .answer("GET /tmdb/tv/9105/season/1", 200, json!({"episodes": eps}));
+    w.stand.answer("GET /tmdb/tv/9105/season/2", 503, json!({}));
+    assert!(
+        ben.post(
+            "/api/requests",
+            json!({"mediaType":"tv","tmdbId":9105,"seasons":[2]})
+        )
+        .await
+        .0 >= 500
+    );
+    // tell_arrivals must NOT prematurely resolve Ben's Season 2 wish.
+    assert_eq!(
+        strimi_server::requests::tell_arrivals(&w.app)
+            .await
+            .unwrap(),
+        0
+    );
+    let ben_hub = ben.ok("/api/catalog/tv/9105").await;
+    assert_eq!(ben_hub["request"]["canCancel"], true, "{ben_hub}");
+    assert_eq!(ben_hub["request"]["canWithdraw"], false, "{ben_hub}");
+    assert_eq!(
+        ben.post(
+            "/api/requests/cancel",
+            json!({"mediaType":"tv","tmdbId":9105})
+        )
+        .await,
+        (200, json!({"ok":true}))
+    );
+    assert_eq!(
+        w.one::<i64>("SELECT count(*) FROM pending_requests WHERE tmdb_id=9105"),
+        0
+    );
+    // Ben's attribution, wish, and unwatched quota are all cleared; Ada's attribution remains.
+    assert_eq!(
+        w.one::<String>(
+            "SELECT group_concat(name) FROM users JOIN external_requesters ON id=user_id WHERE tmdb_id=9105"
+        ),
+        "Ada"
+    );
+    assert_eq!(ben.ok("/api/requests/activity").await["unwatchedCount"], 0);
+    // 4. Active Season 1 refill (acquire_titles='ready', season 1='active' 3/8) + pending Season 2:
+    // cancelling stops BOTH the active worker refill and the unsent Season 2 retry.
+    let mut active_rows = show("harbor", "Glass Harbor", 9104, 1, 3);
+    let harbor_paths: Vec<_> = (1..=3)
+        .map(|ep| {
+            d.path().join(format!(
+                "tv/Glass Harbor [tmdbid-9104]/Season 01/ep{ep}.mkv"
+            ))
+        })
+        .collect();
+    for (row, path) in active_rows[2..].iter_mut().zip(&harbor_paths) {
+        *row = disk_item(row.clone(), path);
+    }
+    w.stand.add(active_rows);
+    db.execute_batch(
+        "INSERT INTO acquire_titles(media_type,tmdb_id,title,quality_profile,status,requested_by,created_at,updated_at)
+         VALUES('tv',9104,'Glass Harbor','default','ready','Ada',1,1);
+         INSERT INTO acquire_seasons(tmdb_id,season_number,status,total_episodes,aired_episodes,ready_episodes,updated_at)
+         VALUES(9104,1,'active',8,8,3,1);",
+    )
+    .unwrap();
+    w.asked("Ada", "tv", 9104, 10);
+    w.stand.answer(
+        "GET /tmdb/tv/9104",
+        200,
+        json!({
+            "id": 9104,
+            "name": "Glass Harbor",
+            "first_air_date": "2020-01-01",
+            "seasons": [
+                {"season_number": 1, "episode_count": 8, "air_date": "2020-01-01"},
+                {"season_number": 2, "episode_count": 6, "air_date": "2021-01-01"}
+            ]
+        }),
+    );
+    w.stand
+        .answer("GET /tmdb/tv/9104/season/1", 200, json!({"episodes": eps}));
+    w.stand.answer("GET /tmdb/tv/9104/season/2", 503, json!({}));
+    assert_eq!(
+        owner.post("/api/admin/acquire/tick", json!({})).await.0,
+        200
+    );
+    assert!(
+        ada.post(
+            "/api/requests",
+            json!({"mediaType":"tv","tmdbId":9104,"seasons":[2]})
+        )
+        .await
+        .0 >= 500
+    );
+    assert_eq!(
+        ada.post(
+            "/api/requests/cancel",
+            json!({"mediaType":"tv","tmdbId":9104})
+        )
+        .await,
+        (200, json!({"ok":true}))
+    );
+    assert_eq!(
+        w.one::<i64>("SELECT count(*) FROM pending_requests WHERE tmdb_id=9104"),
+        0
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT status FROM acquire_seasons WHERE tmdb_id=9104 AND season_number=1",
+            [],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "partial"
+    );
+    for path in &harbor_paths {
+        assert_eq!(fs::read(path).unwrap(), b"film");
+    }
+
+    // Part 2: External Seerr/Sonarr mode with partial show already on disk (status=PARTIAL)
+    // and unsent Season 2 pending retry: cancel returns 200 and never DELETEs Seerr media.
+    let ext = World::full().await;
+    let [_, ext_ada, _] = ext.people().await;
+    ext.stand.add(show("ext", "Ext Show", 9103, 1, 2));
+    ext.stand.answer(
+        "GET /seerr/api/v1/tv/9103",
+        200,
+        json!({
+            "id": 9103,
+            "name": "Ext Show",
+            "firstAirDate": "2020-01-01",
+            "seasons": [
+                {"seasonNumber": 1, "episodeCount": 8, "airDate": "2020-01-01"},
+                {"seasonNumber": 2, "episodeCount": 6, "airDate": "2021-01-01"}
+            ],
+            "mediaInfo": {"id": 55, "status": 4, "seasons": [{"seasonNumber": 1, "status": 4}]}
+        }),
+    );
+    ext.stand.answer(
+        "GET /seerr/api/v1/request",
+        200,
+        json!({
+            "pageInfo": {"pages": 1, "results": 1},
+            "results": [{
+                "id": 99,
+                "type": "tv",
+                "status": 2,
+                "requestedBy": {"id": 1, "jellyfinUserId": ADA},
+                "media": {"tmdbId": 9103, "mediaType": "tv", "status": 4},
+                "seasons": [{"seasonNumber": 1, "status": 4}]
+            }]
+        }),
+    );
+    ext.stand
+        .answer("GET /sonarr/api/v3/queue", 200, json!({"records": []}));
+    ext.stand.answer(
+        "GET /sonarr/api/v3/series",
+        200,
+        json!([{
+            "id": 7,
+            "tmdbId": 9103,
+            "title": "Ext Show",
+            "seasons": [{"seasonNumber": 1, "monitored": true, "statistics": {"episodeFileCount": 2, "episodeCount": 8, "totalEpisodeCount": 8}}]
+        }]),
+    );
+    ext.stand
+        .answer("POST /seerr/api/v1/request", 503, json!({}));
+    assert!(
+        ext_ada
+            .post(
+                "/api/requests",
+                json!({"mediaType":"tv","tmdbId":9103,"seasons":[2]})
+            )
+            .await
+            .0
+            >= 500
+    );
+    assert_eq!(
+        ext_ada
+            .post(
+                "/api/requests/cancel",
+                json!({"mediaType":"tv","tmdbId":9103})
+            )
+            .await,
+        (200, json!({"ok":true}))
+    );
+    assert_eq!(
+        ext.one::<i64>("SELECT count(*) FROM pending_requests WHERE tmdb_id=9103"),
+        0
+    );
+    assert!(
+        ext.stand
+            .calls_to("DELETE /seerr/api/v1/media/55")
+            .is_empty()
+    );
+}
+
+#[tokio::test]
 async fn native_refill_preserves_playable_episodes_through_withdrawal_and_cancel() {
     for indexed in [false, true] {
         for downloading in [false, true] {

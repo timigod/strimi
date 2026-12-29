@@ -649,13 +649,40 @@ impl Desk {
         wish.is_some_and(Option::is_none)
     }
 
+    /// Active members currently waiting on an unsettled request for `title`.
+    /// When a new unsent retry runs alongside an already-settled order, members
+    /// whose earlier wish already completed are excluded unless they join again.
+    fn active_waiters(&self, title: Title) -> Vec<&Person> {
+        let active: Vec<&Person> = self
+            .askers(title)
+            .into_iter()
+            .filter(|p| p.is_here)
+            .collect();
+        if self.unsent_pending(title) && !self.has_active_work(title) {
+            let waiting: Vec<&Person> = active
+                .iter()
+                .copied()
+                .filter(|p| {
+                    !self
+                        .wishes
+                        .get(&(p.id.clone(), title))
+                        .is_some_and(Option::is_some)
+                })
+                .collect();
+            if !waiting.is_empty() {
+                return waiting;
+            }
+        }
+        active
+    }
+
     fn shared_by(&self, session: &Session, title: Title) -> bool {
         if session.me.is_owner {
             return false;
         }
-        let askers = self.askers(title);
-        askers.iter().any(|p| p.id == session.user_id)
-            && askers.iter().any(|p| p.is_here && p.id != session.user_id)
+        let waiters = self.active_waiters(title);
+        waiters.iter().any(|p| p.id == session.user_id)
+            && waiters.iter().any(|p| p.id != session.user_id)
     }
 
     /// Only the owner can stop a transfer that someone else still wants.
@@ -663,7 +690,7 @@ impl Desk {
         if session.me.is_owner {
             return true;
         }
-        let mut active = self.askers(title).into_iter().filter(|p| p.is_here);
+        let mut active = self.active_waiters(title).into_iter();
         active.next().is_some_and(|p| p.id == session.user_id) && active.next().is_none()
     }
 
@@ -677,6 +704,28 @@ impl Desk {
             .is_some_and(|seasons| seasons.is_empty() || seasons.contains(&season))
     }
 
+    /// True when a backend order or worker currently has unfinished in-flight work.
+    fn has_active_work(&self, title: Title) -> bool {
+        if let Some(film) = self.film(title)
+            && !film.transfers.is_empty()
+        {
+            return true;
+        }
+        if let Some(show) = self.show(title)
+            && (!show.transfers.is_empty()
+                || show.seasons.iter().any(|s| s.monitored && s.done < s.out))
+        {
+            return true;
+        }
+        let Some(order) = self.order(title) else {
+            return false;
+        };
+        order.refilling
+            || order.publishing
+            || !order.transfers.is_empty()
+            || (!order.failed && !matches!(order.status, PARTIAL | AVAILABLE))
+    }
+
     /// True when at least one active unsent retry row for `title` is not yet
     /// satisfied by an accepted order (including partial-season refills and new seasons).
     fn unsent_pending(&self, title: Title) -> bool {
@@ -686,11 +735,14 @@ impl Desk {
         let Some(order) = self.order(title) else {
             return true;
         };
+        if order.failed {
+            return true;
+        }
         if title.is_movie() {
-            return order.failed;
+            return false;
         }
         if wanted.is_empty() {
-            return order.failed || order.seasons.is_empty();
+            return order.seasons.is_empty();
         }
         wanted.iter().any(|season| !order.seasons.contains(season))
     }
@@ -1742,10 +1794,19 @@ pub async fn retry(
                 json!({ "ok": true, "phase": standing.progress.phase }),
             ));
         }
-        if let Some(native) = &app.acquire {
-            native.retry(title).await?;
-        } else {
-            look_again(&app, &desk, title, &standing).await?;
+        let unsent = desk.unsent_pending(title);
+        let active_work = desk.has_active_work(title);
+        if unsent {
+            retry_pending(&app, &desk.board, title).await?;
+        }
+        if !unsent || active_work {
+            if let Some(native) = &app.acquire {
+                if desk.order(title).is_some() {
+                    native.retry(title).await?;
+                }
+            } else {
+                look_again(&app, &desk, title, &standing).await?;
+            }
         }
         // Only now, so that one that did not get through can be tried again.
         let mut looked = app
@@ -1787,15 +1848,50 @@ async fn look_again(app: &App, desk: &Desk, title: Title, standing: &Standing) -
     Ok(())
 }
 
+async fn retry_pending(app: &App, board: &Board, title: Title) -> Result<()> {
+    let pending = app
+        .db
+        .read(move |db| {
+            let mut query = db.prepare(
+                "SELECT p.user_id, p.seasons, p.expected
+                 FROM pending_requests p JOIN users u ON u.id = p.user_id
+                 WHERE p.media_type = ?1 AND p.tmdb_id = ?2
+                   AND u.revoked_at IS NULL AND u.role <> 'guest'
+                 ORDER BY p.next_attempt_at",
+            )?;
+            let mut rows = query.query(params![title.media_type.as_str(), title.tmdb_id])?;
+            let mut placements = Vec::new();
+            while let Some(row) = rows.next()? {
+                placements.push(Placement {
+                    user_id: row.get(0)?,
+                    title,
+                    seasons: serde_json::from_str(&row.get::<_, String>(1)?)
+                        .map_err(|_| BAD_SEASONS)?,
+                    expected: serde_json::from_str(&row.get::<_, String>(2)?)
+                        .map_err(|_| BAD_SEASONS)?,
+                });
+            }
+            Ok(placements)
+        })
+        .await?;
+    for placement in pending {
+        placement.send(app, Some(board)).await?;
+    }
+    Ok(())
+}
+
 fn transfer_pending(db: &Connection, user: &str, title: Title) -> Result<()> {
     let row = params![user, title.media_type.as_str(), title.tmdb_id];
-    // Copy every unsent scope to the earliest active co-requester before removing the holder.
+    // Copy every unsent scope to the earliest active co-requester still waiting on this request.
     db.execute(
         "WITH successor AS (
             SELECT e.user_id FROM external_requesters e
             JOIN users u ON u.id = e.user_id
+            LEFT JOIN wishes w ON w.user_id = e.user_id
+              AND w.media_type = e.media_type AND w.tmdb_id = e.tmdb_id
             WHERE e.user_id <> ?1 AND e.media_type = ?2 AND e.tmdb_id = ?3
               AND u.revoked_at IS NULL AND u.role <> 'guest'
+              AND w.done_at IS NULL
             ORDER BY e.added_at, e.user_id LIMIT 1
          )
          INSERT INTO pending_requests
@@ -1892,6 +1988,7 @@ pub async fn cancel(
         let status = desk.order(title).map(|order| order.status);
         let fetched = desk.film(title).is_some() || desk.show(title).is_some();
         let unsent = desk.unsent_pending(title);
+        let active_work = desk.has_active_work(title);
         // Nobody else can say whether there are files, so this has to do.
         let said_here = !unsent && !fetched && matches!(status, Some(PARTIAL | AVAILABLE));
         if said_here
@@ -1906,10 +2003,11 @@ pub async fn cancel(
             app.clear_request(title).await?;
             return Ok(Json(json!({ "ok": true })));
         }
-        // An unsent retry alongside an already-ready order cancels only the unsent retry
-        // without tearing down the existing season's files.
-        if unsent && status == Some(AVAILABLE) {
-            app.clear_pending(title).await?;
+        // When only an unsent retry is pending alongside already-settled media
+        // (native or external), clear the unsent retry and its pending waiters
+        // without touching existing files, prior orders, or earlier requesters.
+        if unsent && (!active_work || app.acquire.is_none() && shelf.is_watchable(title)) {
+            app.clear_pending_waiters(title).await?;
             return Ok(Json(json!({ "ok": true })));
         }
         if let Some(native) = &app.acquire {
@@ -1958,12 +2056,29 @@ impl App {
         Ok(rows > 0)
     }
 
-    async fn clear_pending(&self, title: Title) -> Result<()> {
+    async fn clear_pending_waiters(&self, title: Title) -> Result<()> {
         self.db
             .write(move |db| {
+                let row = params![title.media_type.as_str(), title.tmdb_id];
                 db.execute(
                     "DELETE FROM pending_requests WHERE media_type = ?1 AND tmdb_id = ?2",
-                    params![title.media_type.as_str(), title.tmdb_id],
+                    row,
+                )?;
+                db.execute(
+                    "DELETE FROM external_requesters
+                     WHERE media_type = ?1 AND tmdb_id = ?2
+                       AND NOT EXISTS (
+                         SELECT 1 FROM wishes w
+                         WHERE w.user_id = external_requesters.user_id
+                           AND w.media_type = external_requesters.media_type
+                           AND w.tmdb_id = external_requesters.tmdb_id
+                           AND w.done_at IS NOT NULL
+                       )",
+                    row,
+                )?;
+                db.execute(
+                    "DELETE FROM wishes WHERE media_type = ?1 AND tmdb_id = ?2 AND done_at IS NULL",
+                    row,
                 )?;
                 Ok(())
             })
@@ -2079,17 +2194,7 @@ pub async fn tell_arrivals(app: &Arc<App>) -> Result<usize> {
     let wishers = app.db.read(unresolved).await?;
     let mut arrived = 0;
     if !wishers.is_empty() {
-        // Standing needs only the live board and the unresolved titles.
-        let board = app.board(false).await;
-        let desk = Desk {
-            board,
-            people: vec![],
-            asks: HashMap::new(),
-            wishes: HashMap::new(),
-            withdrawn: HashMap::new(),
-            looked_for: app.looked_for(),
-            pending: HashMap::new(),
-        };
+        let desk = app.desk(false).await?;
         for ((user, account), titles) in wishers {
             let viewer = Viewer {
                 user_id: account.or_else(|| app.config.upstream.as_ref()?.user_id.clone()),
