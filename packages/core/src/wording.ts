@@ -47,14 +47,22 @@ export const boldParts = (text: string): { text: string; bold: boolean }[] =>
 const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December']
 const DAY_MS = 86_400_000
 const dayNumber = (day: string): number => Math.round(Date.parse(day.slice(0, 10)) / DAY_MS)
+/** A day that is not in the calendar turns into another one, or into none. */
+const isDay = (day: string): boolean => new Date(`${day}T00:00:00Z`).toJSON()?.slice(0, 10) === day
 
-/** A day as somebody would say it. `today` is a day too, such as `2026-12-29`. */
-export function dayWords(day: string, today: string): string {
+/**
+ * A day as somebody would say it. `today` is a day too, such as `2026-12-29`.
+ * Other sites write theirs in words already, and those stay as they are.
+ */
+export function dayWords(text: string, today: string): string {
+  const said = text.trim()
+  const day = /^(\d{4}-\d{2}-\d{2})(?:T|$)/.exec(said)?.[1]
+  if (!day || !isDay(day)) return said
   const ago = dayNumber(today) - dayNumber(day)
   if (ago === 0) return 'Today'
   if (ago === 1) return 'Yesterday'
   if (ago === -1) return 'Tomorrow'
-  const [year, month, date] = day.slice(0, 10).split('-').map(Number) as [number, number, number]
+  const [year, month, date] = day.split('-').map(Number) as [number, number, number]
   const words = `${date} ${MONTHS[month - 1]}`
   return year === Number(today.slice(0, 4)) ? words : `${words} ${year}`
 }

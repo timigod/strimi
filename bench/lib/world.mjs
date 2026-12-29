@@ -142,7 +142,10 @@ export function told(title, more = false) {
   }
 }
 
-/** What the critics wrote, with one quote that gives the end away. */
+/**
+ * What the critics wrote, with one quote that gives the end away. Rotten
+ * Tomatoes says when in words, and the bridge passes them on as they are.
+ */
 export function criticsOf(title, season) {
   const [metacritic, tomatoes] = title.scores ?? []
   const link = `https://example.com/${slug(title.name)}`
@@ -161,8 +164,8 @@ export function criticsOf(title, season) {
     rottenTomatoes: tomatoes === undefined ? none : {
       status: 'ok', url: link, ...which, consensus: `Carried by its cast and a wonderful sense of place, ${title.name} rewards a quiet evening.`,
       critics: [
-        row(undefined, undefined, 'POSITIVE', 'Northern Post', 'Aline Duarte', 'The best use of silence in a film this year.', { rating: '4.5/5', topCritic: true }),
-        row(undefined, undefined, 'NEGATIVE', 'Frame by Frame', 'Otis Reed', 'All mood. I kept waiting for the story to turn up.', { rating: '2/5' }),
+        row(undefined, undefined, 'POSITIVE', 'Northern Post', 'Aline Duarte', 'The best use of silence in a film this year.', { rating: '4.5/5', topCritic: true, date: 'Yesterday' }),
+        row(undefined, undefined, 'NEGATIVE', 'Frame by Frame', 'Otis Reed', 'All mood. I kept waiting for the story to turn up.', { rating: '2/5', date: 'Dec 3, 2026' }),
       ],
       audience: [row(4.5, 'positive', 'POSITIVE', undefined, 'Maren', 'When it turns out he was the passenger all along, I gasped.', { spoiler: true, verified: true })],
     },

@@ -47,6 +47,14 @@ describe('days', () => {
   ])('%s is %s', (day, words) => {
     expect(dayWords(day, '2026-12-29')).toBe(words)
   })
+  it.each([
+    ['Yesterday', 'Yesterday'], ['Today', 'Today'], ['Dec 3, 2026', 'Dec 3, 2026'], [' 2 days ago\n', '2 days ago'], ['', ''],
+    [' 2026-12-28 ', 'Yesterday'], ['2024-02-29', '29 February 2024'], ['2026-02-29', '2026-02-29'], ['2026-02-30', '2026-02-30'],
+    ['2026-04-31', '2026-04-31'], ['2026-13-01', '2026-13-01'], ['2026-00-10', '2026-00-10'], ['2026-12-00', '2026-12-00'], ['2026-12-32', '2026-12-32'],
+    ['2026-12-3', '2026-12-3'], ['2026-12-281', '2026-12-281'], ['On 2026-12-28', 'On 2026-12-28'], ['2026-12-28 or so', '2026-12-28 or so'],
+  ])('%j from another site is said as %j', (text, words) => {
+    expect(dayWords(text, '2026-12-29')).toBe(words)
+  })
   it('are named by month', () => {
     const months = Array.from({ length: 12 }, (_, index) => dayWords(`2024-${String(index + 1).padStart(2, '0')}-09`, '2026-12-29'))
     expect(months).toEqual(['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'].map((month) => `9 ${month} 2024`))
@@ -54,6 +62,7 @@ describe('days', () => {
   it('cross a year', () => {
     expect(dayWords('2026-12-31', '2027-01-01')).toBe('Yesterday')
     expect(dayWords('2026-12-30', '2027-01-01T08:00:00Z')).toBe('30 December 2026')
+    expect(dayWords('2026-12-31', '2027-01-01T20:00:00Z')).toBe('Yesterday')
   })
 })
 
