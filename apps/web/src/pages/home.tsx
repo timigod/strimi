@@ -10,7 +10,7 @@ import { afterWatching, attempt, every, useApi } from '../ui/data.ts'
 import type { Answer } from '../ui/data.ts'
 import { Dialog } from '../ui/dialog.tsx'
 import type { DialogHandle } from '../ui/dialog.tsx'
-import { EntryEditor, Stars } from '../ui/diary-entry.tsx'
+import { EntryEditor, Stars, takeOut } from '../ui/diary-entry.tsx'
 import type { EditorHandle } from '../ui/diary-entry.tsx'
 import { Close, Play } from '../ui/icons.tsx'
 import { play } from '../ui/play.ts'
@@ -139,15 +139,8 @@ function HowWasIt(props: { film: Entry; diary: Answer<Diary> }): JSX.Element {
     await props.diary.refresh()
   }
   const rate = (rating: number | null): void => {
-    const { film, diary } = props
-    void change({ rating }).then(() => toast(`${film.title}: ${rating} of 5`, { label: 'Say more', run: () => editor.open({ ...film, rating }) }))
-    void diary
-  }
-  const notMe = async (): Promise<void> => {
-    const { id } = props.film
-    if (!(await attempt(() => call('POST', `/diary/${id}/undo`, {})))) return
-    await props.diary.refresh()
-    toast('Taken out of your diary', { label: 'Undo', run: () => void attempt(() => call('POST', `/diary/${id}/restore`, {})).then(props.diary.refresh) })
+    const film = { ...props.film, rating }
+    void change({ rating }).then(() => toast(`${film.title}: ${rating} of 5`, { label: 'Say more', run: () => editor.open(film) }))
   }
   return (
     <section class="how-was-it" aria-label={`How was ${props.film.title}?`}>
@@ -156,7 +149,7 @@ function HowWasIt(props: { film: Entry; diary: Answer<Diary> }): JSX.Element {
       <Stars value={props.film.rating} onChange={rate} />
       <div class="buttons">
         <button class="link" type="button" onClick={() => editor.open(props.film)}>Write about it</button>
-        <button class="link" type="button" onClick={notMe}>Not me</button>
+        <button class="link" type="button" onClick={() => void takeOut(props.film, props.diary.refresh)}>Not me</button>
       </div>
       <button class="round" type="button" aria-label="Close" onClick={() => void change({})}><Close /></button>
       <EntryEditor ref={(handle) => (editor = handle)} onSaved={() => void props.diary.refresh()} />
@@ -179,10 +172,12 @@ function KeepWatching(props: { home: Answer<HomeAnswer> }): JSX.Element {
     run: () => void attempt(() => call('POST', '/me/continue-watching/undo', { operationId })).then(props.home.refresh),
   })
   const remove = async (going: Going): Promise<void> => {
-    const done = await attempt(() => call<{ operationId: string | null }>('POST', `/me/continue-watching/${going.itemId}/remove`, {}))
+    // Once the list is fetched again, `going` is whichever title took this place.
+    const { itemId, title } = going
+    const done = await attempt(() => call<{ operationId: string | null }>('POST', `/me/continue-watching/${itemId}/remove`, {}))
     if (!done) return
     await props.home.refresh()
-    toast(`${going.title} removed`, done.operationId ? undo(done.operationId) : undefined)
+    toast(`${title} removed`, done.operationId ? undo(done.operationId) : undefined)
   }
   const ask = async (): Promise<void> => {
     const answer = await attempt(() => call<Preview>('GET', '/me/continue-watching/clear-preview'))
