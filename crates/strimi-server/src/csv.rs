@@ -4,9 +4,15 @@
 /// keeps it a text.
 const RISKY: &[char] = &['=', '+', '-', '@', '\t', '\r', '\n'];
 
+/// Quote marks that are there already do not count. Otherwise nobody could tell
+/// them from the one that `field` puts in front.
+fn is_risky(text: &str) -> bool {
+    text.trim_start_matches('\'').starts_with(RISKY)
+}
+
 /// One field, safe to open in a spreadsheet.
 pub fn field(text: &str) -> String {
-    let safe = if text.starts_with(RISKY) {
+    let safe = if is_risky(text) {
         format!("'{text}")
     } else {
         text.to_owned()
@@ -25,7 +31,7 @@ pub fn row<S: AsRef<str>>(fields: &[S]) -> String {
 /// Takes off the quote mark that `field` put in front, and no other.
 fn unguard(text: String) -> String {
     match text.strip_prefix('\'') {
-        Some(rest) if rest.starts_with(RISKY) => rest.to_owned(),
+        Some(rest) if is_risky(rest) => rest.to_owned(),
         _ => text,
     }
 }
@@ -84,6 +90,7 @@ mod tests {
             ("\r\nx", "\"'\r\nx\""),
             ("say \"hi\"", "\"say \"\"hi\"\"\""),
             ("'71", "'71"),
+            ("'=x", "''=x"),
         ] {
             assert_eq!(field(text), expected);
         }
@@ -99,6 +106,8 @@ mod tests {
                 "One, two\n\"three\"\r\nfour",
             ],
             vec!["", "'71", "-"],
+            vec!["'=x", "''+1", "'@a, b"],
+            vec!["'", "''", "'-"],
         ];
         let text: String = rows.iter().map(|fields| row(fields)).collect();
         assert_eq!(parse(&text).unwrap(), rows);
