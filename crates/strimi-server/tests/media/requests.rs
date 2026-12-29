@@ -1,5 +1,5 @@
 use serde_json::{Value, json};
-use strimi_server::requests::tell_arrivals;
+use strimi_server::{diary::write_down, requests::tell_arrivals};
 
 use crate::world::{ADA, HOUR, Place, World, code, each, film};
 
@@ -309,4 +309,31 @@ async fn without_another_program_a_request_is_a_wish() {
     assert_eq!(ada.post("/api/requests", seasons).await.0, 400);
     let (status, answer) = ada.post("/api/requests/cancel", ask(1)).await;
     assert_eq!((status, code(&answer)), (200, ""));
+}
+
+#[tokio::test]
+async fn saying_a_film_was_seen_does_not_make_room() {
+    let world = world().await;
+    let [_, ada, _] = world.people().await;
+    for id in 1..=5 {
+        assert_eq!(ada.post("/api/requests", ask(id)).await.0, 201);
+    }
+    let seen = json!({ "tmdbId": 1, "title": "Film 1" });
+    assert_eq!(ada.post("/api/diary", seen).await.0, 201);
+    let count = async || ada.ok("/api/requests/activity").await["unwatchedCount"].clone();
+    assert_eq!(count().await, 5);
+    let (status, answer) = ada.post("/api/requests", ask(6)).await;
+    assert_eq!((status, &answer["code"]), (409, &json!("unwatched_limit")));
+
+    // Playing it to the end here does, also once the place in it is forgotten.
+    world.stand.add([film("one", "Film 1", 1, 1)]);
+    world.app.caches.shelves.clear();
+    let lease = world.watching("Ada", "one");
+    let end = json!({ "leaseId": lease, "generation": 1, "title": "Film 1",
+        "positionMs": 119 * 60_000, "durationMs": 120 * 60_000 });
+    assert_eq!(ada.post("/api/watch/progress", end).await.0, 204);
+    write_down(&world.app).await.unwrap();
+    world.run("DELETE FROM watch_progress");
+    assert_eq!(count().await, 4);
+    assert_eq!(ada.post("/api/requests", ask(6)).await.0, 201);
 }

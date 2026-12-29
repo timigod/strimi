@@ -697,7 +697,8 @@ struct Waiting {
 
 impl App {
     /// Every title somebody has started, in any app. Clearing one from
-    /// Continue Watching does not take that back.
+    /// Continue Watching does not take that back. Only playing counts: saying
+    /// that a film was seen does not.
     async fn started(
         &self,
         session: &Session,
@@ -720,7 +721,8 @@ impl App {
                         "SELECT media_type, tmdb_id FROM continue_dismissals
                            WHERE user_id = ?1 AND tmdb_id IS NOT NULL
                          UNION SELECT media_type, tmdb_id FROM diary_entries
-                           WHERE user_id = ?1 AND undone_at IS NULL",
+                           WHERE user_id = ?1 AND undone_at IS NULL
+                             AND play_session_id IS NOT NULL",
                     )?
                     .query_map([&user_id], |row| {
                         Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
