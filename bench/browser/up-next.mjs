@@ -1,4 +1,4 @@
-import { openSettings, tooLow } from './walk.mjs'
+import { openPage, openSettings, openTitle, tooLow } from './walk.mjs'
 import { choose, panel, press, until } from './one-thing.mjs'
 
 const episode = (number) => 'e' + String(number).padStart(31, '0')
@@ -203,7 +203,10 @@ export async function autoplaySetting(run) {
   }))
   await toggle.evaluate((control) => control.scrollIntoView({ block: 'center' }))
   await shot('dark-play-next-setting')
-  await page.goto(origin + show)
+  const stored = (await run.api('GET', '/api/preferences')).body
+  check('the server remembers both choices', stored.autoPlayNext === false && stored.subtitles.weight === 'bold')
+  await openPage(run, 'Home')
+  await openTitle(page, 'Night Ferry')
   await page.locator('.episode').first().click()
   await playing(page, 1)
   await jump(page, 20.1)
