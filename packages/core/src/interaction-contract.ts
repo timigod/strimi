@@ -15,8 +15,8 @@ export const SHELL = {
 /** These elements are made once and stay the same objects for the page's life. */
 export const PERMANENT_ELEMENTS = ['video', 'canvas'] as const
 
-/** Toasts live in the browser's top layer, above any open dialog. */
-export const TOASTS = { popover: 'manual', visibleMs: 4_000, atOnce: 3 } as const
+/** Toasts live in the browser's top layer, above any open dialog. One that offers something stays longer. */
+export const TOASTS = { popover: 'manual', visibleMs: 4_000, withActionMs: 9_000, atOnce: 3 } as const
 
 export interface Viewport {
   innerHeight: number

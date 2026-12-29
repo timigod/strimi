@@ -10,6 +10,9 @@
     "./abr": "./src/abr.ts",
     "./subtitles": "./src/subtitles.ts",
     "./interaction-contract": "./src/interaction-contract.ts",
-    "./way-out": "./src/way-out.ts"
+    "./way-out": "./src/way-out.ts",
+    "./choosing": "./src/choosing.ts",
+    "./routes": "./src/routes.ts",
+    "./wording": "./src/wording.ts"
   }
 }

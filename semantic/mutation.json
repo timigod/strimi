@@ -29,6 +29,21 @@
       "source": "packages/core/src/way-out.ts",
       "tests": ["packages/core/test/way-out.test.ts"],
       "runner": "vitest"
+    },
+    "choosing": {
+      "source": "packages/core/src/choosing.ts",
+      "tests": ["packages/core/test/choosing.test.ts"],
+      "runner": "vitest"
+    },
+    "routes": {
+      "source": "packages/core/src/routes.ts",
+      "tests": ["packages/core/test/routes.test.ts"],
+      "runner": "vitest"
+    },
+    "wording": {
+      "source": "packages/core/src/wording.ts",
+      "tests": ["packages/core/test/wording.test.ts"],
+      "runner": "vitest"
     }
   }
 }
