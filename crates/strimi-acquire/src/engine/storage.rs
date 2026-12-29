@@ -103,6 +103,9 @@ pub(super) fn remove_stage(cfg: &AcquireConfig, j: &Job) -> Result<()> {
 }
 
 fn file_map(files: &[CloudFile], budget: u64, root: &Path) -> Result<Vec<(u64, u64, PathBuf)>> {
+    for file in files {
+        importer::check_companion(Path::new(&file.name))?;
+    }
     let mut plan = Vec::new();
     let mut remaining = budget;
     let mut ids = BTreeSet::new();
@@ -199,4 +202,33 @@ fn pack_paths_separate_identical_names_before_io() {
     assert!(file_map(&files, 19, root).is_err());
     files.push(file(3, "../unsafe.mkv"));
     assert!(file_map(&files, 30, root).is_err());
+}
+
+#[test]
+fn cloud_manifest_checks_every_companion_before_selecting_a_video() {
+    let file = |id, name: &str| CloudFile {
+        id,
+        name: name.into(),
+        size: 10,
+    };
+    let root = Path::new("private");
+    let mut files = vec![
+        file(1, "Film.mkv"),
+        file(2, "poster.jpg"),
+        file(3, "Film.en.srt"),
+    ];
+    assert_eq!(file_map(&files, 10, root).unwrap().len(), 1);
+    for name in [
+        "Sample/codec.eXe",
+        "play.lnk",
+        "install.PS1",
+        "film.rar",
+        "extra/.zip",
+    ] {
+        files.push(file(4, name));
+        assert!(
+            matches!(file_map(&files,10,root),Err(Error::NotImportable(s)) if s=="suspect companion file")
+        );
+        files.pop();
+    }
 }

@@ -2,6 +2,7 @@
 //! adapters and calls tick periodically. Times in SQLite are Unix seconds.
 //! Ready means playable. Missing episodes continue in the background.
 mod lifecycle;
+mod replacement;
 mod storage;
 use crate::{
     AcquireConfig, Error, Result,
@@ -24,6 +25,8 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
 };
+
+const STALL_SECONDS: i64 = 900;
 
 /// The map in target must describe the full catalogue, including unaired
 /// episodes. The requested subset is selected separately on each pass.
@@ -176,8 +179,12 @@ struct Job {
     bulk: bool,
     cleanup: bool,
     budget: u64,
+    retry_at: i64,
 }
 impl Job {
+    fn parked(&self) -> bool {
+        matches!(self.status.as_str(), "stalled" | "mismatch")
+    }
     fn in_flight(&self) -> bool {
         matches!(
             self.status.as_str(),
@@ -356,7 +363,7 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
         {
             return Err(Error::NotFound("title".into()));
         }
-        tx.execute("UPDATE acquire_transfers SET status='stopping',updated_at=?3 WHERE media_type=?1 AND tmdb_id=?2 AND status IN ('queued','downloading','extracting','submitting','reconciling','verifying','holding')",params![kind.as_str(),id,now])?;
+        tx.execute("UPDATE acquire_transfers SET status='stopping',updated_at=?3 WHERE media_type=?1 AND tmdb_id=?2 AND status IN ('queued','downloading','extracting','submitting','reconciling','verifying','holding','stalled','mismatch')",params![kind.as_str(),id,now])?;
         if kind == MediaType::Tv {
             tx.execute("UPDATE acquire_seasons SET status=?2,active_job_id=NULL,updated_at=?3 WHERE tmdb_id=?1 AND status!='evicted'",params![id,status,now])?;
         }
@@ -367,7 +374,7 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
         Ok(())
     }
     fn jobs(&self) -> Result<Vec<Job>> {
-        let mut stmt=self.db.prepare("SELECT id,media_type,tmdb_id,season_number,release_guid,release_title,backend,remote_id,episodes,status,correlation,absences,bulk,cleanup,budget FROM acquire_transfers WHERE cleanup=1 OR status IN ('queued','downloading','extracting','stopping','submitting','reconciling','verifying','holding') ORDER BY coalesce(episode_number,0),id")?;
+        let mut stmt=self.db.prepare("SELECT id,media_type,tmdb_id,season_number,release_guid,release_title,backend,remote_id,episodes,status,correlation,absences,bulk,cleanup,budget,retry_at FROM acquire_transfers WHERE cleanup=1 OR status IN ('queued','downloading','extracting','stopping','submitting','reconciling','verifying','holding','stalled','mismatch') ORDER BY coalesce(episode_number,0),id")?;
         let mut rows = stmt.query([])?;
         let mut jobs = vec![];
         while let Some(r) = rows.next()? {
@@ -388,6 +395,7 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
                 bulk: r.get(12)?,
                 cleanup: r.get(13)?,
                 budget: r.get::<_, i64>(14)? as u64,
+                retry_at: r.get(15)?,
             })
         }
         Ok(jobs)
@@ -395,6 +403,31 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
 
     /// A failure in one backend or one title leaves other work runnable.
     pub async fn tick(&mut self) -> Result<TickReport> {
+        let result = self.run_tick().await;
+        let now = (self.clock)();
+        let tx = self.db.transaction()?;
+        let success = result
+            .as_ref()
+            .is_ok_and(|r| r.errors.is_empty() && r.failed == 0);
+        if success {
+            db::put(&tx, "last_success_at", &now.to_string(), now)?;
+            db::put(&tx, "consecutive_errors", "0", now)?;
+        } else {
+            tx.execute(
+                "INSERT OR IGNORE INTO acquire_meta VALUES('last_success_at','0',?)",
+                [now],
+            )?;
+            tx.execute(
+                "INSERT INTO acquire_meta VALUES('consecutive_errors','1',?1)
+                ON CONFLICT(key) DO UPDATE SET value=value+1,updated_at=?1",
+                [now],
+            )?;
+        }
+        tx.commit()?;
+        result
+    }
+
+    async fn run_tick(&mut self) -> Result<TickReport> {
         let mut report = TickReport::default();
         let now = (self.clock)();
         if let Some(saved) = db::get(&self.db, "retention_pending")? {
@@ -449,7 +482,14 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
     }
 
     async fn poll(&mut self, now: i64, report: &mut TickReport) -> Result<()> {
-        let jobs = self.jobs()?;
+        // Expire the slot even when the backend is unreachable or a local
+        // file copy keeps failing. Parked work still owns its reservation.
+        self.db.execute("UPDATE acquire_transfers SET status=CASE WHEN status='verifying'
+            THEN 'mismatch' ELSE 'stalled' END
+            WHERE status IN ('queued','downloading','extracting','submitting','reconciling','verifying')
+            AND coalesce(last_progress_at,created_at)<=?", [now.saturating_sub(STALL_SECONDS)])?;
+        let mut jobs = self.jobs()?;
+        jobs.retain(|j| j.status != "holding" && (!j.parked() || j.retry_at <= now));
         let mut remote = BTreeMap::new();
         let mut observed = BTreeSet::new();
         if jobs.iter().any(|j| j.backend == "sabnzbd")
@@ -489,8 +529,8 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
                 self.cleaned(&j)?;
                 continue;
             }
-            if j.status == "holding" {
-                continue;
+            if j.status == "stalled" {
+                self.backoff(j.id, now)?;
             }
             if !j.cleanup && j.status != "stopping" && self.has_manifest(j.id)? {
                 match self.confirm(&j, now).await {
@@ -549,7 +589,7 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
                         "remote job absent on three complete polls".into(),
                     ));
                 } else {
-                    self.db.execute("UPDATE acquire_transfers SET absences=absences+1,status=CASE WHEN status='stopping' THEN status ELSE 'reconciling' END,updated_at=? WHERE id=?",params![now,j.id])?;
+                    self.db.execute("UPDATE acquire_transfers SET absences=absences+1,status=CASE WHEN status IN ('stopping','stalled','mismatch') THEN status ELSE 'reconciling' END,updated_at=? WHERE id=?",params![now,j.id])?;
                 }
                 continue;
             };
@@ -570,14 +610,19 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
                         j.status = "failed".into();
                     }
                     TransferStatus::Completed { path } => {
+                        self.progress(&j, "extracting", Some(1.0), now)?;
                         match self.import(&j, slot, path.clone(), now).await {
                             Ok(false) => continue,
                             Ok(true) => {
                                 report.imported += 1;
                                 j.status = "completed".into();
                             }
-                            Err(Error::NotImportable(_) | Error::UnsafePath(_)) => {
-                                self.finish(&j, "failed", Some("unverified files"), now)?;
+                            Err(e @ (Error::NotImportable(_) | Error::UnsafePath(_))) => {
+                                let reason = match &e {
+                                    Error::NotImportable(reason) => reason.as_str(),
+                                    _ => "unsafe path",
+                                };
+                                self.finish(&j, "failed", Some(reason), now)?;
                                 report.failed += 1;
                                 j.status = "failed".into();
                             }
@@ -601,7 +646,13 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
                 let stop = if j.backend == "sabnzbd" {
                     let sab = self.sab.as_ref().expect("polled backend");
                     if *history {
-                        sab.delete_history(&j.remote, false).await
+                        if j.status == "failed"
+                            && matches!(slot.status, TransferStatus::Completed { .. })
+                        {
+                            sab.delete_history(&j.remote, true).await
+                        } else {
+                            sab.delete_history(&j.remote, false).await
+                        }
                     } else {
                         sab.delete_job(&j.remote, j.status != "completed").await
                     }
@@ -635,13 +686,39 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
                 .to_string(),
                 now,
             )?;
-            self.db.execute(
-                "UPDATE acquire_transfers SET status=?,updated_at=? WHERE id=?",
-                params![status, now, j.id],
-            )?;
+            self.progress(&j, status, slot.fraction, now)?;
         }
         Ok(())
     }
+
+    fn progress(&self, job: &Job, status: &str, fraction: Option<f64>, now: i64) -> Result<()> {
+        // Keep a high water mark. Alternating stale and current reports or
+        // a missing percentage must never restart the stall deadline.
+        self.db.execute(
+            "UPDATE acquire_transfers SET updated_at=?2,
+            status=CASE WHEN status='stalled' AND coalesce(?3,0)<=coalesce(last_fraction,0)
+                THEN status ELSE ?4 END,
+            last_progress_at=CASE WHEN ?3>coalesce(last_fraction,0) THEN ?2
+                ELSE coalesce(last_progress_at,created_at) END,
+            last_fraction=max(coalesce(last_fraction,0),coalesce(?3,0)),
+            retry_at=CASE WHEN ?3>coalesce(last_fraction,0) THEN 0 ELSE retry_at END,
+            retry_delay=CASE WHEN ?3>coalesce(last_fraction,0) THEN 0 ELSE retry_delay END
+            WHERE id=?1",
+            params![job.id, now, fraction.map(|f| f.clamp(0.0, 1.0)), status],
+        )?;
+        Ok(())
+    }
+
+    fn backoff(&self, id: i64, now: i64) -> Result<()> {
+        self.db.execute(
+            "UPDATE acquire_transfers SET
+            retry_delay=min(300,max(30,retry_delay*2)),
+            retry_at=?1+min(300,max(30,retry_delay*2)) WHERE id=?2",
+            params![now, id],
+        )?;
+        Ok(())
+    }
+
     async fn searches(
         &self,
         now: i64,
@@ -650,14 +727,17 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
         report: &mut TickReport,
     ) -> Result<Vec<Search>> {
         let jobs: Vec<_> = self.jobs()?.into_iter().filter(|j| !j.cleanup).collect();
+        let mut bulk = jobs
+            .iter()
+            .any(|j| j.bulk && j.status != "holding" && !j.parked());
         let rows=self.db.prepare("SELECT media_type,tmdb_id FROM acquire_titles t INDEXED BY acquire_due_title
             WHERE status IN ('pending','ready','scheduled') AND next_check_at<=?1 AND next_search<=?1
-            AND ((media_type='movie' AND status='pending' AND NOT EXISTS(
-                SELECT 1 FROM acquire_transfers WHERE media_type='movie' AND tmdb_id=t.tmdb_id AND status IN ('queued','downloading','extracting','submitting','reconciling','verifying','holding','stopping')))
+            AND ((media_type='movie' AND NOT ?2 AND status='pending' AND NOT EXISTS(
+                SELECT 1 FROM acquire_transfers WHERE media_type='movie' AND tmdb_id=t.tmdb_id AND status IN ('queued','downloading','extracting','submitting','reconciling','verifying','holding','stalled','mismatch','stopping')))
                 OR (media_type='tv' AND EXISTS(SELECT 1 FROM acquire_seasons s WHERE s.tmdb_id=t.tmdb_id
                 AND s.status IN ('pending','ready','active','scheduled') AND s.next_check_at<=?1 AND s.next_search<=?1)))
             ORDER BY next_check_at,tmdb_id LIMIT 12")?
-            .query_map([now],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            .query_map(params![now,bulk],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
         let mut searches = vec![];
         for (name, id) in rows {
             let kind = name.parse()?;
@@ -798,7 +878,6 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
         }
         searches.sort_by_key(|s| (s.automatic, !s.lead, s.sn));
         // One bulk slot, with a second reserved for fast starts.
-        let mut bulk = jobs.iter().any(|j| j.bulk && j.status != "holding");
         searches.retain(|s| s.lead || !std::mem::replace(&mut bulk, true));
         searches.truncate(2);
         Ok(searches)
@@ -830,7 +909,7 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
                 })
                 .await
         };
-        let blocked=self.db.prepare("SELECT release_guid FROM acquire_blocklist WHERE media_type=?1 AND tmdb_id=?2 UNION SELECT release_guid FROM acquire_transfers WHERE media_type=?1 AND tmdb_id=?2 AND status IN ('queued','downloading','extracting','submitting','reconciling','verifying','holding')")?.query_map(params![s.kind.as_str(),s.id],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<BTreeSet<_>>>()?;
+        let blocked=self.db.prepare("SELECT release_guid FROM acquire_blocklist WHERE media_type=?1 AND tmdb_id=?2 UNION SELECT release_guid FROM acquire_transfers WHERE media_type=?1 AND tmdb_id=?2 AND status IN ('queued','downloading','extracting','submitting','reconciling','verifying','holding','stalled','mismatch')")?.query_map(params![s.kind.as_str(),s.id],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<BTreeSet<_>>>()?;
         let eligible = |r: &crate::feeds::Release| {
             !blocked.contains(&r.key())
                 && match r.protocol {
@@ -1046,8 +1125,8 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
             .map(|k| k.1)
             .collect();
         let tx = self.db.transaction()?;
-        let (id,key):(i64,String)=tx.query_row("INSERT INTO acquire_transfers(media_type,tmdb_id,season_number,episode_number,release_guid,release_title,feed_id,backend,remote_id,size_bytes,status,created_at,updated_at,episodes,correlation,bulk,budget)
-            VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'',?9,'submitting',?10,?10,?11,'strimi-'||lower(hex(randomblob(16))),?12,?13) RETURNING id,correlation",
+        let (id,key):(i64,String)=tx.query_row("INSERT INTO acquire_transfers(media_type,tmdb_id,season_number,episode_number,release_guid,release_title,feed_id,backend,remote_id,size_bytes,status,created_at,updated_at,episodes,correlation,bulk,budget,last_progress_at)
+            VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'',?9,'submitting',?10,?10,?11,'strimi-'||lower(hex(randomblob(16))),?12,?13,?10) RETURNING id,correlation",
             params![s.kind.as_str(),s.id,s.sn,s.ep().or_else(||if episodes.len()==1{episodes.first().copied()}else{None}),r.key(),r.title,r.feed_id,backend,r.size_bytes.map(bytes_sql).transpose()?,now,serde_json::json!(episodes).to_string(),!s.lead,bytes_sql(size)?],|r|Ok((r.get(0)?,r.get(1)?)))?;
         let j = Job {
             id,
@@ -1065,6 +1144,7 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
             bulk: !s.lead,
             cleanup: false,
             budget: size,
+            retry_at: 0,
         };
         if !storage::reserve(&tx, &self.cfg, &j, true)? {
             return Err(Error::refused("disk", "insufficient unreserved space"));
@@ -1191,7 +1271,7 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
         )?;
         item.active_intent|=self.db.query_row("SELECT
             (?1='movie' AND EXISTS(SELECT 1 FROM acquire_titles WHERE media_type=?1 AND tmdb_id=?2 AND (status='pending' OR updated_at>=?3)))
-            OR EXISTS(SELECT 1 FROM acquire_transfers WHERE media_type=?1 AND tmdb_id=?2 AND season_number=?4 AND status IN ('queued','downloading','extracting','submitting','reconciling','verifying','holding'))
+            OR EXISTS(SELECT 1 FROM acquire_transfers WHERE media_type=?1 AND tmdb_id=?2 AND season_number=?4 AND status IN ('queued','downloading','extracting','submitting','reconciling','verifying','holding','stalled','mismatch'))
             OR (?1='tv' AND EXISTS(SELECT 1 FROM acquire_seasons WHERE tmdb_id=?2 AND season_number=?4 AND status IN ('pending','active')))",
             params![kind,id,now-10*DAY,item.season_number],|r|r.get::<_,bool>(0))?;
         Ok(())
@@ -1385,6 +1465,18 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
                     break;
                 };
                 if fresh.viewers != inv.viewers {
+                    break;
+                }
+                // A veto or a partial removal of a later season invalidates
+                // approval to remove the beginning of the show.
+                if item.media_type == MediaType::Tv
+                    && fresh.items.iter().any(|other| {
+                        other.media_type == MediaType::Tv
+                            && other.tmdb_id == id
+                            && other.season_number > sn
+                            && !other.files.is_empty()
+                    })
+                {
                     break;
                 }
                 let mut matching = fresh.items.into_iter().filter(|v| {

@@ -199,7 +199,7 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
             "INSERT OR REPLACE INTO acquire_imports VALUES(?,?)",
             params![j.id, text],
         )?;
-        tx.execute("UPDATE acquire_transfers SET status=?1,updated_at=?2,
+        tx.execute("UPDATE acquire_transfers SET status=?1,updated_at=?2,last_progress_at=?2,retry_at=0,retry_delay=0,
             hold_started_at=CASE WHEN ?3 THEN coalesce(hold_started_at,?2) ELSE hold_started_at END WHERE id=?4",
             params![if hold {"holding"} else {"verifying"},now,hold,j.id])?;
         tx.commit()?;
@@ -268,15 +268,23 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
             return Ok(None);
         }
         let files = &manifest.result.files;
-        self.db.execute(
-            "UPDATE acquire_transfers SET status='verifying' WHERE id=?",
-            [j.id],
-        )?;
-        self.library.refresh(j.kind, j.tmdb).await?;
+        // Check indexing independently of the more expensive scan request.
+        // A newly published batch starts a fresh verification window.
+        let refresh_due =
+            j.retry_at <= now || !matches!(j.status.as_str(), "verifying" | "mismatch");
+        if refresh_due {
+            self.backoff(j.id, now)?;
+            self.library.refresh(j.kind, j.tmdb).await?;
+        }
         if !self.library.indexed(j.kind, j.tmdb, j.sn, files).await?
             || !manifest.installed.iter().all(|s| s.same(&s.path))
         {
             return Ok(Some(false));
+        }
+        // The host flushes its cache and sends arrival notifications on a
+        // refresh in the completing tick, even if indexing finished early.
+        if !refresh_due {
+            self.library.refresh(j.kind, j.tmdb).await?;
         }
         let title = self.lookup(j.kind, j.tmdb).await?;
         let tx = self.db.transaction()?;
@@ -320,9 +328,15 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
                 }
             }
         }
+        // A pack can contain fewer episodes than advertised. Save its
+        // actual coverage for a later single-episode replacement.
+        let covered: BTreeSet<_> = files
+            .iter()
+            .flat_map(|f| f.episodes.iter().map(|key| key.1))
+            .collect();
         tx.execute(
-            "UPDATE acquire_transfers SET status='completed',cleanup=1,updated_at=? WHERE id=?",
-            params![now, j.id],
+            "UPDATE acquire_transfers SET status='completed',cleanup=1,updated_at=?,episodes=? WHERE id=?",
+            params![now, serde_json::json!(covered).to_string(), j.id],
         )?;
         tx.execute("UPDATE acquire_titles SET status='ready',updated_at=? WHERE media_type=? AND tmdb_id=?",params![now,j.kind.as_str(),j.tmdb])?;
         wake(&tx, j, now)?;
