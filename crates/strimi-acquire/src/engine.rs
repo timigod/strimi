@@ -72,6 +72,10 @@ pub struct Inventory {
     pub intents: Intents,
 }
 pub trait Library {
+    /// Available and total space for the volume holding `path`.
+    fn disk_usage(&self, path: &std::path::Path) -> Result<retention::DiskUsage> {
+        retention::disk_usage(path)
+    }
     /// Return None to veto. Hosts can return an owned lock shared with playback
     /// starts. It remains held across the final inventory check and unlink.
     fn reserve_eviction<'a>(
@@ -246,7 +250,7 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
         let tx = engine.db.unchecked_transaction()?;
         tx.execute("DELETE FROM acquire_reservations", [])?;
         for j in &engine.jobs()? {
-            storage::reserve(&tx, &engine.cfg, j, false)?;
+            storage::reserve(&tx, &engine.cfg, &engine.library, j, false)?;
         }
         tx.commit()?;
         Ok(engine)
@@ -1176,7 +1180,7 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
             budget: size,
             retry_at: 0,
         };
-        if !storage::reserve(&tx, &self.cfg, &j, true)? {
+        if !storage::reserve(&tx, &self.cfg, &self.library, &j, true)? {
             return Err(Error::refused("disk", "insufficient unreserved space"));
         }
         if s.kind == MediaType::Tv {

@@ -243,6 +243,9 @@ impl Metadata for Catalogue {
     }
 }
 impl Library for Mock {
+    fn disk_usage(&self, _path: &Path) -> Result<strimi_acquire::retention::DiskUsage> {
+        strimi_acquire::retention::DiskUsage::new(1024 * GIB, 500 * GIB)
+    }
     fn indexed<'a>(
         &'a self,
         _: MediaType,

@@ -2,20 +2,26 @@ use super::*;
 use crate::transfers::CloudFile;
 use std::{fs, os::unix::fs::MetadataExt, path::Path};
 
-fn volume(path: &Path) -> Result<(u64, u64)> {
+fn volume(path: &Path, library: &impl Library) -> Result<(u64, u64)> {
     let existing = path
         .ancestors()
         .find(|p| p.exists())
         .ok_or_else(|| Error::UnsafePath("missing volume".into()))?;
     Ok((
         existing.metadata()?.dev(),
-        retention::disk_usage(existing)?.avail_bytes,
+        library.disk_usage(existing)?.avail_bytes,
     ))
 }
 
 /// One copy for incoming data, another during extraction and, if needed,
 /// a copy on the library volume. Hard links need no additional payload.
-pub(super) fn reserve(db: &Connection, cfg: &AcquireConfig, j: &Job, admit: bool) -> Result<bool> {
+pub(super) fn reserve(
+    db: &Connection,
+    cfg: &AcquireConfig,
+    media: &impl Library,
+    j: &Job,
+    admit: bool,
+) -> Result<bool> {
     let library = if j.kind == MediaType::Movie {
         &cfg.roots.movies_dir
     } else {
@@ -30,7 +36,7 @@ pub(super) fn reserve(db: &Connection, cfg: &AcquireConfig, j: &Job, admit: bool
     .unwrap_or(staging);
     let mut needs = BTreeMap::<u64, (u64, u64)>::new();
     let mut add = |dir: &Path| -> Result<()> {
-        let (dev, available) = volume(dir)?;
+        let (dev, available) = volume(dir, media)?;
         let entry = needs.entry(dev).or_insert((0, available));
         entry.0 = entry.0.saturating_add(j.budget);
         Ok(())
@@ -38,13 +44,13 @@ pub(super) fn reserve(db: &Connection, cfg: &AcquireConfig, j: &Job, admit: bool
     if j.backend == "sabnzbd"
         || j.kind == MediaType::Tv
             && j.episodes.len() == 1
-            && volume(staging)?.0 != volume(source)?.0
-            && volume(staging)?.0 != volume(library)?.0
+            && volume(staging, media)?.0 != volume(source, media)?.0
+            && volume(staging, media)?.0 != volume(library, media)?.0
     {
         add(staging)?
     }
     add(source)?;
-    if volume(library)?.0 != volume(source)?.0 {
+    if volume(library, media)?.0 != volume(source, media)?.0 {
         add(library)?
     }
     for (dev, (bytes, available)) in needs {
