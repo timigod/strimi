@@ -8,7 +8,7 @@ const buttonsBehind = (page) => page.evaluate(() => [...document.querySelectorAl
 
 const playFirst = async (page, origin, whileLoading) => {
   await page.goto(`${origin}/app`)
-  await page.locator('.hero .button').click()
+  await page.locator('.hero .button.primary').click()
   await whileLoading?.()
   await page.waitForFunction(() => document.querySelector('video').currentTime > 0.5)
 }

@@ -1,0 +1,142 @@
+/**
+ * Every other program Strimi can ask, in one: the catalog that takes requests,
+ * the two that fetch, the critics, somebody's other diary, and the pictures.
+ * It knows the same made-up titles as the media server.
+ */
+import fs from 'node:fs/promises'
+import http from 'node:http'
+import path from 'node:path'
+import { criticsOf, ensureArt, FILMS, GENRES, SHOWS, TITLES, told, WRITTEN } from './world.mjs'
+
+export const SERVICE_KEY = 'bench-service-key-93d0'
+const BRIDGE_SECRET = 'bench-bridge-secret-5f12'
+const MINUTE = 60_000
+const iso = (minutesAgo) => new Date(Date.now() - minutesAgo * MINUTE).toISOString()
+const OLD = { missing: 3 * 24 * 60, downloading: 95, searching: 0 }
+
+export async function startOtherServices() {
+  const art = await ensureArt()
+  const requests = []
+  /** What has been asked for, oldest first. */
+  let orders = TITLES.filter((title) => title.by).map((title, index) => ({
+    id: index + 10, title, by: `jf-${title.by}`, at: iso(OLD[title.order] ?? (title.here + 0.4) * 24 * 60),
+  }))
+  let diary = { status: 'disconnected' }
+
+  const orderOf = (title) => orders.find((order) => order.title === title)
+  /** 5 is here, 4 is partly here, 3 is on its way. */
+  const statusOf = (title) => {
+    if (title.here === undefined) return orderOf(title) ? 3 : 1
+    return title.seasons?.some((season) => season.here < season.episodes.length) ? 4 : 5
+  }
+  const list = (titles) => ({ page: 1, totalPages: 1, totalResults: titles.length, results: titles.map((title) => told(title)) })
+  const page = (title) => ({ ...told(title, true), mediaInfo: { id: title.id, status: statusOf(title) } })
+  const isOut = (title) => title.released <= new Date().toISOString().slice(0, 10)
+
+  const server = http.createServer(async (request, response) => {
+    const url = new URL(request.url, 'http://others')
+    requests.push({ method: request.method, path: url.pathname, headerNames: Object.keys(request.headers) })
+    const send = (status, body, type = 'application/json') => {
+      response.writeHead(status, { 'Content-Type': type })
+      response.end(body)
+    }
+    const json = (value, status = 200) => send(status, JSON.stringify(value))
+    const [program, ...rest] = url.pathname.split('/').filter(Boolean)
+    const route = rest.join('/')
+    const query = url.searchParams
+    const body = async () => JSON.parse(Buffer.concat(await request.toArray()).toString() || '{}')
+    const find = (id) => TITLES.find((title) => title.id === Number(id))
+    try {
+      if (program === 'pictures') return send(200, await fs.readFile(path.join(art, path.basename(url.pathname))), 'image/jpeg')
+      const keyed = program === 'tmdb' ? query.get('api_key') : request.headers['x-api-key'] ?? request.headers['x-strimi-bridge-secret']
+      if (keyed !== (program === 'bridge' ? BRIDGE_SECRET : SERVICE_KEY)) return json({}, 401)
+
+      if (program === 'tmdb') return json({ results: route.endsWith('/reviews') && find(rest[1])?.scores ? WRITTEN : [] })
+      if (program === 'catalog') {
+        const [, , what, more] = rest
+        if (what === 'genres') return json(GENRES)
+        if (what === 'discover') {
+          const titles = { trending: TITLES.toReversed(), movies: FILMS.toReversed(), tv: SHOWS }[more]
+          const genre = Number(query.get('genre'))
+          return json(list(titles.filter((title) => !genre || title.genres.some((one) => one.id === genre))))
+        }
+        if (what === 'search') return json(list(TITLES.filter((title) => title.name.toLowerCase().includes(query.get('query').toLowerCase()))))
+        if ((what === 'movie' || what === 'tv') && find(more)?.kind === what) return json(page(find(more)))
+        if (what === 'media' && request.method === 'DELETE') {
+          orders = orders.filter((order) => order.title.id !== Number(more))
+          return send(204)
+        }
+        if (what === 'request' && request.method === 'POST') {
+          const title = find((await body()).mediaId)
+          orders.push({ id: orders.length + 100, title, by: 'jf-key', at: iso(0) })
+          return json({}, 201)
+        }
+        if (what === 'request') {
+          const results = orders.map(({ id, title, by, at }) => ({
+            id, status: 2, type: title.kind, is4k: false, createdAt: at, media: { tmdbId: title.id, status: statusOf(title) },
+            requestedBy: { id: by === 'jf-key' ? 1 : 2, jellyfinUserId: by }, seasons: title.seasons?.slice(0, 1).map((season) => ({ seasonNumber: season.number })) ?? [],
+          }))
+          return json({ results: query.get('skip') === '0' ? results : [], pageInfo: { results: results.length } })
+        }
+      }
+      const wanted = orders.map((order) => order.title)
+      if (program === 'films' && route === 'api/v3/movie') {
+        return json(wanted.filter((title) => title.kind === 'movie').map((title) => ({ id: title.id, tmdbId: title.id, title: title.name, hasFile: title.here !== undefined, isAvailable: isOut(title) })))
+      }
+      if (program === 'shows' && route === 'api/v3/series') {
+        const shows = SHOWS.filter((title) => title.here !== undefined || orderOf(title))
+        return json(shows.map((title) => ({ id: title.id, tmdbId: title.id, title: title.name, seasons: title.seasons.map((season) => ({
+          seasonNumber: season.number, monitored: season.number === 1,
+          statistics: { episodeFileCount: title.here === undefined ? 0 : season.here, episodeCount: season.released ? 0 : season.episodes.length, totalEpisodeCount: season.episodes.length },
+        })) })))
+      }
+      if (route === 'api/v3/queue') {
+        const coming = wanted.filter((title) => title.order === 'downloading' && title.kind === (program === 'films' ? 'movie' : 'tv'))
+        return json({ records: coming.map((title) => ({
+          id: title.id, movieId: title.id, seriesId: title.id, seasonNumber: 1, episodeId: title.id * 10 + 3, size: 4_000, sizeleft: 1_480,
+          status: 'downloading', trackedDownloadState: 'downloading', trackedDownloadStatus: 'ok', timeleft: '00:14:00',
+        })) })
+      }
+      if (route === 'api/v3/command') return json({}, 201)
+      if (request.method === 'DELETE') return json({})
+
+      if (route === 'internal/ratings/batch') {
+        const found = TITLES.filter((title) => title.scores).map((title) => [`${title.kind}:${title.id}`, { metacritic: title.scores[0], rottenTomatoes: title.scores[1] }])
+        return json({ complete: true, ratings: Object.fromEntries(found) })
+      }
+      if (rest[1] === 'reviews') {
+        const title = find(rest[3])
+        return json(isOut(title) ? criticsOf(title, Number(query.get('season')) || undefined) : { unreleased: true })
+      }
+      if (rest[1] === 'letterboxd') {
+        const said = request.method === 'POST' ? await body() : {}
+        if (rest[2] === 'connect') diary = { status: 'connected', username: said.username, displayName: said.username, autoLog: true }
+        if (rest[2] === 'settings') diary = { ...diary, autoLog: said.autoLog }
+        if (rest[2] === 'disconnect') diary = { status: 'disconnected' }
+        return json(rest[2] === 'status' ? diary : { ok: true, ...diary })
+      }
+      return json({}, 404)
+    } catch (error) {
+      send(500, String(error), 'text/plain')
+    }
+  })
+  await new Promise((done) => server.listen(0, '127.0.0.1', done))
+  const origin = `http://127.0.0.1:${server.address().port}`
+  return {
+    origin,
+    requests,
+    /** The settings that make Strimi use all of it. */
+    env: {
+      STRIMI_REQUESTS_URL: `${origin}/catalog`, STRIMI_REQUESTS_API_KEY: SERVICE_KEY,
+      STRIMI_RADARR_URL: `${origin}/films`, STRIMI_RADARR_API_KEY: SERVICE_KEY,
+      STRIMI_SONARR_URL: `${origin}/shows`, STRIMI_SONARR_API_KEY: SERVICE_KEY,
+      STRIMI_RATINGS_BRIDGE_URL: `${origin}/bridge`, STRIMI_REVIEWS_BRIDGE_URL: `${origin}/bridge`, STRIMI_DIARY_SYNC_BRIDGE_URL: `${origin}/bridge`,
+      STRIMI_BRIDGE_SECRET: BRIDGE_SECRET,
+      STRIMI_TMDB_URL: `${origin}/tmdb`, STRIMI_TMDB_API_KEY: SERVICE_KEY, STRIMI_PICTURES_URL: `${origin}/pictures`,
+    },
+    close: () => {
+      server.closeAllConnections()
+      return new Promise((done) => server.close(done))
+    },
+  }
+}

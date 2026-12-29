@@ -1,0 +1,29 @@
+@layer components {
+  .you-head { display: flex; align-items: center; justify-content: space-between; gap: 16px; min-width: 0; }
+  .you-head h1 { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  .line.with-glyph { grid-template-columns: 28px minmax(0, 1fr) auto; }
+  .line-glyph { color: var(--text-dim); }
+  .line-glyph svg { width: 24px; height: 24px; }
+  .line .button { min-height: var(--tap); padding: 0 18px; }
+  .centre { justify-content: center; text-align: center; }
+  .qr { width: min(240px, 70%); aspect-ratio: 1; margin: 0 auto; border-radius: 14px; background: #fff; }
+
+  .diary-month h2 { margin-bottom: 6px; }
+  .diary-line { display: grid; grid-template-columns: 34px 50px minmax(0, 1fr); align-items: center; gap: 14px; width: 100%; padding: 11px 0; text-align: left; }
+  .diary-month li + li { box-shadow: inset 0 1px var(--line); }
+  .diary-line .day { color: var(--text-dim); font-weight: 800; font-size: 1.5rem; font-stretch: 80%; font-variant-numeric: tabular-nums; text-align: center; }
+  .diary-line .poster { display: block; border-radius: 7px; }
+  .diary-line .what { display: grid; gap: 4px; min-width: 0; }
+  .diary-line b { font-size: 1.0625rem; line-height: 1.25; }
+  .diary-line b .dim { font-weight: 450; font-size: 0.9375rem; }
+  .marks { display: flex; align-items: center; gap: 9px; color: var(--text-dim); }
+  .marks:empty { display: none; }
+  .marks > span:not(.rated) svg { display: block; width: 18px; height: 18px; }
+  .marks .liked { color: #e5664f; }
+  .marks .liked svg { fill: currentcolor; }
+  .said { display: -webkit-box; overflow: hidden; color: var(--text-dim); font-size: 0.9375rem; line-height: 1.4; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+  .file { position: relative; overflow: hidden; cursor: pointer; }
+  .file input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; font-size: 1rem; cursor: pointer; }
+  .file:focus-within:has(:focus-visible) { outline: 2px solid var(--focus); outline-offset: 2px; }
+  .not-found { max-height: 220px; overflow: auto; padding: 0; list-style: none; }
+}

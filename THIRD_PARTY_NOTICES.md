@@ -10,14 +10,21 @@ Two longer lists are generated when Strimi is built:
 - `RUST-THIRD-PARTY-NOTICES.txt`, in the container image: the licence text of
   every Rust crate in the program.
 
-Everything here can be used under MIT, Apache-2.0 or another permissive licence.
+The code here can be used under MIT, Apache-2.0 or another permissive licence, and the
+typeface under the SIL Open Font License.
 `npm run check:licences` refuses anything that cannot, in both lock files and
 in the built app.
 
+## Archivo
+
+The typeface of the app, in `apps/web/src/fonts/archivo.woff2`. Copyright 2020 The
+Archivo Project Authors (https://github.com/Omnibus-Type/Archivo), under the SIL Open
+Font License 1.1. The whole licence is in `apps/web/public/archivo-LICENSE.txt`, which the
+app serves as `/archivo-LICENSE.txt`.
+
 ## TMDB
 
-Not used yet. This is the notice that will apply when titles and artwork from
-TMDB arrive:
+Titles, artwork and reviews come from TMDB when Strimi is set up to use it:
 
 > This product uses the TMDB API but is not endorsed or certified by TMDB.
 

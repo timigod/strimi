@@ -1,0 +1,38 @@
+@layer player {
+  .subtitle-stage {
+    position: absolute;
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-end;
+    align-items: center;
+    padding: 0 5%;
+    pointer-events: none;
+    color: #e8e6df;
+    font-size: var(--sub-size, 22px);
+    font-weight: var(--sub-weight, 500);
+    line-height: 1.3;
+    text-align: center;
+  }
+  /*
+   * The room under the words. It gives way when they would not fit otherwise,
+   * and never by so much that they sit on the controls.
+   */
+  .subtitle-stage::after { content: ''; flex: 0 1 max(var(--subtitle-lift-px, 0px), var(--below, 0px)); min-height: var(--below, 0px); }
+  .subtitle-stage.over-picture { left: var(--picture-x); top: calc(var(--picture-y) + var(--above, 0px)); width: var(--picture-w); height: calc(var(--picture-h) - var(--above, 0px)); }
+  .subtitle-stage.preview { inset: 0; }
+  .subtitle-stage p { flex: none; max-width: 100%; overflow-wrap: anywhere; white-space: pre-wrap; text-shadow: 0 0 0.08em #000, 0 0.06em 0.18em rgb(0 0 0 / 0.9), 0 0 0.5em rgb(0 0 0 / 0.5); }
+  .subtitle-stage p + p { margin-top: 0.15em; }
+  .subtitle-stage[data-backdrop='pill'] p { padding: 0.12em 0.55em; border-radius: 0.35em; background: rgb(0 0 0 / 0.62); text-shadow: none; }
+  .subtitle-stage .italic { font-style: italic; }
+  .subtitle-stage .bold { font-weight: 800; }
+
+  /* The lower part of a picture. A phone has room for all of it. */
+  .subtitle-preview {
+    position: relative;
+    aspect-ratio: 16 / 6;
+    overflow: hidden;
+    border-radius: 12px;
+    background: linear-gradient(160deg, #14283f, #6f3a36 60%, #c47a44);
+  }
+  @media (max-width: 640px) { .subtitle-preview { aspect-ratio: 16 / 9; } }
+}

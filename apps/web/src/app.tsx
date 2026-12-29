@@ -1,34 +1,52 @@
-import { createEffect, For, Match, on, onCleanup, Show, Switch } from 'solid-js'
+import { createEffect, createMemo, createSignal, ErrorBoundary, For, lazy, Match, on, onCleanup, onMount, Show, Suspense, Switch } from 'solid-js'
 import type { Component, JSX } from 'solid-js'
-import { Browse } from './pages/browse.tsx'
-import { Connect } from './pages/connect.tsx'
-import { Home } from './pages/home.tsx'
-import { Library } from './pages/library.tsx'
-import { SignIn } from './pages/sign-in.tsx'
-import { You } from './pages/you.tsx'
-import { go, onLinkClick, page, pathOf, watching } from './router.ts'
-import type { Page } from './router.ts'
-import { failure, preferences, start, user } from './store.ts'
+import { Dynamic } from 'solid-js/web'
+import type { Tab } from '@strimi/core/routes'
+import { pathTo, safeNext } from '@strimi/core/routes'
+import { back, land, onLinkClick, placeKey, places, query, route, tab, watching } from './router.ts'
+import { capabilities, failure, heading, preferences, start, user } from './store.ts'
 import { TheatreHost } from './theatre/theatre-host.tsx'
-import * as icons from './ui/icons.tsx'
+import * as icons from './ui/shell-icons.tsx'
 import { ToastViewport } from './ui/toasts.tsx'
 import { keyboardOpen } from './viewport.ts'
 
-const PAGES: [Page, string, Component, Component][] = [
-  ['home', 'Home', Home, icons.Home],
-  ['browse', 'Browse', Browse, icons.Browse],
-  ['library', 'Library', Library, icons.Library],
-  ['connect', 'Connect', Connect, icons.Connect],
-  ['you', 'You', You, icons.You],
+/** Pages arrive when they are first needed, or when there is nothing else to do. */
+const CODE = {
+  home: () => import('./pages/home.tsx'),
+  title: () => import('./pages/title.tsx'),
+  browse: () => import('./pages/browse.tsx'),
+  library: () => import('./pages/library.tsx'),
+  connect: () => import('./pages/connect.tsx'),
+  you: () => import('./pages/you.tsx'),
+  manage: () => import('./pages/manage.tsx'),
+  invite: () => import('./pages/invite.tsx'),
+  'add-device': () => import('./pages/add-device.tsx'),
+}
+const PAGES: Record<string, Component> = Object.fromEntries(Object.entries(CODE).map(([name, load]) => [name, lazy(load)]))
+const SignIn = lazy(() => import('./pages/sign-in.tsx'))
+const Finished = lazy(() => import('./ui/finished.tsx'))
+
+const TABS: [Tab, string, Component][] = [
+  ['home', 'Home', icons.Home],
+  ['browse', 'Browse', icons.Browse],
+  ['library', 'Library', icons.Library],
+  ['connect', 'Connect', icons.Connect],
+  ['you', 'You', icons.You],
 ]
+const tabs = () => TABS.filter(([name]) => name !== 'connect' || capabilities()?.connect.available)
+
+
+const isTab = () => TABS.some(([name]) => name === route().page)
+/** Pages that let somebody in, so they are for people who are not signed in. */
+const isEntry = () => route().page === 'invite' || route().page === 'add-device'
 
 function Links(): JSX.Element {
   return (
-    <For each={PAGES}>
-      {([name, label, , Icon]) => (
-        <a href={pathOf(name)} aria-current={page() === name ? 'page' : undefined} onClick={(event) => onLinkClick(event, name)}>
+    <For each={tabs()}>
+      {([name, label, Icon]) => (
+        <a href={pathTo({ page: name })} aria-current={tab() === name ? 'page' : undefined} onClick={(event) => onLinkClick(event, { page: name })}>
           <Icon />
-          {label}
+          <span>{label}</span>
         </a>
       )}
     </For>
@@ -37,74 +55,116 @@ function Links(): JSX.Element {
 
 export function App(): JSX.Element {
   let scroller!: HTMLElement
+  const [scrolled, setScrolled] = createSignal(false)
+  const inside = () => Boolean(user()) && !isEntry()
+  const hasWatched = createMemo<boolean>((before) => before || watching() !== undefined, false)
   followTheme()
   rememberScroll(() => scroller)
+  onMount(() => {
+    scroller.addEventListener('scroll', () => setScrolled(scroller.scrollTop > 24), { passive: true })
+  })
   createEffect(() => {
-    if (!watching()) document.title = page() === 'home' ? 'Strimi' : `${PAGES.find(([name]) => name === page())?.[1]} | Strimi`
+    const name = heading() ?? (inside() && tab() !== 'home' ? TABS.find(([one]) => one === tab())?.[1] : undefined)
+    if (!watching()) document.title = name ? `${name} | Strimi` : 'Strimi'
+  })
+  createEffect(() => {
+    if (!user()) return
+    const next = safeNext(new URLSearchParams(location.search).get('next'))
+    if (next) land(next)
+    // The rest of the app, while somebody looks at the first page.
+    const warm = setTimeout(() => Object.values(CODE).slice(0, 6).forEach((load) => void load().catch(() => undefined)), 1_500)
+    onCleanup(() => clearTimeout(warm))
   })
   return (
     <>
-      <div class="app-shell" data-keyboard={keyboardOpen() ? 'open' : 'closed'} inert={watching() !== undefined}>
+      <div class="app-shell" data-keyboard={keyboardOpen() ? 'open' : 'closed'} data-scrolled={scrolled()} data-page={inside() ? route().page : 'entry'} inert={watching() !== undefined}>
         <header class="app-topbar">
-          <a class="wordmark" href={pathOf('home')} onClick={(event) => onLinkClick(event, 'home')}>
-            <icons.Play />
+          <Show when={inside() && !isTab()}>
+            <button class="round" type="button" aria-label="Back" onClick={back}><icons.Back /></button>
+          </Show>
+          <a class="wordmark" href="/app" aria-label="Strimi" onClick={(event) => onLinkClick(event, { page: 'home' })}>
+            <icons.Mark />
             Strimi
           </a>
-          <nav class="links" aria-label="Main">
-            <Links />
-          </nav>
+          <Show when={heading()}>{(name) => <p class="bar-title" aria-hidden="true">{name()}</p>}</Show>
+          <Show when={inside()}>
+            <nav class="links" aria-label="Main">
+              <Links />
+            </nav>
+          </Show>
         </header>
         <main class="app-scroll" ref={scroller}>
-          <Switch>
-            <Match when={failure()}>{(text) => <Unreachable text={text()} />}</Match>
-            <Match when={user() === null && !watching()}>
-              <SignIn />
-            </Match>
-            <Match when={user()}>
-              <For each={PAGES}>
-                {([name, , Body]) => (
-                  <Show when={page() === name}>
-                    <Body />
+          <ErrorBoundary fallback={<Problem name="This page did not load" retry={() => location.reload()} />}>
+            <Suspense>
+              <Switch>
+                <Match when={failure()}>{(text) => <Problem name="Not connected" text={text()} retry={() => void start()} />}</Match>
+                <Match when={isEntry() && user() !== undefined}>
+                  <Dynamic component={PAGES[route().page]} />
+                </Match>
+                <Match when={user() === null && !watching()}>
+                  <SignIn />
+                </Match>
+                <Match when={user()}>
+                  <Show when={placeOfPage()} keyed>
+                    <Dynamic component={PAGES[route().page]} />
                   </Show>
-                )}
-              </For>
-            </Match>
-          </Switch>
+                </Match>
+              </Switch>
+            </Suspense>
+          </ErrorBoundary>
         </main>
-        <nav class="app-tabbar" aria-label="Main">
-          <Links />
-        </nav>
+        <Show when={inside()}>
+          <nav class="app-tabbar" aria-label="Main">
+            <Links />
+          </nav>
+        </Show>
       </div>
       <TheatreHost />
+      <Show when={user() && hasWatched()}><Suspense><Finished /></Suspense></Show>
       <ToastViewport />
     </>
   )
 }
 
-function Unreachable(props: { text: string }): JSX.Element {
+/** Another title is another page, so it starts anew. Another tab of a page does not. */
+const placeOfPage = () => pathTo(route())
+
+function Problem(props: { name: string; text?: string; retry: () => void }): JSX.Element {
   return (
-    <div class="page narrow">
-      <div class="card">
-        <h1>Not connected</h1>
-        <p class="dim">{props.text}</p>
-        <div class="buttons">
-          <button class="button primary" type="button" onClick={() => void start()}>Try again</button>
-          <button class="button" type="button" onClick={() => go('home')}>Home</button>
-        </div>
-      </div>
+    <div class="problem">
+      <h1>{props.name}</h1>
+      <Show when={props.text}>{(text) => <p>{text()}</p>}</Show>
+      <button class="button primary" type="button" onClick={() => props.retry()}>Try again</button>
     </div>
   )
 }
 
-/** Each page comes back to where it was left. The player never touches this. */
+/**
+ * Each page comes back to where it was left, once it is long enough again. The
+ * player never touches this.
+ */
 function rememberScroll(scroller: () => HTMLElement): void {
-  const places = new Map<Page, number>()
+  const key = () => pathTo(route()) + query()
   createEffect(
-    on(page, (next, before) => {
-      if (before) scroller().scrollTop = places.get(next) ?? 0
-      const save = (): void => void places.set(next, scroller().scrollTop)
-      scroller().addEventListener('scroll', save, { passive: true })
-      onCleanup(() => scroller().removeEventListener('scroll', save))
+    on(key, (_, before) => {
+      const element = scroller()
+      const wanted = before === undefined ? 0 : (places.get(placeKey()) ?? 0)
+      let tries = 0
+      let frame = 0
+      const restore = (): void => {
+        element.scrollTop = wanted
+        if (element.scrollTop < wanted - 1 && (tries += 1) < 40) frame = requestAnimationFrame(restore)
+      }
+      restore()
+      const save = (): void => void places.set(placeKey(), element.scrollTop)
+      const stop = (): void => cancelAnimationFrame(frame)
+      element.addEventListener('scroll', save, { passive: true })
+      element.addEventListener('pointerdown', stop, { passive: true })
+      onCleanup(() => {
+        stop()
+        element.removeEventListener('scroll', save)
+        element.removeEventListener('pointerdown', stop)
+      })
     }),
   )
 }

@@ -4,8 +4,7 @@ import { start } from './store.ts'
 import './styles/tokens.css'
 import './styles/base.css'
 import './styles/shell.css'
-import './styles/components.css'
-import './styles/player.css'
+import './styles/theatre.css'
 import { followViewport } from './viewport.ts'
 
 const root = document.getElementById('app')

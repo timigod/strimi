@@ -9,9 +9,11 @@ import fs from 'node:fs/promises'
 import path from 'node:path'
 import { chromium, webkit } from 'playwright'
 import { startMediaServer } from '../lib/media-server.mjs'
+import { startOtherServices } from '../lib/other-services.mjs'
 import { main, round } from '../lib/report.mjs'
 import { client, startStrimi } from '../lib/strimi.mjs'
 import { anotherApp, darkAndLight, edges, endOfFilm, fullScreen, longSilence, lostPicture, mouseDrags, quickChoices, slowStart, subtitlesOnAPhone, timeline } from './one-thing.mjs'
+import { atHome, connecting, onItsOwn, runningIt, whatWasWatched, wholeTitle } from './front-door.mjs'
 import { manyTracks, sessionRanOut, signUnderTheTitle, waysOut, wordsBesideThePanel } from './real-files.mjs'
 import { recovery, revocation } from './slow-network.mjs'
 import { walk } from './walk.mjs'
@@ -46,7 +48,10 @@ await main('browser', 240_000, async ({ check, measured }) => {
     const media = await started(startMediaServer(), (one) => one.close())
     const slowMedia = await started(startMediaServer(), (one) => one.close())
     slowMedia.settings.segmentDelayMs = 1_850
-    const strimi = await started(startStrimi({ mediaOrigin: media.origin }), (one) => one.stop())
+    const others = await started(startOtherServices(), (one) => one.close())
+    const strimi = await started(startStrimi({ mediaOrigin: media.origin, more: others.env }), (one) => one.stop())
+    // Whoever is first runs the place. Everybody after that is a friend.
+    await strimi.signIn('Timi', 'jf-timi')
     const slowStrimi = await started(startStrimi({ mediaOrigin: slowMedia.origin }), (one) => one.stop())
     for (const [name, type] of Object.entries(ENGINES)) {
       browsers[name] = await started(type.launch({ timeout: 20_000 }), (one) => one.close())
@@ -120,7 +125,7 @@ await main('browser', 240_000, async ({ check, measured }) => {
           console.log(`${label}: the page froze, so this is run once more`)
           return FROZEN
         }
-        mine('ran to its end', false, { error: String(error).slice(0, 400), video })
+        mine('ran to its end', false, { error: String(error).slice(0, 400), at: /[\w-]+\.mjs:\d+(?=:\d+\)?$)/m.exec(String(error.stack).replace(/^.*run\.mjs.*$/gm, ''))?.[0], video })
       } finally {
         clearTimeout(late)
         for (const title of passes) check(`${label}: ${title}`, true)
@@ -133,6 +138,15 @@ await main('browser', 240_000, async ({ check, measured }) => {
       ...Object.keys(VIEWPORTS).map((size) => [strimi, media, engine, size, walk]),
       [slowStrimi, slowMedia, engine, 'desktop', recovery],
       [slowStrimi, slowMedia, engine, 'phone', revocation],
+      [strimi, media, engine, 'phone', atHome],
+      [strimi, media, engine, 'desktop', atHome],
+      [strimi, media, engine, 'phone', wholeTitle],
+      [strimi, media, engine, 'desktop', connecting],
+      [strimi, media, engine, 'phone', connecting],
+      [strimi, media, engine, 'phone', whatWasWatched],
+      [strimi, media, engine, 'desktop', runningIt],
+      [strimi, media, engine, 'phone', runningIt],
+      [slowStrimi, slowMedia, engine, 'phone', onItsOwn],
       [strimi, media, engine, 'phone', timeline],
       [strimi, media, engine, 'desktop', mouseDrags],
       [strimi, media, engine, 'phone', subtitlesOnAPhone],

@@ -1,9 +1,10 @@
-import { DEFAULT_PREFERENCES, keepOrder } from '@strimi/core'
-import type { Preferences } from '@strimi/core'
+import { keepOrder } from '@strimi/core/interaction-contract'
+import { DEFAULT_PREFERENCES } from '@strimi/core/subtitles'
+import type { Preferences } from '@strimi/core/subtitles'
 import { createSignal } from 'solid-js'
 import { createStore, reconcile } from 'solid-js/store'
-import { api, ApiError } from './api.ts'
-import type { ActivityRow, Capabilities, Title, User } from './api.ts'
+import { api, ApiError, call } from './api.ts'
+import type { ActivityRow, Capabilities, User } from './api.ts'
 import { toast } from './ui/toasts.tsx'
 
 const LIVE_MS = 4_000
@@ -12,13 +13,21 @@ const [capabilities, setCapabilities] = createSignal<Capabilities>()
 /** Undefined until the server has answered, then a person or nobody. */
 const [user, setUser] = createSignal<User | null>()
 const [failure, setFailure] = createSignal<string>()
-const [titles, setTitles] = createStore<{ list: Title[]; loaded: boolean }>({ list: [], loaded: false })
 const [activity, setActivity] = createStore<{ rows: ActivityRow[] }>({ rows: [] })
 const [preferences, setPreferences] = createStore<Preferences>({ ...structuredClone(DEFAULT_PREFERENCES), theme: window.strimiTheme.saved() })
 
-export { activity, capabilities, failure, preferences, titles, user }
+export { activity, capabilities, failure, preferences, setUser, user }
 
-export const titleOf = (id: string): Title | undefined => titles.list.find((title) => title.id === id)
+const names = new Map<string, string>()
+export const nameTitle = (id: string, title: string): void => void names.set(id, title)
+/** What the page that opened the player called it. The player asks for the rest. */
+export const titleOf = (id: string): { title: string } | undefined => {
+  const title = names.get(id)
+  return title === undefined ? undefined : { title }
+}
+
+/** Answers a page has kept. Nobody sees the ones of the person before them. */
+export const kept = new Map<string, unknown>()
 
 export async function start(): Promise<void> {
   setFailure(undefined)
@@ -26,7 +35,7 @@ export async function start(): Promise<void> {
     const [can, session] = await Promise.all([api.capabilities(), api.session()])
     setCapabilities(can)
     if (!session.user && can.mode === 'demo') {
-      await api.startDemo()
+      await call('POST', '/session/demo')
       session.user = (await api.session()).user
     }
     await enter(session.user)
@@ -39,32 +48,24 @@ async function enter(next: User | null): Promise<void> {
   if (next) {
     const [saved] = await Promise.all([api.preferences(), refreshActivity()])
     setPreferences(reconcile(saved))
+    // Days in the diary are days where this person is.
+    const { timeZone } = Intl.DateTimeFormat().resolvedOptions()
+    if (timeZone && timeZone !== next.timezone) call('PATCH', '/me/timezone', { timezone: timeZone }).catch(() => undefined)
   }
   setUser(next)
-  if (next) await loadTitles()
 }
 
-async function loadTitles(): Promise<void> {
-  const { titles: list } = await api.titles()
-  setTitles({ list, loaded: true })
-}
-
-export async function signIn(code: string): Promise<void> {
-  await api.signIn(code)
+/** Once the server has let somebody in, by whichever way. */
+export async function signedIn(): Promise<void> {
   const [can, session] = await Promise.all([api.capabilities(), api.session()])
   setCapabilities(can)
   await enter(session.user)
 }
 
-export async function signOut(everywhere: boolean): Promise<void> {
-  await (everywhere ? api.signOutEverywhere() : api.signOut())
-  forget()
-}
-
-function forget(): void {
-  setUser(null)
-  setTitles({ list: [], loaded: false })
+export function forget(): void {
+  kept.clear()
   setActivity('rows', [])
+  setUser(null)
 }
 
 /** Changes rows in place. A button somebody is about to press stays put. */
@@ -96,3 +97,6 @@ export function changePreferences(change: (draft: Preferences) => Preferences): 
 
 export const messageOf = (error: unknown): string =>
   error instanceof ApiError ? error.message : 'Something went wrong.'
+
+/** What the page calls itself, once that is known. Titles do. */
+export const [heading, setHeading] = createSignal<string>()

@@ -7,22 +7,24 @@ export interface Capabilities {
   ratings: { available: boolean; provider: string | null }
   reviews: { available: boolean; sources: string[] }
   diary: { available: boolean; providers: string[] }
+  catalog: { available: boolean }
+  requests: { available: boolean; unwatchedLimit: number }
+  connect: { available: boolean; tvHost: string | null }
   streaming: { available: boolean; burnIn: boolean }
+  push: { available: boolean }
+  passkeys: { available: boolean }
   cast: { available: boolean; receiverId: string | null }
 }
 
 export interface User {
+  id: string
   name: string
   role: 'owner' | 'friend' | 'guest'
-}
-
-export interface Title {
-  id: string
-  title: string
-  kind: 'film' | 'episode'
-  year: number | null
-  durationMs: number
-  overview: string | null
+  isOwner: boolean
+  isAdmin: boolean
+  deviceLimit: number | null
+  alertMode: 'all' | 'mine' | 'off'
+  timezone: string
 }
 
 export interface ActivityRow {
@@ -82,13 +84,16 @@ export class ApiError extends Error {
   }
 }
 
-async function call<T>(method: string, path: string, body?: unknown, keepalive = false): Promise<T> {
+/** The whole answer to a call that was refused, for the few that say more than why. */
+export type Refusal = ApiError & { answer?: unknown }
+
+export async function call<T>(method: string, path: string, body?: unknown, keepalive = false): Promise<T> {
   let response: Response
   try {
     response = await fetch(`/api${path}`, {
       method,
       keepalive,
-      ...(body !== undefined && { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
+      ...(body !== undefined && { headers: { 'Content-Type': typeof body === 'string' ? 'text/csv' : 'application/json' }, body: typeof body === 'string' ? body : JSON.stringify(body) }),
     })
   } catch {
     throw new ApiError(0, 'offline', 'Strimi cannot be reached. Check your connection.')
@@ -96,21 +101,17 @@ async function call<T>(method: string, path: string, body?: unknown, keepalive =
   if (response.status === 204) return undefined as T
   const answer = (await response.json().catch(() => ({}))) as { error?: { code: string; message: string } }
   if (!response.ok) {
-    throw new ApiError(response.status, answer.error?.code ?? 'unknown', answer.error?.message ?? 'Something went wrong.')
+    throw Object.assign(new ApiError(response.status, answer.error?.code ?? 'unknown', answer.error?.message ?? 'Something went wrong.'), { answer })
   }
   return answer as T
 }
 
+/** What the shell and the player ask for. Pages ask for their own things with `call`. */
 export const api = {
   capabilities: () => call<Capabilities>('GET', '/capabilities'),
   session: () => call<{ user: User | null }>('GET', '/session'),
-  signIn: (code: string) => call<void>('POST', '/session', { code }),
-  startDemo: () => call<void>('POST', '/session/demo'),
-  signOut: () => call<void>('DELETE', '/session'),
-  signOutEverywhere: () => call<void>('POST', '/session/everywhere'),
-  titles: () => call<{ titles: Title[] }>('GET', '/titles'),
-  /** One title, also when the list does not reach as far as it. */
-  title: (id: string) => call<Pick<Title, 'id' | 'title'>>('GET', `/titles/${id}`),
+  /** One title's name, for the player. */
+  title: (id: string) => call<{ id: string; title: string }>('GET', `/titles/${id}`),
   activity: () => call<{ rows: ActivityRow[] }>('GET', '/activity'),
   preferences: () => call<Preferences>('GET', '/preferences'),
   savePreferences: (preferences: Preferences) => call<Preferences>('PUT', '/preferences', preferences),

@@ -1,35 +1,36 @@
 import { createSignal, Show } from 'solid-js'
 import type { JSX } from 'solid-js'
-import { messageOf, signIn } from '../store.ts'
+import { call } from '../api.ts'
+import { capabilities } from '../store.ts'
+import { Entry, useWayIn } from '../ui/entry.tsx'
+import { Key } from '../ui/icons.tsx'
+import { canUsePasskeys, usePasskey } from '../ui/passkey.ts'
 
-export function SignIn(): JSX.Element {
-  const [error, setError] = createSignal<string>()
-  const [busy, setBusy] = createSignal(false)
-  let code!: HTMLInputElement
-  const submit = async (event: SubmitEvent): Promise<void> => {
+export default function SignIn(): JSX.Element {
+  const way = useWayIn()
+  const passkeys = () => capabilities()?.passkeys.available === true && canUsePasskeys()
+  const [typing, setTyping] = createSignal(!passkeys())
+  let code: HTMLInputElement | undefined
+  const submit = (event: SubmitEvent): void => {
     event.preventDefault()
-    setBusy(true)
-    setError(undefined)
-    try {
-      await signIn(code.value)
-    } catch (reason) {
-      setError(messageOf(reason))
-    } finally {
-      setBusy(false)
-    }
+    void way.enter(async () => (await call('POST', '/session', { code: code?.value ?? '' }), true))
   }
   return (
-    <div class="page narrow">
-      <form class="card form" onSubmit={submit}>
-        <h1>Sign in</h1>
-        <label class="field">
-          <span>Your one-time code</span>
-          <input class="input code" ref={code} name="code" required autocomplete="one-time-code" autocapitalize="characters" spellcheck={false} placeholder="XXXX-XXXX-XXXX-XXXX" aria-describedby="code-help" />
-        </label>
-        <p class="small dim" id="code-help">Whoever runs this Strimi can make you one. It lasts fifteen minutes.</p>
-        <Show when={error()}>{(text) => <p class="error" role="alert">{text()}</p>}</Show>
-        <button class="button primary" type="submit" disabled={busy()}>Sign in</button>
-      </form>
-    </div>
+    <Entry name="Sign in">
+      <Show when={passkeys()}>
+        <button class="button primary wide-button" type="button" disabled={way.busy()} onClick={() => void way.enter(usePasskey)}><Key /> Use your passkey</button>
+      </Show>
+      <Show when={typing()} fallback={<button class="link" type="button" onClick={() => (setTyping(true), code?.focus())}>Use a code instead</button>}>
+        <form class="form" onSubmit={submit}>
+          <label class="field">
+            <span>One-time code</span>
+            <input class="input code" ref={code} name="code" required autocomplete="one-time-code" autocapitalize="characters" spellcheck={false} placeholder="XXXX-XXXX-XXXX-XXXX" aria-describedby="code-help" />
+          </label>
+          <p class="small dim" id="code-help">Whoever runs this Strimi can make you one. It lasts fifteen minutes.</p>
+          <button class="button wide-button" classList={{ primary: !passkeys() }} type="submit" disabled={way.busy()}>Sign in</button>
+        </form>
+      </Show>
+      <way.Rest />
+    </Entry>
   )
 }

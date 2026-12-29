@@ -1,43 +1,60 @@
 @layer tokens, base, shell, components, player;
 
+@font-face {
+  font-family: Archivo;
+  src: url('../fonts/archivo.woff2') format('woff2');
+  font-weight: 100 900;
+  font-stretch: 62% 125%;
+  font-display: swap;
+}
+
 @layer tokens {
-  :root {
+  /* A picture is always in a dark room, on a light page too. */
+  :root, .dark-room {
     color-scheme: dark;
     --bg: #000;
-    --surface: #111013;
-    --surface-2: #1c1a1f;
-    --line: #2b282f;
+    --surface: #131115;
+    --surface-2: #211e24;
+    --line: #2e2a32;
     --text: #f3f0ea;
-    --text-dim: #a8a29a;
+    --text-dim: #aaa39b;
     --accent: #f2a65a;
     --on-accent: #1d1003;
     --danger: #ff8f80;
+    --good: #9fd6a3;
     --focus: #ffd3a3;
-
+    --shade: rgb(0 0 0 / 0.5);
+  }
+  :root {
     --gutter: 20px;
-    --radius: 14px;
-    --radius-small: 9px;
+    --radius: 16px;
+    --radius-small: 10px;
     --tap: 44px;
-    --font: system-ui, -apple-system, 'Segoe UI', Roboto, 'Liberation Sans', sans-serif;
+    --bar: 52px;
+    --font: Archivo, system-ui, -apple-system, 'Segoe UI', Roboto, 'Liberation Sans', sans-serif;
     --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
 
     --safe-top: env(safe-area-inset-top, 0px);
     --safe-bottom: env(safe-area-inset-bottom, 0px);
     --safe-left: env(safe-area-inset-left, 0px);
     --safe-right: env(safe-area-inset-right, 0px);
+    --side-left: calc(var(--gutter) + var(--safe-left));
+    --side-right: calc(var(--gutter) + var(--safe-right));
   }
+  @media (min-width: 900px) { :root { --gutter: 44px; --bar: 68px; } }
 
   :root[data-theme='light'] {
     color-scheme: light;
     --bg: #f6f3ee;
-    --surface: #fff;
-    --surface-2: #ece7df;
-    --line: #d9d2c7;
+    --surface: #fffdf9;
+    --surface-2: #e9e3d9;
+    --line: #dad2c5;
     --text: #1b1815;
-    --text-dim: #635c53;
+    --text-dim: #655d53;
     --accent: #9a4d0b;
     --on-accent: #fff;
     --danger: #a3271a;
+    --good: #2d6a35;
     --focus: #6b3304;
   }
 }

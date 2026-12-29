@@ -1,0 +1,109 @@
+import type { Cue, Theme } from '@strimi/core'
+import { createSignal, onCleanup, onMount, Show } from 'solid-js'
+import type { JSX } from 'solid-js'
+import { call } from '../api.ts'
+import type { User } from '../api.ts'
+import { land } from '../router.ts'
+import { capabilities, changePreferences, forget, messageOf, preferences, setUser, user } from '../store.ts'
+import { alertsAreOn, canGetAlerts, needsHomeScreen, turnOffAlerts, turnOnAlerts } from '../ui/alerts.ts'
+import { attempt } from '../ui/data.ts'
+import { Dialog } from '../ui/dialog.tsx'
+import type { DialogHandle } from '../ui/dialog.tsx'
+import { Segments } from '../ui/parts.tsx'
+import { SubtitleControls, SubtitleStage } from '../ui/subtitles.tsx'
+import { toast } from '../ui/toasts.tsx'
+
+const THEMES = [['dark', 'Dark'], ['light', 'Light'], ['system', 'Match device']] as const satisfies [Theme, string][]
+const MODES = [['all', 'All'], ['mine', 'Mine'], ['off', 'Off']] as const satisfies [User['alertMode'], string][]
+const MEANS = { all: 'New films and shows, and anything you asked for.', mine: 'Only what you asked for.', off: '' }
+const SAMPLE: Cue[] = [
+  { startMs: 0, endMs: 1, lines: [[{ text: 'The harbour is quiet tonight.', italic: false, bold: false }]] },
+]
+
+export default function Settings(): JSX.Element {
+  const [height, setHeight] = createSignal(200)
+  let preview!: HTMLDivElement
+  let sure!: DialogHandle
+  onMount(() => {
+    const observer = new ResizeObserver(() => setHeight((preview.clientWidth * 9) / 16))
+    observer.observe(preview)
+    onCleanup(() => observer.disconnect())
+  })
+  const leave = async (everywhere: boolean): Promise<void> => {
+    await turnOffAlerts().catch(() => undefined)
+    const left = await attempt(async () => (await call(everywhere ? 'POST' : 'DELETE', everywhere ? '/session/everywhere' : '/session'), true))
+    if (!left) return
+    // Whoever is next starts at the front.
+    land('/app')
+    forget()
+  }
+  return (
+    <>
+      <Segments legend="Appearance" name="theme" options={THEMES} value={preferences.theme} onChange={(theme) => changePreferences((draft) => ({ ...draft, theme }))} />
+      <Show when={capabilities()?.push.available}><Alerts /></Show>
+      <section class="section" aria-label="Subtitles">
+        <h2>Subtitles</h2>
+        <div class="subtitle-preview" ref={preview}>
+          <SubtitleStage cues={SAMPLE} height={height()} place="preview" />
+        </div>
+        <SubtitleControls name="you" />
+      </section>
+      <section class="section" aria-label="Signing out">
+        <div class="buttons">
+          <button class="button" type="button" onClick={() => void leave(false)}>Sign out here</button>
+          <button class="button danger" type="button" onClick={() => sure.open()}>Sign out everywhere</button>
+        </div>
+        <a class="link small dim" href="/third-party-notices.txt" target="_blank" rel="noopener">Open-source licences</a>
+        <Show when={capabilities()?.catalog.available}><p class="small dim">This product uses the TMDB API but is not endorsed or certified by TMDB.</p></Show>
+      </section>
+      <Dialog label="Sign out everywhere?" ref={(handle) => (sure = handle)}>
+        <p>Every phone, computer and TV you use Strimi on is signed out, and anything playing stops.</p>
+        <div class="buttons">
+          <button class="button danger" type="button" onClick={() => void leave(true)}>Sign out everywhere</button>
+          <button class="button" type="button" onClick={() => sure.close()}>Stay signed in</button>
+        </div>
+      </Dialog>
+    </>
+  )
+}
+
+function Alerts(): JSX.Element {
+  const [here, setHere] = createSignal(false)
+  const [busy, setBusy] = createSignal(false)
+  onMount(() => void alertsAreOn().then(setHere, () => undefined))
+  const mode = () => user()?.alertMode ?? 'mine'
+  const choose = async (next: User['alertMode']): Promise<void> => {
+    const me = user()
+    if (!me) return
+    const before = me.alertMode
+    setUser({ ...me, alertMode: next })
+    if (!(await attempt(() => call('PATCH', '/me/alerts', { mode: next })))) setUser({ ...me, alertMode: before })
+  }
+  const flip = async (box: HTMLInputElement): Promise<void> => {
+    setBusy(true)
+    try {
+      await (box.checked ? turnOnAlerts() : turnOffAlerts())
+    } catch (error) {
+      toast(messageOf(error))
+    }
+    setHere(await alertsAreOn())
+    box.checked = here()
+    setBusy(false)
+  }
+  const test = async (): Promise<void> => {
+    const answer = await attempt(() => call<{ sent: number }>('POST', '/push/test', {}))
+    if (answer) toast(answer.sent > 0 ? 'A test alert is on its way' : 'No device of yours could be reached')
+  }
+  return (
+    <section class="section" aria-label="Alerts">
+      <Segments legend="Alerts" name="alerts" options={MODES} value={mode()} onChange={(next) => void choose(next)} />
+      <Show when={MEANS[mode()]}>{(words) => <p class="small dim">{words()}</p>}</Show>
+      <Show when={mode() !== 'off'}>
+        <Show when={canGetAlerts() && !needsHomeScreen()} fallback={<p class="small dim">{needsHomeScreen() ? 'To get alerts on this device, add Strimi to your Home Screen and open it from there.' : 'This browser cannot show alerts.'}</p>}>
+          <label class="switch"><span>Alerts on this device</span><input type="checkbox" checked={here()} disabled={busy()} onChange={(event) => void flip(event.currentTarget)} /></label>
+          <Show when={here()}><div class="buttons"><button class="button" type="button" onClick={test}>Send a test alert</button></div></Show>
+        </Show>
+      </Show>
+    </section>
+  )
+}

@@ -1,18 +1,26 @@
 import { TOASTS } from '@strimi/core/interaction-contract'
-import { createSignal, For } from 'solid-js'
+import { createSignal, For, Show } from 'solid-js'
 import type { JSX } from 'solid-js'
 
-const [toasts, setToasts] = createSignal<{ text: string }[]>([])
+interface Entry {
+  text: string
+  /** One thing to do about it, such as taking it back. */
+  action?: { label: string; run: () => void } | undefined
+}
+
+const [toasts, setToasts] = createSignal<Entry[]>([])
 let viewport: HTMLDivElement | undefined
 
-export function toast(text: string): void {
-  const entry = { text }
+export function toast(text: string, action?: Entry['action']): void {
+  const entry: Entry = { text, action }
   setToasts((shown) => [...shown.slice(1 - TOASTS.atOnce), entry])
   raiseToasts()
-  setTimeout(() => {
-    setToasts((shown) => shown.filter((one) => one !== entry))
-    if (toasts().length === 0 && viewport?.matches(':popover-open')) viewport.hidePopover()
-  }, TOASTS.visibleMs)
+  setTimeout(() => remove(entry), action ? TOASTS.withActionMs : TOASTS.visibleMs)
+}
+
+function remove(entry: Entry): void {
+  setToasts((shown) => shown.filter((one) => one !== entry))
+  if (toasts().length === 0 && viewport?.matches(':popover-open')) viewport.hidePopover()
 }
 
 /**
@@ -28,7 +36,18 @@ export function raiseToasts(): void {
 export function ToastViewport(): JSX.Element {
   return (
     <div class="toasts" popover="manual" role="status" ref={(element) => (viewport = element)}>
-      <For each={toasts()}>{(entry) => <p class="toast">{entry.text}</p>}</For>
+      <For each={toasts()}>
+        {(entry) => (
+          <div class="toast">
+            <span>{entry.text}</span>
+            <Show when={entry.action}>
+              {(action) => (
+                <button type="button" onClick={() => { const { run } = action(); remove(entry); run() }}>{action().label}</button>
+              )}
+            </Show>
+          </div>
+        )}
+      </For>
     </div>
   )
 }

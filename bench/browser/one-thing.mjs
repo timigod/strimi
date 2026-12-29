@@ -1,6 +1,6 @@
 /** Shorter runs. Each looks at one thing that people do. */
 import { UNLISTED } from '../lib/media-server.mjs'
-import { openPage, time, tooLow, videoIs } from './walk.mjs'
+import { openPage, openSettings, playTitle, time, tooLow, videoIs } from './walk.mjs'
 
 const FILM = 'Harbour Lights'
 
@@ -8,7 +8,7 @@ async function open(run, title = FILM) {
   const { page, origin } = run
   if (!page.url().startsWith(`${origin}/app`)) await page.goto(`${origin}/app`)
   await openPage(run, 'Browse')
-  await page.locator('.title-card', { hasText: title }).click()
+  await playTitle(page, title)
   await videoIs(page, () => document.querySelector('video').currentTime > 0.1 && !document.querySelector('.spinner'))
 }
 
@@ -18,7 +18,7 @@ export const press = async (page, name) => {
   for (let tries = 1; ; tries += 1) {
     await wake(page)
     try {
-      return await page.getByRole('button', { name, exact: true }).click({ timeout: 2_000 })
+      return await page.locator('.theatre').getByRole('button', { name, exact: true }).click({ timeout: 2_000 })
     } catch (error) {
       if (tries === 5) throw error
     }
@@ -245,7 +245,7 @@ export async function subtitlesOnAPhone(run) {
   check('the largest words are clear of it too', large.top >= large.button, large)
 
   await back(page)
-  await openPage(run, 'You')
+  await openSettings(run)
   const preview = async () => page.evaluate(() => {
     const frame = document.querySelector('.subtitle-preview').getBoundingClientRect()
     const word = document.querySelector('.subtitle-preview p').getBoundingClientRect()
@@ -335,7 +335,7 @@ export async function quickChoices(run) {
   await page.waitForFunction(() => !document.querySelector('.app-shell').inert)
 
   // Leaving before the very first answer.
-  await page.locator('.title-card', { hasText: FILM }).click()
+  await page.locator('.title-do .main').click()
   await page.waitForTimeout(150)
   await page.evaluate(() => history.back())
   await nothingLeft('left while starting')
@@ -357,7 +357,7 @@ export async function lostPicture(run) {
       throw new Error('Lost')
     }
   })
-  await page.locator('.title-card', { hasText: FILM }).first().click()
+  await playTitle(page, FILM)
   await videoIs(page, () => document.querySelector('video').currentTime > 0.5 && !document.querySelector('video').paused)
   check('the film plays after the picture is lost once', await page.evaluate(() => window.lost) === 1)
 }
@@ -456,7 +456,18 @@ export async function endOfFilm(run) {
   check('so does going back on the bar, from there', at < 13 && server.openLeases(person) === 1, at)
   await toTheEnd()
   await back(page)
+  await page.locator('.toast', { hasText: 'is in your diary' }).getByRole('button', { name: 'Rate it' }).click()
+  const editor = page.locator('dialog[open]')
+  await editor.waitFor()
+  await run.shot('dark-finished')
+  await editor.getByRole('slider', { name: 'Rating' }).focus()
+  for (let step = 0; step < 8; step += 1) await page.keyboard.press('ArrowRight')
+  await editor.getByRole('button', { name: 'Save', exact: true }).click()
+  await until(async () => await editor.count() === 0)
+  const { entries } = (await api('GET', '/api/diary')).body
+  check('closing a finished film offers to rate it, and it is in the diary once', entries.length === 1 && entries[0].rating === 4, entries)
   await openPage(run, 'Library')
+  await page.getByRole('button', { name: 'History' }).click()
   const text = page.locator('.row [data-part=position]').first()
   await until(async () => (await text.textContent()) === 'Watched')
   check('Library says Watched and nothing else', (await text.textContent()) === 'Watched', await text.textContent())
@@ -552,7 +563,7 @@ export async function darkAndLight(run) {
   }
   const only = (list, theme) => list.length === 1 && list[0] === theme
 
-  await page.goto(`${origin}/app/you`)
+  await page.goto(`${origin}/app/you?tab=settings`)
   await page.getByRole('radio', { name: 'Light', exact: true }).check({ force: true })
   await page.waitForTimeout(600)
   await page.reload()
@@ -633,7 +644,7 @@ export async function slowStart(run) {
   const { page, origin, check, media, viewer } = run
   media.settings.slowFor = viewer
   await page.goto(`${origin}/app`)
-  await page.locator('.hero .button').click()
+  await page.locator('.hero .button.primary').click()
   await page.waitForFunction(() => document.querySelector('video').currentTime > 0.2, undefined, { timeout: 40_000 })
   const plays = media.playsOf(viewer)
   const asked = media.requests.filter((request) => request.url.pathname.endsWith('/0.ts') && plays.includes(request.url.searchParams.get('PlaySessionId')))

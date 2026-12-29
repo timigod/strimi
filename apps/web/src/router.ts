@@ -1,46 +1,86 @@
+import { pathTo, routeAt, tabOf, watchedAt } from '@strimi/core/routes'
+import type { Route, Tab } from '@strimi/core/routes'
 import { safePath } from '@strimi/core/way-out'
 import type { WayOut } from '@strimi/core/way-out'
-import { createSignal } from 'solid-js'
+import { batch, createSignal } from 'solid-js'
+import { nameTitle } from './store.ts'
 
-export type Page = 'home' | 'browse' | 'library' | 'connect' | 'you'
+const HOME: Route = { page: 'home' }
+const sameRoute = (one: Route, other: Route): boolean => pathTo(one) === pathTo(other)
 
-const PATHS: Record<Page, string> = {
-  home: '/app',
-  browse: '/app/browse',
-  library: '/app/library',
-  connect: '/app/connect',
-  you: '/app/you',
-}
-const WATCH = /^\/app\/watch\/([\w-]{1,64})\/?$/
-
-const pageAt = (path: string): Page | undefined =>
-  (Object.keys(PATHS) as Page[]).find((page) => PATHS[page] === path.replace(/\/$/, ''))
-const watchingAt = (path: string): string | undefined => WATCH.exec(path)?.[1]
-
-const [page, setPage] = createSignal<Page>(pageAt(location.pathname) ?? 'home')
-const [watching, setWatching] = createSignal(watchingAt(location.pathname))
+const [route, setRoute] = createSignal<Route>(routeAt(location.pathname) ?? HOME, { equals: sameRoute })
+const [query, setQuery] = createSignal(routeAt(location.pathname) ? location.search : '')
+const [tab, setTab] = createSignal<Tab>(tabOf(route(), 'home'))
+const [watching, setWatching] = createSignal(watchedAt(location.pathname))
 
 /** The page under the player. Watching something does not change it. */
-export { page, watching }
+export { query, route, tab, watching }
+
+/** Where each page was left. A title that is opened again starts at the top. */
+export const places = new Map<string, number>()
+export const placeKey = (): string => pathTo(route()) + query()
+
+/** The page that Back just left, so focus can return to what opened it. */
+export let leftBehind = ''
 
 /** Set when the player was opened from inside the app, so Back can go back. */
 let openedHere = false
+/** How many pages back this one can go without leaving the app. */
+const depth = (): number => (history.state as { depth?: number } | null)?.depth ?? 0
 
 function follow(): void {
-  const next = pageAt(location.pathname)
-  if (next) setPage(next)
-  setWatching(watchingAt(location.pathname))
+  const next = routeAt(location.pathname)
+  batch(() => {
+    if (next) {
+      setQuery(location.search)
+      setRoute(next)
+      setTab(tabOf(next, tab()))
+    }
+    setWatching(watchedAt(location.pathname))
+  })
 }
-addEventListener('popstate', follow)
+addEventListener('popstate', () => {
+  leftBehind = pathTo(route())
+  follow()
+})
 
-export const pathOf = (target: Page): string => PATHS[target]
-
-export function go(target: Page): void {
-  if (location.pathname !== PATHS[target]) history.pushState(null, '', PATHS[target])
+export function go(target: Route, search = ''): void {
+  const path = pathTo(target) + search
+  if (path === location.pathname + location.search) return
+  if (target.page === 'title') places.delete(path)
+  history.pushState({ depth: depth() + 1 }, '', path)
   follow()
 }
 
-export function watch(itemId: string): void {
+/** Goes somewhere for good. Back does not return to a page that let somebody in. */
+export function land(path: string): void {
+  history.replaceState(null, '', path)
+  follow()
+}
+
+// An alert that was tapped while Strimi was open.
+navigator.serviceWorker?.addEventListener('message', ({ data }: MessageEvent<{ open?: string }>) => {
+  if (!data?.open) return
+  const { pathname, search } = new URL(data.open)
+  history.pushState({ depth: depth() + 1 }, '', pathname + search)
+  follow()
+})
+
+/** Changes what a page shows without another step for Back to undo. */
+export function setSearch(search: string): void {
+  history.replaceState(history.state, '', location.pathname + search)
+  follow()
+}
+
+/** Back to the page before this one, or to the tab when there was none. */
+export function back(): void {
+  if (depth() > 0) return history.back()
+  history.replaceState(null, '', pathTo({ page: tab() }))
+  follow()
+}
+
+export function watch(itemId: string, name?: string): void {
+  if (name) nameTitle(itemId, name)
   openedHere = true
   history.pushState(null, '', `/app/watch/${itemId}`)
   follow()
@@ -64,13 +104,13 @@ export function leaveWatching(): void {
 /** Puts the player away and shows the page under it. */
 export function showPage(): void {
   openedHere = false
-  history.replaceState(null, '', PATHS[page()])
+  history.replaceState(null, '', pathTo(route()) + query())
   follow()
 }
 
 /** Lets links work as links, with a new tab or a modifier key left alone. */
-export function onLinkClick(event: MouseEvent, target: Page): void {
+export function onLinkClick(event: MouseEvent, target: Route, search?: string): void {
   if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
   event.preventDefault()
-  go(target)
+  go(target, search)
 }

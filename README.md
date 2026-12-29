@@ -3,9 +3,10 @@
 A self-hosted companion for watching your own media library with the people you
 live with. One Rust program serves the API, the web app and the streams.
 
-This is an early foundation. You can sign in, browse a library, play it with
-adaptive quality, use plain, styled and burned-in subtitles, skip intros, and
-stop any stream at once. See [What is not here yet](#what-is-not-here-yet).
+You can let friends in with an invite and a passkey, browse and ask for titles, read
+what critics and friends think, play with adaptive quality and plain, styled or burned-in
+subtitles, keep a diary, and set up a TV step by step. It installs on a phone from the
+browser. See [What is not here yet](#what-is-not-here-yet).
 
 ## Try it
 
@@ -71,8 +72,9 @@ approves every request.
 
 The first code signs the owner in. Everybody after that comes in with an invite
 and makes a passkey, which signs them in from then on. Passkeys belong to the
-host name in `STRIMI_PUBLIC_URL`, so set it first and keep it. These are routes for
-now. The app does not show them yet.
+host name in `STRIMI_PUBLIC_URL`, so set it first and keep it. Invites, friends and
+sign-ins are under **Friends** on the You page, for the owner and admins. Each person's own
+devices and passkeys are under **Devices**.
 
 | | |
 | --- | --- |
@@ -96,8 +98,8 @@ read them. Strimi only ever posts to the services browsers really use.
 
 ### More than the library
 
-All of this is optional, and works by itself. `/api/capabilities` says what is there.
-These are routes for now. The app does not show them yet.
+All of this is optional, and works by itself. `/api/capabilities` says what is there, and
+the app only shows what can be used.
 
 | Setting | |
 | --- | --- |
@@ -105,6 +107,7 @@ These are routes for now. The app does not show them yet.
 | `STRIMI_RADARR_URL`, `STRIMI_RADARR_API_KEY`, `STRIMI_SONARR_URL`, `STRIMI_SONARR_API_KEY` | How far each download is, looking again, cancelling, and removing a title with its files |
 | `STRIMI_TMDB_API_KEY` | The catalog when there is no requests server, and reviews from TMDB |
 | `STRIMI_MDBLIST_API_KEY` | Scores: 65 parts Metacritic and 35 parts Rotten Tomatoes |
+| `STRIMI_TMDB_URL`, `STRIMI_PICTURES_URL` | Where the catalog and its pictures come from, for a mirror of your own. TMDB's own addresses unless set |
 | `STRIMI_UNWATCHED_REQUEST_LIMIT` | How many titles a friend can have waiting that they have not started, `5` unless set. The owner has no limit |
 | `STRIMI_TV_HOST` | The name TVs connect to, such as `tv.example.com`. Without it, the host in `STRIMI_PUBLIC_URL` |
 
@@ -211,7 +214,7 @@ The image holds one static program and runs as an ordinary user.
 | `crates/strimi-server` | Axum and SQLite. People, passkeys, sessions, watch leases, stream signing, playlist rewriting |
 | `packages/core` | Rules with no browser in them: quality switching, subtitles, preferences |
 | `apps/web` | The SolidJS app |
-| `bench` | Test media, a stand-in media server, and the checks below |
+| `bench` | Test media, stand-ins for the media server and every other service, and the checks below |
 
 **Streams.** Watching something opens a lease. Every playlist, segment, font
 and preview address is signed for that lease and expires. Before each one is
@@ -232,7 +235,14 @@ are made once and never replaced. That keeps sound allowed on iPhones after the
 first tap, and lets quality or subtitles change without closing the player.
 
 **A small shell.** The first visit downloads at most 25 KiB of HTML, CSS and
-code, gzipped. The player arrives when somebody presses play.
+code, gzipped, and one font that is kept from then on. Each page and the player arrive
+when they are needed.
+
+**Pictures.** Every poster and backdrop comes through Strimi, also the ones of titles that
+are not in the library. A browser asks no other site for anything.
+
+**Alerts.** `sw.js` shows them and opens the page they are about. It is only installed when
+somebody turns alerts on, and keeps no copy of the app.
 
 **Sound and subtitles to start with.** English sound comes before a dub that the
 file marks. A track that describes the picture is only picked when there is no
@@ -279,16 +289,12 @@ Screenshots go to `bench/out/screenshots`. Measurements go to
 
 ## What is not here yet
 
-- Pages for passkeys, devices, invites, alerts, shared titles, the catalog, requests, the
-  diary and connecting a TV. The server has the routes, and the app still signs in with a
-  one-time code.
 - Alerts for every new title. People hear about the ones they wished for.
 - Looking up where somebody signed in from. Strimi writes down what the proxy in front says
   in `CF-IPCountry`, `X-Geo-Country`, `X-Geo-Region`, `X-Geo-City` and `X-Geo-ISP`. The
   Caddyfile takes these off, because anybody could send them. Set them there if yours knows.
-- Artwork in the app. The server passes it on, and posters are still generated colours.
-- A check on a real iPhone. Safari's own HLS player, AirPlay and iPhone full
-  screen have code paths that no test here can reach.
+- A check on a real iPhone. Safari's own HLS player, AirPlay, iPhone full screen, alerts
+  and passkeys in Safari have code paths that no test here can reach.
 
 ## Licence
 

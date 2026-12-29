@@ -1,0 +1,26 @@
+@layer components {
+  /* The room is always dark. The lamp throws the mark on the wall. */
+  .entry { --surface: rgb(20 16 22 / 0.82); --surface-2: rgb(255 255 255 / 0.13); --line: rgb(255 255 255 / 0.2); 
+    position: relative;
+    display: grid;
+    align-content: center;
+    justify-items: center;
+    gap: clamp(28px, 7vh, 72px);
+    min-height: 100%;
+    padding: calc(var(--top) + 12px) var(--side-right) calc(32px + var(--safe-bottom)) var(--side-left);
+    overflow: hidden;
+    background:
+      radial-gradient(90% 46% at 50% 34%, rgb(242 166 90 / 0.3), rgb(172 84 36 / 0.13) 48%, transparent 76%),
+      linear-gradient(#0c080c, #050305);
+    color: #f3f0ea;
+  }
+  .lamp { position: relative; display: grid; place-items: center; }
+  .lamp .mark { position: relative; width: clamp(88px, 17vh, 150px); color: #f8bd7c; filter: drop-shadow(0 0 34px rgb(242 166 90 / 0.65)); }
+  .lamp::before { content: ''; position: absolute; top: calc(50% - 78vh); left: 50%; width: 560px; height: 90vh; translate: -50%; background: linear-gradient(to bottom, rgb(255 205 150 / 0.34), rgb(242 166 90 / 0.17) 62%, transparent); clip-path: polygon(48% 0, 52% 0, 100% 100%, 0 100%); mask: linear-gradient(to right, transparent, #000 32% 68%, transparent); }
+  .entry-words { position: relative; display: grid; gap: 18px; justify-items: center; width: min(360px, 100%); text-align: center; }
+  .entry-words h1 { font-size: clamp(2rem, 8vw, 2.75rem); }
+  .entry-words .form { justify-items: stretch; width: 100%; text-align: left; }
+  .entry-words .form .small { text-align: center; }
+  .wide-button { width: 100%; min-height: 54px; }
+  .entry .dialog { text-align: left; }
+}

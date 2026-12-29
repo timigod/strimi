@@ -1,3 +1,5 @@
+import '../styles/forms.css'
+import '../styles/player.css'
 import {
   captionRoom, GESTURE_IDLE, GESTURES, pictureTier, stepGesture, trickplayFrame,
 } from '@strimi/core'

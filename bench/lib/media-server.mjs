@@ -7,6 +7,7 @@ import fs from 'node:fs/promises'
 import http from 'node:http'
 import path from 'node:path'
 import { ensureFixtures } from '../fixtures/generate.mjs'
+import { ensureArt, ITEMS, LIBRARY, pictureOf } from './world.mjs'
 
 export const MEDIA_TOKEN = 'bench-media-token-41c7'
 const SOURCE = 'a1b2c3d4e5f60718293a4b5c6d7e8f90'
@@ -20,31 +21,10 @@ const HOSTILE = {
   Server: 'media', Via: '1.1 media', Refresh: '0;url=/app', Link: '</app>; rel=preload', 'X-Response-Time-ms': '1',
 }
 
-const film = (number, name, year, overview) => ({
-  Id: `f${String(number).padStart(31, '0')}`, Name: name, Type: 'Movie', ProductionYear: year, Overview: overview,
-})
 const episode = (number, series, season, index, name) => ({
-  Id: `e${String(number).padStart(31, '0')}`, Name: name, Type: 'Episode', SeriesName: series,
+  Id: `e${String(number).padStart(31, '0')}`, Name: name, Type: 'Episode', SeriesName: series, SeriesId: undefined, ImageTags: {},
   ParentIndexNumber: season, IndexNumber: index, ProductionYear: 2026,
 })
-export const ITEMS = [
-  film(1, 'Harbour Lights', 2024, 'A lighthouse keeper logs a ship that sank forty years ago.'),
-  film(2, 'Paper Satellites', 2023, 'Two sisters build a radio and hear their own street.'),
-  film(3, 'The Long Orchard', 2021, 'One harvest, one farm, four versions of the same day.'),
-  film(4, 'Nine Quiet Rooms', 2025, 'A hotel clerk notices that room nine is always booked.'),
-  film(5, 'Salt and Signal', 2022, 'An island loses its phone line and finds its voice.'),
-  film(6, 'A Map of Tuesday', 2020, 'A courier has until midnight to undo one delivery.'),
-  film(7, 'Northbound, Slowly', 2026, 'The last sleeper train leaves with eleven passengers.'),
-  film(8, 'Copper Weather', 2019, 'A storm chaser goes home to a town that never has rain.'),
-  episode(1, 'Night Ferry', 1, 1, 'Cast Off'),
-  episode(2, 'Night Ferry', 1, 2, 'Second Bell'),
-  episode(3, 'Night Ferry', 1, 3, 'Dead Reckoning'),
-  episode(4, 'Small Hours', 2, 1, 'The Night Shift'),
-].map((item) => ({
-  ...item,
-  RunTimeTicks: 24 * TICKS,
-  Trickplay: { [SOURCE]: { 160: { Width: 160, Height: 90, TileWidth: 4, TileHeight: 3, ThumbnailCount: 12, Interval: 2000 } } },
-}))
 
 const STREAMS = [
   { Index: 0, Type: 'Video', Codec: 'h264' },
@@ -78,10 +58,10 @@ const RELEASE_STREAMS = [
   { Type: 'Subtitle', Codec: 'ass', Language: 'eng', Title: 'GRP', DisplayTitle: 'GRP - English - ASS' },
   { Type: 'Subtitle', Codec: 'subrip', Language: 'eng', Title: 'GRP', DisplayTitle: 'GRP - English - SUBRIP' },
 ].map((stream, index) => ({ Index: index, ...stream }))
-const PICTURE = Buffer.from('/9j/2wBDAAEBAQ==', 'base64')
 
 export async function startMediaServer({ port = 0 } = {}) {
   const dir = await ensureFixtures()
+  const art = await ensureArt()
   /**
    * What was asked for. The names of all headers are kept, and none of their
    * values, because the token is one of them.
@@ -94,7 +74,27 @@ export async function startMediaServer({ port = 0 } = {}) {
   /** What each viewer has seen, by viewer and title. */
   const places = new Map()
   const placeOf = (viewer, id) => places.get(`${viewer} ${id}`) ?? { PlaybackPositionTicks: 0, Played: false }
-  const setPlace = (viewer, id, change) => places.set(`${viewer} ${id}`, { ...placeOf(viewer, id), ...change })
+  const setPlace = (viewer, id, change) => {
+    places.set(`${viewer} ${id}`, { ...placeOf(viewer, id), ...change })
+    lastPlayed.set(`${viewer} ${id}`, new Date().toISOString().replace('Z', '0000Z'))
+  }
+  const lastPlayed = new Map()
+  /** What is in the library now. Titles can be removed from it. */
+  let library = LIBRARY
+  /** Apps on a TV, as `{ Id, LastUserId, AppName, Name, DateLastActivity }`. */
+  let devices = []
+  /** A list the way one viewer sees it. A show counts its episodes, and the ones they have not seen. */
+  const seenBy = (viewer, items) => {
+    const rows = items.map((item) => {
+      const UserData = { ...placeOf(viewer, item.Id), LastPlayedDate: lastPlayed.get(`${viewer} ${item.Id}`) }
+      if (item.Type !== 'Series' && item.Type !== 'Season') return { ...item, UserData }
+      const inside = library.filter((one) => one.Type === 'Episode' && (one.SeriesId === item.Id || one.SeasonId === item.Id))
+      const UnplayedItemCount = inside.filter((one) => !placeOf(viewer, one.Id).Played).length
+      return { ...item, RecursiveItemCount: inside.length, UserData: { ...UserData, UnplayedItemCount, Played: UnplayedItemCount === 0 } }
+    })
+    return { Items: rows, TotalRecordCount: rows.length }
+  }
+  const newest = (one, other) => String(lastPlayed.get(other) ?? '').localeCompare(String(lastPlayed.get(one) ?? ''))
   let plays = 0
   /** `slowFor` is the one viewer whose encodings take eleven seconds to begin. `hostile` answers every request for media the way a page would be sent. */
   const settings = { segmentDelayMs: 0, slowFor: undefined, hostile: false, broken: false }
@@ -138,15 +138,52 @@ export async function startMediaServer({ port = 0 } = {}) {
         stops.push({ deviceId: query.get('deviceId'), playSessionId: query.get('playSessionId') })
         return send(204, '')
       }
+      const viewer = query.get('userId')
       if (url.pathname === '/Items') {
-        const ids = query.get('ids')
-        return json({ Items: ids ? ITEMS.filter((item) => item.Id === ids) : ITEMS })
+        const [ids, kinds] = ['ids', 'includeItemTypes'].map((name) => query.get(name)?.split(','))
+        const found = library.filter((item) => (!ids || ids.includes(item.Id)) && (!kinds || kinds.includes(item.Type)))
+        const by = query.get('sortBy') ?? ''
+        if (by.startsWith('Date')) found.sort((one, other) => other.DateCreated.localeCompare(one.DateCreated))
+        return json(seenBy(viewer, found))
       }
+      if (request.method === 'DELETE' && parts[0] === 'Items') {
+        const before = library.length
+        library = library.filter((item) => item.Id !== parts[1] && item.SeriesId !== parts[1])
+        return send(library.length < before ? 204 : 404, '')
+      }
+      if (url.pathname === '/UserItems/Resume') {
+        const begun = library.filter((item) => placeOf(viewer, item.Id).PlaybackPositionTicks > 0)
+        return json(seenBy(viewer, begun.sort((one, other) => newest(`${viewer} ${one.Id}`, `${viewer} ${other.Id}`))))
+      }
+      if (url.pathname === '/Shows/NextUp') {
+        const only = query.get('seriesId')
+        const shows = library.filter((item) => item.Type === 'Series' && (!only || item.Id === only))
+        const next = shows.map((show) => {
+          const all = library.filter((item) => item.Type === 'Episode' && item.SeriesId === show.Id)
+          return all.some((item) => placeOf(viewer, item.Id).Played) && all.find((item) => !placeOf(viewer, item.Id).Played)
+        })
+        return json(seenBy(viewer, next.filter(Boolean)))
+      }
+      if (parts[0] === 'Shows' && (parts[2] === 'Seasons' || parts[2] === 'Episodes')) {
+        const [kind, season] = [parts[2].slice(0, -1), query.get('season')]
+        const theirs = library.filter((item) => item.Type === kind && item.SeriesId === parts[1])
+        return json(seenBy(viewer, theirs.filter((item) => !season || item.ParentIndexNumber === Number(season))))
+      }
+      if (url.pathname === '/Sessions' && request.method === 'GET') return json([])
+      if (url.pathname === '/Devices') {
+        if (request.method === 'DELETE') devices = devices.filter((device) => device.Id !== query.get('id'))
+        return request.method === 'DELETE' ? send(204, '') : json({ Items: devices, TotalRecordCount: devices.length })
+      }
+      if (url.pathname === '/QuickConnect/Authorize') return query.get('code') === '123456' ? json(true) : send(404, '')
+      if (url.pathname === '/Library/Refresh') return send(204, '')
+      if (url.pathname === '/System/Info') return json({})
+      if (url.pathname === '/Users/New') return json({ Id: `jf-new-${requests.length}`, Policy: { IsAdministrator: false }, Configuration: {} })
+      if (parts[0] === 'Users' && request.method !== 'GET') return send(204, '')
       // A key belongs to nobody, so there is no `Me`.
       if (url.pathname === '/Users/Me') return send(400, '')
-      if (parts[0] === 'Users' && parts.length === 2) return parts[1].startsWith('jf-') ? json({ Id: parts[1] }) : send(404, '')
+      if (parts[0] === 'Users' && parts.length === 2) return parts[1].startsWith('jf-') ? json({ Id: parts[1], Name: parts[1].slice(3) }) : send(404, '')
       if (parts[0] === 'Users' && parts[2] === 'Items') {
-        const item = [...ITEMS, UNLISTED, RELEASE].find((one) => one.Id === parts[3])
+        const item = [...library, UNLISTED, RELEASE].find((one) => one.Id === parts[3])
         return item ? json({ ...item, UserData: placeOf(parts[1], item.Id) }) : send(404, '')
       }
       if (parts[0] === 'Sessions' && parts[1] === 'Playing' && request.method === 'POST') {
@@ -154,10 +191,18 @@ export async function startMediaServer({ port = 0 } = {}) {
         return send(204, '')
       }
       if (parts[0] === 'UserItems' && parts[2] === 'UserData' && request.method === 'POST') {
-        setPlace(query.get('userId'), parts[1], await sent())
+        // As the real one does: a place that comes without a date keeps the date it had.
+        const [viewer, change] = [query.get('userId'), await sent()]
+        const before = lastPlayed.get(`${viewer} ${parts[1]}`)
+        setPlace(viewer, parts[1], change)
+        const at = change.LastPlayedDate ?? before
+        if (at) lastPlayed.set(`${viewer} ${parts[1]}`, at)
         return json(placeOf(query.get('userId'), parts[1]))
       }
-      if (parts[0] === 'Items' && parts[2] === 'Images') return send(200, PICTURE, 'image/jpeg')
+      if (parts[0] === 'Items' && parts[2] === 'Images') {
+        const picture = pictureOf(LIBRARY.find((item) => item.Id === parts[1]), parts[3])
+        return picture ? send(200, await fs.readFile(path.join(art, picture)), TYPES.jpg) : send(404, '')
+      }
       if (parts[0] === 'MediaSegments') {
         return json({ Items: [
           { Type: 'Intro', StartTicks: 2 * TICKS, EndTicks: 9 * TICKS },
@@ -213,6 +258,11 @@ export async function startMediaServer({ port = 0 } = {}) {
     reports,
     placeOf,
     setPlace,
+    /** Signs a TV in for somebody. */
+    addDevice: (viewer, app, name, daysAgo = 0) => {
+      const DateLastActivity = new Date(Date.now() - daysAgo * 86_400_000).toISOString()
+      devices.push({ Id: `tv-${devices.length + 1}`, LastUserId: viewer, AppName: app, Name: name, DateLastActivity })
+    },
     /** The play sessions one viewer was given, oldest first. */
     playsOf: (viewer) => requests.filter((one) => one.play && one.viewer === viewer).map((one) => one.play),
     settings,

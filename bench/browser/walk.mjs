@@ -56,6 +56,11 @@ export const openPage = async ({ page }, name) => {
   await page.waitForFunction((label) => document.querySelector('[aria-current="page"]')?.textContent.trim() === label, name)
 }
 
+export const openSettings = async (run) => {
+  await openPage(run, 'You')
+  await run.page.getByRole('button', { name: 'Settings' }).click()
+}
+
 const layout = () => {
   const root = document.documentElement
   const scroller = document.querySelector('.app-scroll')
@@ -75,7 +80,7 @@ const layout = () => {
   }
 }
 
-async function noOverflow({ page, check }, name) {
+export async function noOverflow({ page, check }, name) {
   const found = await page.evaluate(layout)
   check(`${name} does not overflow sideways`, found.overflow <= 0 && found.wide.length === 0, found)
   check(`${name} has nothing with a fixed position`, found.fixed.length === 0, found.fixed)
@@ -86,6 +91,16 @@ const tabBarGap = (page) => page.evaluate(() => {
   const bar = document.querySelector('.app-tabbar').getBoundingClientRect()
   return { gap: innerHeight - bar.bottom, height: bar.height }
 })
+
+/** Opens the page of a title that is on screen, and plays it from there. */
+export async function openTitle(page, title) {
+  await page.locator('.title-card', { hasText: title }).first().click()
+  await page.locator('.title-page h1', { hasText: title }).waitFor()
+}
+export async function playTitle(page, title) {
+  await openTitle(page, title)
+  await page.locator('.title-do .main').click()
+}
 
 async function shell(run) {
   const { page, check, size, engine, viewport, origin } = run
@@ -170,6 +185,7 @@ async function shell(run) {
 async function liveRows(run) {
   const { page, check } = run
   await openPage(run, 'Library')
+  await page.getByRole('button', { name: 'History' }).click()
   const key = run.titles[1].id
   const button = page.locator(`.row[data-key="${key}"] button`)
   await button.focus()
@@ -214,9 +230,10 @@ export const time = (page) => page.evaluate(() => document.querySelector('video'
 async function player(run) {
   const { page, check, size, media, viewport, engine, measured, round } = run
   await openPage(run, 'Home')
+  // Watched to its end before, so this starts from the beginning.
+  await openTitle(page, 'The Long Orchard')
   const pressed = performance.now()
-  // The last film, so this starts from the beginning and from a scrolled rail.
-  await page.locator('.title-card', { hasText: 'The Long Orchard' }).first().click()
+  await page.locator('.title-do .main').click()
   await videoIs(page, () => document.querySelector('video').currentTime > 0.1)
   measured[`${engine}-${size}`] = { firstPictureMs: round(performance.now() - pressed, 0) }
   check('the page underneath cannot be reached', await page.evaluate(() => document.querySelector('.app-shell').inert))
@@ -442,14 +459,21 @@ async function comingBack(run) {
   await page.keyboard.press('Escape')
   await page.waitForFunction(() => !document.querySelector('.app-shell').inert)
   await openPage(run, 'Browse')
-  const scrolled = await page.evaluate(() => {
+  const scrollDown = () => page.evaluate(async () => {
     const scroller = document.querySelector('.app-scroll')
     scroller.scrollTop = 120
+    await new Promise((done) => setTimeout(done, 60))
     return scroller.scrollTop
   })
   const card = page.locator('.title-card', { hasText: 'Northbound, Slowly' })
+  await card.waitFor()
+  const shelf = await scrollDown()
+  await card.evaluate((element) => element.click())
+  const watch = page.locator('.title-do .main')
+  await watch.waitFor()
+  const scrolled = await scrollDown()
   for (const round of [1, 2]) {
-    await card.evaluate((element) => {
+    await watch.evaluate((element) => {
       element.focus({ preventScroll: true })
       element.click()
     })
@@ -460,15 +484,21 @@ async function comingBack(run) {
       new MutationObserver(() => done({
         ms: performance.now() - started, top: document.querySelector('.app-scroll').scrollTop,
       })).observe(document.querySelector('.app-shell'), { attributeFilter: ['inert'] })
-      document.querySelector('[aria-label="Back"]').click()
+      document.querySelector('.theatre [aria-label="Back"]').click()
     }))
     check(`visit ${round}: the page underneath never moved`, during === scrolled && back.top === scrolled, { scrolled, during, back })
     check(`visit ${round}: it is still the same video and canvas`, await same())
-    check(`visit ${round}: focus is back on the title`, await page.evaluate(() => document.activeElement?.textContent.includes('Northbound')))
+    check(`visit ${round}: focus is back on Watch`, await page.evaluate(() => document.activeElement?.matches('.title-do .main')))
   }
 
+  await page.locator('.app-topbar [aria-label="Back"]').click()
+  await card.waitFor()
+  const returned = await page.waitForFunction((top) => document.querySelector('.app-scroll').scrollTop === top, shelf).then(() => true, () => false)
+  check('Back from a title is where the list was left', returned, await page.evaluate(() => document.querySelector('.app-scroll').scrollTop))
+  check('and on the title that was open', await page.evaluate(() => document.activeElement?.textContent.includes('Northbound')))
+
   // Closing the page mid-film must stop the encoding too.
-  await card.click()
+  await playTitle(page, 'Northbound, Slowly')
   await videoIs(page, () => document.querySelector('video').currentTime > 0.1)
   const play = media.playsOf(run.viewer).at(-1)
   await page.goto(`${origin}/healthz`)
@@ -484,7 +514,7 @@ async function comingBack(run) {
 async function bothThemes(run) {
   const { page, check } = run
   for (const theme of ['Dark', 'Light']) {
-    await openPage(run, 'You')
+    await openSettings(run)
     await page.getByRole('radio', { name: theme, exact: true }).check({ force: true })
     await page.waitForFunction((name) => document.documentElement.dataset.theme === name, theme.toLowerCase())
     for (const [name, , label] of PAGES) {
@@ -504,7 +534,7 @@ async function bothThemes(run) {
   await page.reload()
   await page.waitForFunction(() => document.documentElement.dataset.theme === 'light')
   check('the theme is remembered', true)
-  await openPage(run, 'You')
+  await openSettings(run)
   await page.getByRole('button', { name: 'Sign out here' }).click()
   await page.getByRole('heading', { name: 'Sign in' }).waitFor()
   await noOverflow(run, 'sign in')

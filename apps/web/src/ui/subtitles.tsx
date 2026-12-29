@@ -1,3 +1,5 @@
+import '../styles/forms.css'
+import '../styles/subtitles.css'
 import { MAX_LIFT, SUBTITLE_SIZES, subtitleVariables } from '@strimi/core/subtitles'
 import type { Cue, SubtitleBackdrop, SubtitleStyle, SubtitleWeight } from '@strimi/core/subtitles'
 import { For } from 'solid-js'

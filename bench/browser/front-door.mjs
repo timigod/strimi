@@ -1,0 +1,382 @@
+/** What people do before and after they watch: find, ask, set up a TV, look back, let friends in. */
+import { startMediaServer } from '../lib/media-server.mjs'
+import { startOtherServices } from '../lib/other-services.mjs'
+import { client, freePort, startStrimi } from '../lib/strimi.mjs'
+import { choose, until } from './one-thing.mjs'
+import { noOverflow, openPage, openSettings, openTitle, tooLow, videoIs } from './walk.mjs'
+
+const button = (where, name) => where.getByRole('button', { name, exact: true })
+const heading = (page, name) => page.getByRole('heading', { name, exact: true })
+const dialog = (page) => page.locator('dialog[open]')
+const said = (page, text) => page.locator('.toast', { hasText: text }).waitFor()
+
+/** The same three things that hold for every page. */
+async function sound(run, name) {
+  await noOverflow(run, name)
+  const low = await tooLow(run.page, '.app-shell, dialog[open]')
+  run.check(`${name}: everything that can be tapped is at least 44 px high`, low.length === 0, low)
+}
+
+/** What is new, and what somebody was in the middle of. */
+export async function atHome(run) {
+  const { page, origin, check, api, shot } = run
+  const { titles } = (await api('GET', '/api/titles')).body
+  for (const { id, title } of [titles[1], titles[4], titles[5]]) {
+    const { leaseId, generation } = (await api('POST', '/api/watch/leases', { itemId: id, maxBitrate: 4_000_000 })).body
+    await api('POST', '/api/watch/progress', { leaseId, generation, title, positionMs: 8_000, durationMs: 24_000 })
+    await api('POST', '/api/watch/stop', { leaseId, generation })
+  }
+  await page.goto(`${origin}/app`)
+  const name = page.locator('.hero h1')
+  await name.waitFor()
+  const turns = page.locator('.hero-turns button')
+  check('several new titles take turns at the top', await turns.count() > 2, await turns.count())
+  const first = await name.textContent()
+  await turns.nth(2).click()
+  check('and a tap goes to one of them', await until(async () => (await name.textContent()) !== first && await turns.nth(2).getAttribute('aria-current') === 'true'))
+  check('a friend is not told who added what', await page.getByText('Added by').count() === 0)
+  const score = await page.locator('.title-card .score').first().textContent()
+  check('posters have a score', Number(score) > 0, score)
+  check('a show that is partly here can be started', await page.locator('.title-card', { hasText: 'Night Ferry' }).getByText('Ready · 3 eps').count() > 0)
+
+  const rail = page.getByRole('region', { name: 'Continue watching' })
+  const cards = rail.locator('.going')
+  check('Continue watching has what was begun', await until(async () => await cards.count() === 3), await cards.count())
+  await button(rail, 'Remove Paper Satellites from Continue watching').click()
+  check('one of them goes with one tap', await until(async () => await cards.count() === 2), await cards.count())
+  await page.locator('.toast button', { hasText: 'Undo' }).last().click()
+  check('and comes back with Undo', await until(async () => await cards.count() === 3), await cards.count())
+  const onTop = await rail.locator('.glyph').first().evaluate((mark) => {
+    const [scroller, bar] = ['.app-scroll', '.app-topbar'].map((name) => document.querySelector(name))
+    const middle = (box) => box.top + box.height / 2
+    scroller.scrollTop += middle(mark.getBoundingClientRect()) - middle(bar.getBoundingClientRect())
+    const { left, width } = mark.getBoundingClientRect()
+    const met = bar.contains(document.elementFromPoint(left + width / 2, middle(bar.getBoundingClientRect())))
+    const moved = scroller.scrollTop
+    scroller.scrollTop = 0
+    return { met, moved }
+  })
+  check('what scrolls goes under the bar at the top', onTop.met && onTop.moved > 0, onTop)
+  await button(rail, 'Clear all').click()
+  await sound(run, 'the question before clearing')
+  await shot('dark-clear-all')
+  await dialog(page).getByRole('button', { name: /^Clear 3/ }).click()
+  check('Clear all clears all', await until(async () => await rail.count() === 0))
+  await page.locator('.toast button', { hasText: 'Undo' }).last().click()
+  check('and can be undone too', await until(async () => await cards.count() === 3), await cards.count())
+  await rail.locator('.going-play').first().click()
+  await videoIs(page, () => document.querySelector('video').currentTime > 8)
+  check('a card goes on where it was left', true)
+}
+
+/** Everything on the page of a title: asking for it, reading about it, sharing it. */
+export async function wholeTitle(run) {
+  const { page, origin, check, engine, api, context, shot } = run
+  await page.goto(`${origin}/app`)
+  await openPage(run, 'Browse')
+  await page.locator('input[type=search]').fill('night fer')
+  await until(async () => await page.locator('.title-card').count() === 1)
+  await openTitle(page, 'Night Ferry')
+  await page.locator('.episode').first().waitFor()
+  check('a show has its episodes', await page.locator('.episode').count() === 3 && await page.getByText('3 of 8 episodes are ready').isVisible())
+  await button(page, 'Season 2').click()
+  await page.getByText(/^Starts /).waitFor()
+  check('a season that is not out says when it starts', await page.locator('.episode').count() === 0)
+  await button(page, 'Season 1').click()
+  await page.locator('.source h3', { hasText: 'Rotten Tomatoes' }).waitFor()
+  check('critics are there to read', await page.locator('.source .quote').count() > 2)
+  const spoiler = page.locator('.spoiler').first()
+  await spoiler.scrollIntoViewIfNeeded()
+  await spoiler.click()
+  check('a review that gives the story away waits for a tap', await until(async () => await page.locator('.spoiler').count() === 0))
+  await button(page, 'Community').click()
+  await page.locator('.quote').first().waitFor()
+  await sound(run, 'a title')
+  await shot('dark-title-reviews')
+  await page.locator('.episode').nth(1).click()
+  await videoIs(page, () => document.querySelector('video').currentTime > 0.1)
+  await page.evaluate(() => history.back())
+  await page.waitForFunction(() => !document.querySelector('.app-shell').inert)
+
+  // Asked for by one browser each, since both are looking at the same Strimi.
+  const wanted = engine === 'chromium' ? 'The Glass Meadow' : 'The Cartographer'
+  await openPage(run, 'Browse')
+  await page.locator('input[type=search]').fill(wanted)
+  await openTitle(page, wanted)
+  const spare = await heading(page, wanted).evaluate((title) => {
+    const words = document.createRange()
+    words.selectNodeContents(title)
+    return title.getBoundingClientRect().right - words.getBoundingClientRect().right
+  })
+  check('a long name fits beside the poster', spare >= -1, spare)
+  await button(page, 'Add to Strimi').click()
+  await button(page, 'Cancel request').waitFor()
+  check('a title can be asked for', await page.locator('.coming').isVisible(), await page.locator('.title-do').textContent())
+  await shot('dark-title-asked')
+  await openPage(run, 'Library')
+  const row = page.locator('.request', { hasText: wanted })
+  await row.waitFor()
+  await sound(run, 'the library')
+  await row.getByRole('button', { name: `Cancel request for ${wanted}` }).click()
+  await said(page, 'Request cancelled')
+  check('and not be wanted any more', await until(async () => await row.count() === 0))
+
+  // A link that only works for people who have a place here.
+  const shared = (await api('POST', '/api/share', { mediaType: 'movie', tmdbId: 9001, title: 'Harbour Lights', year: '2024' })).body
+  await page.goto(origin + new URL(shared.url).pathname)
+  check('a shared link opens the title', await until(async () => new URL(page.url()).pathname === '/app/title/movie/9001'), page.url())
+  await page.locator('.title-page h1').waitFor()
+  const stranger = await context.browser().newContext()
+  try {
+    const door = await stranger.newPage()
+    await door.goto(origin + new URL(shared.url).pathname)
+    await heading(door, 'Sign in').waitFor()
+    const words = await door.locator('body').textContent()
+    check('and tells a stranger nothing', !words.includes('Harbour') && !(await door.title()).includes('Harbour'), words)
+    const code = await run.server.code(run.person)
+    const instead = button(door, 'Use a code instead')
+    if (await instead.count()) await instead.click()
+    await door.locator('input[name=code]').fill(code)
+    await button(door, 'Sign in').click()
+    await door.locator('.title-page h1', { hasText: 'Harbour Lights' }).waitFor()
+    check('until they sign in, and then it is there', new URL(door.url()).pathname === '/app/title/movie/9001', door.url())
+  } finally {
+    await stranger.close()
+  }
+}
+
+/** Somebody who does not know what their TV has, and somebody who does. */
+export async function connecting(run) {
+  const { page, origin, check, shot } = run
+  await page.goto(`${origin}/app`)
+  await openPage(run, 'Connect')
+  await heading(page, 'Connect a TV').waitFor()
+  check('every kind of device is there', await page.locator('.tile').count() === 10, await page.locator('.tile').count())
+  await page.getByRole('link', { name: 'Help me find the right setup' }).click()
+  await heading(page, 'Do you see the Google Play Store?').waitFor()
+  await sound(run, 'the first question')
+  await shot('dark-connect-first')
+  await page.getByRole('link', { name: /^No, I do not see it/ }).click()
+  await heading(page, 'Which one looks like your TV?').waitFor()
+  check('the second question shows six home screens', await page.locator('.screens .sketch').count() === 6)
+  await sound(run, 'the second question')
+  await shot('dark-connect-second')
+  await page.getByRole('link', { name: /^None of these/ }).click()
+  await heading(page, 'Use a streaming stick').waitFor()
+  await page.goBack()
+  await page.getByRole('link', { name: /^LG Apps/ }).click()
+  await heading(page, 'Set up your LG TV').waitFor()
+  await sound(run, 'the setup of a TV')
+  const code = page.locator('input[name=tv-code]')
+  await code.fill('111 111')
+  await button(page, 'Sign in this device').click()
+  await page.getByRole('alert').waitFor()
+  check('a wrong code says so', (await page.getByRole('alert').textContent()).length > 10)
+  await code.fill('123 456')
+  await button(page, 'Sign in this device').click()
+  await page.getByText('It is signed in').waitFor()
+  check('the right one signs the TV in', true)
+  await shot('dark-connect-done')
+
+  await openPage(run, 'Home')
+  await openPage(run, 'Connect')
+  await page.locator('.tile', { hasText: 'Apple TV' }).click()
+  check('an Apple TV has three apps to pick from', await page.locator('.app').count() === 3)
+  await page.locator('.app', { hasText: 'Infuse' }).click()
+  await page.getByText('The free plan plays standard 1080p video.').waitFor()
+  await button(page, 'Create app sign-in').click()
+  await button(page, 'Show password').waitFor()
+  const password = page.locator('.copied', { hasText: 'Password' }).locator('dd')
+  const hidden = await password.textContent()
+  await button(page, 'Show password').click()
+  check('the app sign-in is there to copy, and hidden until asked', /^•+$/.test(hidden) && !/•/.test(await password.textContent()))
+  await button(page, 'Hide password').click()
+  await sound(run, 'the app sign-in')
+  await shot('dark-connect-app-sign-in')
+}
+
+/** The diary, the devices and the settings. */
+export async function whatWasWatched(run) {
+  const { page, origin, check, api, shot } = run
+  await page.goto(`${origin}/app`)
+  await openPage(run, 'Browse')
+  await openTitle(page, 'Copper Weather')
+  await button(page, 'Seen it').click()
+  const stars = page.getByRole('slider', { name: 'Rating' })
+  await stars.focus()
+  for (let step = 0; step < 7; step += 1) await page.keyboard.press('ArrowRight')
+  await button(page, 'Like').click()
+  await page.getByLabel('Review', { exact: true }).fill('The rain came in the last minute.')
+  await sound(run, 'the diary page')
+  await shot('dark-diary-entry')
+  await button(page, 'Save').click()
+  await said(page, 'Saved in your diary')
+  const saved = (await api('GET', '/api/diary')).body.entries[0]
+  check('a film goes into the diary with half stars', saved.rating === 3.5 && saved.liked && saved.reviewText === 'The rain came in the last minute.', saved)
+  await openPage(run, 'You')
+  const line = page.locator('.diary-line', { hasText: 'Copper Weather' })
+  await line.waitFor()
+  await sound(run, 'the diary')
+  await line.click()
+  await button(page, 'Take it out').click()
+  check('it can be taken out', await until(async () => await line.count() === 0))
+  await page.locator('.toast button', { hasText: 'Undo' }).last().click()
+  check('and put back', await until(async () => await line.count() === 1))
+
+  await page.locator('input[type=file]').setInputFiles({ name: 'diary.csv', mimeType: 'text/csv', buffer: Buffer.from('Date,Name,Year,Rating\n2026-11-02,Harbour Lights,2024,4\n2026-11-03,No Such Film At All,1999,2\n') })
+  await dialog(page).getByText('No Such Film At All').waitFor()
+  check('a file from elsewhere comes in, and says what was not found', await heading(page, '1 film came in').count() === 1, await dialog(page).textContent())
+  await shot('dark-diary-import')
+  await button(dialog(page), 'Done').click()
+
+  await page.getByRole('button', { name: 'Connect', exact: true }).click()
+  await page.getByLabel('Letterboxd username').fill('harbourfan')
+  await page.getByLabel('Password').fill('made-up')
+  await button(dialog(page), 'Connect').click()
+  await page.getByText('Connected as harbourfan').waitFor()
+  await button(page, 'Disconnect').click()
+  check('the other diary connects and disconnects', await until(async () => await page.getByText('Connected as').count() === 0))
+
+  await button(page, 'Devices').click()
+  await page.getByText('This device', { exact: true }).waitFor()
+  check('devices are counted', await page.getByText('1 of 5').count() === 1)
+  await button(page, 'Add a phone or computer').click()
+  await page.locator('.qr path').waitFor({ state: 'attached' })
+  await sound(run, 'the code for another device')
+  await shot('dark-add-device')
+  await button(dialog(page), 'Close').click()
+
+  await openSettings(run)
+  await choose(page, 'Off')
+  check('alerts can be turned off', await until(async () => (await api('GET', '/api/me/alerts')).body.mode === 'off'))
+  await choose(page, 'Match device')
+  await page.emulateMedia({ colorScheme: 'light' })
+  check('the theme can match the device', await until(() => page.evaluate(() => document.documentElement.dataset.theme === 'light')))
+  await sound(run, 'the settings')
+  await shot('light-settings-by-device')
+}
+
+/** The owner lets somebody in, looks after them, and takes a film away. Alone, since it changes what others see. */
+export async function runningIt(run) {
+  const { page, context, check, engine, shot } = run
+  const media = await startMediaServer()
+  const others = await startOtherServices()
+  const port = await freePort()
+  // Passkeys belong to a name, and an address made of numbers is not one.
+  const origin = `http://localhost:${port}`
+  const strimi = await startStrimi({ mediaOrigin: media.origin, port, more: { ...others.env, STRIMI_PUBLIC_URL: origin } })
+  const own = { ...run, origin }
+  const guests = []
+  const comeIn = async (address, authenticator) => {
+    const guest = await context.browser().newContext({ viewport: run.viewport })
+    guests.push(guest)
+    guest.setDefaultTimeout(12_000)
+    const door = await guest.newPage()
+    if (authenticator) {
+      const devtools = await guest.newCDPSession(door)
+      await devtools.send('WebAuthn.enable')
+      await devtools.send('WebAuthn.addVirtualAuthenticator', {
+        options: { protocol: 'ctap2', transport: 'internal', hasResidentKey: true, hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true },
+      })
+    }
+    await door.goto(address)
+    return door
+  }
+  try {
+    const cookie = await strimi.signIn('Timi', 'jf-timi')
+    await strimi.signIn('Ada', 'jf-ada')
+    const [name, value] = cookie.split('=')
+    await context.addCookies([{ name, value, url: origin, httpOnly: true, sameSite: 'Lax' }])
+    await page.goto(`${origin}/app`)
+    await page.locator('.hero').waitFor()
+    check('the owner sees who added a title', await page.locator('.hero').getByText('Added by Timi').count() === 1)
+    await openPage(own, 'You')
+    await page.getByRole('link', { name: 'Friends' }).click()
+    await heading(page, 'Friends').waitFor()
+    await sound(own, 'friends')
+    await button(page, 'Invite a friend').click()
+    await page.getByLabel('Their name').fill('Kemi')
+    await button(page, 'Make the link').click()
+    const link = await page.locator('.link-text').textContent()
+    await sound(own, 'an invite')
+    await shot('dark-invite-made')
+    await button(dialog(page), 'Close').click()
+    check('an invite is listed until it is used', await page.locator('.line', { hasText: 'Kemi' }).count() === 1)
+
+    const door = await comeIn(link, engine === 'chromium')
+    await heading(door, 'You are invited').waitFor()
+    check('the invite knows who it is for', await door.getByLabel('Your name').inputValue() === 'Kemi')
+    if (engine === 'chromium') {
+      await button(door, 'Join with a passkey').click()
+      await door.locator('.hero').waitFor()
+      check('a friend joins with a passkey and is in', new URL(door.url()).pathname === '/app', door.url())
+      const kemi = { ...own, page: door }
+      await openSettings(kemi)
+      await button(door, 'Sign out here').click()
+      await button(door, 'Use your passkey').click()
+      await door.locator('.hero').waitFor()
+      check('and signs in with it again', true)
+      await openPage(kemi, 'You')
+      await button(door, 'Devices').click()
+      const answer = door.waitForResponse((one) => one.url().endsWith('/devices/add-link'))
+      await button(door, 'Add a phone or computer').click()
+      const { url } = await (await answer).json()
+
+      await page.reload()
+      await page.locator('.person', { hasText: 'Kemi' }).click()
+      await page.getByLabel('Devices at once').selectOption('1')
+      await said(page, 'Limit changed')
+      await shot('dark-friend')
+      await button(dialog(page), 'Close').click()
+      const second = await comeIn(url, true)
+      await button(second, 'Sign in on this device').click()
+      await heading(second, 'Too many devices').waitFor()
+      check('a code does not stay in the address', new URL(second.url()).hash === '', second.url())
+      await dialog(second).getByRole('button', { name: /^Sign out/ }).click()
+      await second.locator('.hero').waitFor()
+      check('one device makes room for another', true)
+      await door.reload()
+      await heading(door, 'Sign in').waitFor()
+      check('and the one before is out', true)
+    }
+    await page.goto(`${origin}/app/manage?tab=sign-ins`)
+    await page.locator('.line', { hasText: 'Signed in' }).first().waitFor()
+    await sound(own, 'the sign-ins')
+
+    await page.goto(`${origin}/app/title/movie/9004`)
+    await button(page, 'Remove').click()
+    await shot('dark-remove')
+    await button(dialog(page), 'Remove from Strimi').click()
+    await said(page, 'Nine Quiet Rooms was removed')
+    const left = (await client(strimi.origin, cookie)('GET', '/api/library/items')).body.items
+    check('a film that is removed is gone', left.length > 5 && left.every((item) => item.title !== 'Nine Quiet Rooms'), left.length)
+    check('no server error was logged', strimi.errors.length === 0, strimi.errors)
+  } finally {
+    await Promise.all(guests.map((guest) => guest.close()))
+    await strimi.stop()
+    await Promise.all([media.close(), others.close()])
+  }
+}
+
+/** Without a catalog, critics or requests, nothing is offered that would not work. */
+export async function onItsOwn(run) {
+  const { page, origin, check, shot, problems } = run
+  await page.goto(`${origin}/app`)
+  await page.locator('.hero').waitFor()
+  await openPage(run, 'Browse')
+  await page.locator('.title-card').first().waitFor()
+  check('Browse is the library', await button(page, 'Trending').count() === 0 && await page.getByText('Scored 70+').count() === 0)
+  await sound(run, 'Browse without a catalog')
+  await openTitle(page, 'Harbour Lights')
+  await page.locator('.title-do .main').waitFor()
+  check('a title has no dead controls', await button(page, 'Add to Strimi').count() === 0 && await page.locator('.source').count() === 0)
+  await shot('dark-solo-title')
+  await openPage(run, 'Library')
+  await page.locator('.title-card').first().waitFor()
+  check('Library has no requests', await page.locator('.request').count() === 0)
+  await openPage(run, 'You')
+  await page.getByRole('heading', { name: 'Your diary as a file' }).waitFor()
+  check('the diary has no other diary to connect', await heading(page, 'Letterboxd').count() === 0)
+  await shot('dark-solo-you')
+  check('no errors in the console', run.engine === 'webkit' || problems.length === 0, problems)
+}

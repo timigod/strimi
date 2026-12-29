@@ -37,7 +37,7 @@ export async function freePort() {
   return port
 }
 
-export async function startStrimi({ mediaOrigin, demo = false, port, dataDir } = {}) {
+export async function startStrimi({ mediaOrigin, demo = false, port, dataDir, more } = {}) {
   const bind = `127.0.0.1:${port ?? (await freePort())}`
   const temporary = dataDir === undefined
   const dir = dataDir ?? (await fs.mkdtemp(path.join(os.tmpdir(), 'strimi-bench-')))
@@ -48,6 +48,7 @@ export async function startStrimi({ mediaOrigin, demo = false, port, dataDir } =
     STRIMI_GATE_SECRET: GATE_SECRET,
     ...(mediaOrigin && { STRIMI_MEDIA_UPSTREAM_URL: mediaOrigin, STRIMI_MEDIA_UPSTREAM_TOKEN: MEDIA_TOKEN }),
     ...(demo && { STRIMI_DEMO: '1' }),
+    ...more,
     ...(process.env.STRIMI_WEB_DIR && { STRIMI_WEB_DIR: process.env.STRIMI_WEB_DIR }),
   }
   const started = performance.now()
@@ -68,17 +69,20 @@ export async function startStrimi({ mediaOrigin, demo = false, port, dataDir } =
       await new Promise((done) => setTimeout(done, 1))
     }
   }
+  const code = async (name, viewer) =>
+    (await run(BINARY, ['sign-in-code', name, ...(viewer ? ['--upstream-user', viewer] : [])], { env })).stdout.trim()
   return {
     origin,
     env,
     pid: child.pid,
     errors,
     coldStartMs: performance.now() - started,
+    /** A one-time code, as whoever runs the place would make one. */
+    code,
     /** Signs somebody in with a real one-time code, as `viewer` on the media server, and returns their cookie. */
     async signIn(name, viewer) {
-      const { stdout } = await run(BINARY, ['sign-in-code', name, ...(viewer ? ['--upstream-user', viewer] : [])], { env })
       const response = await fetch(`${origin}/api/session`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code: stdout.trim() }),
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code: await code(name, viewer) }),
       })
       if (response.status !== 204) throw new Error(`Sign in answered ${response.status}`)
       return response.headers.get('set-cookie').split(';')[0]

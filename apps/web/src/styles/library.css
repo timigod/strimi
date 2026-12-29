@@ -1,0 +1,27 @@
+@layer components {
+  .room { max-width: 60ch; color: var(--accent); font-weight: 650; }
+  .requests { display: grid; gap: 12px 32px; }
+  @media (min-width: 900px) { .requests { grid-template-columns: repeat(auto-fill, minmax(440px, 1fr)); } }
+  .all { justify-self: start; }
+  .request { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; align-content: center; gap: 12px; padding: 12px; border-radius: var(--radius); background: var(--surface); }
+  .request-title { display: grid; grid-template-columns: 62px minmax(0, 1fr); align-items: center; gap: 14px; }
+  .request .what, .row .what { display: grid; gap: 3px; min-width: 0; }
+  .request b, .row b { overflow: hidden; font-weight: 700; text-overflow: ellipsis; white-space: nowrap; }
+  .request .what > span:not(.done), .row .what > span { color: var(--text-dim); font-size: 0.875rem; }
+  .request .what > .state[data-ready='true'] { color: var(--accent); font-weight: 650; }
+  .request .done { position: relative; inset: auto; margin: 5px 0; overflow: hidden; border-radius: 4px; background: var(--line); }
+  .request .done > span { display: block; border-radius: inherit; background: var(--accent); }
+  .request > .button { min-height: var(--tap); padding: 0 18px 0 14px; }
+  .request > .round { background: none; color: var(--text-dim); }
+  .request > .round:hover { background: var(--surface-2); }
+  .request-do { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 8px; }
+  .request-do .button { flex: 1; min-height: var(--tap); padding: 0 14px; font-size: 0.9375rem; }
+  @media (min-width: 600px) { .request-do { padding-left: 76px; } .request-do .button { flex: none; } }
+
+  .rows { display: grid; }
+  .row { display: grid; grid-template-columns: 112px minmax(0, 1fr) auto; align-items: center; gap: 14px; padding: 10px 0; }
+  .row + .row { box-shadow: inset 0 1px var(--line); }
+  .row .button { min-height: var(--tap); padding: 0 16px; }
+  @media (max-width: 480px) { .row { grid-template-columns: 84px minmax(0, 1fr) auto; } }
+  @media (min-width: 900px) { .row { grid-template-columns: 176px minmax(0, 1fr) auto; gap: 22px; } }
+}

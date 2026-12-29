@@ -1,28 +1,149 @@
-import { createMemo, createSignal, For, Show } from 'solid-js'
+import { createEffect, createMemo, createSignal, For, on, onCleanup, onMount, Show } from 'solid-js'
 import type { JSX } from 'solid-js'
-import { titles } from '../store.ts'
-import { TitleCard } from '../ui/parts.tsx'
-import { Empty } from './home.tsx'
+import { call } from '../api.ts'
+import { query, setSearch } from '../router.ts'
+import { capabilities, kept, messageOf } from '../store.ts'
+import { Failed, Tabs, TitleCard, Waiting } from '../ui/cards.tsx'
+import { useApi } from '../ui/data.ts'
+import type { Card, Kind } from '../ui/shapes.ts'
+import { ShelfGrid } from '../ui/shelf-grid.tsx'
+import '../styles/forms.css'
+import '../styles/browse.css'
 
-const [query, setQuery] = createSignal('')
-const plain = (text: string): string => text.normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase()
+type Shelf = 'trending' | Kind
+const SHELVES = [['trending', 'Trending'], ['movie', 'Movies'], ['tv', 'TV']] as const satisfies (readonly [Shelf, string])[]
+const PAUSE_MS = 220
+/** What was typed stays when somebody opens a title and comes back. */
+const [text, setText] = createSignal('')
 
-export function Browse(): JSX.Element {
-  const found = createMemo(() => {
-    const words = plain(query()).split(/\s+/).filter(Boolean)
-    return titles.list.filter((title) => words.every((word) => plain(title.title).includes(word)))
-  })
+export default function Browse(): JSX.Element {
+  const hasCatalog = capabilities()?.catalog.available === true
+  const [asked, setAsked] = createSignal(text().trim())
+  createEffect(on(text, (typed) => {
+    const timer = setTimeout(() => setAsked(typed.trim()), typed.trim() === '' ? 0 : PAUSE_MS)
+    onCleanup(() => clearTimeout(timer))
+  }))
   return (
-    <div class="page">
-      <h1>Browse</h1>
-      <Show when={titles.list.length > 0} fallback={<Empty />}>
-        <input class="input" type="search" enterkeyhint="search" autocomplete="off" aria-label="Search titles" placeholder="Search titles" value={query()} onInput={(event) => setQuery(event.currentTarget.value)} />
-        <Show when={found().length > 0} fallback={<p class="dim">Nothing here is called that.</p>}>
-          <div class="grid">
-            <For each={found()}>{(title) => <TitleCard title={title} />}</For>
-          </div>
-        </Show>
+    <div class="page browse">
+      <h1 class="visually-hidden">Browse</h1>
+      <input
+        class="input search" type="search" enterkeyhint="search" autocomplete="off" autocapitalize="off" spellcheck={false} maxlength="100"
+        aria-label="Search films and shows" placeholder="Search films and shows" value={text()}
+        onInput={(event) => setText(event.currentTarget.value)} onKeyDown={(event) => event.key === 'Enter' && event.currentTarget.blur()}
+      />
+      <Show when={asked() !== ''} fallback={hasCatalog ? <Shelves /> : <ShelfGrid />}>
+        <Found words={asked()} />
       </Show>
     </div>
   )
+}
+
+function Found(props: { words: string }): JSX.Element {
+  const found = useApi<{ items: Card[] }>(() => `/catalog/search?q=${encodeURIComponent(props.words)}`)
+  // The last answer stays up while the next one is on its way.
+  const items = createMemo<Card[] | undefined>((before) => found.value?.items ?? (found.error ? undefined : before))
+  return (
+    <Show when={items()} fallback={found.error ? <Failed text={found.error} retry={found.refresh} /> : <Waiting shape="grid" />}>
+      {(list) => (
+        <Show when={list().length > 0} fallback={<p class="dim">Nothing is called “{props.words}”.</p>}>
+          <div class="grid"><For each={list()}>{(card) => <TitleCard card={card} />}</For></div>
+        </Show>
+      )}
+    </Show>
+  )
+}
+
+interface Page {
+  items: Card[]
+  nextPage: number | null
+}
+
+function Shelves(): JSX.Element {
+  const chosen = createMemo(() => new URLSearchParams(query()))
+  const shelf = (): Shelf => SHELVES.find(([name]) => name === chosen().get('type'))?.[0] ?? 'trending'
+  const change = (next: Record<string, string>): void => {
+    const search = new URLSearchParams(Object.entries(next).filter(([, value]) => value !== '')).toString()
+    setSearch(search && `?${search}`)
+  }
+  const now = () => ({ type: shelf(), genre: chosen().get('genre') ?? '', good: chosen().get('good') ?? '' })
+  const genres = useApi<{ genres: { id: number; name: string }[] }>(() => (shelf() === 'trending' ? undefined : `/catalog/genres?type=${shelf()}`))
+  const path = () => {
+    const { type, genre, good } = now()
+    return `/catalog/browse?type=${type}${genre && type !== 'trending' ? `&genre=${genre}` : ''}${good ? '&minScore=70' : ''}`
+  }
+  return (
+    <>
+      <div class="filters">
+        <Tabs label="What to browse" tabs={SHELVES} value={shelf()} onChange={(type) => change({ type: type === 'trending' ? '' : type, good: now().good })} />
+        <div class="chips">
+          <Show when={shelf() !== 'trending' && genres.value}>
+            {(value) => (
+              <span class="chip" data-on={now().genre !== ''}>
+                <select aria-label="Genre" value={now().genre} onChange={(event) => change({ ...now(), genre: event.currentTarget.value })}>
+                  <option value="">All genres</option>
+                  <For each={value().genres}>{(genre) => <option value={genre.id} selected={now().genre === String(genre.id)}>{genre.name}</option>}</For>
+                </select>
+              </span>
+            )}
+          </Show>
+          <Show when={capabilities()?.ratings.available}>
+            <label class="chip"><input type="checkbox" aria-label="70+ only" checked={now().good !== ''} onChange={(event) => change({ ...now(), good: event.currentTarget.checked ? '1' : '' })} />Scored 70+</label>
+          </Show>
+        </div>
+      </div>
+      <Show when={path()} keyed>{(at) => <Pages at={at} />}</Show>
+    </>
+  )
+}
+
+/** One shelf, longer each time somebody gets to its end. */
+function Pages(props: { at: string }): JSX.Element {
+  const key = `pages ${props.at}`
+  const before = kept.get(key) as Page | undefined
+  const [page, setPage] = createSignal<Page | undefined>(before)
+  const [error, setError] = createSignal<string>()
+  const [busy, setBusy] = createSignal(false)
+  const more = async (): Promise<void> => {
+    const next = page()?.nextPage ?? 1
+    if (busy() || (page() && !page()?.nextPage)) return
+    setBusy(true)
+    setError(undefined)
+    try {
+      const answer = await call<Page>('GET', `${props.at}&page=${next}`)
+      const known = new Set(page()?.items.map((card) => `${card.mediaType}${card.tmdbId}`))
+      const joined = { ...answer, items: [...(page()?.items ?? []), ...answer.items.filter((card) => !known.has(`${card.mediaType}${card.tmdbId}`))] }
+      kept.set(key, joined)
+      setPage(joined)
+    } catch (reason) {
+      setError(messageOf(reason))
+    } finally {
+      setBusy(false)
+    }
+  }
+  if (!before) void more()
+  return (
+    <>
+      <Show when={page()} fallback={<Show when={!error()}><Waiting shape="grid" count={12} /></Show>}>
+        {(value) => (
+          <Show when={value().items.length > 0 || value().nextPage} fallback={<p class="dim">Nothing fits that.</p>}>
+            <div class="grid"><For each={value().items}>{(card) => <TitleCard card={card} />}</For></div>
+          </Show>
+        )}
+      </Show>
+      <Show when={error()}>{(words) => <Failed text={words()} retry={more} />}</Show>
+      <Show when={page()?.nextPage && !error()}><End seen={more} busy={busy()} /></Show>
+    </>
+  )
+}
+
+function End(props: { seen: () => Promise<void>; busy: boolean }): JSX.Element {
+  let button!: HTMLButtonElement
+  onMount(() => {
+    const observer = new IntersectionObserver(([entry]) => entry?.isIntersecting && void props.seen(), { root: button.closest('.app-scroll'), rootMargin: '600px' })
+    observer.observe(button)
+    // A page of few titles leaves the button in view, which tells an observer nothing new.
+    createEffect(() => !props.busy && (observer.unobserve(button), observer.observe(button)))
+    onCleanup(() => observer.disconnect())
+  })
+  return <button class="button more" type="button" ref={button} disabled={props.busy} onClick={() => void props.seen()}>Show more</button>
 }

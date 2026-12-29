@@ -1,0 +1,67 @@
+@layer components {
+  .hero { position: relative; display: grid; align-content: end; min-height: min(calc(var(--app-h, 100dvh) * 0.74), 660px); padding: calc(var(--top) + 30vh) var(--side-right) 12px var(--side-left); overflow: hidden; background: var(--bg); color: var(--text); touch-action: pan-y; }
+  .hero-pictures { position: absolute; inset: 0; }
+  /* The picture runs out into the page, so the words never fight with it. */
+  .hero-pictures::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    background:
+      linear-gradient(to bottom, rgb(0 0 0 / 0.55), transparent 22%),
+      linear-gradient(to top, var(--bg) 4%, color-mix(in srgb, var(--bg) 92%, transparent) 26%, color-mix(in srgb, var(--bg) 52%, transparent) 42%, transparent 62%);
+  }
+  .hero-picture { position: absolute; inset: 0; opacity: 0; transition: opacity 0.9s; }
+  .hero-picture[data-on='true'] { opacity: 1; }
+
+  .hero-words { position: relative; display: grid; gap: 10px; animation: rise 0.6s var(--ease) both; }
+  @keyframes rise { from { opacity: 0; transform: translateY(12px); } }
+  .hero h1 { font-size: clamp(2.375rem, 11vw, 3rem); font-weight: 850; font-stretch: 118%; line-height: 0.98; }
+  .hero .facts { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; font-size: 0.9375rem; font-weight: 600; }
+  .hero .overview { display: none; }
+  .hero .buttons { margin-top: 6px; }
+  .hero .buttons .primary { flex: 1 1 auto; }
+  .hero .button:not(.primary) { background: color-mix(in srgb, var(--surface-2) 88%, transparent); }
+
+  .hero-turns { position: relative; display: flex; gap: 6px; margin-top: 6px; }
+  .hero-turns button { flex: 1; display: grid; align-items: center; min-height: var(--tap); }
+  .hero-turns .wide { display: none; }
+  .hero-turns .bar { display: block; height: 3px; overflow: hidden; border-radius: 3px; background: color-mix(in srgb, var(--text) 26%, transparent); }
+  .hero-turns .bar > span { display: block; width: 0; height: 100%; border-radius: inherit; background: var(--text); }
+  .hero-turns [aria-current='true'] .bar > span { width: 100%; }
+  .hero-turns .filling { transform-origin: left; animation: fill 9s linear both; }
+  @keyframes fill { from { transform: scaleX(0); } }
+  .hero:is(:hover, :focus-within, [data-paused='true']) .filling { animation-play-state: paused; }
+
+  .page.under-hero { min-height: 0; padding-top: 14px; }
+  :root[data-theme='light'] .page.under-hero { padding-top: 26px; }
+
+  @media (min-width: 600px) and (max-width: 899px) { .hero .buttons .primary { flex: none; } .hero .overview { display: block; max-width: 54ch; } }
+  @media (min-width: 900px) {
+    .hero { min-height: min(calc(var(--app-h, 100dvh) * 0.82), 860px); padding-bottom: 28px; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 60px; }
+    .hero-pictures::after {
+      background:
+        linear-gradient(to bottom, rgb(0 0 0 / 0.55), transparent 18%),
+        linear-gradient(to top, var(--bg), transparent 34%),
+        linear-gradient(to right, color-mix(in srgb, var(--bg) 88%, transparent), color-mix(in srgb, var(--bg) 60%, transparent) 32%, transparent 62%);
+    }
+    .hero-words { gap: 16px; max-width: 640px; }
+    .hero h1 { font-size: clamp(3.5rem, 5.6vw, 5.5rem); }
+    .hero .facts { font-size: 1.0625rem; }
+    .hero .overview { display: block; max-width: 50ch; font-size: 1.125rem; }
+    .hero .buttons { margin-top: 10px; }
+    .hero .buttons .primary { flex: none; }
+    .hero-turns { gap: 10px; }
+    .hero-turns button { flex: none; width: clamp(76px, 7vw, 116px); gap: 8px; opacity: 0.72; transition: opacity 0.2s; }
+    .hero-turns button:is(:hover, [aria-current='true']) { opacity: 1; }
+    .hero-turns .wide { display: block; }
+  }
+
+  .how-was-it { position: relative; display: grid; grid-template-columns: 76px minmax(0, 1fr); align-items: center; gap: 0 18px; padding: 16px; border-radius: var(--radius); background: var(--surface); box-shadow: inset 0 0 0 1px var(--line); }
+  .how-was-it .poster { grid-row: 1 / 4; align-self: start; }
+  .how-was-it h2 { padding-right: 40px; font-size: 1.125rem; }
+  .how-was-it .stars { justify-self: start; margin-left: -4px; }
+  .how-was-it .stars svg { width: 42px; height: 46px; }
+  .how-was-it .buttons { gap: 0 20px; }
+  .how-was-it .round { position: absolute; top: 6px; right: 6px; background: none; color: var(--text-dim); }
+  @media (min-width: 900px) { .how-was-it { grid-template-columns: 76px minmax(0, 1fr) auto; } .how-was-it .poster { grid-row: 1 / 3; } .how-was-it .buttons { grid-area: 1 / 3 / 3; margin-right: 48px; } }
+}
