@@ -128,6 +128,7 @@ pub fn config(dir: &TempDir) -> Config {
         web_dir: None,
         upstream: None,
         gate_secret: Some("gate-secret".into()),
+        playback_secret: None,
         public_url: Some(ORIGIN.parse().unwrap()),
         demo: false,
         require_viewer_binding: false,

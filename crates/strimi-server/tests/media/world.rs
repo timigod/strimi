@@ -359,6 +359,7 @@ impl World {
                 user_id: None,
             }),
             gate_secret: None,
+            playback_secret: None,
             public_url: Some("https://watch.example".parse().unwrap()),
             demo: false,
             require_viewer_binding: false,

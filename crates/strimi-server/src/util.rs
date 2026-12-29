@@ -4,7 +4,11 @@ use base64::{
     Engine,
     engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD},
 };
-use jiff::{Timestamp, ToSpan, civil::Date, tz::TimeZone};
+use jiff::{
+    Timestamp, ToSpan,
+    civil::{Date, DateTime},
+    tz::TimeZone,
+};
 use sha2::{Digest, Sha256};
 
 pub fn now() -> i64 {
@@ -110,6 +114,17 @@ pub fn is_day(text: &str) -> bool {
             .is_ok_and(|day| day.to_string() == text)
 }
 
+/// Seconds since 1970 for a moment another program wrote down. Without a zone
+/// it is taken to be in UTC. None if there is no such moment.
+pub fn moment(text: &str) -> Option<i64> {
+    let zoned = text.parse::<Timestamp>().ok();
+    let at = zoned.or_else(|| {
+        let plain = text.parse::<DateTime>().ok()?;
+        TimeZone::UTC.to_timestamp(plain).ok()
+    });
+    Some(at?.as_second())
+}
+
 /// Trims what somebody typed, or none if that leaves nothing or too much.
 pub fn line(text: &str, max: usize) -> Option<String> {
     let text = text.trim();
@@ -193,6 +208,20 @@ mod tests {
             ("never", None),
         ] {
             assert_eq!(unix_time_ms(date), expected, "{date}");
+        }
+    }
+
+    #[test]
+    fn moments_have_to_exist() {
+        for (text, expected) in [
+            ("2026-12-29T10:20:30.1234567Z", Some(1_798_539_630)),
+            ("2026-12-29T11:20:30+01:00", Some(1_798_539_630)),
+            ("2026-12-29T10:20:30.1234567", Some(1_798_539_630)),
+            ("2026-02-30T10:20:30Z", None),
+            ("2026-12-29T25:20:30", None),
+            ("yesterday", None),
+        ] {
+            assert_eq!(moment(text), expected, "{text}");
         }
     }
 

@@ -25,6 +25,7 @@ pub mod media;
 pub mod migrate_v1;
 mod migrate_v1_media;
 pub mod passkeys;
+pub mod players;
 pub mod preferences;
 pub mod progress;
 pub mod push;

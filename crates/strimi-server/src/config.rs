@@ -13,6 +13,9 @@ pub struct Config {
     pub upstream: Option<UpstreamConfig>,
     /// Shared with the reverse proxy. Without it the gate refuses everybody.
     pub gate_secret: Option<String>,
+    /// Shared with the plugin on the media server that tells what TVs play.
+    /// Without it nobody is listened to.
+    pub playback_secret: Option<String>,
     /// The address people use. HTTPS here makes the session cookie `Secure`.
     pub public_url: Option<Url>,
     /// Lets anybody open a guest session. For local demos only.
@@ -56,6 +59,9 @@ pub struct Services {
     /// The host name TVs connect to, when it is not the public one.
     pub tv_host: Option<String>,
     pub tmdb_key: Option<Secret>,
+    /// Asks TMDB for the catalog even when the program that takes requests
+    /// knows it too.
+    pub prefer_tmdb: bool,
     /// Takes requests, and knows the catalog.
     pub requests: Option<ServiceConfig>,
     /// Fetches films.
@@ -87,6 +93,7 @@ impl Default for Services {
         Self {
             tv_host: None,
             tmdb_key: None,
+            prefer_tmdb: false,
             requests: None,
             movies: None,
             shows: None,
@@ -111,6 +118,7 @@ impl Services {
         let services = Self {
             tv_host: plain("STRIMI_TV_HOST").map(host).transpose()?,
             tmdb_key: secret("STRIMI_TMDB_API_KEY")?.map(Secret),
+            prefer_tmdb: env::var("STRIMI_CATALOG_PREFER_TMDB").is_ok_and(|value| value == "1"),
             requests: service("STRIMI_REQUESTS")?,
             movies: service("STRIMI_RADARR")?,
             shows: service("STRIMI_SONARR")?,
@@ -252,6 +260,7 @@ impl Config {
             web_dir: take("web-dir").map(PathBuf::from),
             upstream,
             gate_secret: secret("STRIMI_GATE_SECRET")?,
+            playback_secret: secret("STRIMI_PLAYBACK_SECRET")?,
             public_url,
             demo,
             require_viewer_binding: env::var("STRIMI_REQUIRE_VIEWER_BINDING")

@@ -31,6 +31,8 @@ const TOKEN_PARAMETERS: &[&str] = &[
 /// What a byte range request needs. Cookies are deliberately not here.
 const FORWARDED: &[HeaderName] = &[header::RANGE, header::IF_RANGE];
 const API_TIMEOUT: Duration = Duration::from_secs(20);
+/// Putting a place back is quick, and others wait behind it.
+const RESTORE_TIMEOUT: Duration = Duration::from_secs(8);
 const TICKS_PER_MS: i64 = 10_000;
 const NOT_HERE: Error = Error::new(
     StatusCode::NOT_FOUND,
@@ -709,6 +711,19 @@ impl Upstream {
             .await
     }
 
+    /// Asks the plugin there to undo one viewing. What it answers says whether
+    /// it is worth asking again.
+    pub async fn restore_watch_state(&self, body: &Value) -> Result<StatusCode> {
+        let path = format!("{}Strimi/RestoreWatchState", self.config.base.path());
+        let request = self
+            .client
+            .post(self.url(&path)?)
+            .timeout(RESTORE_TIMEOUT)
+            .header(header::AUTHORIZATION, self.authorization())
+            .json(body);
+        Ok(request.send().await?.status())
+    }
+
     async fn post(&self, viewer: &Viewer, path: &str, body: &Value) -> Result<()> {
         let request = self.request(viewer, Method::POST, path, &[])?.json(body);
         Self::send(request).await.map(drop)
@@ -734,7 +749,7 @@ impl Upstream {
 
 /// What people call the thing in their living room. The names of the programs
 /// behind Strimi mean nothing to them.
-fn device_name(parts: &[Option<&str>]) -> String {
+pub fn device_name(parts: &[Option<&str>]) -> String {
     const NAMES: &[(&str, &str)] = &[
         ("jellyfin", "Strimi"),
         ("moonfin", "Strimi"),
@@ -742,6 +757,9 @@ fn device_name(parts: &[Option<&str>]) -> String {
         ("overseerr", "Strimi"),
         ("seerr", "Strimi"),
         ("emby", "Strimi"),
+        ("mdblist", "Strimi"),
+        ("radarr", "Strimi"),
+        ("sonarr", "Strimi"),
         ("strimi for webos", "LG TV"),
         ("infuse-direct", "Infuse"),
         ("infuse-library", "Infuse"),

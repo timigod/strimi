@@ -14,7 +14,7 @@ use axum::{
     http::{HeaderMap, Method, StatusCode},
     response::Response,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tokio::task::JoinSet;
 
@@ -26,9 +26,10 @@ use crate::{
     library::{BAD_IMAGE, NO_IMAGE, pass_on},
     media::{MediaType, Title},
     remote::{Remote, TIMEOUT, UNAVAILABLE},
-    requests::Standing,
+    requests::{Desk, Standing},
     share::is_poster,
     shelf::Shelf,
+    upstream::Viewer,
     util::{now, today},
 };
 
@@ -41,6 +42,9 @@ const MAX_CAST: usize = 16;
 const GOOD_PAGES: i64 = 4;
 const GOOD_ENOUGH: usize = 20;
 const GOOD_TIME: Duration = Duration::from_millis(2_500);
+/// What a page about a title needs beyond the title itself, in one question.
+const FILM_EXTRAS: &str = "credits,videos,external_ids";
+const SHOW_EXTRAS: &str = "credits,videos,external_ids,episode_groups";
 const PICTURE_SIZES: &[&str] = &["w185", "w342", "w500", "w780", "w1280"];
 
 const NO_CATALOG: Error = Error::new(
@@ -105,6 +109,8 @@ struct RawDetail {
     videos: Option<RawVideos>,
     #[serde(alias = "external_ids")]
     external_ids: Option<RawIds>,
+    #[serde(alias = "episode_groups")]
+    episode_groups: Option<RawGroups>,
     media_info: Option<MediaInfo>,
 }
 
@@ -118,6 +124,33 @@ struct RawSeason {
     episode_count: Option<i64>,
     #[serde(alias = "air_date")]
     air_date: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct RawEpisode {
+    #[serde(alias = "episode_number")]
+    episode_number: Option<i64>,
+    name: Option<String>,
+    overview: Option<String>,
+    #[serde(alias = "air_date")]
+    air_date: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RawGroups {
+    results: Option<Vec<RawGroup>>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RawGroup {
+    id: Option<String>,
+    name: Option<String>,
+    #[serde(rename = "type")]
+    kind: Option<i64>,
+    group_count: Option<i64>,
+    episode_count: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -152,6 +185,8 @@ struct RawVideo {
 struct RawIds {
     #[serde(alias = "tvdb_id")]
     tvdb_id: Option<i64>,
+    #[serde(alias = "imdb_id")]
+    imdb_id: Option<String>,
 }
 
 /// What the program that takes requests knows about a title.
@@ -211,6 +246,32 @@ pub struct Season {
     pub air_date: Option<String>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Episode {
+    pub number: i64,
+    pub title: String,
+    pub overview: Option<String>,
+    pub air_date: Option<String>,
+}
+
+/// Another order the episodes of a show are told in, such as the one on disc.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EpisodeGroup {
+    pub id: String,
+    pub name: String,
+    /// TMDB numbers the kinds: 1 is by air date, 3 by disc, 6 by story, 7 by TV.
+    pub kind: i64,
+    pub groups: i64,
+    pub episodes: i64,
+}
+
+/// What other lists call a title.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ExternalIds {
+    pub imdb: Option<String>,
+    pub tvdb: Option<i64>,
+}
+
 #[derive(Clone)]
 pub struct Detail {
     pub brief: Brief,
@@ -221,8 +282,12 @@ pub struct Detail {
     pub cast: Vec<Value>,
     pub ended: bool,
     pub seasons: Vec<Season>,
-    pub tvdb_id: Option<i64>,
+    pub ids: ExternalIds,
+    /// Only TMDB itself knows these.
+    pub episode_groups: Vec<EpisodeGroup>,
     pub media: MediaInfo,
+    /// Episodes in the library by season, when nothing else counts them.
+    pub here: HashMap<i64, i64>,
 }
 
 pub struct Listing {
@@ -281,6 +346,43 @@ fn listing(answer: &Value, known: Option<MediaType>) -> Listing {
     }
 }
 
+impl RawIds {
+    fn ids(self) -> ExternalIds {
+        let is_imdb = |id: &String| {
+            let digits = id.strip_prefix("tt").unwrap_or_default();
+            (5..=12).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit())
+        };
+        ExternalIds {
+            imdb: self.imdb_id.filter(is_imdb),
+            tvdb: self.tvdb_id.filter(|id| *id > 0),
+        }
+    }
+}
+
+impl RawGroup {
+    fn group(self) -> Option<EpisodeGroup> {
+        Some(EpisodeGroup {
+            id: self.id.filter(|id| crate::util::is_url_safe(id, 64))?,
+            name: words(self.name, 100).unwrap_or_default(),
+            kind: self.kind.unwrap_or(0),
+            groups: self.group_count.unwrap_or(0),
+            episodes: self.episode_count.unwrap_or(0),
+        })
+    }
+}
+
+impl RawEpisode {
+    fn episode(self) -> Option<Episode> {
+        let number = self.episode_number.filter(|number| *number > 0)?;
+        Some(Episode {
+            number,
+            title: words(self.name, 200).unwrap_or(format!("Episode {number}")),
+            overview: words(self.overview, 2_000),
+            air_date: day(self.air_date.as_deref()),
+        })
+    }
+}
+
 impl RawDetail {
     fn detail(self, title: Title) -> Option<Detail> {
         let trailer_key = self.trailer_key();
@@ -330,8 +432,14 @@ impl RawDetail {
                     })
                 })
                 .collect(),
-            tvdb_id: self.external_ids.and_then(|ids| ids.tvdb_id),
+            ids: self.external_ids.map(RawIds::ids).unwrap_or_default(),
+            episode_groups: (self.episode_groups.and_then(|groups| groups.results))
+                .into_iter()
+                .flatten()
+                .filter_map(RawGroup::group)
+                .collect(),
             media: self.media_info.unwrap_or_default(),
+            here: HashMap::new(),
             brief,
         })
     }
@@ -380,6 +488,7 @@ impl Catalog {
         let mut query = vec![("page", page.as_str())];
         // Without this, popular shows are mostly the ones few have heard of.
         let popular_shows = shelf == Kind::Tv && genre.is_none();
+        let popular = shelf != Kind::Trending && genre.is_none();
         let everyday = EVERYDAY.map(|id| id.to_string()).join(",");
         let path = match (self.is_requests, shelf) {
             (true, Kind::Trending) => "discover/trending",
@@ -397,11 +506,21 @@ impl Catalog {
         if let Some(genre) = &genre {
             query.push((genre_name, genre));
         }
-        if popular_shows && self.is_requests {
-            query.push(("voteCountGte", "200"));
-        } else if popular_shows {
-            query.push(("vote_count.gte", "200"));
-            query.push(("without_genres", &everyday));
+        if popular_shows {
+            let votes = if self.is_requests {
+                "voteCountGte"
+            } else {
+                "vote_count.gte"
+            };
+            query.push((votes, "200"));
+        }
+        if !self.is_requests && shelf != Kind::Trending {
+            // The program that takes requests says these two by itself.
+            query.push(("sort_by", "popularity.desc"));
+            query.push(("include_adult", "false"));
+            if popular {
+                query.push(("without_genres", &everyday));
+            }
         }
         let answer: Value = self.remote.get(path, &query).await?;
         let mut listing = listing(&answer, shelf.media_type());
@@ -417,18 +536,65 @@ impl Catalog {
         } else {
             "search/multi"
         };
-        let answer: Value = (self.remote)
-            .get(path, &[("query", text), ("page", "1")])
-            .await?;
+        let mut query = vec![("query", text), ("page", "1")];
+        if !self.is_requests {
+            query.push(("include_adult", "false"));
+        }
+        let answer: Value = self.remote.get(path, &query).await?;
         Ok(listing(&answer, None).items)
     }
 
-    async fn detail(&self, title: Title) -> Result<Detail> {
+    /// Whether TMDB itself is asked, and nobody in between.
+    pub fn is_direct(&self) -> bool {
+        !self.is_requests
+    }
+
+    /// Everything the catalog has about one title.
+    pub async fn detail_metadata(&self, title: Title) -> Result<Detail> {
         let path = format!("{}/{}", title.media_type.as_str(), title.tmdb_id);
-        let more = [("append_to_response", "credits,videos,external_ids")];
+        let extras = if title.is_movie() {
+            FILM_EXTRAS
+        } else {
+            SHOW_EXTRAS
+        };
+        let more = [("append_to_response", extras)];
         let query = if self.is_requests { &[][..] } else { &more };
+        let raw: RawDetail = self.one(&path, query).await?;
+        raw.detail(title).ok_or(UNAVAILABLE)
+    }
+
+    /// The episodes of one season in order. Season zero holds the specials.
+    pub async fn season_episodes(&self, tmdb_id: i64, season_number: i64) -> Result<Vec<Episode>> {
+        let show = Title::new(MediaType::Tv, tmdb_id)?;
+        if !(0..=9_999).contains(&season_number) {
+            return Err(UNKNOWN_TITLE);
+        }
+        let path = format!("tv/{}/season/{season_number}", show.tmdb_id);
+        let answer: Value = self.one(&path, &[]).await?;
+        let rows = answer["episodes"].as_array().ok_or(UNAVAILABLE)?;
+        let mut episodes: Vec<Episode> = rows
+            .iter()
+            .filter_map(|row| RawEpisode::deserialize(row).ok()?.episode())
+            .collect();
+        episodes.sort_by_key(|episode| episode.number);
+        Ok(episodes)
+    }
+
+    /// The other orders a show is told in. None of them are known to the
+    /// program that takes requests.
+    pub async fn episode_groups(&self, tmdb_id: i64) -> Result<Vec<EpisodeGroup>> {
+        let show = Title::new(MediaType::Tv, tmdb_id)?;
+        Ok(self.detail_metadata(show).await?.episode_groups)
+    }
+
+    pub async fn external_ids(&self, title: Title) -> Result<ExternalIds> {
+        Ok(self.detail_metadata(title).await?.ids)
+    }
+
+    /// One thing that may not be there, which is not the catalog's fault.
+    async fn one<T: DeserializeOwned>(&self, path: &str, query: &[(&str, &str)]) -> Result<T> {
         let answer = (self.remote)
-            .send(Method::GET, &path, query, None, TIMEOUT)
+            .send(Method::GET, path, query, None, TIMEOUT)
             .await
             .map_err(|_| UNAVAILABLE)?;
         if answer.status == StatusCode::NOT_FOUND {
@@ -438,8 +604,7 @@ impl Catalog {
             eprintln!("the catalog answered {}", answer.status);
             return Err(UNAVAILABLE);
         }
-        let raw: RawDetail = serde_json::from_value(answer.body).map_err(|_| UNAVAILABLE)?;
-        raw.detail(title).ok_or(UNAVAILABLE)
+        serde_json::from_value(answer.body).map_err(|_| UNAVAILABLE)
     }
 }
 
@@ -449,9 +614,41 @@ impl App {
     }
 
     pub async fn detail(&self, title: Title) -> Result<Detail> {
-        let detail = self.require_catalog()?.detail(title).await?;
+        let detail = self.require_catalog()?.detail_metadata(title).await?;
         self.caches.briefs.put(title, detail.brief.clone());
         Ok(detail)
+    }
+
+    /// How many episodes of each season are in the library. The program that
+    /// fetches shows counts them, and so does the one that takes requests.
+    /// Next to TMDB alone, only the media server can say.
+    pub async fn seasons_here(
+        &self,
+        viewer: &Viewer,
+        title: Title,
+        shelf: &Shelf,
+        desk: &Desk,
+    ) -> HashMap<i64, i64> {
+        let direct = self.catalog.as_ref().is_some_and(Catalog::is_direct);
+        if title.is_movie() || !direct || desk.counts_episodes(title) {
+            return HashMap::new();
+        }
+        let (Some(upstream), Some(item)) = (&self.upstream, shelf.find(title)) else {
+            return HashMap::new();
+        };
+        match upstream.seasons(viewer, &item.id).await {
+            Ok(seasons) => seasons
+                .iter()
+                .filter_map(|season| {
+                    let count = season.recursive_item_count.or(season.child_count)?;
+                    Some((season.number?, count))
+                })
+                .collect(),
+            Err(error) => {
+                eprintln!("the seasons of a show were not counted: {error}");
+                HashMap::new()
+            }
+        }
     }
 
     /// The few words about each of these titles that a list needs. One the
@@ -749,7 +946,7 @@ pub async fn title(
     let session = app.require_session(&headers).await?;
     let title = Title::parse(&media_type, &tmdb_id)?;
     let viewer = app.viewer(&session)?;
-    let (detail, shelf, desk) = tokio::try_join!(
+    let (mut detail, shelf, desk) = tokio::try_join!(
         app.detail(title),
         app.shelf(&viewer, false),
         app.desk(false)
@@ -758,11 +955,13 @@ pub async fn title(
         ended: detail.ended,
         ..Ask::from(&detail.brief)
     };
-    let (ratings, diary, playable) = tokio::join!(
+    let (ratings, diary, playable, here) = tokio::join!(
         app.ratings(vec![ask], Duration::from_secs(2)),
         app.diary_summary(&session, title),
-        app.playable_item(&session, &viewer, title, &shelf)
+        app.playable_item(&session, &viewer, title, &shelf),
+        app.seasons_here(&viewer, title, &shelf, &desk)
     );
+    detail.here = here;
     let standing = desk.standing(title, &shelf, Some(&detail.brief));
     let seasons = desk.seasons(&detail);
     let item = shelf.find(title);

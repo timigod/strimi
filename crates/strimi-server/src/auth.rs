@@ -72,6 +72,18 @@ impl Me {
             .optional()?)
     }
 
+    /// Whoever here is this user of the media server, in any spelling of its id.
+    pub fn of_account(db: &Connection, account: &str) -> Result<Option<Self>> {
+        Ok(db
+            .prepare_cached(
+                "SELECT id, name, role, is_admin, device_limit, alert_mode, timezone
+                 FROM users WHERE lower(replace(upstream_user_id, '-', ''))
+                   = lower(replace(?1, '-', '')) AND revoked_at IS NULL",
+            )?
+            .query_row([account], Self::from_row)
+            .optional()?)
+    }
+
     /// Reads the seven columns above, in that order, from the start of a row.
     fn from_row(row: &Row) -> rusqlite::Result<Self> {
         let role: String = row.get(2)?;

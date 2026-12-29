@@ -40,6 +40,8 @@ const MISS_SECONDS: i64 = 60 * 60 * 24;
 const PROMPT_SECONDS: i64 = 60 * 60 * 24 * 3;
 const TICK: Duration = Duration::from_secs(5);
 const MAX_ATTEMPTS: i64 = 8;
+/// How often putting a place back may fail before the last try.
+const MAX_RESTORES: i64 = 4;
 const HEADINGS: [&str; 7] = [
     "Date", "Name", "Year", "Rating", "Rewatch", "Review", "Tags",
 ];
@@ -416,13 +418,20 @@ fn year(text: Option<String>) -> Result<Option<String>> {
     good.then_some(text).ok_or(BAD_ENTRY)
 }
 
-fn insert(db: &Connection, entry: &Entry, play: Option<&str>) -> Result<bool> {
+/// `play` names the sitting an entry comes from, and `before` is what the media
+/// server knew about the film until then.
+fn insert(
+    db: &Connection,
+    entry: &Entry,
+    play: Option<&str>,
+    before: Option<&str>,
+) -> Result<bool> {
     let added = db.execute(
         "INSERT INTO diary_entries (id, user_id, media_type, tmdb_id, title, year, poster, item_id,
            play_session_id, device_name, watched_date, rating, liked, rewatch, review_text,
-           contains_spoilers, review_published, created_at, updated_at)
+           contains_spoilers, review_published, created_at, updated_at, pre_state_json)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18,
-           ?18)
+           ?18, ?19)
          ON CONFLICT DO NOTHING",
         params![
             entry.id,
@@ -442,7 +451,8 @@ fn insert(db: &Connection, entry: &Entry, play: Option<&str>) -> Result<bool> {
             entry.review,
             entry.spoilers,
             entry.published,
-            entry.created_at
+            entry.created_at,
+            before
         ],
     )?;
     Ok(added == 1)
@@ -509,7 +519,7 @@ pub async fn create(
             if !says_rewatch {
                 entry.rewatch = has_seen(db, &entry.user_id, title)?;
             }
-            insert(db, &entry, None)?;
+            insert(db, &entry, None, None)?;
             queue_sync(db, &shared, &entry.id)?;
             Entry::find(db, &entry.user_id, &entry.id)
         })
@@ -588,6 +598,11 @@ impl App {
                     params![id, undone, now()],
                 )?;
                 if changed > 0 {
+                    if undone {
+                        disown(db, &id, app.upstream.is_some())?;
+                    } else {
+                        own(db, &id)?;
+                    }
                     queue_sync(db, &app, &id)?;
                 }
                 Entry::find(db, &user_id, &id)
@@ -596,6 +611,40 @@ impl App {
         self.finishes.notify_one();
         Ok(entry)
     }
+}
+
+/// Whoever this was, it was not them. The same sitting is never written down
+/// again, and the media server is to forget it too.
+fn disown(db: &Connection, id: &str, can_restore: bool) -> Result<()> {
+    db.execute(
+        "INSERT INTO suppressed_sessions (user_id, upstream_item_id, play_session_id, created_at)
+         SELECT user_id, item_id, play_session_id, ?2 FROM diary_entries
+         WHERE id = ?1 AND item_id IS NOT NULL AND play_session_id IS NOT NULL
+         ON CONFLICT DO NOTHING",
+        params![id, now()],
+    )?;
+    db.execute(
+        "UPDATE diary_entries SET restore_pending = 1, restore_attempts = 0, restore_after = 0
+         WHERE id = ?1 AND ?2 AND item_id IS NOT NULL AND play_session_id IS NOT NULL
+           AND pre_state_json IS NOT NULL",
+        params![id, can_restore],
+    )?;
+    Ok(())
+}
+
+/// It was them after all.
+fn own(db: &Connection, id: &str) -> Result<()> {
+    db.execute(
+        "DELETE FROM suppressed_sessions
+         WHERE (user_id, upstream_item_id, play_session_id) IN
+           (SELECT user_id, item_id, play_session_id FROM diary_entries WHERE id = ?1)",
+        [id],
+    )?;
+    db.execute(
+        "UPDATE diary_entries SET restore_pending = 0 WHERE id = ?1",
+        [id],
+    )?;
+    Ok(())
 }
 
 /// Takes an entry out. It is kept, so that the same viewing is not written
@@ -887,7 +936,7 @@ pub async fn import(
                 entry.rewatch = row.rewatch;
                 entry.review = row.review;
                 // Not sent on: this is most likely where it came from.
-                insert(db, &entry, None)?;
+                insert(db, &entry, None, None)?;
                 imported += 1;
             }
             Ok((imported, skipped))
@@ -920,7 +969,11 @@ pub fn queue_finish(db: &Connection, lease_id: &str, at: i64) -> Result<()> {
 
 pub async fn run(app: Arc<App>) {
     loop {
-        for work in [write_down(&app).await, sync(&app).await] {
+        for work in [
+            restore_places(&app).await,
+            write_down(&app).await,
+            sync(&app).await,
+        ] {
             if let Err(error) = work {
                 eprintln!("error: keeping the diary: {error}");
             }
@@ -1064,8 +1117,160 @@ fn log_finish(
     entry.device.clone_from(&finish.device);
     entry.rewatch = has_seen(db, &finish.user_id, title)?;
     entry.created_at = finish.at;
-    if insert(db, &entry, Some(&finish.play))? {
+    if insert(db, &entry, Some(&finish.play), None)? {
         queue_sync(db, app, &entry.id)?;
+    }
+    Ok(())
+}
+
+/// A film somebody watched to its end in another app, as the media server
+/// tells it.
+pub struct Viewing {
+    pub item_id: String,
+    pub title: Title,
+    pub name: String,
+    pub year: Option<String>,
+    pub device: Option<String>,
+    pub play: String,
+    pub finished_at: i64,
+    /// What it knew about the film before they began, in JSON.
+    pub before: Option<String>,
+}
+
+/// Writes one down, unless that sitting is known already. Returns the entry.
+pub fn log_viewing(
+    db: &Connection,
+    app: &App,
+    me: &Me,
+    viewing: &Viewing,
+) -> Result<Option<String>> {
+    // What plays in Strimi itself is told by its own player, and the media
+    // server hears about it too.
+    let known: bool = db.query_row(
+        "SELECT EXISTS (SELECT 1 FROM suppressed_sessions
+             WHERE user_id = ?1 AND upstream_item_id = ?2 AND play_session_id = ?3)
+           OR EXISTS (SELECT 1 FROM diary_entries
+             WHERE user_id = ?1 AND item_id = ?2 AND play_session_id = ?3)
+           OR EXISTS (SELECT 1 FROM watch_leases
+             WHERE user_id = ?1 AND item_id = ?2 AND play_session_id = ?3)",
+        params![me.id, viewing.item_id, viewing.play],
+        |row| row.get(0),
+    )?;
+    if known {
+        return Ok(None);
+    }
+    let mut entry = blank(
+        &me.id,
+        viewing.title,
+        viewing.name.clone(),
+        evening(viewing.finished_at, &me.timezone),
+    );
+    entry.year.clone_from(&viewing.year);
+    entry.poster = Some(format!(
+        "/api/library/image/{}?kind=poster&w=320",
+        viewing.item_id
+    ));
+    entry.item_id = Some(viewing.item_id.clone());
+    entry.device.clone_from(&viewing.device);
+    entry.rewatch = has_seen(db, &me.id, viewing.title)?;
+    entry.created_at = viewing.finished_at;
+    if !insert(db, &entry, Some(&viewing.play), viewing.before.as_deref())? {
+        return Ok(None);
+    }
+    queue_sync(db, app, &entry.id)?;
+    Ok(Some(entry.id))
+}
+
+struct Restore {
+    account: String,
+    item_id: String,
+    play: String,
+    before: String,
+    undone_at: i64,
+}
+
+/// Has the media server forget the viewings that were taken out.
+pub async fn restore_places(app: &Arc<App>) -> Result<()> {
+    let Some(upstream) = &app.upstream else {
+        return Ok(());
+    };
+    let due: Vec<String> = app
+        .db
+        .read(|db| {
+            Ok(db
+                .prepare_cached(
+                    "SELECT d.id FROM diary_entries d JOIN users u ON u.id = d.user_id
+                     WHERE d.restore_pending = 1 AND d.restore_after <= ?1
+                       AND u.upstream_user_id IS NOT NULL
+                     ORDER BY d.restore_after LIMIT 20",
+                )?
+                .query_map([now()], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?)
+        })
+        .await?;
+    for id in due {
+        // Read only now, because it may have been brought back meanwhile.
+        let entry_id = id.clone();
+        let restore = app
+            .db
+            .read(move |db| {
+                Ok(db
+                    .prepare_cached(
+                        "SELECT u.upstream_user_id, d.item_id, d.play_session_id,
+                           d.pre_state_json, d.undone_at
+                         FROM diary_entries d JOIN users u ON u.id = d.user_id
+                         WHERE d.id = ?1 AND d.restore_pending = 1 AND d.undone_at IS NOT NULL
+                           AND u.upstream_user_id IS NOT NULL",
+                    )?
+                    .query_row([entry_id], |row| {
+                        Ok(Restore {
+                            account: row.get(0)?,
+                            item_id: row.get(1)?,
+                            play: row.get(2)?,
+                            before: row.get(3)?,
+                            undone_at: row.get(4)?,
+                        })
+                    })
+                    .optional()?)
+            })
+            .await?;
+        let Some(restore) = restore else { continue };
+        let before: Value = serde_json::from_str(&restore.before)
+            .map_err(|_| Error::Internal("a kept place cannot be read".into()))?;
+        let body = json!({
+            "jellyfinUserId": restore.account,
+            "jellyfinItemId": restore.item_id,
+            "preState": before,
+            "playSessionId": restore.play,
+        });
+        let settled = match upstream.restore_watch_state(&body).await {
+            // Without the film or the person there is nothing to put back.
+            Ok(status) if status.is_success() || matches!(status.as_u16(), 404 | 410) => true,
+            Ok(status) => {
+                eprintln!("a place was not put back: the media server answered {status}");
+                false
+            }
+            Err(error) => {
+                eprintln!("a place was not put back: {error}");
+                false
+            }
+        };
+        app.db
+            .write(move |db| {
+                db.execute(
+                    "UPDATE diary_entries SET
+                       restore_pending = NOT (?3 OR restore_attempts >= ?4),
+                       restore_after = CASE WHEN ?3 THEN 0 ELSE ?5 + (30 << restore_attempts) END,
+                       restore_attempts = restore_attempts + NOT ?3
+                     WHERE id = ?1 AND undone_at = ?2 AND restore_pending = 1",
+                    params![id, restore.undone_at, settled, MAX_RESTORES, now()],
+                )?;
+                Ok(())
+            })
+            .await?;
+        if settled {
+            app.caches.shelves.clear();
+        }
     }
     Ok(())
 }

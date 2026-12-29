@@ -131,13 +131,25 @@ const REFUSED: Error = Error::new(
 impl App {
     /// Passes only for the reverse proxy and other programs of the same owner.
     pub fn require_gate_secret(&self, headers: &HeaderMap) -> Result<()> {
-        let expected = self.config.gate_secret.as_deref().ok_or(REFUSED)?;
-        let given = headers.get("x-strimi-gate-secret").ok_or(REFUSED)?;
-        if !bool::from(expected.as_bytes().ct_eq(given.as_bytes())) {
-            return Err(REFUSED);
-        }
-        Ok(())
+        let expected = self.config.gate_secret.as_deref();
+        require_secret(expected, headers, "x-strimi-gate-secret")
     }
+
+    /// Passes only for the plugin on the media server.
+    pub fn require_playback_secret(&self, headers: &HeaderMap) -> Result<()> {
+        let expected = self.config.playback_secret.as_deref();
+        require_secret(expected, headers, "x-strimi-playback-secret")
+    }
+}
+
+/// A secret that was never set lets nobody in.
+fn require_secret(expected: Option<&str>, headers: &HeaderMap, name: &str) -> Result<()> {
+    let expected = expected.ok_or(REFUSED)?;
+    let given = headers.get(name).ok_or(REFUSED)?;
+    if !bool::from(expected.as_bytes().ct_eq(given.as_bytes())) {
+        return Err(REFUSED);
+    }
+    Ok(())
 }
 
 pub async fn stream_gate(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Response> {

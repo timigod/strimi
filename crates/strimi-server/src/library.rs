@@ -239,7 +239,8 @@ pub async fn image(
     let (image, plain) = match asked("kind").as_deref() {
         Some("primary") => ("Primary", false),
         Some("backdrop") => ("Backdrop/0", false),
-        Some("Primary") => ("Primary", true),
+        // Entries of the diary can hold the second spelling.
+        Some("Primary" | "poster") => ("Primary", true),
         None if asked("w").is_some() => ("Primary", true),
         Some("Backdrop") => ("Backdrop/0", true),
         Some("Thumb") => ("Thumb", true),

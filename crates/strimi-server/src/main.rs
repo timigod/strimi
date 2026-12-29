@@ -47,6 +47,7 @@ Environment only:
 
 Environment only, each also as NAME_FILE:
   STRIMI_MEDIA_UPSTREAM_TOKEN, STRIMI_GATE_SECRET
+  STRIMI_PLAYBACK_SECRET           for the plugin that tells what TVs play
   STRIMI_ADMIN_SECRET              for a private admin page, never a browser
   STRIMI_VAPID_PUBLIC_KEY, STRIMI_VAPID_PRIVATE_KEY, STRIMI_VAPID_SUBJECT
                                    for alerts, made and kept when left out
@@ -61,6 +62,7 @@ More than the library, all optional:
   STRIMI_RADARR_URL, STRIMI_RADARR_API_KEY, STRIMI_SONARR_URL,
   STRIMI_SONARR_API_KEY            say how far a download is
   STRIMI_TMDB_API_KEY              other titles and reviews, without requests
+  STRIMI_CATALOG_PREFER_TMDB=1     asks TMDB for other titles, with requests too
   STRIMI_MDBLIST_API_KEY           scores
   STRIMI_RATINGS_BRIDGE_URL, STRIMI_REVIEWS_BRIDGE_URL,
   STRIMI_DIARY_SYNC_BRIDGE_URL, STRIMI_BRIDGE_SECRET

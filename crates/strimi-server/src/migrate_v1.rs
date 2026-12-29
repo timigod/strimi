@@ -485,6 +485,7 @@ const USER_COLUMNS: &[(&str, &str)] = &[
     ("continue_dismissals", "user_id"),
     ("diary_entries", "user_id"),
     ("diary_finishes", "user_id"),
+    ("suppressed_sessions", "user_id"),
     ("wishes", "user_id"),
     ("external_requesters", "user_id"),
 ];

@@ -29,7 +29,7 @@ use crate::{
     error::{Error, Result},
     gate, home, leases, library, manage,
     media::{MediaType, Title},
-    passkeys, preferences, push,
+    passkeys, players, preferences, push,
     rate_limit::{self, Buckets},
     remote::{self, Cache, Key, Remote},
     removal,
@@ -146,19 +146,24 @@ impl App {
 }
 
 /// Where titles that are not in the library are looked up. The requests service
-/// knows them too, so nobody needs a key of their own when they have one.
+/// knows them too, so nobody needs a key of their own when they have one. With
+/// both, the owner can say that TMDB goes first.
 fn find_catalog(services: &Services, client: &reqwest::Client) -> Option<Catalog> {
-    if let Some(ServiceConfig { base, key }) = services.requests.clone() {
-        let base = base.join("api/v1/").ok()?;
+    let remote = |base, key| Remote::new("the catalog", client, base, key);
+    let direct = || {
+        let key = Key::Query("api_key", services.tmdb_key.clone()?);
+        Some(Catalog::new(remote(services.tmdb_url.clone(), key), false))
+    };
+    let through_requests = || {
+        let ServiceConfig { base, key } = services.requests.clone()?;
         let key = Key::Header("X-Api-Key", key);
-        return Some(Catalog::new(
-            Remote::new("the catalog", client, base, key),
-            true,
-        ));
+        Some(Catalog::new(remote(base.join("api/v1/").ok()?, key), true))
+    };
+    if services.prefer_tmdb {
+        direct().or_else(through_requests)
+    } else {
+        through_requests().or_else(direct)
     }
-    let key = Key::Query("api_key", services.tmdb_key.clone()?);
-    let remote = Remote::new("the catalog", client, services.tmdb_url.clone(), key);
-    Some(Catalog::new(remote, false))
 }
 
 /// The library beyond playing it: what is new, what to ask for, and the diary.
@@ -289,6 +294,9 @@ pub fn router(app: Arc<App>) -> Router {
         .merge(manage::routes(&app))
         .merge(media_routes())
         .route("/internal/stream-gate", get(gate::stream_gate))
+        .route("/internal/playback", post(players::playback))
+        .route("/internal/ratings", get(players::ratings))
+        .route("/internal/added-by", get(players::added_by))
         .route("/internal/viewer-handoff", post(auth::viewer_handoff))
         .route("/internal/viewer-revoke", post(auth::viewer_revoke))
         .fallback(|| async { Error::new(StatusCode::NOT_FOUND, "not_found", "Not found.") })

@@ -5,6 +5,8 @@ mod catalog;
 mod connect;
 mod diary;
 mod home;
+mod players;
 mod requests;
+mod standalone;
 mod watching;
 mod world;

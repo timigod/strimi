@@ -380,6 +380,7 @@ impl Server {
                 user_id: None,
             }),
             gate_secret: Some(GATE_SECRET.into()),
+            playback_secret: None,
             public_url: None,
             demo: false,
             require_viewer_binding: false,

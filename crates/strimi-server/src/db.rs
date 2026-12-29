@@ -30,6 +30,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0010_csv_import_cache.sql"),
     include_str!("../migrations/0011_owner_device_limit.sql"),
     include_str!("../migrations/0012_migrate_v1_invites.sql"),
+    include_str!("../migrations/0013_other_players.sql"),
 ];
 const READERS: usize = 4;
 

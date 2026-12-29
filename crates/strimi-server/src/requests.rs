@@ -21,7 +21,7 @@ use tokio::sync::OwnedMutexGuard;
 use crate::{
     app::App,
     attribution::{format_added_by, has_started},
-    auth::Session,
+    auth::{Me, Session},
     catalog::{Brief, Detail, MediaInfo},
     downloads::{Film, Show},
     error::{Error, Result},
@@ -350,6 +350,21 @@ impl App {
 
     pub async fn desk(&self, fresh: bool) -> Result<Desk> {
         let board = self.board(fresh).await;
+        self.desk_with(board).await
+    }
+
+    /// The same for somebody who cannot wait. When the other programs take too
+    /// long, only what was written down here counts. They are still heard out,
+    /// so that the next one to ask need not wait for them.
+    pub async fn desk_within(self: &Arc<Self>, patience: Duration) -> Result<Desk> {
+        let app = Arc::clone(self);
+        let board = tokio::spawn(async move { app.board(false).await });
+        let board = tokio::time::timeout(patience, board).await;
+        let board = board.ok().and_then(std::result::Result::ok);
+        self.desk_with(board.unwrap_or_default()).await
+    }
+
+    async fn desk_with(&self, board: Arc<Board>) -> Result<Desk> {
         let looked_for = self.looked_for();
         self.db
             .read(move |db| {
@@ -477,10 +492,20 @@ impl Desk {
 
     /// Who asked for a title, in words. Nobody but the owner ever gets this.
     pub fn added_by(&self, session: &Session, title: Title, full: bool) -> Option<String> {
-        if session.role != "owner" {
+        self.added_by_for(&session.me, title, full)
+    }
+
+    /// The same for somebody who asks through another program.
+    pub fn added_by_for(&self, me: &Me, title: Title, full: bool) -> Option<String> {
+        if !me.is_owner {
             return None;
         }
         format_added_by(self.askers(title).iter().map(|person| &person.name), full)
+    }
+
+    /// Whether the program that fetches shows counts the episodes of this one.
+    pub fn counts_episodes(&self, title: Title) -> bool {
+        self.show(title).is_some()
     }
 
     pub fn is_theirs(&self, user_id: &str, title: Title) -> bool {
@@ -629,6 +654,7 @@ impl Desk {
             .iter()
             .map(|season| {
                 let counts = show.and_then(|show| show.season(season.number));
+                let here = detail.here.get(&season.number).copied().unwrap_or(0);
                 let known = detail.media.seasons.iter().flatten();
                 let known = known
                     .filter(|info| !gone && info.season_number == Some(season.number))
@@ -642,6 +668,8 @@ impl Desk {
                     (None, Some(AVAILABLE)) => "available",
                     (None, Some(PARTIAL)) => "partial",
                     (_, Some(2 | 3)) => "requested",
+                    _ if here > 0 && here >= season.episodes => "available",
+                    _ if here > 0 => "partial",
                     _ if asked => "requested",
                     _ => "none",
                 };
@@ -649,7 +677,7 @@ impl Desk {
                     "seasonNumber": season.number,
                     "name": season.name,
                     "episodeCount": season.episodes,
-                    "availableCount": counts.map(|counts| counts.done),
+                    "availableCount": counts.map(|counts| counts.done).or((here > 0).then_some(here)),
                     "airDate": season.air_date,
                     "released": season.air_date.as_ref().is_some_and(|date| *date <= day)
                         || counts.is_some_and(|counts| counts.out > 0),
@@ -992,7 +1020,7 @@ async fn ask_for(
     seasons: Option<Vec<i64>>,
 ) -> Result<Response> {
     let viewer = app.viewer(session)?;
-    let detail = match &app.catalog {
+    let mut detail = match &app.catalog {
         Some(_) => Some(app.detail(title).await?),
         None => None,
     };
@@ -1007,6 +1035,9 @@ async fn ask_for(
     let _title = app.turns.title(title)?;
     let shelf = app.shelf(&viewer, true).await?;
     let desk = app.desk(true).await?;
+    if let Some(detail) = &mut detail {
+        detail.here = app.seasons_here(&viewer, title, &shelf, &desk).await;
+    }
     if is_all_here(title, detail.as_ref(), seasons.as_deref(), &shelf, &desk) {
         let answer = json!({ "ok": true, "phase": Phase::Ready });
         return Ok(Json(answer).into_response());
