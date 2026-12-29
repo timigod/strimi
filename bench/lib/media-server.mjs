@@ -83,6 +83,7 @@ export async function startMediaServer({ port = 0 } = {}) {
   let library = LIBRARY
   /** Apps on a TV, as `{ Id, LastUserId, AppName, Name, DateLastActivity }`. */
   let devices = []
+  let tvs = 0
   /** A list the way one viewer sees it. A show counts its episodes, and the ones they have not seen. */
   const seenBy = (viewer, items) => {
     const rows = items.map((item) => {
@@ -258,10 +259,11 @@ export async function startMediaServer({ port = 0 } = {}) {
     reports,
     placeOf,
     setPlace,
-    /** Signs a TV in for somebody. */
-    addDevice: (viewer, app, name, daysAgo = 0) => {
+    /** Signs a TV in for somebody, and for others who use the same one. */
+    addDevice: (viewer, app, name, daysAgo = 0, others = []) => {
       const DateLastActivity = new Date(Date.now() - daysAgo * 86_400_000).toISOString()
-      devices.push({ Id: `tv-${devices.length + 1}`, LastUserId: viewer, AppName: app, Name: name, DateLastActivity })
+      tvs += 1
+      for (const LastUserId of [viewer, ...others]) devices.push({ Id: `tv-${tvs}`, LastUserId, AppName: app, Name: name, DateLastActivity })
     },
     /** The play sessions one viewer was given, oldest first. */
     playsOf: (viewer) => requests.filter((one) => one.play && one.viewer === viewer).map((one) => one.play),

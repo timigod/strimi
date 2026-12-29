@@ -13,7 +13,7 @@ import { startOtherServices } from '../lib/other-services.mjs'
 import { main, round } from '../lib/report.mjs'
 import { client, startStrimi } from '../lib/strimi.mjs'
 import { anotherApp, darkAndLight, edges, endOfFilm, fullScreen, longSilence, lostPicture, mouseDrags, quickChoices, slowStart, subtitlesOnAPhone, timeline } from './one-thing.mjs'
-import { atHome, connecting, onItsOwn, runningIt, whatWasWatched, wholeTitle } from './front-door.mjs'
+import { atHome, connecting, onItsOwn, roomForOneMore, runningIt, whatWasWatched, wholeTitle } from './front-door.mjs'
 import { manyTracks, sessionRanOut, signUnderTheTitle, waysOut, wordsBesideThePanel } from './real-files.mjs'
 import { recovery, revocation } from './slow-network.mjs'
 import { walk } from './walk.mjs'
@@ -112,10 +112,10 @@ await main('browser', 240_000, async ({ check, measured }) => {
         await Promise.race([tooLate, run({
           page, context, engine, size, viewport, name, origin: server.origin, media: mediaServer, problems, outside,
           check: mine, measured, person, viewer, server, api: client(server.origin, cookie), signIn: () => server.signIn(person), round,
-          shot: async (view) => {
+          shot: async (view, on = page) => {
             // Long enough for a fade to finish.
-            await page.waitForTimeout(260)
-            await page.screenshot({ path: path.join(SCREENSHOTS, `${name}-${view}.png`) })
+            await on.waitForTimeout(260)
+            await on.screenshot({ path: path.join(SCREENSHOTS, `${name}-${view}.png`) })
           },
         })])
       } catch (error) {
@@ -150,6 +150,8 @@ await main('browser', 240_000, async ({ check, measured }) => {
       [strimi, media, engine, 'desktop', connecting],
       [strimi, media, engine, 'phone', connecting],
       [strimi, media, engine, 'phone', whatWasWatched],
+      [strimi, media, engine, 'phone', roomForOneMore],
+      [strimi, media, engine, 'desktop', roomForOneMore],
       [strimi, media, engine, 'desktop', runningIt],
       [strimi, media, engine, 'phone', runningIt],
       [slowStrimi, slowMedia, engine, 'phone', onItsOwn],

@@ -266,6 +266,13 @@ export async function whatWasWatched(run) {
   await otherDiaryHoldsOn(run)
   await button(page, 'Disconnect').click()
   check('the other diary connects and disconnects', await until(async () => await page.getByText('Connected as').count() === 0))
+  for (const status of ['expired', 'reconnect']) {
+    await page.route('**/api/letterboxd/status', (route) => route.fulfill({ json: { connected: false, status, username: 'harbourfan', autoLog: true } }))
+    await page.reload()
+    await page.getByRole('region', { name: 'Letterboxd', exact: true }).waitFor()
+    check(`somebody the other diary signed out hears so (${status})`, await page.getByText('Letterboxd signed you out. Connect again.').count() === 1)
+    await page.unroute('**/api/letterboxd/status')
+  }
 
   await button(page, 'Devices').click()
   await page.getByText('This device', { exact: true }).waitFor()
@@ -329,6 +336,69 @@ async function otherDiaryHoldsOn(run) {
   check('and is gone after another try', await until(async () => await still.count() === 0))
 }
 
+/** Signs in with a code while five devices are signed in, one of them a TV that others use too. */
+export async function roomForOneMore(run) {
+  const { page, context, origin, check, media, viewer, person, server, viewport, shot } = run
+  media.addDevice(viewer, 'Infuse-Direct', 'Den', 2, ['jf-somebody-else'])
+  for (const name of ['Bedroom', 'Kitchen', 'Office']) media.addDevice(viewer, 'Jellyfin Roku', name, 1)
+  const kept = 'Other people use it too. Sign out on the device itself.'
+  /** Only the TV that others use has no way to be signed out here. */
+  const offers = async (where) => {
+    const line = where.locator('.line', { hasText: 'Den' })
+    await line.waitFor()
+    return { said: await line.getByText(kept).count(), buttons: await line.getByRole('button').count(), others: await where.getByRole('button', { name: /^Sign out / }).count() }
+  }
+  const as = (seen, others) => seen.said === 1 && seen.buttons === 0 && seen.others === others
+  await page.goto(`${origin}/app`)
+  await openPage(run, 'You')
+  await button(page, 'Devices').click()
+  const listed = await offers(page.getByRole('region', { name: 'Signed in' }))
+  check('a TV that others use says where to sign out', as(listed, 3), listed)
+  await sound(run, 'devices with a TV that others use')
+  await shot('dark-devices-shared')
+
+  await openPage(run, 'Connect')
+  await page.locator('.tile', { hasText: 'LG' }).click()
+  await page.locator('input[name=tv-code]').fill('123 456')
+  await button(page, 'Sign in this device').click()
+  await dialog(page).waitFor()
+  const forTv = await offers(dialog(page))
+  check('nor is it offered to make room for a TV', as(forTv, 3), forTv)
+
+  const other = await context.browser().newContext({ viewport, hasTouch: true, colorScheme: 'dark' })
+  try {
+    other.setDefaultTimeout(12_000)
+    const door = await other.newPage()
+    const atDoor = { ...run, page: door }
+    await door.goto(`${origin}/app`)
+    const byCode = button(door, 'Use a code instead')
+    await heading(door, 'Sign in').waitFor()
+    if (await byCode.count()) await byCode.click()
+    await door.locator('input[name=code]').fill(await server.code(person, viewer))
+    await button(door, 'Sign in').click()
+    await heading(door, 'Too many devices').waitFor()
+    const forCode = await offers(dialog(door))
+    check('a code asks which device should make room', as(forCode, 4), forCode)
+    const drawn = await dialog(door).locator('.line').evaluateAll((lines) => lines.map((line) => {
+      const [glyph, end] = [line.querySelector('svg'), line.querySelector('button')].map((one) => one?.getBoundingClientRect())
+      return { glyph: glyph.width, beside: !end || end.top < glyph.bottom }
+    }))
+    check('each is one line, with a small picture and its button beside it', drawn.length === 5 && drawn.every((line) => line.glyph === 24 && line.beside), drawn)
+    await sound(atDoor, 'too many devices')
+    await shot('dark-too-many-devices', door)
+    await door.keyboard.press('Escape')
+    await dialog(door).waitFor({ state: 'detached' })
+    await button(door, 'Choose a device to sign out').click()
+    await dialog(door).getByRole('button', { name: /^Sign out .*Kitchen/ }).click()
+    await door.locator('.hero').waitFor()
+    check('and lets them in once one has', true)
+    const now = (await run.api('GET', '/api/devices')).body.devices
+    check('with five devices again', now.length === 5 && now.every((device) => !device.name.includes('Kitchen')), now)
+  } finally {
+    await other.close()
+  }
+}
+
 /** The owner lets somebody in, looks after them, and takes a film away. Alone, since it changes what others see. */
 export async function runningIt(run) {
   const { page, context, check, engine, shot } = run
@@ -374,6 +444,16 @@ export async function runningIt(run) {
     await page.reload()
     await page.locator('.person', { hasText: 'Ada' }).waitFor()
     await sound(own, 'friends')
+    const limits = page.getByLabel('Devices at once')
+    await page.locator('.person', { hasText: 'Timi' }).first().click()
+    await page.getByLabel('Name', { exact: true }).waitFor()
+    check('an owner has no number of devices to choose', await limits.count() === 0)
+    await page.keyboard.press('Escape')
+    await dialog(page).waitFor({ state: 'detached' })
+    await page.locator('.person', { hasText: 'Ada' }).click()
+    check('a friend has', await until(async () => await limits.count() === 1))
+    await page.keyboard.press('Escape')
+    await dialog(page).waitFor({ state: 'detached' })
     await button(page, 'Invite a friend').click()
     await page.getByLabel('Their name').fill('Kemi')
     await button(page, 'Make the link').click()
