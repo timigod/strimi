@@ -84,7 +84,7 @@ fn streams() -> Value {
         {"Index":1,"Type":"Audio","Codec":"eac3","Language":"eng","Channels":6},
         {"Index":2,"Type":"Subtitle","Language":"eng","Codec":"srt","IsDefault":true},
         {"Index":3,"Type":"Subtitle","Language":"eng","Codec":"pgssub","IsDefault":true},
-        {"Index":4,"Type":"Subtitle","Language":"eng","Codec":"ass","Title":"SDH","IsDefault":true}])
+        {"Index":4,"Type":"Subtitle","Language":"eng","Codec":"ass","Title":"SDH","IsHearingImpaired":true,"IsDefault":true}])
 }
 fn playback(w: &World, sources: Value) {
     w.stand.answer(
@@ -174,6 +174,68 @@ async fn english_movie_with_default_full_or_pgs_sub_starts_off() {
     assert!(l["burnInIndex"].is_null());
 }
 #[tokio::test]
+async fn free_text_cannot_change_dialogue_or_turn_on_captions() {
+    for title in ["Full Dialogue", "Full Dialogue + Signs & Songs"] {
+        let (_, _, lease) = watch(json!([
+            {"Index":0,"Type":"Video","Codec":"h264"},
+            {"Index":1,"Type":"Audio","Language":"eng","Title":"Original English (No Commentary)"},
+            {"Index":2,"Type":"Audio","Language":"fra","IsDefault":true},
+            {"Index":3,"Type":"Subtitle","Language":"eng","Codec":"srt","Title":title,
+                "IsHearingImpaired":true,"IsForced":false,"IsDefault":false}
+        ]))
+        .await;
+        assert_eq!(lease["audio"][0]["index"], 1);
+        assert_eq!(lease["audio"][0]["label"], "English");
+        assert_eq!(lease["audio"][0]["selected"], true);
+        assert_eq!(lease["subtitles"][0]["label"], "English, SDH");
+        assert_eq!(lease["subtitles"][0]["isDefault"], false);
+    }
+}
+
+#[tokio::test]
+async fn alternate_audio_remaps_by_structured_role_across_sources() {
+    for (flag, disposition, label) in [
+        ("IsCommentary", "comment", "English, Commentary"),
+        (
+            "IsDescriptive",
+            "visual_impaired",
+            "English, Audio description",
+        ),
+    ] {
+        let (w, ada, lease) = watch(json!([
+            {"Index":0,"Type":"Video","Codec":"h264"},
+            {"Index":1,"Type":"Audio","Language":"eng",flag:true,"IsDefault":true},
+            {"Index":2,"Type":"Audio","Language":"eng"}
+        ]))
+        .await;
+        assert_eq!(lease["audio"][0]["label"], label);
+        assert_eq!(lease["audio"][1]["selected"], true);
+        playback(
+            &w,
+            json!([source(
+                "b",
+                json!([
+                    {"Index":0,"Type":"Video","Codec":"h264"},
+                    {"Index":1,"Type":"Audio","Language":"eng"},
+                    {"Index":7,"Type":"Audio","Language":"eng","Disposition":{disposition:true}}
+                ])
+            )]),
+        );
+        let (status, next) = ada
+            .post(
+                LEASE,
+                json!({"itemId":"one","audioIndex":1,
+            "replaces":{"leaseId":lease["leaseId"],"generation":1}}),
+            )
+            .await;
+        assert_eq!(status, 201, "{next}");
+        assert_eq!(next["audio"][1]["index"], 7);
+        assert_eq!(next["audio"][1]["label"], label);
+        assert_eq!(next["audio"][1]["selected"], true);
+    }
+}
+
+#[tokio::test]
 async fn english_movie_with_forced_signs_enables_forced() {
     let mut s = streams();
     s[2]["IsForced"] = json!(true);
@@ -186,6 +248,7 @@ async fn english_movie_with_forced_signs_enables_forced() {
         .map(|t| t["index"].clone())
         .collect();
     assert_eq!(selected, [2]);
+    assert_eq!(l["subtitles"][0]["label"], "English, Signs");
 }
 #[tokio::test]
 async fn und_language_english_movie_does_not_force_sdh() {
@@ -193,6 +256,7 @@ async fn und_language_english_movie_does_not_force_sdh() {
         let mut s = streams();
         s[1]["Language"] = tag.clone();
         if tag != "und" {
+            s[1]["LocalizedLanguage"] = json!("English");
             s[1]["DisplayTitle"] = json!("English Dub");
         }
         let (_w, _, l) = watch(s).await;
@@ -258,6 +322,7 @@ async fn quality_change_locks_source_then_remaps_language_and_role() {
     let mut other = streams();
     other[1]["Language"] = json!("jpn");
     other[3]["Title"] = json!("Commentary");
+    other[3]["IsCommentary"] = json!(true);
     other.as_array_mut().unwrap().extend([
         json!({"Index":7,"Type":"Audio","Language":"eng"}),
         json!({"Index":8,"Type":"Subtitle","Codec":"pgssub","Language":"eng"}),
@@ -677,6 +742,201 @@ async fn local_web_lease_protects_movie_until_stopped_even_without_upstream_play
     assert!(!path.exists());
 }
 
+fn unavailable_season(w: &World, id: i64) {
+    w.stand.answer(
+        &format!("GET /tmdb/tv/{id}"),
+        200,
+        json!({
+            "id":id,"name":"River","first_air_date":"2020-01-01",
+            "seasons":[{"season_number":1,"episode_count":1,"air_date":"2020-01-01"},
+                       {"season_number":2,"episode_count":1,"air_date":"2021-01-01"}]
+        }),
+    );
+    w.stand
+        .answer(&format!("GET /tmdb/tv/{id}/season/1"), 503, json!({}));
+}
+
+fn no_request_left(w: &World, id: i64) {
+    for table in [
+        "pending_requests",
+        "external_requesters",
+        "wishes",
+        "request_withdrawals",
+    ] {
+        assert_eq!(
+            w.one::<i64>(&format!("SELECT count(*) FROM {table} WHERE tmdb_id={id}")),
+            0,
+            "{table}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn pending_only_cancellation_does_not_need_worker_acceptance() {
+    let d = tempfile::tempdir().unwrap();
+    let w = native(d.path()).await;
+    let [_, ada, _] = w.people().await;
+    unavailable_season(&w, 74);
+    assert!(
+        ada.post(
+            "/api/requests",
+            json!({"mediaType":"tv","tmdbId":74,"seasons":[1]})
+        )
+        .await
+        .0 >= 500
+    );
+    assert_eq!(w.one::<i64>("SELECT count(*) FROM pending_requests"), 1);
+    assert_eq!(
+        ada.post(
+            "/api/requests/cancel",
+            json!({"mediaType":"tv","tmdbId":74})
+        )
+        .await,
+        (200, json!({"ok":true}))
+    );
+    no_request_left(&w, 74);
+}
+
+#[tokio::test]
+async fn pending_only_cancellation_needs_no_external_delete() {
+    let w = World::full().await;
+    let [_, ada, ben] = w.people().await;
+    let detail = "GET /seerr/api/v1/movie/74";
+    w.stand.answer(
+        detail,
+        200,
+        json!({"id":74,"title":"River","releaseDate":"2020-01-01"}),
+    );
+    w.stand.answer("POST /seerr/api/v1/request", 503, json!({}));
+    assert!(ada.post("/api/requests", movie(74)).await.0 >= 500);
+    assert_eq!(w.one::<i64>("SELECT count(*) FROM pending_requests"), 1);
+    w.stand.answer(detail, 503, json!({}));
+    let cancel = "/api/requests/cancel";
+    assert_eq!(ben.post(cancel, movie(74)).await.0, 403);
+    assert_eq!(ada.post(cancel, movie(74)).await, (200, json!({"ok":true})));
+    no_request_left(&w, 74);
+}
+
+#[tokio::test]
+async fn withdrawal_merges_overlapping_retries_at_the_earliest_deadline() {
+    let d = tempfile::tempdir().unwrap();
+    let w = native(d.path()).await;
+    let [_, ada, _] = w.people().await;
+    w.asked("Ada", "tv", 72, 300);
+    w.asked("Ben", "tv", 72, 200);
+    w.asked("Timi", "tv", 72, 100);
+    w.run("INSERT INTO pending_requests SELECT id,'tv',72,'[1]','[1,2]',10,2 FROM users WHERE name='Ada';
+           INSERT INTO pending_requests SELECT id,'tv',72,'[1]','[1,2]',20,3 FROM users WHERE name='Ben';
+           INSERT INTO pending_requests SELECT id,'tv',72,'[2]','[1,2]',30,4 FROM users WHERE name='Ada';");
+    assert_eq!(
+        ada.post(
+            "/api/requests/cancel",
+            json!({"mediaType":"tv","tmdbId":72})
+        )
+        .await
+        .1["withdrawn"],
+        true
+    );
+    let retries = w.one::<String>(
+        "SELECT json_group_array(json_array(name,seasons,expected,next_attempt_at,attempts) ORDER BY seasons)
+         FROM pending_requests JOIN users ON id=user_id");
+    assert_eq!(
+        retries,
+        json!([
+            ["Ben", "[1]", "[1,2]", 10, 3],
+            ["Ben", "[2]", "[1,2]", 30, 4]
+        ])
+        .to_string()
+    );
+}
+
+#[tokio::test]
+async fn shared_pending_season_survives_withdrawal_and_retries_once() {
+    use tokio::time::{Duration, sleep, timeout};
+    let d = tempfile::tempdir().unwrap();
+    let w = native(d.path()).await;
+    let [_, ada, ben] = w.people().await;
+    let db = Connection::open(w.app.config.data_dir.join("acquire.db")).unwrap();
+    // Count attempts to insert too, since a repeated order would update the same key.
+    db.execute_batch(
+        "CREATE TABLE orders(id INTEGER, season INTEGER);
+        CREATE TRIGGER record_order BEFORE INSERT ON acquire_seasons BEGIN
+          INSERT INTO orders VALUES(new.tmdb_id,new.season_number);
+        END;",
+    )
+    .unwrap();
+    for id in [72, 73] {
+        unavailable_season(&w, id);
+        assert!(
+            ada.post(
+                "/api/requests",
+                json!({"mediaType":"tv","tmdbId":id,"seasons":[1]})
+            )
+            .await
+            .0 >= 500
+        );
+        assert_eq!(
+            ben.post(
+                "/api/requests",
+                json!({"mediaType":"tv","tmdbId":id,"join":true})
+            )
+            .await
+            .0,
+            201
+        );
+    }
+    let cancel = "/api/requests/cancel";
+    let title = json!({"mediaType":"tv","tmdbId":72});
+    let retry = || {
+        w.one::<String>("SELECT json_array(seasons,expected,next_attempt_at,attempts) FROM pending_requests WHERE tmdb_id=72")
+    };
+    let saved = retry();
+    assert_eq!(
+        ada.post(cancel, title.clone()).await,
+        (200, json!({"ok":true,"withdrawn":true}))
+    );
+    assert_eq!(retry(), saved);
+    for table in ["pending_requests", "external_requesters", "wishes"] {
+        let subscribers = w.one::<String>(&format!(
+            "SELECT group_concat(name) FROM users JOIN {table} ON users.id=user_id WHERE tmdb_id=72"
+        ));
+        assert_eq!(subscribers, "Ben", "{table}");
+    }
+    for id in [72, 73] {
+        for sn in [1, 2] {
+            w.stand.answer(
+                &format!("GET /tmdb/tv/{id}/season/{sn}"),
+                200,
+                json!({"episodes":[{"id":100*id+sn,"episode_number":1,"air_date":"2021-01-01"}]}),
+            );
+        }
+    }
+    w.run("UPDATE pending_requests SET next_attempt_at=0");
+    let task = tokio::spawn(strimi_server::requests::run(w.app.clone()));
+    timeout(Duration::from_secs(10), async {
+        while w.one::<i64>("SELECT count(*) FROM pending_requests") != 0 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    task.abort();
+    let orders: String = db
+        .query_row(
+            "SELECT json_group_array(json_array(id,season) ORDER BY id) FROM orders",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(orders, "[[72,1],[73,1]]");
+    assert_eq!(ben.post(cancel, title).await, (200, json!({"ok":true})));
+    no_request_left(&w, 72);
+    assert_eq!(
+        w.one::<i64>("SELECT count(*) FROM wishes WHERE tmdb_id=73"),
+        2
+    );
+}
+
 #[tokio::test]
 async fn native_refill_preserves_playable_episodes_through_withdrawal_and_cancel() {
     for indexed in [false, true] {
@@ -1053,6 +1313,47 @@ async fn replace_bad_episode_blocklists_and_refuses_while_playing() {
         w.one::<i64>("SELECT count(*) FROM media_reports WHERE resolved_at IS NOT NULL"),
         1
     );
+}
+
+#[tokio::test]
+async fn preboot_status_preserves_legacy_season_until_worker_migration() {
+    use strimi_server::{acquire::cli, util::sha256};
+    let w = World::start().await;
+    inventory(&w, &[ADA], &[]);
+    let mut cfg = w.app.config.clone();
+    let root = &cfg.data_dir;
+    let path = root.join("acquire.db");
+    fs::create_dir_all(root.join("stage")).unwrap();
+    cfg.acquire = Some(strimi_acquire::AcquireConfig::from_json(&json!({"roots":{
+        "movies_dir":root.join("movies"),"tv_dir":root.join("tv"),"staging_dir":root.join("stage")
+    }}).to_string()).unwrap());
+    let db = Connection::open(&path).unwrap();
+    strimi_acquire::db::init_schema(&db).unwrap();
+    db.execute_batch("ALTER TABLE acquire_seasons DROP COLUMN refill;
+        INSERT INTO acquire_titles(media_type,tmdb_id,title,quality_profile,status,requested_by,created_at,updated_at)
+        VALUES('tv',72,'River','default','pending','Ada',1,1);
+        INSERT INTO acquire_seasons(tmdb_id,season_number,status,total_episodes,aired_episodes,ready_episodes,updated_at,next_check_at,next_search)
+        VALUES(72,2,'pending',8,6,3,1,1900000000,1899999999);").unwrap();
+    drop(db);
+    let before = fs::read(&path).unwrap();
+    let digest = sha256(&before);
+    let status = cli(cfg.clone(), None).await.unwrap();
+    assert_eq!(status["activeTitles"], 1);
+    assert_eq!(
+        status["seasons"],
+        json!([{"tmdbId":72,"seasonNumber":2,"status":"pending","readyEpisodes":3,"airedEpisodes":6}])
+    );
+    let after = fs::read(&path).unwrap();
+    assert_eq!(sha256(&after), digest);
+    assert!(after == before);
+    // Each retention dry run opens and drops a fresh worker without starting its tick loop.
+    for _ in 0..2 {
+        cli(cfg.clone(), Some(false)).await.unwrap();
+        let db = Connection::open(&path).unwrap();
+        let row: String = db.query_row("SELECT json_array(tmdb_id,season_number,ready_episodes,next_check_at,next_search,refill) FROM acquire_seasons", [], |r| r.get(0)).unwrap();
+        assert_eq!(row, "[72,2,3,1900000000,1899999999,1]");
+    }
+    assert_eq!(cli(cfg, None).await.unwrap()["seasons"], status["seasons"]);
 }
 
 #[tokio::test]

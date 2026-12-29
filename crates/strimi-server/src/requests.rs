@@ -1715,6 +1715,37 @@ async fn look_again(app: &App, desk: &Desk, title: Title, standing: &Standing) -
     Ok(())
 }
 
+fn leave_request(db: &Connection, user: &str, title: Title) -> Result<()> {
+    let row = params![user, title.media_type.as_str(), title.tmdb_id];
+    // Copy every unsent scope before deleting its owner cascades to the originals.
+    db.execute(
+        "WITH successor AS (
+            SELECT user_id FROM external_requesters
+            WHERE user_id <> ?1 AND media_type = ?2 AND tmdb_id = ?3
+            ORDER BY added_at, user_id LIMIT 1
+         )
+         INSERT INTO pending_requests
+            (user_id, media_type, tmdb_id, seasons, expected, next_attempt_at, attempts)
+         SELECT s.user_id, p.media_type, p.tmdb_id, p.seasons, p.expected, p.next_attempt_at, p.attempts
+         FROM pending_requests p CROSS JOIN successor s
+         WHERE p.user_id = ?1 AND p.media_type = ?2 AND p.tmdb_id = ?3
+         ON CONFLICT(user_id, media_type, tmdb_id, seasons) DO UPDATE SET
+            next_attempt_at = min(next_attempt_at, excluded.next_attempt_at)",
+        row,
+    )?;
+    for table in ["wishes", "external_requesters"] {
+        db.execute(
+            &format!("DELETE FROM {table} WHERE user_id = ?1 AND media_type = ?2 AND tmdb_id = ?3"),
+            row,
+        )?;
+    }
+    db.execute(
+        "INSERT OR REPLACE INTO request_withdrawals VALUES(?1, ?2, ?3, ?4)",
+        params![user, title.media_type.as_str(), title.tmdb_id, now()],
+    )?;
+    Ok(())
+}
+
 pub async fn cancel(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
@@ -1737,16 +1768,13 @@ pub async fn cancel(
             return Err(NOT_ASKED);
         }
         let standing = desk.standing(title, &shelf, None);
-        if standing.as_ref().is_some_and(|s| can_withdraw(&desk,&session,title,s,&shelf)) {
-            app.db.write(move |db| {
-                let row = params![session.user_id, title.media_type.as_str(), title.tmdb_id];
-                for table in ["wishes","external_requesters"] {
-                    db.execute(&format!("DELETE FROM {table} WHERE user_id=?1 AND media_type=?2 AND tmdb_id=?3"),row)?;
-                }
-                db.execute("INSERT OR REPLACE INTO request_withdrawals VALUES(?1,?2,?3,?4)",
-                    params![session.user_id,title.media_type.as_str(),title.tmdb_id,now()])?;
-                Ok(())
-            }).await?;
+        if standing
+            .as_ref()
+            .is_some_and(|s| can_withdraw(&desk, &session, title, s, &shelf))
+        {
+            app.db
+                .write(move |db| leave_request(db, &session.user_id, title))
+                .await?;
             app.forget_board();
             return Ok(Json(json!({"ok":true,"withdrawn":true})));
         }
@@ -1757,8 +1785,17 @@ pub async fn cancel(
         let fetched = desk.film(title).is_some() || desk.show(title).is_some();
         // Nobody else can say whether there are files, so this has to do.
         let said_here = !fetched && matches!(status, Some(PARTIAL | AVAILABLE));
-        if said_here || !standing.as_ref().is_some_and(|s| can_cancel(&desk, &session, title, s, &shelf)) {
+        if said_here
+            || !standing
+                .as_ref()
+                .is_some_and(|s| can_cancel(&desk, &session, title, s, &shelf))
+        {
             return Err(ALREADY_HERE);
+        }
+        // A failed acknowledgement can leave both a pending retry and a live order.
+        if desk.pending.contains(&title) && status.is_none() && !fetched {
+            app.clear_request(title).await?;
+            return Ok(Json(json!({ "ok": true })));
         }
         if let Some(native) = &app.acquire {
             native.cancel(title).await?;
@@ -1784,6 +1821,10 @@ impl App {
                 known = true;
             }
         }
+        Ok(self.clear_request(title).await? || known)
+    }
+
+    async fn clear_request(&self, title: Title) -> Result<bool> {
         let rows = self
             .db
             .write(move |db| {
@@ -1799,7 +1840,7 @@ impl App {
             })
             .await?;
         self.forget_board();
-        Ok(known || rows > 0)
+        Ok(rows > 0)
     }
 }
 

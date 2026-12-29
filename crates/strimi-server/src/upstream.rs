@@ -1127,6 +1127,59 @@ pub struct MediaStream {
     pub is_forced: bool,
     #[serde(default)]
     pub is_hearing_impaired: bool,
+    #[serde(default)]
+    pub is_original: bool,
+    #[serde(default)]
+    pub is_commentary: bool,
+    #[serde(
+        default,
+        alias = "IsAudioDescription",
+        alias = "IsVisualImpaired",
+        alias = "IsVisuallyImpaired"
+    )]
+    pub is_descriptive: bool,
+    #[serde(default, alias = "role")]
+    pub role: Option<String>,
+    #[serde(default, alias = "disposition")]
+    pub disposition: Option<StreamDisposition>,
+    #[serde(default, alias = "localizedLanguage", alias = "localized_language")]
+    pub localized_language: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct StreamDisposition {
+    #[serde(alias = "Comment", deserialize_with = "flag")]
+    pub comment: bool,
+    #[serde(
+        alias = "VisualImpaired",
+        alias = "visualImpaired",
+        deserialize_with = "flag"
+    )]
+    pub visual_impaired: bool,
+    #[serde(alias = "Descriptions", deserialize_with = "flag")]
+    pub descriptions: bool,
+    #[serde(
+        alias = "HearingImpaired",
+        alias = "hearingImpaired",
+        deserialize_with = "flag"
+    )]
+    pub hearing_impaired: bool,
+    #[serde(alias = "Forced", deserialize_with = "flag")]
+    pub forced: bool,
+    #[serde(alias = "Default", deserialize_with = "flag")]
+    pub default: bool,
+    #[serde(alias = "Original", deserialize_with = "flag")]
+    pub original: bool,
+}
+
+// FFprobe writes boolean dispositions as 0 and 1.
+fn flag<'de, D: serde::Deserializer<'de>>(de: D) -> std::result::Result<bool, D::Error> {
+    match Value::deserialize(de)? {
+        Value::Bool(value) => Ok(value),
+        Value::Number(n) if matches!(n.as_u64(), Some(0 | 1)) => Ok(n.as_u64() == Some(1)),
+        _ => Err(serde::de::Error::custom("expected a boolean or 0/1")),
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]

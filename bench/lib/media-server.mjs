@@ -50,10 +50,10 @@ const LANGUAGES = {
 const RELEASE_STREAMS = [
   { Type: 'Video', Codec: 'hevc' },
   { Type: 'Audio', Codec: 'eac3', Language: 'tur', Title: 'GRP', Channels: 6, IsDefault: true, DisplayTitle: 'GRP - Turkish - Dolby Digital Plus + Dolby Atmos - 5.1 - Default' },
-  { Type: 'Audio', Codec: 'aac', Language: 'eng', Title: 'GRP Commentary', Channels: 2, DisplayTitle: 'GRP Commentary - English - AAC - Stereo' },
+  { Type: 'Audio', Codec: 'aac', Language: 'eng', Title: 'GRP Commentary', IsCommentary: true, Channels: 2, DisplayTitle: 'GRP Commentary - English - AAC - Stereo' },
   { Type: 'Audio', Codec: 'eac3', Language: 'eng', Title: 'GRP', Channels: 6, DisplayTitle: 'GRP - English - Dolby Digital Plus - 5.1' },
   ...Object.entries(LANGUAGES).map(([code, name]) => ({
-    Type: 'Subtitle', Codec: 'subrip', Language: code, Title: `GRP | ${code.toUpperCase()}`, IsDefault: code === 'tae', DisplayTitle: `GRP | ${code.toUpperCase()} - ${name} - SUBRIP`,
+    Type: 'Subtitle', Codec: 'subrip', Language: code, LocalizedLanguage: name, Title: `GRP | ${code.toUpperCase()}`, IsDefault: code === 'tae', DisplayTitle: `GRP | ${code.toUpperCase()} - ${name} - SUBRIP`,
   })),
   { Type: 'Subtitle', Codec: 'ass', Language: 'eng', Title: 'GRP', DisplayTitle: 'GRP - English - ASS' },
   { Type: 'Subtitle', Codec: 'subrip', Language: 'eng', Title: 'GRP', DisplayTitle: 'GRP - English - SUBRIP' },

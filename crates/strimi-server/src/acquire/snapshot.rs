@@ -75,7 +75,17 @@ impl Snapshot {
         }
         let mut refills = HashSet::new();
         let mut seasons = HashMap::<i64, Vec<ShowSeason>>::new();
-        let mut stmt=db.prepare("SELECT tmdb_id,season_number,ready_episodes,aired_episodes,total_episodes,status,refill FROM acquire_seasons WHERE status IN ('pending','active','ready','partial') ORDER BY season_number")?;
+        // Read-only status can run before the worker adds refill with DEFAULT 1.
+        let refill = if db.column_exists(None, "acquire_seasons", "refill")? {
+            "refill"
+        } else {
+            "1"
+        };
+        let mut stmt = db.prepare(&format!(
+            "SELECT tmdb_id,season_number,ready_episodes,aired_episodes,total_episodes,status,{refill}
+             FROM acquire_seasons WHERE status IN ('pending','active','ready','partial')
+             ORDER BY season_number"
+        ))?;
         let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
             details.push(json!({"tmdbId":r.get::<_,i64>(0)?,"seasonNumber":r.get::<_,i64>(1)?,

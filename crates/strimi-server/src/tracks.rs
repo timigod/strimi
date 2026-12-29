@@ -142,7 +142,7 @@ pub fn default_audio(source: &MediaSource) -> Option<i32> {
     let best = |of: &[&MediaStream]| {
         of.iter()
             .find(|one| Some(one.index) == marked)
-            .or_else(|| of.iter().find(|one| one.is_default))
+            .or_else(|| of.iter().find(|one| marked_default(one)))
             .or(of.first())
             .map(|one| one.index)
     };
@@ -206,7 +206,7 @@ pub fn subtitle_tracks(streams: &[MediaStream], audio_index: Option<i32>) -> Vec
             name,
             place,
             track.purpose,
-            Reverse(track.stream.is_default),
+            Reverse(marked_default(track.stream)),
         )
     });
 
@@ -264,7 +264,7 @@ fn default_subtitle(tracks: &[Subtitle], spoken: Option<&str>) -> Option<i32> {
                 (
                     rank,
                     track.kind == SubtitleKind::Image,
-                    !track.stream.is_default,
+                    !marked_default(track.stream),
                 )
             })
             .map(|track| track.stream.index);
@@ -276,7 +276,12 @@ fn default_subtitle(tracks: &[Subtitle], spoken: Option<&str>) -> Option<i32> {
     english()
         .filter(|track| Some(track.purpose) == wanted)
         // Pictures need a new stream, so words come before them.
-        .min_by_key(|track| (track.kind == SubtitleKind::Image, !track.stream.is_default))
+        .min_by_key(|track| {
+            (
+                track.kind == SubtitleKind::Image,
+                !marked_default(track.stream),
+            )
+        })
         .map(|track| track.stream.index)
 }
 
@@ -333,55 +338,44 @@ fn channels(stream: &MediaStream) -> Option<String> {
     Some(name.to_owned())
 }
 
-fn commentary(stream: &MediaStream) -> bool {
-    mentions(stream, &["commentary", "commentaries"])
+fn marked_default(stream: &MediaStream) -> bool {
+    stream.is_default || stream.disposition.is_some_and(|d| d.default)
 }
 
-/// Whether a voice says what can be seen, for people who cannot see it.
+fn commentary(stream: &MediaStream) -> bool {
+    stream.is_commentary
+        || stream.disposition.is_some_and(|d| d.comment)
+        || stream.role.as_deref() == Some("commentary")
+}
+
 fn description(stream: &MediaStream) -> bool {
-    names(stream).any(|name| {
-        let all: Vec<_> = words(name).filter(|word| !word.is_empty()).collect();
-        let text = format!(" {} ", all.join(" "));
-        [
-            " audio description ",
-            " audio described ",
-            " audiodescription ",
-            " visually impaired ",
-            " descriptive ",
-        ]
-        .iter()
-        .any(|phrase| text.contains(phrase))
-            // Only in capitals. In small letters it is a word like any other.
-            || name.split(|letter: char| !letter.is_alphanumeric()).any(|word| word == "AD")
-    })
+    stream.is_descriptive
+        || stream
+            .disposition
+            .is_some_and(|d| d.visual_impaired || d.descriptions)
+        || matches!(
+            stream.role.as_deref(),
+            Some("description" | "audio_description" | "visual_impaired")
+        )
 }
 
 fn purpose(stream: &MediaStream) -> Purpose {
+    let disposition = stream.disposition.unwrap_or_default();
     if commentary(stream) {
         Purpose::Commentary
-    } else if stream.is_forced || mentions(stream, &["sign", "signs", "song", "songs", "forced"]) {
+    } else if stream.is_forced
+        || disposition.forced
+        || matches!(stream.role.as_deref(), Some("signs" | "forced"))
+    {
         Purpose::Signs
-    } else if stream.is_hearing_impaired || mentions(stream, &["sdh", "cc", "hearing"]) {
+    } else if stream.is_hearing_impaired
+        || disposition.hearing_impaired
+        || matches!(stream.role.as_deref(), Some("sdh" | "hearing_impaired"))
+    {
         Purpose::HardOfHearing
     } else {
         Purpose::Everything
     }
-}
-
-/// Whether one of these whole words is in what the file calls a track.
-fn mentions(stream: &MediaStream, any: &[&str]) -> bool {
-    names(stream).any(|name| words(name).any(|word| any.contains(&word.as_str())))
-}
-
-fn names(stream: &MediaStream) -> impl Iterator<Item = &str> {
-    [&stream.title, &stream.display_title]
-        .into_iter()
-        .filter_map(Option::as_deref)
-}
-
-fn words(text: &str) -> impl Iterator<Item = String> {
-    text.split(|letter: char| !letter.is_alphanumeric())
-        .map(str::to_lowercase)
 }
 
 /// A file-local index only has meaning inside its own source.
@@ -428,7 +422,9 @@ pub(crate) fn infer_languages(source: &mut MediaSource, original: Option<&str>) 
             continue;
         }
         let inferred = language(stream).or_else(|| {
-            (single && stream.kind == "Audio")
+            let original_track =
+                stream.is_original || stream.disposition.is_some_and(|d| d.original);
+            ((single || original_track) && stream.kind == "Audio")
                 .then(|| known(original?))
                 .flatten()
                 .map(str::to_owned)
@@ -444,29 +440,17 @@ pub(crate) fn infer_languages(source: &mut MediaSource, original: Option<&str>) 
 /// The language of a track by its English name.
 fn language(stream: &MediaStream) -> Option<String> {
     let code = stream.language.as_deref().unwrap_or_default().trim();
-    let said = !matches!(
-        code.to_ascii_lowercase().as_str(),
-        "" | "und" | "mis" | "mul" | "zxx"
-    );
-    if !said {
-        // Some files say it only in the name of the track. Two-letter codes do not
-        // count there, because `it` and `no` are words too.
-        let mut tokens = names(stream)
-            .flat_map(words)
-            .filter(|word| word.len() >= 3)
-            .filter_map(|word| known(&word));
-        let first = tokens.next()?;
-        return tokens.all(|name| name == first).then(|| first.to_owned());
-    }
-    // `pt-BR` and `Spanish (Latin America)` are known by how they begin.
+    // The language tag can include a region, as in pt-BR.
     let base = code.split(['-', '_', ' ', '(']).next().unwrap_or_default();
     known(base)
         .map(str::to_owned)
-        .or_else(|| spelled_out(stream))
         .or_else(|| {
-            let is_word = code.chars().count() > 3 && is_name(code);
-            is_word.then(|| capitalised(code))
+            let name = stream.localized_language.as_deref()?.trim();
+            known(name)
+                .map(str::to_owned)
+                .or_else(|| is_name(name).then(|| name.to_owned()))
         })
+        .or_else(|| is_name(code).then(|| capitalised(code)))
 }
 
 fn known(word: &str) -> Option<&'static str> {
@@ -475,38 +459,6 @@ fn known(word: &str) -> Option<&'static str> {
         .iter()
         .find(|(name, codes)| name.eq_ignore_ascii_case(&word) || codes.contains(&word.as_str()))
         .map(|(name, _)| *name)
-}
-
-/// The media server knows rarer languages. It puts their names after the title
-/// of the track, before the format and the marks.
-fn spelled_out(stream: &MediaStream) -> Option<String> {
-    let whole = stream.display_title.as_deref()?;
-    let title = stream.title.as_deref().unwrap_or_default();
-    whole
-        .strip_prefix(title)
-        .unwrap_or(whole)
-        .split(" - ")
-        .map(str::trim)
-        .find(|part| {
-            let mark = words(part).any(|word| {
-                [
-                    "default",
-                    "forced",
-                    "external",
-                    "undefined",
-                    "hearing",
-                    "stereo",
-                    "mono",
-                    "quad",
-                    "surround",
-                    "dolby",
-                ]
-                .contains(&word.as_str())
-            });
-            // Formats are written in capitals, and so are most tags of the people who made the file.
-            is_name(part) && part.chars().any(char::is_lowercase) && !mark
-        })
-        .map(str::to_owned)
 }
 
 fn is_name(text: &str) -> bool {
@@ -547,8 +499,7 @@ mod tests {
     /// whatever else is known.
     fn sound(language: &str, title: &str, channels: i32, rest: &str) -> Value {
         json!({ "Type": "Audio", "Codec": "eac3", "Language": language, "Title": title,
-            "DisplayTitle": format!("{title} - {rest}"), "Channels": channels,
-            "IsDefault": rest.contains("Default") })
+            "DisplayTitle": format!("{title} - {rest}"), "Channels": channels })
     }
 
     fn words_in(language: &str, codec: &str, title: &str) -> Value {
@@ -589,7 +540,10 @@ mod tests {
                 sound("tur", "Turkseed", 6, "Turkish - Dolby Digital Plus"),
                 sound("en-US", "Surround 5.1 [GRP]", 6, "English"),
                 sound("EN", "GRP", 6, "English"),
-                sound("english", "Director's Commentary", 2, "English - Stereo"),
+                with(
+                    sound("english", "Director's Commentary", 2, "English - Stereo"),
+                    "IsCommentary",
+                ),
                 sound("jpn", "", 1, "Japanese - Mono"),
                 sound("kor", "", 8, "Korean - 7.1"),
                 sound("fre", "", 3, "French - 3 ch"),
@@ -629,34 +583,25 @@ mod tests {
     }
 
     #[test]
-    fn a_language_is_found_wherever_the_file_says_it() {
-        for (language, title, display, expected) in [
-            ("deu", "", "", Some("German")),
-            ("ger", "", "", Some("German")),
-            ("de", "", "", Some("German")),
-            ("pt-BR", "Brasil", "", Some("Portuguese")),
-            ("Spanish (Latin America)", "", "", Some("Spanish")),
-            (
-                "tae",
-                "TAE",
-                "TAE - Tariana - Default - SUBRIP",
-                Some("Tariana"),
-            ),
-            ("tae", "TAE", "TAE - Default - SUBRIP", None),
-            ("tae", "", "Tae - Dolby Digital - Quad", None),
-            ("tae", "", "", None),
-            ("klingon", "", "", Some("Klingon")),
-            ("x264-GRP", "", "", None),
-            ("", "English SDH", "", Some("English")),
-            ("und", "", "Undefined - AAC", None),
-            // Short words in a name are not codes.
-            ("und", "Is it no", "", None),
+    fn language_uses_tags_and_localized_names() {
+        for (language, localized, expected) in [
+            ("deu", "", Some("German")),
+            ("ger", "", Some("German")),
+            ("de", "", Some("German")),
+            ("pt-BR", "Brasil", Some("Portuguese")),
+            ("Spanish (Latin America)", "", Some("Spanish")),
+            ("tae", "Tariana", Some("Tariana")),
+            ("tae", "", None),
+            ("klingon", "", Some("Klingon")),
+            ("x264-GRP", "", None),
+            ("", "English", Some("English")),
+            ("und", "", None),
+            ("mul", "en", Some("English")),
         ] {
             let stream = json!({ "Index": 1, "Type": "Audio", "Language": language,
-                "Title": title, "DisplayTitle": display });
+                "LocalizedLanguage": localized, "Title": "English SDH", "DisplayTitle": "French" });
             let stream: MediaStream = serde_json::from_value(stream).unwrap();
-            let found = super::language(&stream);
-            assert_eq!(found.as_deref(), expected, "{language} {title} {display}");
+            assert_eq!(super::language(&stream).as_deref(), expected, "{stream:?}");
         }
         let nameless = json!({ "Type": "Audio" });
         let source = source(None, &[nameless.clone(), nameless]);
@@ -676,12 +621,18 @@ mod tests {
 
     #[test]
     fn english_sound_comes_before_a_marked_dub() {
-        let turkish = sound("tur", "Turkseed", 8, "Turkish - Default");
-        let hindi = sound("hin", "GTM | TAE", 2, "Hindi - Default");
+        let turkish = with(
+            sound("tur", "Turkseed", 8, "Turkish - Default"),
+            "IsDefault",
+        );
+        let hindi = with(sound("hin", "GTM | TAE", 2, "Hindi - Default"), "IsDefault");
         let japanese = sound("jpn", "", 2, "Japanese");
         let english = sound("eng", "GRP", 6, "English");
-        let marked = sound("eng", "GRP", 2, "English - Default");
-        let commentary = sound("eng", "Commentary", 2, "English - Default");
+        let marked = with(sound("eng", "GRP", 2, "English - Default"), "IsDefault");
+        let commentary = with(
+            sound("eng", "Commentary", 2, "English - Default"),
+            "IsCommentary",
+        );
         let korean = sound("kor", "", 2, "Korean");
         for (marked, streams, expected) in [
             (Some(1), vec![&turkish, &english], Some(2)),
@@ -708,11 +659,17 @@ mod tests {
 
     #[test]
     fn a_described_track_is_named_and_never_starts_before_an_ordinary_one() {
-        let described = sound("eng", "Audio Description", 2, "English - Stereo");
+        let described = with(
+            sound("eng", "Audio Description", 2, "English - Stereo"),
+            "IsDescriptive",
+        );
         let surround = sound("eng", "GRP", 6, "English");
         let stereo = sound("eng", "GRP", 2, "English - Stereo");
         let korean = sound("kor", "", 2, "Korean");
-        let commentary = sound("eng", "Commentary", 2, "English - Default");
+        let commentary = with(
+            sound("eng", "Commentary", 2, "English - Default"),
+            "IsCommentary",
+        );
         for (marked, streams, expected) in [
             (None, vec![&described, &surround], 2),
             (None, vec![&described, &stereo, &surround], 2),
@@ -725,21 +682,98 @@ mod tests {
             let source = source(marked, &streams);
             assert_eq!(default_audio(&source), Some(expected), "{streams:?}");
         }
+    }
 
-        for (title, expected) in [
-            ("Audio Description", "English, Audio description"),
-            ("English [Audio-Described]", "English, Audio description"),
-            ("Audiodescription", "English, Audio description"),
-            ("For the visually impaired", "English, Audio description"),
-            ("Descriptive Video Service", "English, Audio description"),
-            ("GRP (AD) 2.0", "English, Audio description"),
-            ("Commentary, AD", "English, Commentary"),
-            ("Ad free", "English, Stereo"),
-            ("ADR mix", "English, Stereo"),
-            ("Audio, no description", "English, Stereo"),
+    #[test]
+    fn free_text_never_overrides_dialogue_or_captions() {
+        for title in ["Full Dialogue", "Full Dialogue + Signs & Songs"] {
+            let source = source(
+                Some(2),
+                &[
+                    sound(
+                        "eng",
+                        "Original English (No Commentary)",
+                        2,
+                        "English - Audio Description",
+                    ),
+                    sound("fra", "Dub", 2, "French"),
+                    json!({"Type":"Subtitle","Codec":"srt","Language":"eng","Title":title,
+                    "IsHearingImpaired":true,"IsForced":false,"IsDefault":false}),
+                ],
+            );
+            assert_eq!(default_audio(&source), Some(1));
+            assert_eq!(sounds(&source), ["English, Stereo", "French, Stereo"]);
+            assert_eq!(subtitles(&source), (vec!["English, SDH".into()], None));
+        }
+    }
+
+    #[test]
+    fn explicit_roles_and_dispositions_share_the_same_identity() {
+        for (metadata, expected) in [
+            (json!({"Role":"commentary"}), "Commentary"),
+            (json!({"Disposition":{"Comment":1}}), "Commentary"),
+            (json!({"Role":"description"}), "Audio description"),
+            (json!({"Role":"audio_description"}), "Audio description"),
+            (json!({"Role":"visual_impaired"}), "Audio description"),
+            (json!({"IsAudioDescription":true}), "Audio description"),
+            (json!({"IsVisualImpaired":true}), "Audio description"),
+            (json!({"IsVisuallyImpaired":true}), "Audio description"),
+            (
+                json!({"Disposition":{"visualImpaired":true}}),
+                "Audio description",
+            ),
+            (
+                json!({"Disposition":{"VisualImpaired":true}}),
+                "Audio description",
+            ),
+            (
+                json!({"disposition":{"descriptions":1}}),
+                "Audio description",
+            ),
         ] {
-            let source = source(None, &[sound("eng", title, 2, "English")]);
-            assert_eq!(sounds(&source), [expected], "{title}");
+            let mut alternate = sound("eng", "", 2, "");
+            alternate
+                .as_object_mut()
+                .unwrap()
+                .extend(metadata.as_object().unwrap().clone());
+            let source = source(Some(1), &[alternate, sound("eng", "", 2, "")]);
+            assert_eq!(sounds(&source)[0], format!("English, {expected}"));
+            assert_eq!(default_audio(&source), Some(2));
+        }
+        for (metadata, purpose, on) in [
+            (json!({"Role":"signs"}), "signs", true),
+            (json!({"Role":"forced"}), "signs", true),
+            (json!({"Disposition":{"Forced":true}}), "signs", true),
+            (json!({"Role":"sdh"}), "sdh", false),
+            (json!({"Role":"hearing_impaired"}), "sdh", false),
+            (
+                json!({"Disposition":{"hearing_impaired":1,"forced":0}}),
+                "sdh",
+                false,
+            ),
+            (
+                json!({"Disposition":{"hearingImpaired":true}}),
+                "sdh",
+                false,
+            ),
+            (
+                json!({"Disposition":{"HearingImpaired":true}}),
+                "sdh",
+                false,
+            ),
+            (json!({"Role":"full"}), "full", false),
+            (json!({"Role":"not_forced"}), "full", false),
+        ] {
+            let mut sub = words_in("eng", "srt", "Commentary");
+            sub.as_object_mut()
+                .unwrap()
+                .extend(metadata.as_object().unwrap().clone());
+            let source = source(None, &[sound("eng", "", 2, ""), sub]);
+            assert_eq!(
+                identity(&source.media_streams[1]),
+                Some(format!("Subtitle:English:{purpose}:false"))
+            );
+            assert_eq!(subtitles(&source).1.is_some(), on);
         }
     }
 
@@ -749,18 +783,24 @@ mod tests {
             None,
             &[
                 json!({ "Type": "Subtitle", "Codec": "subrip", "Language": "tae",
-                    "Title": "TAE", "DisplayTitle": "TAE - Tariana - SUBRIP" }),
+                    "Title": "TAE", "LocalizedLanguage": "Tariana", "DisplayTitle": "TAE - Tariana - SUBRIP" }),
                 words_in("chi", "subrip", "GRP | CHS"),
                 words_in("chi", "subrip", "GRP | CHT"),
                 words_in("eng", "PGSSUB", "GRP"),
                 with(words_in("eng", "PGSSUB", "GRP"), "IsHearingImpaired"),
-                words_in("eng", "subrip", "English [CC]"),
-                words_in("eng", "ass", "Signs & Songs [GRP]"),
+                with(
+                    words_in("eng", "subrip", "English [CC]"),
+                    "IsHearingImpaired",
+                ),
+                with(words_in("eng", "ass", "Signs & Songs [GRP]"), "IsForced"),
                 with(words_in("eng", "subrip", "GRP"), "IsForced"),
                 words_in("eng", "ass", "GRP Dialogue"),
                 words_in("eng", "subrip", "GRP"),
                 with(words_in("eng", "subrip", "GRP"), "IsDefault"),
-                words_in("eng", "subrip", "Commentary by the crew"),
+                with(
+                    words_in("eng", "subrip", "Commentary by the crew"),
+                    "IsCommentary",
+                ),
                 words_in("ara", "ass", "GRP"),
                 json!({ "Type": "Subtitle", "Codec": "subrip" }),
                 json!({ "Type": "Subtitle", "Codec": "unheard of", "Language": "eng" }),
@@ -794,10 +834,13 @@ mod tests {
 
     #[test]
     fn foreign_sound_starts_with_the_whole_film_in_english() {
-        let japanese = sound("jpn", "", 2, "Japanese - Default");
+        let japanese = with(sound("jpn", "", 2, "Japanese - Default"), "IsDefault");
         let picture = with(words_in("eng", "PGSSUB", ""), "IsDefault");
-        let signs = with(words_in("eng", "ass", "Signs"), "IsDefault");
-        let sdh = words_in("eng", "subrip", "SDH");
+        let signs = with(
+            with(words_in("eng", "ass", "Signs"), "IsForced"),
+            "IsDefault",
+        );
+        let sdh = with(words_in("eng", "subrip", "SDH"), "IsHearingImpaired");
         let styled = words_in("eng", "ass", "GRP");
         let chinese = with(words_in("chi", "subrip", "CHS"), "IsDefault");
         let on = |subtitles_in: &[&Value]| {
@@ -822,14 +865,20 @@ mod tests {
 
     #[test]
     fn english_sound_starts_with_signs_or_nothing() {
-        let turkish = sound("tur", "Turkseed", 8, "Turkish - Default");
+        let turkish = with(
+            sound("tur", "Turkseed", 8, "Turkish - Default"),
+            "IsDefault",
+        );
         let english = sound("eng", "GRP", 6, "English");
         let full = words_in("eng", "subrip", "GRP");
         let forced = with(words_in("eng", "subrip", "GRP"), "IsForced");
         let tariana = with(words_in("tae", "subrip", "TAE"), "IsDefault");
         let foreign = with(words_in("tur", "subrip", "Turkseed"), "IsForced");
         let marked = with(full.clone(), "IsDefault");
-        let commentary = with(words_in("eng", "subrip", "Commentary"), "IsDefault");
+        let commentary = with(
+            with(words_in("eng", "subrip", "Commentary"), "IsCommentary"),
+            "IsDefault",
+        );
         let on = |subtitles_in: &[&Value]| {
             let mut streams = vec![turkish.clone(), english.clone()];
             streams.extend(subtitles_in.iter().copied().cloned());
