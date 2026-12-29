@@ -56,6 +56,7 @@ pub struct MediaDevice {
     /// Whether other people are signed in on it too. Removing it would sign
     /// them out as well.
     pub shared: bool,
+    pub infuse: bool,
 }
 
 /// Who a request is made for, and from which browser. Every call that answers
@@ -248,7 +249,10 @@ impl Upstream {
             return Ok(Self::send(request).await?.json().await?);
         }
         // With a key and no user, only the list can be asked.
-        let query = [("ids", id), ("fields", "Trickplay,MediaSources")];
+        let query = [
+            ("ids", id),
+            ("fields", "Trickplay,MediaSources,ProviderIds"),
+        ];
         let request = self.request(viewer, Method::GET, "Items", &query)?;
         let page: Page<Item> = Self::send(request).await?.json().await?;
         page.items.into_iter().next().ok_or(NOT_HERE)
@@ -547,13 +551,9 @@ impl Upstream {
         #[serde(rename_all = "PascalCase")]
         struct Made {
             id: String,
-            policy: Option<Policy>,
+            #[serde(default)]
+            policy: Value,
             configuration: Option<Value>,
-        }
-        #[derive(Deserialize)]
-        #[serde(rename_all = "PascalCase")]
-        struct Policy {
-            is_administrator: bool,
         }
         let kept = |c: &char| c.is_alphanumeric() || " _.-".contains(*c);
         let stem: String = name.chars().filter(kept).take(50).collect();
@@ -572,7 +572,8 @@ impl Upstream {
             answer => answer?.json().await?,
         };
         let id = upstream_id(&made.id).ok_or(NO_ACCOUNT)?;
-        if made.policy.is_none_or(|policy| policy.is_administrator) {
+        let mut policy = made.policy;
+        if policy["IsAdministrator"] != false {
             self.delete_user(&id).await?;
             return Err(NO_ACCOUNT);
         }
@@ -586,7 +587,24 @@ impl Upstream {
             // The account works without this. Some versions refuse it.
             let _ = request.send().await;
         }
+        policy["IsHidden"] = json!(true);
+        policy["IsHiddenRemotely"] = json!(true);
+        policy["EnableSharedDeviceControl"] = json!(false);
+        let request = self.manage(Method::POST, &format!("Users/{id}/Policy"), &[])?;
+        if Self::send(request.json(&policy)).await.is_err() {
+            self.delete_user(&id).await?;
+            return Err(NO_ACCOUNT);
+        }
         Ok(id)
+    }
+
+    pub async fn viewer_absent(&self, id: &str) -> Result<bool> {
+        let id = upstream_id(id).ok_or(NO_ACCOUNT)?;
+        let response = self
+            .manage(Method::GET, &format!("Users/{id}"), &[])?
+            .send()
+            .await?;
+        Ok(response.status() == StatusCode::NOT_FOUND)
     }
 
     pub async fn set_auto_play_next(&self, user: &str, enabled: bool) -> Result<()> {
@@ -659,6 +677,12 @@ impl Upstream {
             devices.push(MediaDevice {
                 id: row.id.clone(),
                 name: device_name(&names),
+                infuse: row.app_name.as_deref().is_some_and(|name| {
+                    matches!(
+                        name.trim().to_ascii_lowercase().as_str(),
+                        "infuse" | "infuse-direct" | "infuse-library"
+                    )
+                }),
                 seen_at: row.date_last_activity.as_deref().and_then(unix_time),
                 shared: all
                     .items
@@ -884,6 +908,9 @@ pub struct Item {
     pub episode: Option<i32>,
     #[serde(rename = "IndexNumberEnd")]
     pub episode_end: Option<i32>,
+    #[serde(alias = "original_language", alias = "OriginalLanguageCode")]
+    pub original_language: Option<String>,
+    pub provider_ids: Option<Value>,
     pub production_year: Option<i32>,
     pub overview: Option<String>,
     pub run_time_ticks: Option<i64>,
@@ -908,6 +935,8 @@ pub struct UserData {
     pub playback_position_ticks: i64,
     #[serde(default)]
     pub played: bool,
+    #[serde(default)]
+    pub play_count: i32,
     pub last_played_date: Option<String>,
     pub played_percentage: Option<f64>,
     /// Only on shows and seasons.

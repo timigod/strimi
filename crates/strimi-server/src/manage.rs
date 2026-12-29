@@ -2,8 +2,8 @@
 //!
 //! The same routes are mounted twice. `/api/manage` is for the owner, and for
 //! people the owner made admins. `/api/admin` is for a private admin page that
-//! knows `STRIMI_ADMIN_SECRET`, and for the owner. An admin can only touch
-//! friends they invited themselves.
+//! knows `STRIMI_ADMIN_SECRET`, and for the owner. Admins manage their own invitees. They can
+//! also issue recovery codes for any account except the owner.
 
 use std::sync::Arc;
 
@@ -81,6 +81,11 @@ fn behind(app: &Arc<App>, door: Door) -> Router<Arc<App>> {
     } else {
         Router::new()
     };
+    let routes = if matches!(door, Door::Manage) {
+        routes.route("/users/{id}/sign-in-code", post(sign_in_code))
+    } else {
+        routes
+    };
     routes
         .route("/friends", get(friends))
         .route("/friends/{id}", patch(change_friend))
@@ -95,6 +100,23 @@ fn behind(app: &Arc<App>, door: Door) -> Router<Arc<App>> {
         .route("/activity", get(activity))
         .route("/health", get(health))
         .route_layer(middleware::from_fn_with_state(Arc::clone(app), guard))
+}
+
+async fn sign_in_code(
+    State(app): State<Arc<App>>,
+    Extension(actor): Extension<Actor>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>> {
+    app.db.write(move |db| {
+        let owner: bool = db.query_row(
+            "SELECT role = 'owner' FROM users WHERE id = ?1 AND revoked_at IS NULL AND role <> 'guest'",
+            [&id], |row| row.get(0)
+        ).optional()?.ok_or(NO_FRIEND)?;
+        if owner && !actor.is_owner { return Err(FORBIDDEN); }
+        let expires = now() + crate::auth::CODE_SECONDS;
+        let code = crate::auth::issue_code(db, &id, expires)?;
+        Ok(Json(json!({"code": code, "expiresAt": expires})))
+    }).await
 }
 
 async fn authorize(app: &App, door: Door, mut request: Request, next: Next) -> Result<Response> {
@@ -255,8 +277,8 @@ async fn change_friend(
         ));
     }
     let tvs = match limit {
-        Some(Some(_)) => app.tvs(&id).await?.len(),
-        _ => 0,
+        Some(Some(_)) => app.tvs(&id).await?,
+        _ => Vec::new(),
     };
     app.db
         .write(move |db| {
@@ -265,7 +287,7 @@ async fn change_friend(
                 if !actor.is_owner && friend.device_limit.is_none() {
                     return Err(FORBIDDEN);
                 }
-                set_limit(db, &id, limit, tvs)?;
+                set_limit(db, &id, limit, crate::devices::tv_slots(db, &id, &tvs)?)?;
             }
             if let Some(is_admin) = change.is_admin {
                 if friend.is_owner {

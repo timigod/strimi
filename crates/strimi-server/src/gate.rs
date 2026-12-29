@@ -65,6 +65,7 @@ pub struct Grant {
     pub key: SigningKey,
     pub kind: Kind,
     pub upstream_path: String,
+    renew: bool,
 }
 
 const NOT_SIGNED: Error = Error::new(
@@ -93,33 +94,69 @@ pub fn authorize(db: &Connection, path: &str, at: i64) -> Result<Grant> {
     if path.expires_at <= at {
         return Err(EXPIRED);
     }
-    let found: Option<(String, String)> = db
+    let found: Option<(String, String, bool)> = db
         .prepare_cached(
-            "SELECT r.kind, r.upstream_path
+            "SELECT r.kind, r.upstream_path, l.live_until < ?4 + 60 AND l.live_until < l.expires_at
              FROM watch_leases l
              JOIN sessions s ON s.id = l.session_id
              JOIN users u ON u.id = l.user_id
              JOIN lease_resources r
                ON r.lease_id = l.lease_id AND r.generation = l.generation
              WHERE l.lease_id = ?1 AND l.generation = ?2 AND r.handle = ?3
-               AND l.revoked_at IS NULL AND l.live_until > ?4
+               AND l.revoked_at IS NULL AND l.live_until > ?4 AND l.expires_at > ?4
                AND s.revoked_at IS NULL AND s.expires_at > ?4
                AND s.revocation_epoch = l.session_epoch
                AND u.revocation_epoch = l.user_epoch AND u.revoked_at IS NULL",
         )?
         .query_row(
             params![path.lease_id, path.generation, path.handle, at],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
-    let (kind, upstream_path) = found.ok_or(ENDED)?;
+    let (kind, upstream_path, renew) = found.ok_or(ENDED)?;
     let kind = Kind::parse(&kind).ok_or(ENDED)?;
     Ok(Grant {
         path,
         key,
         kind,
         upstream_path,
+        renew,
     })
+}
+
+/// Most reads need no writer. Recheck all fences inside the write transaction
+/// if this request is about to extend a sitting.
+pub async fn grant_for(app: &App, path: String, proxy: bool) -> Result<Grant> {
+    let (grant, path) = app
+        .db
+        .read(move |db| Ok((authorize(db, &path, now())?, path)))
+        .await?;
+    if proxy && !grant.kind.proxy_may_serve() {
+        return Err(REFUSED);
+    }
+    if !grant.renew || !matches!(grant.kind, Kind::Playlist | Kind::Segment) {
+        return Ok(grant);
+    }
+    app.db
+        .write(move |db| {
+            let at = now();
+            let grant = authorize(db, &path, at)?;
+            if grant.renew {
+                db.execute(
+                    "UPDATE watch_leases SET live_until = MIN(expires_at, ?2)
+                WHERE lease_id = ?1 AND generation = ?3 AND revoked_at IS NULL
+                AND live_until > ?4 AND expires_at > ?4 AND live_until < ?4 + 60",
+                    params![
+                        grant.path.lease_id,
+                        at + crate::leases::LIVE_SECONDS,
+                        grant.path.generation,
+                        at
+                    ],
+                )?;
+            }
+            Ok(grant)
+        })
+        .await
 }
 
 const REFUSED: Error = Error::new(
@@ -160,10 +197,7 @@ pub async fn stream_gate(State(app): State<Arc<App>>, headers: HeaderMap) -> Res
         return Err(REFUSED);
     }
     let path = text("x-forwarded-uri").ok_or(NOT_SIGNED)?.to_owned();
-    let grant = app.db.read(move |db| authorize(db, &path, now())).await?;
-    if !grant.kind.proxy_may_serve() {
-        return Err(REFUSED);
-    }
+    let grant = grant_for(&app, path, true).await?;
 
     let invalid = |_| Error::Internal("a stored path cannot be a header".into());
     let mut response = StatusCode::OK.into_response();

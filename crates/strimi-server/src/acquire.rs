@@ -35,6 +35,7 @@ enum Command {
     Retry(Title),
     Cancel(Title),
     RemoveTitle(Title),
+    ReplaceCopy(Title, u32, u32),
     PinKeep(Title),
     UnpinKeep(Title),
     TickNow,
@@ -56,6 +57,8 @@ pub(crate) struct Worker {
     rx: mpsc::Receiver<Message>,
     snapshots: watch::Sender<Snapshot>,
     last_tick: Value,
+    last_success: Option<i64>,
+    failures: u64,
     plan: Value,
 }
 fn stopped() -> Error {
@@ -112,9 +115,25 @@ impl Worker {
             roots: cfg.roots.clone(),
             metadata: metadata.clone(),
             refresh_pending: Default::default(),
+            unmatched_count: Default::default(),
         };
         let engine =
             AcquireEngine::new(conn, cfg.clone(), metadata, library.clone()).map_err(internal)?;
+        // Record provenance while the import manifest is still available.
+        // Completed jobs discard their manifest during staging cleanup.
+        engine.connection().execute_batch("
+          CREATE TABLE IF NOT EXISTS server_file_releases(path TEXT PRIMARY KEY,guid TEXT NOT NULL);
+          CREATE TRIGGER IF NOT EXISTS server_completed_release AFTER UPDATE OF status ON acquire_transfers
+          WHEN NEW.status='completed' BEGIN
+            INSERT OR REPLACE INTO server_file_releases
+            SELECT json_extract(f.value,'$.path'),NEW.release_guid FROM acquire_imports i,
+              json_each(i.manifest,'$.result.files') f WHERE i.job=NEW.id
+              AND EXISTS (SELECT 1 FROM acquire_files a WHERE a.path=json_extract(f.value,'$.path')
+                AND a.media_type=NEW.media_type AND a.tmdb_id=NEW.tmdb_id);
+          END;
+          CREATE TRIGGER IF NOT EXISTS server_release_removed AFTER DELETE ON acquire_files BEGIN
+            DELETE FROM server_file_releases WHERE path=OLD.path;
+          END;")?;
         let (tx, rx) = mpsc::channel(64);
         let initial = Snapshot::read(
             engine.connection(),
@@ -133,6 +152,8 @@ impl Worker {
                 rx,
                 snapshots,
                 last_tick: Value::Null,
+                last_success: None,
+                failures: 0,
                 plan: Value::Null,
             },
             AcquireHandle {
@@ -155,13 +176,21 @@ impl Worker {
         Ok(())
     }
     fn publish(&self) -> Result<()> {
-        self.snapshots.send_replace(Snapshot::read(
+        let mut snapshot = Snapshot::read(
             self.engine.connection(),
             &self.cfg,
             self.engine.feed_health(),
             &self.last_tick,
             &self.plan,
-        )?);
+        )?;
+        snapshot.status["lastSuccessAt"] = json!(self.last_success);
+        snapshot.status["consecutiveFailures"] = json!(self.failures);
+        snapshot.status["unmatchedFiles"] = json!(
+            self.library
+                .unmatched_count
+                .load(std::sync::atomic::Ordering::Acquire)
+        );
+        self.snapshots.send_replace(snapshot);
         Ok(())
     }
     async fn run(mut self, app: Weak<App>) {
@@ -192,9 +221,18 @@ impl Worker {
                     | Command::Retry(_)
                     | Command::Cancel(_)
                     | Command::RemoveTitle(_)
+                    | Command::ReplaceCopy(..)
             );
             let tick = matches!(cmd, Command::TickNow);
             let mut answer = self.apply(cmd).await;
+            if tick {
+                if answer.is_ok() && self.last_tick["errors"] == 0 {
+                    self.last_success = Some(now());
+                    self.failures = 0;
+                } else {
+                    self.failures = self.failures.saturating_add(1);
+                }
+            }
             if let Err(error) = self.publish() {
                 answer = Err(error);
             }
@@ -279,6 +317,7 @@ impl Worker {
                 self.engine.cancel(kind(t), t.tmdb_id).map_err(internal)?;
             }
             Command::RemoveTitle(t) => return self.remove(t),
+            Command::ReplaceCopy(t, sn, ep) => self.replace_copy(t, sn, ep)?,
             Command::PinKeep(t) | Command::UnpinKeep(t) => {
                 let db = self.engine.connection();
                 if matches!(cmd, Command::PinKeep(_)) {
@@ -314,6 +353,102 @@ impl Worker {
         }
         Ok(json!({"ok":true}))
     }
+    fn replace_copy(&mut self, title: Title, sn: u32, ep: u32) -> Result<()> {
+        use crate::removal::NO_COPY;
+        use rusqlite::OptionalExtension;
+        let k = kind(title);
+        let id = title.tmdb_id;
+        let files = library::scan_files(&self.cfg.roots, Some((k, id)), true).map_err(internal)?;
+        let db = self.engine.connection().unchecked_transaction()?;
+        let (path, size): (String, i64) = db
+            .query_row(
+                "SELECT path,size_bytes FROM acquire_files WHERE media_type=?1 AND tmdb_id=?2
+             AND season_number=?3 AND episode_number=?4",
+                params![k.as_str(), id, sn, ep],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .ok_or(NO_COPY)?;
+        let target = Path::new(&path);
+        let (key, file) = files.get(target).ok_or(NO_COPY)?;
+        if *key != (k, id, sn)
+            || !strimi_acquire::parser::VIDEO_EXTENSIONS
+                .contains(&target.extension().and_then(|s| s.to_str()).unwrap_or(""))
+            || Some(target.metadata().map_err(internal)?.len()) != u64::try_from(size).ok()
+            || !title.is_movie()
+                && !target
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|s| s.ends_with(&format!(" - S{sn:02}E{ep:02}")))
+            || db.query_row(
+                "SELECT count(*) FROM acquire_files WHERE path=?1",
+                [&path],
+                |r| r.get::<_, i64>(0),
+            )? != 1
+        {
+            return Err(NO_COPY);
+        }
+        // Old libraries predate the manifest receipt. Only use an unambiguous
+        // completed transfer for the exact movie or episode in that case.
+        let guid: Option<String> = db
+            .query_row(
+                "SELECT guid FROM server_file_releases WHERE path=?1",
+                [&path],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let guid=match guid {
+            Some(g)=>g,
+            None=>db.query_row("SELECT min(release_guid) FROM acquire_transfers
+                WHERE media_type=?1 AND tmdb_id=?2 AND season_number=?3 AND status='completed'
+                  AND (?3=0 OR episode_number=?4 OR EXISTS(SELECT 1 FROM json_each(episodes) WHERE value=?4))
+                  HAVING count(DISTINCT release_guid)=1",params![k.as_str(),id,sn,ep],|r|r.get(0)).optional()?.ok_or(NO_COPY)?
+        };
+        if guid.is_empty() {
+            return Err(NO_COPY);
+        }
+        db.execute(
+            "INSERT OR REPLACE INTO acquire_blocklist VALUES(?,?,?,'bad copy',?)",
+            params![guid, k.as_str(), id, now()],
+        )?;
+        db.execute("DELETE FROM acquire_files WHERE path=?", [&path])?;
+        db.execute("DELETE FROM acquire_subtitles WHERE path=?", [&path])?;
+        if db.execute(
+            "UPDATE acquire_titles SET status='pending',next_search=0,next_check_at=0,updated_at=?
+            WHERE media_type=? AND tmdb_id=?",
+            params![now(), k.as_str(), id],
+        )? != 1
+        {
+            return Err(NO_COPY);
+        }
+        if !title.is_movie() && db.execute("UPDATE acquire_seasons SET status='pending',next_search=0,next_check_at=0,
+            active_job_id=NULL,updated_at=?1,ready_episodes=(SELECT count(*) FROM acquire_files WHERE media_type='tv'
+                AND tmdb_id=?2 AND season_number=?3) WHERE tmdb_id=?2 AND season_number=?3",params![now(),id,sn])?!=1 {
+            return Err(NO_COPY);
+        }
+        if target.canonicalize().map_err(internal)? != target
+            || &strimi_acquire::retention::MediaFile::inspect(target.to_owned())
+                .map_err(internal)?
+                != file
+        {
+            return Err(NO_COPY);
+        }
+        // Keep the original inode recoverable until the blocklist and pending
+        // request have committed. A failed transaction must not lose the copy.
+        let held = target.with_file_name(format!(".replacing-{}", crate::util::random_id()));
+        fs::rename(target, &held).map_err(internal)?;
+        if let Err(error) = db.commit() {
+            fs::rename(&held, target).map_err(internal)?;
+            return Err(error.into());
+        }
+        fs::remove_file(held).map_err(internal)?;
+        self.library
+            .refresh_pending
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.plan = Value::Null;
+        Ok(())
+    }
+
     fn remove(&mut self, t: Title) -> Result<Value> {
         let k = kind(t);
         let id = t.tmdb_id;
@@ -384,6 +519,9 @@ impl AcquireHandle {
     }
     pub async fn cancel(&self, t: Title) -> Result<Value> {
         self.call(Command::Cancel(t)).await
+    }
+    pub async fn replace_copy(&self, t: Title, sn: u32, ep: u32) -> Result<()> {
+        self.call(Command::ReplaceCopy(t, sn, ep)).await.map(drop)
     }
     pub async fn remove(&self, t: Title) -> Result<bool> {
         Ok(self.call(Command::RemoveTitle(t)).await? == true)

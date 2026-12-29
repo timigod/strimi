@@ -17,6 +17,50 @@ fn incomplete<T>(_: T) -> Error {
     Error::NotFound("incomplete catalog information".into())
 }
 
+type Numbering = BTreeMap<(u32, u32), (u32, u32)>;
+
+/// Only accept an entire display order whose episode identities agree with
+/// their native coordinates. TMDB group orders can start at zero or one.
+fn display_order(
+    data: &serde_json::Value,
+    native: &BTreeMap<(u32, u32), Details>,
+) -> Option<Numbering> {
+    let mut groups = data["groups"].as_array()?.iter().collect::<Vec<_>>();
+    groups.sort_by_key(|g| g["order"].as_u64());
+    let base = groups.first()?["order"].as_u64()?;
+    if base > 1 {
+        return None;
+    }
+    let mut order = Numbering::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for (index, group) in groups.into_iter().enumerate() {
+        if group["order"].as_u64()? != base + index as u64 {
+            return None;
+        }
+        let episodes = group["episodes"].as_array()?;
+        if episodes.is_empty() {
+            return None;
+        }
+        for ep in episodes {
+            let n = |key: &str| u32::try_from(ep[key].as_u64()?).ok();
+            let key = (n("season_number")?, n("episode_number")?);
+            let id = ep["id"].as_i64()?;
+            let at = n("order")?;
+            let label = (index as u32 + 1, at.checked_add(1)?);
+            if id <= 0
+                || native.get(&key)?.ids.tmdb != Some(id)
+                || !seen.insert(id)
+                || at as usize >= episodes.len()
+                || order.insert(label, key).is_some()
+                || (native.contains_key(&label) && label != key)
+            {
+                return None;
+            }
+        }
+    }
+    (order.len() == native.len()).then_some(order)
+}
+
 impl ServerMetadata {
     pub fn new(catalog: Option<Catalog>) -> Self {
         Self {
@@ -91,6 +135,28 @@ impl ServerMetadata {
         {
             episode_map = episode_map.with_absolute(order);
         }
+        let mut alternate = Numbering::new();
+        for group in detail.episode_groups.iter().filter(|g| {
+            matches!(g.kind, 1 | 3 | 4 | 5 | 6 | 7)
+                && g.groups > 1
+                && g.episodes == episodes.len() as i64
+        }) {
+            if let Ok(data) = catalog.episode_group(group).await
+                && let Some(order) = display_order(&data, &episodes)
+            {
+                if order
+                    .iter()
+                    .any(|(k, v)| alternate.get(k).is_some_and(|old| old != v))
+                {
+                    alternate.clear();
+                    break;
+                }
+                alternate.extend(order);
+            }
+        }
+        if !alternate.is_empty() {
+            episode_map = episode_map.with_alternate(alternate);
+        }
         let is_anime = !anime_ids.is_empty()
             || (detail.language.as_deref() == Some("ja")
                 && detail.genres.iter().any(|g| g == "Animation"));
@@ -129,5 +195,44 @@ impl ServerMetadata {
 impl Metadata for ServerMetadata {
     fn lookup(&self, kind: MediaType, id: i64) -> BoxFuture<'_, Result<CatalogueTitle>> {
         Box::pin(self.load(kind, id))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn display_order_requires_a_complete_unambiguous_match_by_episode_id() {
+        let native = [1, 2, 3]
+            .into_iter()
+            .map(|ep| {
+                (
+                    (1, ep),
+                    Details {
+                        ids: ProviderIds {
+                            tmdb: Some(i64::from(ep)),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect();
+        let episode = |n, order| json!({"id":n,"season_number":1,"episode_number":n,"order":order});
+        let mut split = json!({"groups":[
+            {"order":1,"episodes":[episode(3,0)]},
+            {"order":0,"episodes":[episode(1,0),episode(2,1)]}
+        ]});
+        assert_eq!(display_order(&split, &native).unwrap()[&(2, 1)], (1, 3));
+        split["groups"][0]["episodes"][0]["id"] = json!(99);
+        assert!(display_order(&split, &native).is_none());
+        split["groups"][0]["episodes"][0] = episode(2, 0);
+        assert!(display_order(&split, &native).is_none());
+        split["groups"][1]["episodes"][1] = episode(3, 1);
+        assert!(display_order(&split, &native).is_none());
+        split["groups"][1]["episodes"] = json!([episode(1, 0)]);
+        assert!(display_order(&split, &native).is_none());
     }
 }

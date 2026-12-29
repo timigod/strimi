@@ -31,6 +31,7 @@ pub const ADMIN_SECRET: &str = "admin-secret-for-tests";
 #[derive(Default)]
 pub struct Media {
     pub accounts: Mutex<Vec<String>>,
+    pub policies: Mutex<Vec<Value>>,
     /// Id of the device, of its user, the app and its name.
     pub devices: Mutex<Vec<[&'static str; 4]>>,
     pub failing_deletes: AtomicU16,
@@ -50,7 +51,7 @@ fn media_routes(media: Arc<Media>) -> Router {
         media.accounts.lock().unwrap().push(id.clone());
         let administrator = media.makes_administrators.load(Ordering::Relaxed);
         Json(json!({ "Id": id, "Name": body["Name"], "Configuration": {},
-            "Policy": { "IsAdministrator": administrator } }))
+            "Policy": { "IsAdministrator": administrator, "EnableVideoPlaybackTranscoding": true } }))
     };
     let remove = |State(media): FromMedia, Path(id): Path<String>| async move {
         let left = media.failing_deletes.load(Ordering::Relaxed);
@@ -88,6 +89,15 @@ fn media_routes(media: Arc<Media>) -> Router {
     };
     Router::new()
         .route("/Users/New", post(make))
+        .route(
+            "/Users/{id}/Policy",
+            post(
+                |State(media): FromMedia, Json(policy): Json<Value>| async move {
+                    media.policies.lock().unwrap().push(policy);
+                    StatusCode::NO_CONTENT
+                },
+            ),
+        )
         .route(
             "/Users/{id}",
             get(|| async { r#"{"Name":"timi"}"# }).delete(remove),

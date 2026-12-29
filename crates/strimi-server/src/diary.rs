@@ -297,11 +297,14 @@ impl App {
 
 pub async fn list(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Json<Value>> {
     let session = app.require_session(&headers).await?;
-    let (entries, left_behind) = app
+    let (entries, left_behind, failures) = app
         .db
         .read(move |db| {
             let entries = Entry::all(db, &session.user_id, None)?;
-            Ok((entries, Entry::left_behind(db, &session.user_id)?))
+            let failures = db.prepare("SELECT item_id,finished_at FROM diary_finishes WHERE user_id=?1 AND attempts>=?2")?
+                .query_map(params![session.user_id,MAX_ATTEMPTS],|r|Ok(json!({"itemId":r.get::<_,String>(0)?,"finishedAt":r.get::<_,i64>(1)?})))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok((entries, Entry::left_behind(db, &session.user_id)?, failures))
         })
         .await?;
     let prompt = entries
@@ -314,11 +317,13 @@ pub async fn list(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Jso
         })
         .max_by_key(|entry| entry.created_at);
     let shown = |entries: &[Entry]| entries.iter().map(Entry::json).collect::<Vec<_>>();
-    Ok(Json(json!({
-        "entries": shown(&entries),
-        "pendingPrompt": prompt.map(Entry::json),
-        "leftBehind": shown(&left_behind),
-    })))
+    let mut answer = json!({
+        "entries": shown(&entries), "pendingPrompt": prompt.map(Entry::json), "leftBehind": shown(&left_behind),
+    });
+    if !failures.is_empty() {
+        answer["failedFinishes"] = json!(failures);
+    }
+    Ok(Json(answer))
 }
 
 pub async fn of_title(
@@ -662,6 +667,18 @@ impl App {
 /// again, and the media server is to forget it too.
 fn disown(db: &Connection, id: &str, can_restore: bool) -> Result<()> {
     db.execute(
+        "DELETE FROM watch_progress WHERE (user_id,item_id) IN
+        (SELECT user_id,item_id FROM diary_entries WHERE id=?1 AND play_session_id IS NOT NULL
+          AND (watch_progress.lease_id=diary_entries.play_session_id
+            OR (watch_progress.lease_id IS NULL AND watch_progress.updated_at <= diary_entries.created_at)))",
+        [id],
+    )?;
+    db.execute(
+        "UPDATE playback_reports SET saves_place=0, mark_played=0
+        WHERE lease_id=(SELECT play_session_id FROM diary_entries WHERE id=?1)",
+        [id],
+    )?;
+    db.execute(
         "INSERT INTO suppressed_sessions (user_id, upstream_item_id, play_session_id, created_at)
          SELECT user_id, item_id, play_session_id, ?2 FROM diary_entries
          WHERE id = ?1 AND item_id IS NOT NULL AND play_session_id IS NOT NULL
@@ -978,19 +995,21 @@ pub async fn import(
             let (mut imported, mut skipped) = (0, 0);
             // Read oldest first, so that what was seen before is there already.
             to_add.sort_by(|(a, _), (b, _)| a.day.cmp(&b.day));
+            let mut occurrences = HashMap::new();
             for (row, (tmdb_id, poster)) in to_add {
                 let title = Title {
                     media_type: MediaType::Movie,
                     tmdb_id,
                 };
                 // One that was undone counts too. They took it out on purpose.
-                let there: bool = db
-                    .prepare_cached(
-                        "SELECT EXISTS (SELECT 1 FROM diary_entries WHERE user_id = ?1
-                           AND media_type = 'movie' AND tmdb_id = ?2 AND watched_date = ?3)",
-                    )?
-                    .query_row(params![user_id, tmdb_id, row.day], |row| row.get(0))?;
-                if there {
+                let key = (tmdb_id, row.day.clone(), row.rating.map(f64::to_bits), row.rewatch, row.review.clone());
+                let occurrence = occurrences.entry(key).or_insert(0_i64);
+                *occurrence += 1;
+                let there: i64 = db.prepare_cached(
+                    "SELECT count(*) FROM diary_entries WHERE user_id=?1 AND media_type='movie'
+                       AND tmdb_id=?2 AND watched_date=?3 AND rating IS ?4 AND rewatch=?5 AND review_text IS ?6"
+                )?.query_row(params![user_id, tmdb_id, row.day, row.rating, row.rewatch, row.review], |r|r.get(0))?;
+                if there >= *occurrence {
                     skipped += 1;
                     continue;
                 }
@@ -1024,8 +1043,9 @@ pub async fn import(
 pub fn queue_finish(db: &Connection, lease_id: &str, at: i64) -> Result<()> {
     db.execute(
         "INSERT INTO diary_finishes (user_id, item_id, play_session_id, finished_at,
-           next_attempt_at)
-         SELECT user_id, item_id, lease_id, ?2, ?2 FROM watch_leases WHERE lease_id = ?1
+           next_attempt_at, movie_tmdb_id, pre_state_json)
+         SELECT user_id, item_id, lease_id, ?2, ?2, movie_tmdb_id, pre_state_json
+         FROM watch_leases WHERE lease_id = ?1 AND coalesce(item_kind,'Movie') IN ('Movie','')
          ON CONFLICT DO NOTHING",
         params![lease_id, at],
     )?;
@@ -1058,6 +1078,8 @@ struct Finish {
     at: i64,
     account: Option<String>,
     device: Option<String>,
+    movie: Option<i64>,
+    before: Option<String>,
 }
 
 /// Writes down the films that were just finished.
@@ -1071,24 +1093,24 @@ pub async fn write_down(app: &Arc<App>) -> Result<()> {
             Ok(db
                 .prepare_cached(
                     "SELECT f.user_id, f.item_id, f.play_session_id, f.finished_at,
-                       u.upstream_user_id, s.label
+                       u.upstream_user_id, s.label, f.movie_tmdb_id, f.pre_state_json
                      FROM diary_finishes f JOIN users u ON u.id = f.user_id
                        LEFT JOIN watch_leases l ON l.lease_id = f.play_session_id
                        LEFT JOIN sessions s ON s.id = l.session_id
-                     WHERE f.next_attempt_at <= ?1 AND NOT EXISTS (
+                     WHERE f.next_attempt_at <= ?1 AND f.attempts < ?2 AND NOT EXISTS (
                        SELECT 1 FROM diary_finishes older
-                       WHERE older.user_id = f.user_id AND older.item_id = f.item_id
+                       WHERE older.attempts < ?2 AND older.user_id = f.user_id AND older.item_id = f.item_id
                          AND (older.finished_at, older.play_session_id) < (f.finished_at, f.play_session_id))
                      ORDER BY f.finished_at, f.play_session_id LIMIT 20",
                 )?
-                .query_map([now()], |row| {
+                .query_map(params![now(), MAX_ATTEMPTS], |row| {
                     Ok(Finish {
                         user_id: row.get(0)?,
                         item_id: row.get(1)?,
                         play: row.get(2)?,
                         at: row.get(3)?,
                         account: row.get(4)?,
-                        device: row.get(5)?,
+                        device: row.get(5)?, movie:row.get(6)?, before:row.get(7)?,
                     })
                 })?
                 .collect::<rusqlite::Result<_>>()?)
@@ -1118,14 +1140,23 @@ pub async fn write_down(app: &Arc<App>) -> Result<()> {
         app.db
             .write(move |db| match found {
                 Ok(items) => {
-                    let film = items.into_iter().next();
-                    if let Some(film) = film
-                        && let Some(title) = film.title().filter(|title| title.is_movie())
+                    let Some(film) = items.into_iter().find(|item| item.id == finish.item_id)
+                    else {
+                        return forget_finish(db, &finish, false);
+                    };
+                    if film.kind == "Episode" && finish.movie.is_none() {
+                        return forget_finish(db, &finish, true);
+                    }
+                    if let Some(title) = film
+                        .title()
+                        .filter(|t| t.is_movie() && finish.movie.is_none_or(|n| n == t.tmdb_id))
                     {
                         let length = film.run_time_ticks.unwrap_or(0) / 10_000_000;
                         let name = film.name.unwrap_or_default();
                         let year = film.production_year.map(|year| year.to_string());
                         log_finish(db, &shared, &finish, title, name, year, length)?;
+                    } else {
+                        return forget_finish(db, &finish, false);
                     }
                     forget_finish(db, &finish, true)
                 }
@@ -1148,17 +1179,12 @@ fn forget_finish(db: &Connection, finish: &Finish, done: bool) -> Result<()> {
             row,
         )?;
     }
-    db.execute(
-        "DELETE FROM diary_finishes WHERE user_id = ?1 AND item_id = ?2 AND play_session_id = ?3
-           AND (?4 OR attempts >= ?5)",
-        params![
-            finish.user_id,
-            finish.item_id,
-            finish.play,
-            done,
-            MAX_ATTEMPTS
-        ],
-    )?;
+    if done {
+        db.execute(
+            "DELETE FROM diary_finishes WHERE user_id=?1 AND item_id=?2 AND play_session_id=?3",
+            params![finish.user_id, finish.item_id, finish.play],
+        )?;
+    }
     Ok(())
 }
 
@@ -1197,7 +1223,7 @@ fn log_finish(
     entry.device.clone_from(&finish.device);
     entry.rewatch = has_seen(db, &finish.user_id, title)?;
     entry.created_at = finish.at;
-    if insert(db, &entry, Some(&finish.play), None)? {
+    if insert(db, &entry, Some(&finish.play), finish.before.as_deref())? {
         queue_sync(db, app, &entry.id)?;
     }
     Ok(())

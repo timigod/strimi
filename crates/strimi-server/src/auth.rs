@@ -344,7 +344,7 @@ fn find_or_create_viewer(db: &Connection, name: &str, upstream_user_id: &str) ->
     Ok(id)
 }
 
-fn issue_code(db: &Connection, user_id: &str, expires_at: i64) -> Result<String> {
+pub(crate) fn issue_code(db: &Connection, user_id: &str, expires_at: i64) -> Result<String> {
     let (code, hash) = new_code();
     db.execute(
         "INSERT INTO sign_in_codes (code_hash, user_id, expires_at) VALUES (?1, ?2, ?3)",

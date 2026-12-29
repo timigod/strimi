@@ -473,6 +473,8 @@ const USER_COLUMNS: &[(&str, &str)] = &[
     ("sign_in_codes", "user_id"),
     ("sessions", "user_id"),
     ("watch_leases", "user_id"),
+    ("media_reports", "user_id"),
+    ("request_withdrawals", "user_id"),
     ("user_preferences", "user_id"),
     ("watch_progress", "user_id"),
     ("passkeys", "user_id"),

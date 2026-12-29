@@ -102,6 +102,46 @@ pub fn rewrite<E: From<Refused>>(
     Ok(out)
 }
 
+/// Only server-generated, signed VOD renditions are added to a master.
+pub fn subtitles(text: &str, renditions: &str) -> Result<String, Refused> {
+    if renditions.is_empty() {
+        return Ok(text.into());
+    }
+    let mut out = String::new();
+    let mut added = false;
+    for line in text.lines() {
+        if let Some(value) = line.strip_prefix("#EXT-X-STREAM-INF:") {
+            if !added {
+                out.push_str(renditions);
+                added = true;
+            }
+            out.push_str("#EXT-X-STREAM-INF:");
+            for (key, value) in attributes(value)? {
+                if key != "SUBTITLES" {
+                    out.push_str(&format!("{key}={value},"));
+                }
+            }
+            out.push_str("SUBTITLES=\"subs\"");
+        } else if let Some(value) = line.strip_prefix("#EXT-X-MEDIA:")
+            && attributes(value)?.contains(&("TYPE", "SUBTITLES"))
+        {
+            continue;
+        } else {
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+pub fn webvtt(duration_ms: i64, url: &str) -> String {
+    let seconds = duration_ms as f64 / 1000.0;
+    let target = seconds.ceil() as i64;
+    format!(
+        "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:{target}\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:{seconds:.3},\n{url}\n#EXT-X-ENDLIST\n"
+    )
+}
+
 fn segment_kind(uri: &str) -> Child {
     let path = uri.split(['?', '#']).next().unwrap_or_default();
     if path.to_ascii_lowercase().ends_with(".vtt") {

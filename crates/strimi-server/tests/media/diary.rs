@@ -20,12 +20,14 @@ async fn a_finished_film_is_written_down_once() {
         .add(crate::world::show("road", "Long Road", 4, 2, 1));
     let [_, ada, ben] = world.people().await;
     let lease = world.watching("Ada", "one");
+    world.elapsed(&lease, 60);
     assert_eq!(progress(&ada, &lease, 60).await.0, 204);
     write_down(&world.app).await.unwrap();
     assert_eq!(ada.ok("/api/diary").await["entries"], json!([]));
 
     // The media server is away for a moment. That loses nothing.
     world.stand.answer("GET /jf/Items", 500, json!({}));
+    world.elapsed(&lease, 50);
     assert_eq!(progress(&ada, &lease, 110).await.0, 204);
     write_down(&world.app).await.unwrap();
     world.stand.answer_as_usual("GET /jf/Items");
@@ -946,6 +948,7 @@ async fn a_stalled_bridge_does_not_delay_a_local_finish() {
     .await
     .unwrap();
     let lease = world.watching("Ada", "one");
+    world.elapsed(&lease, 119);
     assert_eq!(progress(&ada, &lease, 119).await.0, 204);
     until(
         &world,

@@ -139,9 +139,9 @@ pub async fn quick_connect(
         let turn = app.turns.try_take(format!("connect:{}", session.user_id));
         let _turn = turn.ok_or(BUSY)?;
         if let Some(limit) = session.me.device_limit {
-            let open = app.devices_of(&session.user_id, Some(session.id)).await?;
-            let devices = open["devices"].as_array().map_or(0, Vec::len);
+            let devices = app.device_slots(&session.user_id).await?;
             if i64::try_from(devices).unwrap_or(i64::MAX) >= limit {
+                let open = app.devices_of(&session.user_id, Some(session.id)).await?;
                 let code = "device_limit_reached";
                 let message = "Remove a device to connect this one.";
                 let refusal = json!({
@@ -358,10 +358,23 @@ pub async fn make_login(
         App::to_the_end(async move {
             let turn = app.turns.try_take(format!("connect:{}", session.user_id));
             let _turn = turn.ok_or(BUSY)?;
+            let existing = app.app_login(&session.user_id).await?;
             if !body.reset
-                && let Some(login) = app.app_login(&session.user_id).await?
+                && let Some(login) = existing
             {
                 return Ok(login);
+            }
+            if let Some(limit) = session.me.device_limit
+                && i64::try_from(app.device_slots(&session.user_id).await?).unwrap_or(i64::MAX)
+                    >= limit
+                && (existing.is_none()
+                    || !app.tvs(&session.user_id).await?.iter().any(|tv| tv.infuse))
+            {
+                return Err(Error::new(
+                    StatusCode::CONFLICT,
+                    "device_limit_reached",
+                    "Remove a device to connect this one.",
+                ));
             }
             change_password(&app, app.require_upstream()?, &session, &account).await
         })

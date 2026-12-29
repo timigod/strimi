@@ -358,6 +358,88 @@ impl Downloads {
         Ok(true)
     }
 
+    /// Mark the grab that produced this exact file as failed, then request
+    /// only the missing movie or episode. Never delete the parent series.
+    pub async fn replace_copy(&self, title: Title, sn: u32, ep: u32) -> Result<()> {
+        use crate::removal::NO_COPY;
+        let entry = self.entry(title).await?.ok_or(NO_COPY)?;
+        let remote = entry.remote;
+        let parent: Value = remote.get(&entry.path, &[]).await?;
+        let positive = |v: &Value| v.as_i64().filter(|id| *id > 0).ok_or(NO_COPY);
+        let id = positive(&parent["id"])?;
+        if parent["tmdbId"] != title.tmdb_id || !entry.path.ends_with(&format!("/{id}")) {
+            return Err(NO_COPY);
+        }
+        let parent_id = id.to_string();
+        let (file_path, query, command) = if title.is_movie() {
+            let file = positive(&parent["movieFile"]["id"])?;
+            (
+                format!("api/v3/moviefile/{file}"),
+                "movieId",
+                json!({"name":"MoviesSearch","movieIds":[id]}),
+            )
+        } else {
+            let episodes: Vec<Value> = remote
+                .get("api/v3/episode", &[("seriesId", &parent_id)])
+                .await?;
+            let row = episodes
+                .iter()
+                .find(|v| {
+                    v["seriesId"] == id && v["seasonNumber"] == sn && v["episodeNumber"] == ep
+                })
+                .ok_or(NO_COPY)?;
+            let file = positive(&row["episodeFileId"])?;
+            if episodes
+                .iter()
+                .filter(|v| v["episodeFileId"] == file)
+                .count()
+                != 1
+            {
+                return Err(NO_COPY);
+            }
+            (
+                format!("api/v3/episodefile/{file}"),
+                "seriesId",
+                json!({"name":"EpisodeSearch","episodeIds":[positive(&row["id"])?]}),
+            )
+        };
+        let file: Value = remote.get(&file_path, &[]).await?;
+        if file[query] != id || !file_path.ends_with(&format!("/{}", positive(&file["id"])?)) {
+            return Err(NO_COPY);
+        }
+        let path = file["path"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or(NO_COPY)?;
+        let history = if title.is_movie() {
+            "api/v3/history/movie"
+        } else {
+            "api/v3/history/series"
+        };
+        let events: Vec<Value> = remote.get(history, &[(query, &parent_id)]).await?;
+        let imported = events
+            .iter()
+            .filter(|v| {
+                v[query] == id
+                    && v["eventType"] == "downloadFolderImported"
+                    && v["data"]["importedPath"] == path
+            })
+            .max_by_key(|v| v["id"].as_i64())
+            .ok_or(NO_COPY)?;
+        let download = imported["downloadId"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or(NO_COPY)?;
+        let grab = events
+            .iter()
+            .find(|v| v[query] == id && v["eventType"] == "grabbed" && v["downloadId"] == download)
+            .ok_or(NO_COPY)?;
+        let failed = format!("api/v3/history/failed/{}", positive(&grab["id"])?);
+        remote.call(Method::POST, &failed, &[], None).await?;
+        remote.delete(&file_path, &[]).await?;
+        self.command(title.media_type, &command).await
+    }
+
     pub async fn look_for_film(&self, id: i64) -> Result<()> {
         let body = json!({ "name": "MoviesSearch", "movieIds": [id] });
         self.command(MediaType::Movie, &body).await

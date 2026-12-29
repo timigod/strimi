@@ -84,11 +84,13 @@ pub fn queue(db: &Connection, lease_id: &str, step: Step, at: i64) -> Result<()>
 
 /// Remembers where the player of a lease is. Reaching the credits is written
 /// once, however long they run and however often the quality changes.
+#[allow(clippy::too_many_arguments)]
 pub fn queue_place(
     db: &Connection,
     lease_id: &str,
     position_ms: i64,
-    duration_ms: i64,
+    watched: bool,
+    has_length: bool,
     paused: bool,
     at: i64,
     at_ms: i64,
@@ -98,7 +100,6 @@ pub fn queue_place(
         [lease_id],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
-    let watched = is_watched(position_ms, duration_ms);
     db.execute(
         "UPDATE watch_leases SET position_ms = ?2, paused = ?3, watched = ?4, has_progress = 1 WHERE lease_id = ?1",
         params![lease_id, position_ms, paused, watched],
@@ -109,7 +110,7 @@ pub fn queue_place(
         _ => "timeupdate",
     };
     // Without a length, the player does not know yet where it is.
-    let saves_place = linked && duration_ms > 0 && !(watched && was_watched);
+    let saves_place = linked && has_length && !(watched && was_watched);
     let carried_played = saves_place && take_over_older(db, lease_id)?;
     insert(
         db,
