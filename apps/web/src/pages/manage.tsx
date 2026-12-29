@@ -1,4 +1,4 @@
-import { agoWords, dayWords } from '@strimi/core/wording'
+import { agoWords, dayWords, eventWords } from '@strimi/core/wording'
 import { createMemo, createSignal, For, Show } from 'solid-js'
 import type { JSX } from 'solid-js'
 import { call } from '../api.ts'
@@ -255,9 +255,6 @@ interface SignIn {
   isp: string | null
 }
 
-const EVENTS: Record<string, string> = {
-  sign_in: 'Signed in', tv_connected: 'Connected a TV or app', passkey_added: 'Added a passkey', device_removed: 'Signed out a device', revoked: 'Lost access',
-}
 const dayOf = (at: number): string => {
   const day = new Date(at * 1000)
   return [day.getFullYear(), String(day.getMonth() + 1).padStart(2, '0'), String(day.getDate()).padStart(2, '0')].join('-')
@@ -296,7 +293,7 @@ function SignIns(): JSX.Element {
                   <div class="line">
                     <span class="what">
                       <b>{event.name ?? 'Somebody'}</b>
-                      <span>{EVENTS[event.event] ?? event.event}</span>
+                      <span>{eventWords(event.event)}</span>
                       <Show when={event.ip}><span>{place(event)} · {[event.isp, event.ip].filter(Boolean).join(' · ')}</span></Show>
                     </span>
                     <time class="dim small">{timeOf(event.at)}</time>

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { agoWords, availability, boldParts, dayWords, lengthOf, roomLeft, timeLeft } from '../src/wording.ts'
+import { agoWords, availability, boldParts, dayWords, eventWords, lengthOf, roomLeft, timeLeft } from '../src/wording.ts'
 import type { Phase } from '../src/wording.ts'
 
 describe('how ready a title is', () => {
@@ -64,6 +64,16 @@ describe('how long ago', () => {
     [24 * HOUR - 1, '23 hours ago'], [24 * HOUR, '1 day ago'], [9.5 * 24 * HOUR, '9 days ago'],
   ])('%s seconds', (seconds, words) => {
     expect(agoWords(1_000_000_000 - seconds, 1_000_000_000)).toBe(words)
+  })
+})
+
+describe('the list of sign-ins', () => {
+  it.each([
+    ['sign_in', 'Signed in'], ['register', 'Joined from an invite'], ['passkey_added', 'Added a passkey'],
+    ['device_removed', 'Signed out a device'], ['revoked', 'Lost access'], ['tv_connected', 'Connected a TV or app'],
+    ['something_new', 'Used Strimi'],
+  ])('%s is said as %s', (event, words) => {
+    expect(eventWords(event)).toBe(words)
   })
 })
 

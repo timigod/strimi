@@ -20,7 +20,8 @@ export default function You(): JSX.Element {
     const asked = new URLSearchParams(query()).get('tab')
     return views().find(([name]) => name === asked)?.[0] ?? views()[0]?.[0] ?? 'settings'
   }
-  const runs = () => (user()?.isOwner || user()?.isAdmin) && capabilities()?.mode === 'friends'
+  // An owner who is still alone needs this the most: it is where the first friend is invited.
+  const runs = () => user()?.isOwner || user()?.isAdmin
   return (
     <div class="page narrow">
       <header class="you-head">

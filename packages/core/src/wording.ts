@@ -68,6 +68,18 @@ export function agoWords(then: number, now: number): string {
   return `${counted(Math.floor(minutes / 24 / 60), 'day')} ago`
 }
 
+const EVENTS: Record<string, string> = {
+  sign_in: 'Signed in',
+  register: 'Joined from an invite',
+  passkey_added: 'Added a passkey',
+  device_removed: 'Signed out a device',
+  revoked: 'Lost access',
+  tv_connected: 'Connected a TV or app',
+}
+
+/** What somebody did, in the list of sign-ins. The server's own name for it is never shown. */
+export const eventWords = (event: string): string => EVENTS[event] ?? 'Used Strimi'
+
 /** Said only when somebody has nearly used up what they may ask for. */
 export function roomLeft(count: number, limit: number | null): string | undefined {
   if (limit === null || count < limit - 1) return undefined
