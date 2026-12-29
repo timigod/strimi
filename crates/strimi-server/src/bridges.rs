@@ -624,7 +624,8 @@ impl App {
             ),
         };
         let path = format!("internal/letterboxd/{route}");
-        let patience = Duration::from_secs(45);
+        // The bridge asks Letterboxd several things, one after the other.
+        let patience = Duration::from_secs(60);
         let answer = remote
             .send(Method::POST, &path, &[], Some(&body), patience)
             .await;
