@@ -81,9 +81,9 @@ export async function call<T>(method: string, path: string, body?: unknown, keep
     throw new ApiError(0, 'offline', 'Strimi cannot be reached. Check your connection.')
   }
   if (response.status === 204) return undefined as T
-  const answer = (await response.json().catch(() => ({}))) as { error?: { code: string; message: string } }
+  const answer = (await response.json().catch(() => ({}))) as { code?: string; message?: string; error?: { code: string; message: string } }
   if (!response.ok) {
-    throw Object.assign(new ApiError(response.status, answer.error?.code ?? 'unknown', answer.error?.message ?? 'Something went wrong.'), { answer })
+    throw Object.assign(new ApiError(response.status, answer.error?.code ?? answer.code ?? 'unknown', answer.error?.message ?? answer.message ?? 'Something went wrong.'), { answer })
   }
   return answer as T
 }

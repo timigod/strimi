@@ -25,7 +25,7 @@ export const Diary = icon(() => <><path d="M6 3.5h11.5a1 1 0 0 1 1 1v15a1 1 0 0 
 export const Bin = icon(() => <path d="M5 7h14M9.5 7V4.5h5V7M7 7l.8 12.5h8.4L17 7M10.5 10.5v5.5M13.5 10.5v5.5" />)
 export const Again = icon(() => <><path d="M19 12a7 7 0 1 1-2-4.9" /><path d="M17.4 3.4v4h-4" /></>)
 export const Copy = icon(() => <><rect x="8.5" y="8.5" width="11" height="11.5" rx="2" /><path d="M15.5 8.5V6a2 2 0 0 0-2-2H6.5a2 2 0 0 0-2 2v7.5a2 2 0 0 0 2 2h2" /></>)
-export const Key = icon(() => <><circle cx="8" cy="8" r="4.8" /><path d="m11.5 11.5 9 9M17 17l2.6-2.6" /></>)
+export { Key } from './shell-icons.tsx'
 export const Phone = icon(() => <><rect x="7" y="3" width="10" height="18" rx="2.2" /><path d="M11 18h2" /></>)
 export const Heart = icon(() => <path d="M12 19.5S4 14.8 4 9.3A4.2 4.2 0 0 1 12 7.4a4.2 4.2 0 0 1 8 1.9c0 5.5-8 10.2-8 10.2z" />)
 export const Star = (): JSX.Element => (

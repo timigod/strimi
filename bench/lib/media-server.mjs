@@ -287,7 +287,7 @@ export async function startMediaServer({ port = 0 } = {}) {
 
 /** Per-page fixtures for app endpoints that an older bench binary does not serve. */
 export async function viewerEndpoints(page) {
-  const state = { calls: [], playing: true, joined: true, role: 'admin', leases: [] }
+  const state = { calls: [], conflict: { code: 'currently_playing' }, joined: true, refilling: false, role: 'admin', leases: [] }
   const post = (path, result) => page.route('**/api/' + path, (route) => {
     const request = route.request()
     if (request.method() !== 'POST') return route.continue()
@@ -315,19 +315,27 @@ export async function viewerEndpoints(page) {
   await post('passkeys/add/start', () => ({ json: { ceremony: 'test', options } }))
   await post('passkeys/add/finish', ok)
   await post('media/report', ok)
-  await post('media/replace', () => state.playing ? { status: 409, json: { error: { code: 'playing' } } } : ok())
+  await post('media/replace', () => state.conflict ? { status: 409, json: state.conflict } : ok())
   await post('requests/cancel', () => {
     state.joined = false
     return { json: { ok: true, withdrawn: true, removed: false } }
   })
-  await post('requests', ok)
+  await post('requests', () => {
+    state.refilling = true
+    return ok()
+  })
   await page.route('**/api/requests/activity', (route) => route.fulfill({ json: {
     unwatchedLimit: 5, unwatchedCount: state.joined ? 5 : 4,
     items: [{ mediaType: 'movie', tmdbId: 9023, title: 'The Understudy', phase: 'waiting', message: 'Waiting', itemId: null,
-      mine: state.joined, canCancel: false, canWithdraw: state.joined, canRetry: false }],
+      mine: state.joined, canCancel: false, canWithdraw: state.joined, canRetry: false },
+    { mediaType: 'tv', tmdbId: 9102, title: 'Small Hours', itemId: LIBRARY.find((item) => item.Type === 'Series' && item.Name === 'Small Hours').Id,
+      phase: 'searching', message: 'Looking for it', done: 0, total: 5 }],
   } }))
   await change('catalog/movie/9023', ({ request }) => Object.assign(request, { canCancel: false, canWithdraw: state.joined }))
-  await change('catalog/tv/9101', ({ library }) => Object.assign(library.seasons[0], { status: 'partial', availableCount: 3 }))
+  await change('catalog/tv/9101', ({ library, request }) => {
+    Object.assign(library.seasons[0], { status: 'partial', availableCount: 3, refilling: state.refilling })
+    if (state.refilling) Object.assign(request, { canCancel: true, phase: 'searching' })
+  })
   await change('watch/leases', (lease, request) => {
     state.leases.push(request.postDataJSON())
     const font = lease.fonts[0]

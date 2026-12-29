@@ -26,6 +26,10 @@ export function measureBundle() {
     node.childNodes?.forEach(visit)
   }
   visit(parse(html))
+  // A signed-out visit also loads the sign-in page and all its static dependencies.
+  const signIn = Object.keys(graph).find((file) => graph[file].signIn)
+  if (!signIn) throw new Error('Missing sign-in page in the bundle graph')
+  eager.add(signIn)
   for (const file of eager) {
     if (graph[file]?.player) throw new Error('The player loads with the shell in ' + file)
     for (const dependency of graph[file]?.imports ?? []) eager.add(dependency)

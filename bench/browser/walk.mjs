@@ -245,7 +245,11 @@ async function toastOverDialog(run) {
   await page.getByRole('button', { name: 'Done' }).click()
 }
 
-export const videoIs = (page, test) => page.waitForFunction(test)
+export async function videoIs(page, test) {
+  // A direct watch link can finish navigation before the player has mounted.
+  await page.locator('video').waitFor({ state: 'attached' })
+  return page.waitForFunction(test)
+}
 export const time = (page) => page.evaluate(() => document.querySelector('video').currentTime)
 
 async function player(run) {

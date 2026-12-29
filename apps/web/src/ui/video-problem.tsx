@@ -68,7 +68,7 @@ export function VideoProblem(props: Source): JSX.Element {
       }
       setDone(replacing ? 'Replacement requested' : 'Problem reported')
     } catch (error) {
-      setError(replacing && error instanceof ApiError && error.status === 409
+      setError(replacing && error instanceof ApiError && error.code === 'currently_playing'
         ? 'Someone is watching right now. Try again when playback stops.' : messageOf(error))
     } finally {
       setBusy(false)

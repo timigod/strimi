@@ -300,8 +300,13 @@ export async function waysOut(run) {
   const at = () => page.evaluate(() => ({ path: location.pathname + location.search, samePage: window.samePage === true }))
 
   await start(`?back=${encodeURIComponent('/app/library?from=shelf')}`)
+  // Let the destination load before the next watch link tears it down.
+  const library = ['/api/library/items', '/api/requests/activity'].map((path) =>
+    page.waitForResponse((response) => response.url() === origin + path && response.ok()))
   await press(page, 'Back')
   await page.waitForURL(`${origin}/app/library?from=shelf`)
+  await Promise.all(library.map(async (response) => (await response).finished()))
+  await page.locator('.grid .title-card').first().waitFor()
   check('Back goes to the page that was asked for, as a new page', !(await at()).samePage, await at())
 
   for (const bad of ['javascript:alert(1)', '//evil.com', 'https://evil.com', '/\\evil.com', '/app/../healthz', '/healthz', '/application', '/app/..;/healthz', '/app/..%2fhealthz']) {

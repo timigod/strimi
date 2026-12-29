@@ -350,14 +350,24 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
         Ok(())
     }
     pub fn cancel(&mut self, kind: MediaType, id: i64) -> Result<()> {
-        self.stop(kind, id, "cancelled")
+        self.stop(kind, id, "cancelled", &BTreeSet::new())
+    }
+    /// Include seasons found on disk before the worker began tracking this show.
+    pub fn cancel_refill(&mut self, id: i64, occupied: &BTreeSet<u32>) -> Result<()> {
+        self.stop(MediaType::Tv, id, "cancelled", occupied)
     }
     /// Remove the request and stop future prefetch. This does not authorize
     /// deletion of library files. Only retention executes approved deletions.
     pub fn remove_title(&mut self, kind: MediaType, id: i64) -> Result<()> {
-        self.stop(kind, id, "removed")
+        self.stop(kind, id, "removed", &BTreeSet::new())
     }
-    fn stop(&mut self, kind: MediaType, id: i64, status: &str) -> Result<()> {
+    fn stop(
+        &mut self,
+        kind: MediaType,
+        id: i64,
+        status: &str,
+        occupied: &BTreeSet<u32>,
+    ) -> Result<()> {
         let now = (self.clock)();
         let tx = self.db.transaction()?;
         if tx.execute(
@@ -370,6 +380,22 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
         tx.execute("UPDATE acquire_transfers SET status='stopping',updated_at=?3 WHERE media_type=?1 AND tmdb_id=?2 AND status IN ('queued','downloading','extracting','submitting','reconciling','verifying','holding','stalled','mismatch')",params![kind.as_str(),id,now])?;
         if kind == MediaType::Tv {
             tx.execute("UPDATE acquire_seasons SET status=?2,active_job_id=NULL,updated_at=?3 WHERE tmdb_id=?1 AND status!='evicted'",params![id,status,now])?;
+            if status == "cancelled" {
+                tx.execute(
+                    "UPDATE acquire_seasons SET status='partial'
+                    WHERE tmdb_id=?1 AND status='cancelled' AND EXISTS (
+                      SELECT 1 FROM acquire_files f WHERE f.media_type='tv' AND f.tmdb_id=?1
+                      AND f.season_number=acquire_seasons.season_number)",
+                    [id],
+                )?;
+                for sn in occupied {
+                    tx.execute(
+                        "UPDATE acquire_seasons SET status='partial'
+                        WHERE tmdb_id=? AND season_number=? AND status='cancelled'",
+                        params![id, sn],
+                    )?;
+                }
+            }
         }
         tx.commit()?;
         for j in self.jobs()?.into_iter().filter(|j| j.status == "stopping") {

@@ -95,6 +95,8 @@ fn plan(r: &TickReport) -> Value {
 impl Worker {
     pub(crate) fn open(
         dir: &Path,
+        db: db::Db,
+        playback: Arc<tokio::sync::RwLock<()>>,
         cfg: &AcquireConfig,
         catalog: Option<Catalog>,
         upstream: Option<Upstream>,
@@ -112,6 +114,8 @@ impl Worker {
         let metadata = ServerMetadata::new(catalog);
         let library = ServerLibrary {
             upstream: upstream.map(Arc::new),
+            db,
+            playback,
             roots: cfg.roots.clone(),
             metadata: metadata.clone(),
             refresh_pending: Default::default(),
@@ -302,19 +306,33 @@ impl Worker {
                 .map_err(internal)?,
             Command::Retry(t) => self.engine.retry(kind(t), t.tmdb_id).map_err(internal)?,
             Command::Cancel(t) => {
-                let exists: bool = self.engine.connection().query_row(
-                    "SELECT EXISTS(SELECT 1 FROM acquire_files WHERE media_type=? AND tmdb_id=?)",
-                    params![t.media_type.as_str(), t.tmdb_id],
-                    |r| r.get(0),
-                )?;
-                if exists
-                    || !library::scan_files(&self.cfg.roots, Some((kind(t), t.tmdb_id)), false)
-                        .map_err(internal)?
-                        .is_empty()
-                {
-                    return Err(requests::ALREADY_HERE);
+                let files = library::scan_files(&self.cfg.roots, Some((kind(t), t.tmdb_id)), false)
+                    .map_err(internal)?;
+                let db = self.engine.connection();
+                if t.is_movie() {
+                    let exists: bool = db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM acquire_files WHERE media_type='movie' AND tmdb_id=?)",
+                        [t.tmdb_id], |r| r.get(0),
+                    )?;
+                    if exists || !files.is_empty() {
+                        return Err(requests::ALREADY_HERE);
+                    }
+                    self.engine.cancel(kind(t), t.tmdb_id).map_err(internal)?;
+                } else {
+                    // A new import in the middle of publication must finish indexing.
+                    let publishing: bool = db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM acquire_imports i JOIN acquire_transfers t ON i.job=t.id
+                         WHERE t.media_type='tv' AND t.tmdb_id=? AND t.status='verifying')",
+                        [t.tmdb_id], |r| r.get(0),
+                    )?;
+                    if publishing {
+                        return Err(requests::ALREADY_HERE);
+                    }
+                    let occupied = files.values().map(|((_, _, sn), _)| *sn).collect();
+                    self.engine
+                        .cancel_refill(t.tmdb_id, &occupied)
+                        .map_err(internal)?;
                 }
-                self.engine.cancel(kind(t), t.tmdb_id).map_err(internal)?;
             }
             Command::RemoveTitle(t) => return self.remove(t),
             Command::ReplaceCopy(t, sn, ep) => self.replace_copy(t, sn, ep)?,
@@ -561,17 +579,21 @@ pub async fn cli(config: Config, execute: Option<bool>) -> Result<Value> {
         .acquire
         .as_ref()
         .ok_or_else(|| Error::Internal("set STRIMI_ACQUIRE_CONFIG first".into()))?;
-    let Some(execute) = execute else {
-        let db = Connection::open_with_flags(
-            config.data_dir.join("acquire.db"),
-            OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )?;
+    let path = config.data_dir.join("acquire.db");
+    if execute.is_none() && path.try_exists().map_err(internal)? {
+        let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         return Ok(Snapshot::read(&db, cfg, vec![], &Value::Null, &Value::Null)?.status);
     };
-    allowed(cfg, execute)?;
+    if let Some(run) = execute {
+        allowed(cfg, run)?;
+    }
     let catalog = crate::app::find_catalog(&config.services, &crate::remote::client()?, true);
     let up = config.upstream.map(Upstream::new).transpose()?;
-    let (mut worker, _) = Worker::open(&config.data_dir, cfg, catalog, up)?;
+    let db = crate::db::Db::open(&config.data_dir)?;
+    let (mut worker, _) = Worker::open(&config.data_dir, db, Default::default(), cfg, catalog, up)?;
+    let Some(execute) = execute else {
+        return worker.apply(Command::StatusSnapshot).await;
+    };
     let mut result = worker.apply(Command::RetentionRun(execute)).await?;
     result["disk"] = worker.apply(Command::StatusSnapshot).await?["disk"].clone();
     worker.library.flush().await.map_err(internal)?;

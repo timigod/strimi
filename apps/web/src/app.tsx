@@ -3,9 +3,9 @@ import type { Component, JSX } from 'solid-js'
 import { Dynamic } from 'solid-js/web'
 import type { Tab } from '@strimi/core/routes'
 import { pathTo } from '@strimi/core/routes'
+import SignIn from './pages/sign-in.tsx'
 import { back, destination, land, onLinkClick, signInAtCurrentPage, placeKey, places, query, route, tab, watching } from './router.ts'
 import { capabilities, failure, heading, preferences, recovered, start, user } from './store.ts'
-import { TheatreHost } from './theatre/theatre-host.tsx'
 import * as icons from './ui/shell-icons.tsx'
 import { ToastViewport } from './ui/toasts.tsx'
 import { keyboardOpen } from './viewport.ts'
@@ -22,10 +22,8 @@ const CODE = {
   invite: () => import('./pages/invite.tsx'),
   'add-device': () => import('./pages/add-device.tsx'),
 }
-// The router has already read the initial path. Load it alongside the session.
-void CODE[route().page]().catch(() => undefined)
+const TheatreHost = lazy(() => import('./theatre/theatre-host.tsx'))
 const PAGES: Record<string, Component> = Object.fromEntries(Object.entries(CODE).map(([name, load]) => [name, lazy(load)]))
-const SignIn = lazy(() => import('./pages/sign-in.tsx'))
 const SavePasskey = lazy(() => import('./ui/save-passkey.tsx'))
 const Finished = lazy(() => import('./ui/finished.tsx'))
 
@@ -132,7 +130,8 @@ export function App(): JSX.Element {
       <Show when={inside() && recovered() && !watching() && route().page !== 'you'}>
         <Suspense><SavePasskey prompt /></Suspense>
       </Show>
-      <TheatreHost />
+      {/* Keep the video mounted while its controls load, even on a direct watch link. */}
+      <Show when={user() || hasWatched()}><TheatreHost /></Show>
       <Show when={user() && hasWatched()}><Suspense><Finished /></Suspense></Show>
       <ToastViewport />
     </>

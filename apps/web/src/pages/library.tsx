@@ -64,7 +64,7 @@ function Request(props: { item: Tracked }): JSX.Element {
   const to = () => routeOf(props.item)
   const words = createMemo((): string => {
     const { phase, message, itemId, mediaType, done, total, secondsLeft, released } = props.item
-    if (itemId && mediaType === 'tv' && done < total) return `Ready · ${done} of ${total} episodes`
+    if (itemId && mediaType === 'tv' && done > 0 && done < total) return `Ready · ${done} of ${total} episodes`
     if (phase === 'ready') return 'Ready to watch'
     if (phase === 'downloading' && secondsLeft) return `About ${lengthOf(secondsLeft / 60)} left`
     if (phase === 'upcoming' && released) return `Not out yet · ${dayWords(released, today())}`

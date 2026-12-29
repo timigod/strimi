@@ -526,6 +526,10 @@ async fn maintenance_cli_requires_two_consents_and_complete_playback_data() {
         );
         serde_json::from_slice::<Value>(&output.stdout).unwrap()
     };
+    let fresh = run(&["acquire", "status"]).await;
+    assert_eq!(fresh["activeTitles"], 0);
+    assert_eq!(fresh["activeTransfers"], 0);
+    assert_eq!(fresh["seasons"], json!([]));
     let invalid = cli(&["retention"])
         .env_remove("STRIMI_ACQUIRE_CONFIG")
         .env("STRIMI_ACQUIRE_CONFIG_JSON", "private-invalid-value")

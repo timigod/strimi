@@ -337,11 +337,30 @@ async fn diary_not_me_on_web_watch_restores_unwatched_and_clears_progress() {
     let (w, ada, l) = watch(streams()).await;
     w.elapsed(l["leaseId"].as_str().unwrap(), 60);
     position(&ada, &l, 60, true).await;
+    w.stand.answer(
+        "POST /jf/Items/one/PlaybackInfo",
+        200,
+        json!({"PlaySessionId":"upstream-revision","MediaSources":[source("a", streams())]}),
+    );
     let (status, next) = ada.post(LEASE, json!({"itemId":"one"})).await;
     assert_eq!(status, 201);
     w.elapsed(next["leaseId"].as_str().unwrap(), 54);
     position(&ada, &next, 114, false).await;
     assert_eq!(w.one::<i64>("SELECT movie_tmdb_id FROM diary_finishes"), 1);
+    let local = next["leaseId"].as_str().unwrap();
+    assert_ne!(local, "upstream-revision");
+    assert_eq!(
+        w.one::<String>("SELECT lease_id FROM watch_progress"),
+        local
+    );
+    assert_eq!(
+        w.one::<String>("SELECT play_session_id FROM diary_finishes"),
+        local
+    );
+    assert_eq!(
+        w.one::<String>("SELECT upstream_play_session_id FROM diary_finishes"),
+        "upstream-revision"
+    );
     w.stand.answer(
         "GET /jf/Items",
         200,
@@ -353,6 +372,14 @@ async fn diary_not_me_on_web_watch_restores_unwatched_and_clears_progress() {
     w.stand.answer_as_usual("GET /jf/Items");
     diary::write_down(&w.app).await.unwrap();
     let id = w.one::<String>("SELECT id FROM diary_entries");
+    assert_eq!(
+        w.one::<String>("SELECT play_session_id FROM diary_entries"),
+        local
+    );
+    assert_eq!(
+        w.one::<String>("SELECT upstream_play_session_id FROM diary_entries"),
+        "upstream-revision"
+    );
     let restore = "POST /jf/Strimi/RestoreWatchState";
     w.stand.answer(restore, 204, Value::Null);
     assert_eq!(
@@ -362,10 +389,16 @@ async fn diary_not_me_on_web_watch_restores_unwatched_and_clears_progress() {
         200
     );
     diary::restore_places(&w.app).await.unwrap();
+    assert_eq!(w.one::<i64>("SELECT restore_pending FROM diary_entries"), 0);
+    assert_eq!(
+        w.one::<String>("SELECT play_session_id FROM suppressed_sessions"),
+        local
+    );
     position(&ada, &next, 115, true).await;
     assert_eq!(w.one::<i64>("SELECT count(*) FROM watch_progress"), 0);
     let calls = w.stand.calls_to(restore);
     assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].body["playSessionId"], "upstream-revision");
     assert_eq!(
         calls[0].body["preState"],
         json!({"played":false,"playCount":0,"lastPlayedDate":null,"playbackPositionTicks":123})
@@ -539,11 +572,14 @@ async fn owner_removal_blocks_active_viewer() {
 }
 
 async fn native(root: &Path) -> World {
+    native_with_retention(root, false).await
+}
+async fn native_with_retention(root: &Path, execute: bool) -> World {
     World::with(|c,around|{
         around.tmdb(&mut c.services);
         c.acquire=Some(strimi_acquire::AcquireConfig::from_json(&json!({"roots":{
             "movies_dir":root.join("movies"),"tv_dir":root.join("tv"),"staging_dir":root.join("stage")},
-            "retention":{"low_pct":0.0,"high_pct":0.000001}}).to_string()).unwrap());
+            "retention":{"low_pct":0.0,"high_pct":0.000001,"execute":execute}}).to_string()).unwrap());
     }).await
 }
 fn inventory(w: &World, viewers: &[&str], rows: &[Value]) {
@@ -574,6 +610,130 @@ fn disk_item(mut row: Value, path: &Path) -> Value {
         json!({"IsFavorite":false,"Played":false,"PlayCount":0,"PlaybackPositionTicks":0});
     row
 }
+#[tokio::test]
+async fn local_web_lease_protects_movie_until_stopped_even_without_upstream_playback() {
+    let d = tempfile::tempdir().unwrap();
+    let w = native_with_retention(d.path(), true).await;
+    let [owner, ada, _] = w.people().await;
+    // Finish the startup tick before making the movie reclaimable.
+    owner.ok(STATUS).await;
+    let path = d.path().join("movies/River [tmdbid-1]/film.mkv");
+    let item = disk_item(film("one", "River", 1, 1), &path);
+    inventory(&w, &[ADA], &[item]);
+    assert_eq!(owner.ok(PLAN).await["evictions"][0]["tmdbId"], 1);
+    let local = w.watching("Ada", "one");
+    assert!(w.stand.sessions.lock().unwrap().is_empty());
+    let run = || owner.post("/api/admin/retention/run", json!({"execute":true}));
+    let preview = owner.ok(PLAN).await;
+    assert_eq!(preview["complete"], true, "{preview}");
+    assert_eq!(preview["evictions"], json!([]));
+    let (status, result) = run().await;
+    assert_eq!(status, 200, "{result}");
+    assert_eq!(result["complete"], true);
+    assert_eq!(result["evictions"], json!([]));
+    assert_eq!(fs::read(&path).unwrap(), b"film");
+    assert_eq!(
+        ada.post("/api/watch/stop", json!({"leaseId":local,"generation":1}))
+            .await
+            .0,
+        204
+    );
+    assert_eq!(owner.ok(PLAN).await["evictions"][0]["tmdbId"], 1);
+    // A playback start racing the final check must be able to veto unlink.
+    let starting = w.app.playback.read().await;
+    assert_eq!(run().await.1["freedBytes"], 0);
+    assert!(path.exists());
+    drop(starting);
+    assert_eq!(run().await.1["freedBytes"], 4);
+    assert!(!path.exists());
+}
+
+#[tokio::test]
+async fn native_refill_preserves_playable_episodes_through_withdrawal_and_cancel() {
+    let d = tempfile::tempdir().unwrap();
+    let w = native(d.path()).await;
+    let [owner, ada, ben] = w.people().await;
+    let mut rows = show("river", "River", 10, 1, 3);
+    let paths: Vec<_> = (1..=3)
+        .map(|ep| {
+            d.path()
+                .join(format!("tv/River [tmdbid-10]/Season 01/part{ep}.mkv"))
+        })
+        .collect();
+    for (row, path) in rows[2..].iter_mut().zip(&paths) {
+        *row = disk_item(row.clone(), path);
+    }
+    w.stand.add(rows);
+    w.stand.answer(
+        "GET /tmdb/tv/10",
+        200,
+        json!({"id":10,"name":"River","first_air_date":"2020-01-01",
+        "seasons":[{"season_number":1,"episode_count":8,"air_date":"2020-01-01"},
+                   {"season_number":2,"episode_count":5,"air_date":"2021-01-01"}]}),
+    );
+    for (sn, count) in [(1, 8), (2, 5)] {
+        let episodes: Vec<_> = (1..=count)
+            .map(|ep| json!({"id":sn*100+ep,"episode_number":ep,"air_date":"2021-01-01"}))
+            .collect();
+        w.stand.answer(
+            &format!("GET /tmdb/tv/10/season/{sn}"),
+            200,
+            json!({"episodes":episodes}),
+        );
+    }
+    let hub = "/api/catalog/tv/10";
+    let ask = "/api/requests";
+    let cancel = "/api/requests/cancel";
+    let title = json!({"mediaType":"tv","tmdbId":10});
+    let season = |sn| json!({"mediaType":"tv","tmdbId":10,"seasons":[sn]});
+    let (status, answer) = ada.post(ask, season(1)).await;
+    assert_eq!(status, 201, "{answer}");
+    assert_eq!(
+        owner.post("/api/admin/acquire/tick", json!({})).await.0,
+        200
+    );
+    let page = ada.ok(hub).await;
+    let first = &page["library"]["seasons"][0];
+    assert_eq!(first["status"], "partial", "{page}");
+    assert_eq!(first["availableCount"], 3);
+    assert_eq!(first["readyEpisodes"], 3);
+    assert_eq!(first["refilling"], true);
+    assert_eq!(page["request"]["canCancel"], true);
+    assert_eq!(ben.post(ask, season(1)).await.0, 201);
+    let shared = ada.ok(hub).await;
+    assert_eq!(shared["request"]["canWithdraw"], true);
+    assert_eq!(shared["request"]["canCancel"], false);
+    assert_eq!(ada.post(cancel, title.clone()).await.1["withdrawn"], true);
+    assert_eq!(ben.ok(hub).await["request"]["canCancel"], true);
+    assert_eq!(ben.post(cancel, title.clone()).await.0, 200);
+    let after = ben.ok(hub).await;
+    assert!(after["request"]["phase"].is_null(), "{after}");
+    assert_eq!(after["library"]["seasons"][0]["availableCount"], 3);
+    let db = Connection::open(w.app.config.data_dir.join("acquire.db")).unwrap();
+    assert_eq!(
+        db.query_row("SELECT status FROM acquire_titles", [], |r| r
+            .get::<_, String>(0))
+            .unwrap(),
+        "cancelled"
+    );
+    assert_eq!(
+        db.query_row("SELECT status FROM acquire_seasons", [], |r| r
+            .get::<_, String>(0))
+            .unwrap(),
+        "partial"
+    );
+    for path in paths {
+        assert_eq!(fs::read(path).unwrap(), b"film");
+    }
+    assert_eq!(ada.post(ask, season(2)).await.0, 201);
+    let activity = ada.ok("/api/requests/activity").await;
+    let row = &activity["items"][0];
+    assert_eq!(row["itemId"], "river");
+    assert_eq!(row["done"], 0);
+    assert_eq!(row["total"], 5, "{row}");
+    assert_eq!(row["phase"], "searching");
+}
+
 #[tokio::test]
 async fn single_unmatched_movie_pins_itself_without_halting_retention() {
     let d = tempfile::tempdir().unwrap();
@@ -628,6 +788,16 @@ async fn active_tv_session_by_series_id_protects_show() {
         json!({"id":10,"name":"River","seasons":[{"season_number":1,"episode_count":2}]}),
     );
     w.stand.answer("GET /tmdb/tv/10/season/1",200,json!({"episodes":[{"episode_number":1,"air_date":"2020-01-01"},{"episode_number":2,"air_date":"2020-01-02"}]}));
+    assert_eq!(owner.ok(PLAN).await["evictions"][0]["tmdbId"], 10);
+    w.watching("Ada", rows[2]["Id"].as_str().unwrap());
+    let playing = owner.ok(PLAN).await;
+    assert_eq!(playing["complete"], true);
+    assert_eq!(playing["evictions"], json!([]));
+    w.run("UPDATE watch_leases SET item_id='unknown'");
+    let unknown = owner.ok(PLAN).await;
+    assert_eq!(unknown["complete"], false);
+    assert_eq!(unknown["evictions"], json!([]));
+    w.run("UPDATE watch_leases SET live_until=unixepoch()");
     assert_eq!(owner.ok(PLAN).await["evictions"][0]["tmdbId"], 10);
     for series in ["river", "unknown"] {
         *w.stand.sessions.lock().unwrap() =

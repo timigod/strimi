@@ -607,11 +607,6 @@ impl Desk {
         format_added_by(self.askers(title).iter().map(|person| &person.name), full)
     }
 
-    /// Whether the program that fetches shows counts the episodes of this one.
-    pub fn counts_episodes(&self, title: Title) -> bool {
-        self.show(title).is_some()
-    }
-
     pub fn is_theirs(&self, user_id: &str, title: Title) -> bool {
         self.askers(title).iter().any(|person| person.id == user_id)
     }
@@ -741,7 +736,8 @@ impl Desk {
             media_type: title.media_type,
             failed: order.is_some_and(|order| order.failed),
             available: order.is_some_and(|order| order.status == AVAILABLE),
-            watchable,
+            // A different season may be watchable while this request is still empty.
+            watchable: watchable && (title.is_movie() || total == 0 || done > 0),
             done,
             total,
             released,
@@ -800,26 +796,25 @@ impl Desk {
                     .filter(|info| !gone && info.season_number == Some(season.number))
                     .find_map(|info| info.status);
                 let asked = order.is_some_and(|order| order.seasons.contains(&season.number));
-                let status = match (counts, known) {
-                    (Some(counts), _) if counts.done > 0 && counts.done >= counts.out => {
-                        "available"
-                    }
-                    (Some(counts), _) if counts.done > 0 => "partial",
-                    (None, Some(AVAILABLE)) => "available",
-                    (None, Some(PARTIAL)) => "partial",
-                    (_, Some(2 | 3)) => "requested",
-                    _ if here > 0 && here >= season.episodes => "available",
-                    _ if here > 0 => "partial",
-                    _ if asked => "requested",
-                    _ => "none",
+                let ready = counts.map_or(here, |c| c.done.max(here));
+                let out = counts.map_or(season.episodes, |c| c.out.max(ready));
+                let status = if ready > 0 && ready >= out {
+                    "available"
+                } else if ready > 0 {
+                    "partial"
+                } else if asked || matches!(known, Some(2 | 3)) {
+                    "requested"
+                } else {
+                    "none"
                 };
                 json!({
                     "seasonNumber": season.number,
                     "name": season.name,
                     "episodeCount": season.episodes,
-                    "availableCount": counts.map_or(here, |counts| counts.done),
-                    "readyEpisodes": counts.map_or(here, |c| c.done),
-                    "airedEpisodes": counts.map(|c| c.out),
+                    "availableCount": ready,
+                    "readyEpisodes": ready,
+                    "airedEpisodes": counts.map(|_| out),
+                    "refilling": self.board.native && asked && ready > 0 && ready < out,
                     "airDate": season.air_date,
                     "released": season.air_date.as_ref().is_some_and(|date| *date <= day)
                         || counts.is_some_and(|counts| counts.out > 0),
@@ -1076,6 +1071,13 @@ pub(crate) fn can_retry(standing: &Standing) -> bool {
     ) || missing
 }
 
+fn pending_refill(desk: &Desk, title: Title, standing: &Standing) -> bool {
+    desk.board.native
+        && !title.is_movie()
+        && standing.progress.phase != Phase::Ready
+        && standing.done < standing.total
+}
+
 fn can_withdraw(
     desk: &Desk,
     session: &Session,
@@ -1086,9 +1088,9 @@ fn can_withdraw(
     desk.shared_by(session, title)
         && shelf.complete
         && desk.complete(title)
-        && standing.done == 0
         && standing.progress.phase != Phase::Ready
-        && !shelf.is_watchable(title)
+        && (pending_refill(desk, title, standing)
+            || standing.done == 0 && !shelf.is_watchable(title))
 }
 
 fn can_cancel(
@@ -1098,11 +1100,13 @@ fn can_cancel(
     standing: &Standing,
     shelf: &Shelf,
 ) -> bool {
-    shelf.complete && desk.complete(title) && standing.done == 0
+    shelf.complete
+        && desk.complete(title)
         && standing.progress.phase != Phase::Ready
-        // All of it has arrived, and is being put in its place.
-        && standing.progress.percent != Some(100)
-        && !shelf.is_watchable(title)
+        && (pending_refill(desk, title, standing)
+            || standing.done == 0
+                && standing.progress.percent != Some(100)
+                && !shelf.is_watchable(title))
         && desk.may_cancel(session, title)
 }
 
@@ -1234,7 +1238,7 @@ async fn ask_for(
     let shelf = app.shelf(&viewer, true).await?;
     let desk = app.desk(true).await?;
     if let Some(detail) = &mut detail {
-        detail.here = app.seasons_here(&viewer, title, &shelf, &desk).await;
+        detail.here = app.seasons_here(&viewer, title, &shelf).await;
     }
     if is_all_here(title, detail.as_ref(), seasons.as_deref(), &shelf, &desk) {
         let answer = json!({ "ok": true, "phase": Phase::Ready });
@@ -1705,7 +1709,8 @@ pub async fn cancel(
         if desk.order(title).is_none() && !desk.asks.contains_key(&title) {
             return Err(NOT_ASKED);
         }
-        if desk.standing(title, &shelf, None).is_some_and(|s| can_withdraw(&desk,&session,title,&s,&shelf)) {
+        let standing = desk.standing(title, &shelf, None);
+        if standing.as_ref().is_some_and(|s| can_withdraw(&desk,&session,title,s,&shelf)) {
             app.db.write(move |db| {
                 let row = params![session.user_id, title.media_type.as_str(), title.tmdb_id];
                 for table in ["wishes","external_requesters"] {
@@ -1725,7 +1730,8 @@ pub async fn cancel(
         let fetched = desk.film(title).is_some() || desk.show(title).is_some();
         // Nobody else can say whether there are files, so this has to do.
         let said_here = !fetched && matches!(status, Some(PARTIAL | AVAILABLE));
-        if shelf.is_watchable(title) || said_here {
+        if (shelf.is_watchable(title) || said_here)
+            && !standing.as_ref().is_some_and(|s| pending_refill(&desk, title, s)) {
             return Err(ALREADY_HERE);
         }
         if let Some(native) = &app.acquire {

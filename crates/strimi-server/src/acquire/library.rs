@@ -1,7 +1,11 @@
 //! Match disk files to every viewer. Pin unindexed files individually and
 //! refuse the pass when a viewer or page cannot be verified.
 use super::metadata::ServerMetadata;
-use crate::{upstream::Upstream, util::upstream_id};
+use crate::{
+    db::Db,
+    upstream::Upstream,
+    util::{now, upstream_id},
+};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -22,6 +26,8 @@ use strimi_acquire::{
 #[derive(Clone)]
 pub(super) struct ServerLibrary {
     pub upstream: Option<Arc<Upstream>>,
+    pub db: Db,
+    pub playback: Arc<tokio::sync::RwLock<()>>,
     pub roots: MediaRoots,
     pub metadata: ServerMetadata,
     pub refresh_pending: Arc<AtomicBool>,
@@ -110,9 +116,41 @@ async fn playing(up: &Upstream) -> Option<Vec<Value>> {
     Some(result)
 }
 
+impl ServerLibrary {
+    async fn local_streaming(&self) -> Option<Vec<String>> {
+        self.db
+            .read(|db| {
+                let mut stmt = db.prepare(
+                    "SELECT DISTINCT item_id FROM watch_leases
+                 WHERE revoked_at IS NULL AND live_until > ?1 AND expires_at > ?1",
+                )?;
+                Ok(stmt
+                    .query_map([now()], |row| row.get(0))?
+                    .collect::<rusqlite::Result<_>>()?)
+            })
+            .await
+            .ok()
+    }
+}
+
 impl Library for ServerLibrary {
+    fn reserve_eviction<'a>(&'a self, _: &'a Path) -> BoxFuture<'a, Result<Option<Box<dyn Send>>>> {
+        // A manual removal can hold this lock while waiting for the worker.
+        // Veto a busy pass instead of waiting on our own command queue.
+        Box::pin(async move {
+            Ok(self
+                .playback
+                .clone()
+                .try_write_owned()
+                .ok()
+                .map(|guard| Box::new(guard) as Box<dyn Send>))
+        })
+    }
     fn streaming(&self) -> BoxFuture<'_, Result<bool>> {
         Box::pin(async move {
+            if !self.local_streaming().await.ok_or_else(missing)?.is_empty() {
+                return Ok(true);
+            }
             let up = self.upstream.as_ref().ok_or_else(missing)?;
             Ok(!playing(up).await.ok_or_else(missing)?.is_empty())
         })
@@ -514,6 +552,14 @@ impl ServerLibrary {
                     "Movie" | "Episode" => {}
                     _ => return None,
                 }
+                if row["Type"] == "Episode"
+                    && let Some(&id) = row["SeriesId"].as_str().and_then(|id| series.get(id))
+                    && all_series
+                        .insert(row["Id"].as_str()?.to_owned(), id)
+                        .is_some_and(|old| old != id)
+                {
+                    return None;
+                }
                 let path = PathBuf::from(row["Path"].as_str()?);
                 if !files.contains_key(&path) && index == 0 {
                     let legacy_key = if row["Type"] == "Movie" {
@@ -576,7 +622,9 @@ impl ServerLibrary {
                     unmatched.insert(path);
                     continue;
                 }
-                ids.insert(item, key);
+                if ids.insert(item, key).is_some_and(|old| old != key) {
+                    return None;
+                }
                 for ep in first..=end {
                     if records.entry(key).or_default().observe(row, ep)? && kind == MediaType::Tv {
                         watched.entry((id, sn)).or_default().insert(ep);
@@ -634,6 +682,23 @@ impl ServerLibrary {
         }
         self.unmatched_count
             .store(unmatched.len(), Ordering::Release);
+        // Episodes map to their series even when their own file is outside
+        // the scanned roots. An unknown active lease vetoes the entire pass.
+        for item in self.local_streaming().await? {
+            let show = match ids.get(&item) {
+                Some(key @ (MediaType::Movie, _, _)) => {
+                    records.get_mut(key)?.playing = true;
+                    continue;
+                }
+                Some((MediaType::Tv, id, _)) => *id,
+                None => *all_series.get(&item)?,
+            };
+            for (&(kind, id, _), record) in &mut records {
+                if kind == MediaType::Tv && id == show {
+                    record.playing = true;
+                }
+            }
+        }
         for item in playing(up).await? {
             if let Some(key) = item["Id"].as_str().and_then(|id| ids.get(id)) {
                 records.get_mut(key)?.playing = true;

@@ -355,7 +355,7 @@ function SeasonState(props: { title: Hub; season: Season }): JSX.Element {
     return status === 'requested' ? 'On its way' : undefined
   }
   const partial = () => props.season.status === 'partial' || (props.season.status === 'none' && Boolean(props.season.availableCount))
-  const canGet = () => (partial() || props.season.status === 'none') && props.season.released !== false
+  const canGet = () => !props.season.refilling && (partial() || props.season.status === 'none') && props.season.released !== false
     && props.title.tmdbId > 0 && props.title.library.available && capabilities()?.requests.available
   return (
     <>

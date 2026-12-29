@@ -33,6 +33,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0013_other_players.sql"),
     include_str!("../migrations/0014_delivery.sql"),
     include_str!("../migrations/0015_chaos_hardening.sql"),
+    include_str!("../migrations/0016_restore_session_id.sql"),
 ];
 const READERS: usize = 4;
 

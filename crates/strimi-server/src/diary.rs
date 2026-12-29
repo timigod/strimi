@@ -469,14 +469,15 @@ fn insert(
     db: &Connection,
     entry: &Entry,
     play: Option<&str>,
+    upstream_play: Option<&str>,
     before: Option<&str>,
 ) -> Result<bool> {
     let added = db.execute(
         "INSERT INTO diary_entries (id, user_id, media_type, tmdb_id, title, year, poster, item_id,
            play_session_id, device_name, watched_date, rating, liked, rewatch, review_text,
-           contains_spoilers, review_published, created_at, updated_at, pre_state_json, review_intent)
+           contains_spoilers, review_published, created_at, updated_at, pre_state_json, review_intent, upstream_play_session_id)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18,
-           ?18, ?19, ?20)
+           ?18, ?19, ?20, ?21)
          ON CONFLICT DO NOTHING",
         params![
             entry.id,
@@ -498,7 +499,8 @@ fn insert(
             entry.published,
             entry.created_at,
             before,
-            entry.review_intent.as_str()
+            entry.review_intent.as_str(),
+            upstream_play
         ],
     )?;
     Ok(added == 1)
@@ -567,7 +569,7 @@ pub async fn create(
             if !says_rewatch {
                 entry.rewatch = has_seen(db, &entry.user_id, title)?;
             }
-            insert(db, &entry, None, None)?;
+            insert(db, &entry, None, None, None)?;
             queue_sync(db, &shared, &entry.id)?;
             Entry::find(db, &entry.user_id, &entry.id)
         })
@@ -1023,7 +1025,7 @@ pub async fn import(
                 entry.rewatch = row.rewatch;
                 entry.review = row.review;
                 // Not sent on: this is most likely where it came from.
-                insert(db, &entry, None, None)?;
+                insert(db, &entry, None, None, None)?;
                 imported += 1;
             }
             Ok((imported, skipped))
@@ -1046,8 +1048,8 @@ pub async fn import(
 pub fn queue_finish(db: &Connection, lease_id: &str, at: i64) -> Result<()> {
     db.execute(
         "INSERT INTO diary_finishes (user_id, item_id, play_session_id, finished_at,
-           next_attempt_at, movie_tmdb_id, pre_state_json)
-         SELECT user_id, item_id, lease_id, ?2, ?2, movie_tmdb_id, pre_state_json
+           next_attempt_at, movie_tmdb_id, pre_state_json, upstream_play_session_id)
+         SELECT user_id, item_id, lease_id, ?2, ?2, movie_tmdb_id, pre_state_json, play_session_id
          FROM watch_leases WHERE lease_id = ?1 AND coalesce(item_kind,'Movie') IN ('Movie','')
          ON CONFLICT DO NOTHING",
         params![lease_id, at],
@@ -1083,6 +1085,7 @@ struct Finish {
     device: Option<String>,
     movie: Option<i64>,
     before: Option<String>,
+    upstream_play: Option<String>,
 }
 
 /// Writes down the films that were just finished.
@@ -1096,7 +1099,8 @@ pub async fn write_down(app: &Arc<App>) -> Result<()> {
             Ok(db
                 .prepare_cached(
                     "SELECT f.user_id, f.item_id, f.play_session_id, f.finished_at,
-                       u.upstream_user_id, s.label, f.movie_tmdb_id, f.pre_state_json
+                       u.upstream_user_id, s.label, f.movie_tmdb_id, f.pre_state_json,
+                       COALESCE(f.upstream_play_session_id, l.play_session_id)
                      FROM diary_finishes f JOIN users u ON u.id = f.user_id
                        LEFT JOIN watch_leases l ON l.lease_id = f.play_session_id
                        LEFT JOIN sessions s ON s.id = l.session_id
@@ -1113,7 +1117,10 @@ pub async fn write_down(app: &Arc<App>) -> Result<()> {
                         play: row.get(2)?,
                         at: row.get(3)?,
                         account: row.get(4)?,
-                        device: row.get(5)?, movie:row.get(6)?, before:row.get(7)?,
+                        device: row.get(5)?,
+                        movie: row.get(6)?,
+                        before: row.get(7)?,
+                        upstream_play: row.get(8)?,
                     })
                 })?
                 .collect::<rusqlite::Result<_>>()?)
@@ -1226,7 +1233,13 @@ fn log_finish(
     entry.device.clone_from(&finish.device);
     entry.rewatch = has_seen(db, &finish.user_id, title)?;
     entry.created_at = finish.at;
-    if insert(db, &entry, Some(&finish.play), finish.before.as_deref())? {
+    if insert(
+        db,
+        &entry,
+        Some(&finish.play),
+        finish.upstream_play.as_deref(),
+        finish.before.as_deref(),
+    )? {
         queue_sync(db, app, &entry.id)?;
     }
     Ok(())
@@ -1259,7 +1272,7 @@ pub fn log_viewing(
         "SELECT EXISTS (SELECT 1 FROM suppressed_sessions
              WHERE user_id = ?1 AND upstream_item_id = ?2 AND play_session_id = ?3)
            OR EXISTS (SELECT 1 FROM diary_entries
-             WHERE user_id = ?1 AND item_id = ?2 AND play_session_id = ?3)
+             WHERE user_id = ?1 AND item_id = ?2 AND (play_session_id = ?3 OR upstream_play_session_id = ?3))
            OR EXISTS (SELECT 1 FROM watch_leases
              WHERE user_id = ?1 AND item_id = ?2 AND play_session_id = ?3)",
         params![me.id, viewing.item_id, viewing.play],
@@ -1283,7 +1296,13 @@ pub fn log_viewing(
     entry.device.clone_from(&viewing.device);
     entry.rewatch = has_seen(db, &me.id, viewing.title)?;
     entry.created_at = viewing.finished_at;
-    if !insert(db, &entry, Some(&viewing.play), viewing.before.as_deref())? {
+    if !insert(
+        db,
+        &entry,
+        Some(&viewing.play),
+        Some(&viewing.play),
+        viewing.before.as_deref(),
+    )? {
         return Ok(None);
     }
     queue_sync(db, app, &entry.id)?;
@@ -1326,9 +1345,11 @@ pub async fn restore_places(app: &Arc<App>) -> Result<()> {
             .read(move |db| {
                 Ok(db
                     .prepare_cached(
-                        "SELECT u.upstream_user_id, d.item_id, d.play_session_id,
+                        "SELECT u.upstream_user_id, d.item_id,
+                           COALESCE(d.upstream_play_session_id, l.play_session_id, d.play_session_id),
                            d.pre_state_json, d.undone_at
                          FROM diary_entries d JOIN users u ON u.id = d.user_id
+                         LEFT JOIN watch_leases l ON l.lease_id = d.play_session_id
                          WHERE d.id = ?1 AND d.restore_pending = 1 AND d.undone_at IS NOT NULL
                            AND u.upstream_user_id IS NOT NULL",
                     )?

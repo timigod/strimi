@@ -13,12 +13,15 @@ const ALLOWED = new Set(['MIT', 'Apache-2.0', 'ISC', 'BSD-2-Clause', 'BSD-3-Clau
 function shellGraph(): Plugin {
   return {
     name: 'strimi-shell-graph',
+    enforce: 'post',
     generateBundle(_, bundle) {
       const graph = Object.fromEntries(Object.values(bundle).flatMap((chunk) => {
         if (chunk.type !== 'chunk') return []
         const player = Object.entries(chunk.modules).some(([id, module]) =>
           module.renderedLength > 0 && /\/(?:theatre\/(?!theatre-host\.tsx)|node_modules\/hls\.js\/|core\/src\/(?:abr|ass|font-names|up-next)\.ts)/.test(id))
-        return [[chunk.fileName, { imports: chunk.imports, player }]]
+        const imports = [...chunk.imports, ...(chunk.viteMetadata?.importedCss ?? [])]
+        const signIn = Object.keys(chunk.modules).some((id) => id.endsWith('/pages/sign-in.tsx'))
+        return [[chunk.fileName, { imports, player, signIn }]]
       }))
       this.emitFile({ type: 'asset', fileName: 'bundle-modules.json', source: JSON.stringify(graph) })
     },

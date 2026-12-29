@@ -3,6 +3,7 @@ import type { Component, JSX } from 'solid-js'
 import { leaveWatching, signInAtCurrentPage, watching, wayOut } from '../router.ts'
 import { user } from '../store.ts'
 import { OtherPlayer } from '../ui/parts.tsx'
+import '../styles/theatre.css'
 import type { Playback } from './playback.ts'
 
 export interface TheatreElements {
@@ -22,7 +23,7 @@ const loadPlayer = async (elements: TheatreElements) => {
  * beside the shell and are never made again, so going to a film and back
  * leaves both the player and the page underneath as they were.
  */
-export function TheatreHost(): JSX.Element {
+export default function TheatreHost(): JSX.Element {
   let root!: HTMLElement
   let video!: HTMLVideoElement
   let canvas!: HTMLCanvasElement

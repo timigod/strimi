@@ -74,7 +74,7 @@ impl Snapshot {
                 "readyEpisodes":r.get::<_,i64>(2)?,"airedEpisodes":r.get::<_,i64>(3)?,"status":r.get::<_,String>(5)?}));
             seasons.entry(r.get(0)?).or_default().push(ShowSeason {
                 number: r.get(1)?,
-                monitored: true,
+                monitored: r.get::<_, String>(5)? != "partial",
                 done: r.get(2)?,
                 out: r.get(3)?,
                 planned: r.get(4)?,
@@ -110,8 +110,10 @@ impl Snapshot {
                 );
             } else {
                 let seasons = seasons.remove(&id).unwrap_or_default();
-                busy |= seasons.iter().any(|s| s.out > s.done);
-                order.seasons.extend(seasons.iter().map(|s| s.number));
+                busy |= seasons.iter().any(|s| s.monitored && s.out > s.done);
+                order
+                    .seasons
+                    .extend(seasons.iter().filter(|s| s.monitored).map(|s| s.number));
                 shows.insert(
                     id,
                     Show {

@@ -681,18 +681,15 @@ impl App {
         Ok(detail)
     }
 
-    /// How many episodes of each season are in the library. The program that
-    /// fetches shows counts them, and so does the one that takes requests.
-    /// Next to TMDB alone, only the media server can say.
+    /// A direct catalog cannot see episodes already playable outside the worker.
     pub async fn seasons_here(
         &self,
         viewer: &Viewer,
         title: Title,
         shelf: &Shelf,
-        desk: &Desk,
     ) -> HashMap<i64, i64> {
         let direct = self.catalog.as_ref().is_some_and(Catalog::is_direct);
-        if title.is_movie() || !direct || desk.counts_episodes(title) {
+        if title.is_movie() || !direct {
             return HashMap::new();
         }
         let (Some(upstream), Some(item)) = (&self.upstream, shelf.find(title)) else {
@@ -1100,7 +1097,7 @@ pub async fn title(
                 Default::default()
             }
         },
-        app.seasons_here(&viewer, title, &shelf, &desk)
+        app.seasons_here(&viewer, title, &shelf)
     );
     detail.here = here;
     let standing = desk.standing(title, &shelf, Some(&detail.brief));

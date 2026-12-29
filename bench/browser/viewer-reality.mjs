@@ -1,3 +1,5 @@
+import { gzipSync } from 'node:zlib'
+import { SHELL_BUDGET } from '../../scripts/quality/check-bundle-budget.mjs'
 import { viewerEndpoints } from '../lib/media-server.mjs'
 import { ITEMS } from '../lib/world.mjs'
 import { choose, panel, press, until } from './one-thing.mjs'
@@ -7,7 +9,28 @@ const watch = '/app/watch/' + ITEMS[0].Id
 const save = 'Save a passkey on this device'
 
 /** Real code sign-in, media and navigation. The platform authenticator is simulated. */
-export async function viewerEntry({ page, context, origin, check, person, server, outside }) {
+export async function viewerEntry({ page, context, origin, check, person, server, outside, engine, measured }) {
+  if (engine === 'chromium') {
+    await context.clearCookies()
+    const requests = []
+    const capture = (request) => requests.push(request)
+    page.on('request', capture)
+    await page.goto(origin + '/app')
+    await page.getByRole('heading', { name: 'Sign in', exact: true }).waitFor()
+    page.off('request', capture)
+    const files = []
+    for (const request of requests) {
+      const response = await request.response()
+      if (!response) throw new Error('Missing response for ' + request.resourceType())
+      if (!/^(?:text\/(?:html|css|javascript)|application\/javascript)\b/i.test(response.headers()['content-type'])) continue
+      files.push({ path: new URL(request.url()).pathname, bytes: gzipSync(await response.body(), { level: 9 }).length })
+    }
+    const total = files.reduce((sum, file) => sum + file.bytes, 0)
+    measured.signedOut = { files, total }
+    console.log('Signed-out /app gzip-9', measured.signedOut)
+    check('signed-out first visit fits the shell budget', files.some((file) => file.path === '/app') &&
+      files.some((file) => file.path.endsWith('.js')) && files.some((file) => file.path.endsWith('.css')) && total <= SHELL_BUDGET, measured.signedOut)
+  }
   const state = await viewerEndpoints(page)
   await page.addInitScript(() => {
     window.PublicKeyCredential ??= class {}
@@ -84,15 +107,24 @@ export async function viewerRequests({ page, origin, check, shot }) {
   await button(page, 'Replace copy').click()
   check('replacement waits for confirmation', !state.calls.length)
   await button(page, 'Confirm replacement').click()
-  await page.getByText(/Someone is watching right now/).waitFor()
+  await page.getByText('Someone is watching right now. Try again when playback stops.', { exact: true }).waitFor()
   check('an active viewer protects the movie', state.calls[0].path === 'media/replace' &&
     JSON.stringify(state.calls[0].body) === JSON.stringify({ mediaType: 'movie', tmdbId: 9001 }))
   await shot('replacement-refused')
-  state.playing = false
+  state.conflict = { code: 'copy_unavailable', message: 'This copy cannot be replaced safely.' }
+  await button(page, 'Confirm replacement').click()
+  const alert = page.getByRole('alert')
+  await page.getByText(state.conflict.message, { exact: true }).waitFor()
+  check('unsafe replacement shows its own reason', await alert.textContent() === state.conflict.message)
+  state.conflict = null
   await button(page, 'Confirm replacement').click()
   await page.getByText('Replacement requested').waitFor()
   state.role = 'friend'
   await page.goto(origin + '/app/library')
+  const pending = page.locator('.request', { hasText: 'Small Hours' })
+  await pending.waitFor()
+  check('a playable show can have an empty requested season', await button(page, 'Watch Small Hours').isVisible() &&
+    await pending.locator('.state').textContent() === 'Looking for it' && !(await pending.innerText()).includes('Ready · 0 of 5 episodes'))
   await button(page, 'Leave request').click()
   await page.getByText(/You can ask for one more/).waitFor()
   check('withdrawal frees a slot and leaves the shared job', await page.locator('.request', { hasText: 'The Understudy' }).isVisible() &&
@@ -105,7 +137,10 @@ export async function viewerRequests({ page, origin, check, shot }) {
   await page.goto(origin + '/app/title/tv/9101')
   await page.getByText('3 of 8 episodes are ready').waitFor()
   await button(page, 'Get remaining episodes').click()
-  await page.waitForFunction(() => !document.querySelector('.section .buttons button:disabled'))
+  await button(page, 'Cancel request').waitFor()
+  check('refill keeps all three episode buttons and offers cancellation', await page.locator('button.episode:visible').count() === 3 &&
+    !await button(page, 'Get remaining episodes').count())
+  await shot('partial-refill')
   const last = state.calls.at(-1)
   check('only the partial season is requested', last.path === 'requests' && last.body.tmdbId === 9101 && last.body.seasons.join() === '1')
   await page.locator('.episode').first().click()
@@ -151,7 +186,7 @@ export async function viewerPlayback({ page, origin, check, problems, shot }) {
   const video = page.locator('video')
   const loaded = () => page.waitForFunction(() => {
     const video = document.querySelector('video')
-    return video.readyState >= 3 && !video.seeking && video.currentTime > 0.4
+    return video !== null && video.readyState >= 3 && !video.seeking && video.currentTime > 0.4
   })
   await loaded()
   await press(page, 'Pause')

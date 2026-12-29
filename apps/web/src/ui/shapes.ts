@@ -133,6 +133,7 @@ export interface Season {
   seasonNumber: number
   name: string
   episodeCount: number
+  refilling?: boolean
   availableCount?: number | null
   watchedCount?: number
   airDate?: string | null

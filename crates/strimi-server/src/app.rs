@@ -95,7 +95,7 @@ pub struct App {
     pub caches: Caches,
     pub turns: Turns,
     /// Serialize destructive library operations against new playback leases.
-    pub playback: tokio::sync::RwLock<()>,
+    pub playback: Arc<tokio::sync::RwLock<()>>,
     /// When somebody last asked to look for a title again.
     pub looked_for: Mutex<HashMap<Title, i64>>,
     pub buckets: Buckets,
@@ -127,11 +127,19 @@ impl App {
             shows: keyed("the shows service", &services.shows),
         };
         let catalog = find_catalog(services, &client, config.acquire.is_some());
+        let playback = Arc::new(tokio::sync::RwLock::new(()));
         let worker = config
             .acquire
             .as_ref()
             .map(|cfg| {
-                acquire::Worker::open(&config.data_dir, cfg, catalog.clone(), upstream.clone())
+                acquire::Worker::open(
+                    &config.data_dir,
+                    db.clone(),
+                    playback.clone(),
+                    cfg,
+                    catalog.clone(),
+                    upstream.clone(),
+                )
             })
             .transpose()?;
         let acquire = worker.as_ref().map(|(_, handle)| handle.clone());
@@ -144,7 +152,7 @@ impl App {
             pictures: client,
             caches: Caches::new(),
             turns: Turns::default(),
-            playback: Default::default(),
+            playback,
             looked_for: Mutex::default(),
             buckets: Buckets::default(),
             finishes: Notify::new(),
