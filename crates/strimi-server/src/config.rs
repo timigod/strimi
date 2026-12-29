@@ -74,9 +74,10 @@ pub struct Services {
     pub unwatched_limit: u32,
     /// Writes per minute from one address to each group of routes. Zero is no limit.
     pub rate_limit: u32,
-    /// Where the catalog, its pictures and the scores are. Only tests change these.
-    pub tmdb_url: Url,
+    /// Where the catalog and its pictures come from.
     pub pictures_url: Url,
+    pub tmdb_url: Url,
+    /// Where the scores are. Only tests change this.
     pub mdblist_url: Url,
 }
 
@@ -106,6 +107,7 @@ impl Default for Services {
 
 impl Services {
     fn load() -> Result<Self, String> {
+        let known = Self::default();
         let services = Self {
             tv_host: plain("STRIMI_TV_HOST").map(host).transpose()?,
             tmdb_key: secret("STRIMI_TMDB_API_KEY")?.map(Secret),
@@ -126,6 +128,8 @@ impl Services {
                 .transpose()?,
             unwatched_limit: number("STRIMI_UNWATCHED_REQUEST_LIMIT", 1..=1000)?.unwrap_or(5),
             rate_limit: number("STRIMI_RATE_LIMIT", 0..=1_000_000)?.unwrap_or(240),
+            tmdb_url: address("STRIMI_TMDB_URL")?.unwrap_or(known.tmdb_url),
+            pictures_url: address("STRIMI_PICTURES_URL")?.unwrap_or(known.pictures_url),
             ..Self::default()
         };
         let bridges = [

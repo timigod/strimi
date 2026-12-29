@@ -343,3 +343,30 @@ async fn pictures_come_in_the_width_that_is_asked_for() {
         assert_eq!((status, code(&answer)), (400, "bad_image"), "{bad}");
     }
 }
+
+#[tokio::test]
+async fn the_whole_library_is_listed_with_who_asked_only_for_the_owner() {
+    let world = World::full().await;
+    world.stand.add([film("one", "One Film", 1, 1)]);
+    world.stand.add(show("road", "Long Road", 4, 10, 2));
+    world.stand.add(show("empty", "Empty Show", 5, 28, 0));
+    let shows = json!([sonarr_show(9, 4, 2, 8)]);
+    world.stand.answer("GET /sonarr/api/v3/series", 200, shows);
+    let [timi, ada, _] = world.people().await;
+    world.asked("Ada", "movie", 1, 60);
+
+    let library = ada.ok("/api/library/items").await;
+    assert_eq!(each(&library["items"], "itemId"), ["one", "road"]);
+    let road = &library["items"][1];
+    assert_eq!(
+        (&road["mediaType"], &road["tmdbId"]),
+        (&json!("tv"), &json!(4))
+    );
+    assert_eq!(
+        (&road["readyEpisodes"], &road["totalEpisodes"]),
+        (&json!(2), &json!(8))
+    );
+    assert!(!library.to_string().contains("addedBy\""));
+    let owners = timi.ok("/api/library/items").await;
+    assert_eq!(owners["items"][0]["addedBy"], "Ada");
+}

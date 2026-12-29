@@ -218,6 +218,39 @@ pub async fn home(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Jso
     })))
 }
 
+/// Every film and show there is, by name. A show is on it from its first episode.
+pub async fn library(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Json<Value>> {
+    let session = app.require_session(&headers).await?;
+    let viewer = app.viewer(&session)?;
+    let Some(upstream) = &app.upstream else {
+        return Ok(Json(json!({ "items": [] })));
+    };
+    let query = [
+        ("recursive", "true"),
+        ("includeItemTypes", "Movie,Series"),
+        ("sortBy", "SortName"),
+        (
+            "fields",
+            "ProviderIds,DateCreated,DateLastMediaAdded,RecursiveItemCount",
+        ),
+    ];
+    let (mut items, desk) = tokio::try_join!(upstream.library(&viewer, &query), app.desk(false))?;
+    items.retain(|item| item.kind != "Series" || item.recursive_item_count != Some(0));
+    let asks = items.iter().filter_map(|item| {
+        Some(Ask {
+            title: item.title()?,
+            released: None,
+            ended: false,
+        })
+    });
+    let ratings = app.ratings(asks.collect(), PATIENCE).await;
+    let items: Vec<Value> = items
+        .iter()
+        .map(|item| new_card(item, &session, &desk, &ratings))
+        .collect();
+    Ok(Json(json!({ "items": items })))
+}
+
 pub async fn seasons(
     State(app): State<Arc<App>>,
     Path(series_id): Path<String>,
