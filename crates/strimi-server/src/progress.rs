@@ -149,6 +149,8 @@ pub struct Facts {
     pub available: bool,
     /// The library has something that can be opened.
     pub watchable: bool,
+    /// The requester already had episodes and asked for the missing ones.
+    pub refilling: bool,
     /// Episodes on disk, and how many are out, in the seasons asked for. A film
     /// is one of one.
     pub done: i64,
@@ -242,7 +244,11 @@ pub fn progress(facts: &Facts, now: i64) -> Progress {
         seconds_left: seconds_left(&facts.transfers, now),
         ..say(Phase::Downloading)
     };
-    if !is_movie && facts.watchable && (enough || (facts.available && facts.total == 0)) {
+    if !is_movie
+        && !facts.refilling
+        && facts.watchable
+        && (enough || (facts.available && facts.total == 0))
+    {
         return Progress {
             phase: Phase::Ready,
             more: state.is_some_and(|state| state != State::Stuck),
@@ -325,6 +331,7 @@ mod tests {
             failed: false,
             available: false,
             watchable: false,
+            refilling: false,
             done: 0,
             total: 0,
             released: true,

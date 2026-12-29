@@ -8,7 +8,10 @@ use crate::{
 };
 use rusqlite::Connection;
 use serde_json::{Value, json};
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 use strimi_acquire::{AcquireConfig, retention::filesystem_usage};
 
 pub(super) struct Snapshot {
@@ -26,6 +29,7 @@ impl Snapshot {
     ) -> Result<Self> {
         let usage = filesystem_usage(&cfg.roots.staging_dir).map_err(super::internal)?;
         let mut transfers = HashMap::<Title, Vec<Transfer>>::new();
+        let mut publishing = HashSet::new();
         let mut active = vec![];
         let mut stalled = 0;
         let mut details = vec![];
@@ -48,6 +52,9 @@ impl Snapshot {
             if status == "stopping" {
                 continue;
             }
+            if status == "verifying" {
+                publishing.insert(t);
+            }
             let state = match status.as_str() {
                 _ if now() - at > 900 || matches!(status.as_str(), "stalled" | "mismatch") => {
                     stalled += 1;
@@ -66,12 +73,19 @@ impl Snapshot {
                 state,
             });
         }
+        let mut refills = HashSet::new();
         let mut seasons = HashMap::<i64, Vec<ShowSeason>>::new();
-        let mut stmt=db.prepare("SELECT tmdb_id,season_number,ready_episodes,aired_episodes,total_episodes,status FROM acquire_seasons WHERE status IN ('pending','active','ready','partial') ORDER BY season_number")?;
+        let mut stmt=db.prepare("SELECT tmdb_id,season_number,ready_episodes,aired_episodes,total_episodes,status,refill FROM acquire_seasons WHERE status IN ('pending','active','ready','partial') ORDER BY season_number")?;
         let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
             details.push(json!({"tmdbId":r.get::<_,i64>(0)?,"seasonNumber":r.get::<_,i64>(1)?,
                 "readyEpisodes":r.get::<_,i64>(2)?,"airedEpisodes":r.get::<_,i64>(3)?,"status":r.get::<_,String>(5)?}));
+            if r.get::<_, bool>(6)?
+                && matches!(r.get::<_, String>(5)?.as_str(), "pending" | "active")
+                && r.get::<_, i64>(2)? < r.get::<_, i64>(3)?
+            {
+                refills.insert(r.get::<_, i64>(0)?);
+            }
             seasons.entry(r.get(0)?).or_default().push(ShowSeason {
                 number: r.get(1)?,
                 monitored: r.get::<_, String>(5)? != "partial",
@@ -97,6 +111,7 @@ impl Snapshot {
             let transfers = transfers.remove(&t).unwrap_or_default();
             titles.push(json!({"mediaType":t.media_type,"tmdbId":id,"title":name,"status":status}));
             let mut order = Order::native(r.get(4)?, ready);
+            order.publishing = publishing.contains(&t);
             if t.is_movie() {
                 films.insert(
                     id,
@@ -109,6 +124,7 @@ impl Snapshot {
                     },
                 );
             } else {
+                order.refilling = refills.contains(&id);
                 let seasons = seasons.remove(&id).unwrap_or_default();
                 busy |= seasons.iter().any(|s| s.monitored && s.out > s.done);
                 order

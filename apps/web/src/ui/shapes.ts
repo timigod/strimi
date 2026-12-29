@@ -167,6 +167,7 @@ export interface TitleRequest {
   canCancel: boolean
   canWithdraw?: boolean
   canRequest: boolean
+  canJoin?: boolean
   notOutYet: boolean
   wished: boolean
   message: string | null

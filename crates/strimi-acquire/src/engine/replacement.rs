@@ -83,7 +83,7 @@ fn reopen(tx: &Connection, kind: MediaType, id: i64, sn: u32, now: i64) -> Resul
     }
     if kind == MediaType::Tv {
         if tx.execute(
-            "UPDATE acquire_seasons SET status='pending',automatic=0,updated_at=?3,
+            "UPDATE acquire_seasons SET status='pending',automatic=0,refill=1,updated_at=?3,
             next_search=?3,next_check_at=?3,ready_episodes=(SELECT count(*) FROM acquire_files
             WHERE media_type='tv' AND tmdb_id=?1 AND season_number=?2)
             WHERE tmdb_id=?1 AND season_number=?2",

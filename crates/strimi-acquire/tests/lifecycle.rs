@@ -38,6 +38,7 @@ struct Mock {
     fail_language: Arc<AtomicBool>,
     frontier: Arc<AtomicBool>,
     cloud_ready: Arc<AtomicBool>,
+    present: Vec<EpisodeKey>,
 }
 impl Mock {
     async fn new(root: &Path) -> Self {
@@ -54,6 +55,7 @@ impl Mock {
             fail_language: Default::default(),
             frontier: Default::default(),
             cloud_ready: Default::default(),
+            present: vec![],
         };
         let state = service.clone();
         let root = root.to_owned();
@@ -120,6 +122,7 @@ impl Mock {
                         }
                         xml+"</channel></rss>"
                     }
+                    "/overlap"=>format!("<rss><channel><item><title>River.S01E03E04.1080p.WEB-DL.x264</title><guid>overlap</guid><enclosure url='{url}/overlap' length='2147483648'/></item></channel></rss>"),
                     "/usenet"|"/torrent"=>{
                         let tor=uri.path()=="/torrent";
                         let mut xml=String::from("<rss xmlns:x='urn:attr'><channel>");
@@ -145,7 +148,7 @@ impl Mock {
                     },
                     "/api"=>match q["mode"].as_str(){
                         "addurl" if q["name"].ends_with("/bad")=>{status=StatusCode::GONE;String::new()}
-                        "addurl"=>{*state.label.lock().unwrap()=q["nzbname"].clone();json!({"status":true,"nzo_ids":[if q["name"].ends_with('2'){"two"}else if q["name"].ends_with('3'){"three"}else{"one"}]}).to_string()},
+                        "addurl"=>{*state.label.lock().unwrap()=q["nzbname"].clone();json!({"status":true,"nzo_ids":[if q["name"].ends_with('2'){"two"}else if q["name"].ends_with('3'){"three"}else if q["name"].ends_with('4'){"four"}else if q["name"].ends_with('5'){"five"}else{"one"}]}).to_string()},
                         _ if q.get("name").is_some_and(|name|name=="delete") && state.fail_delete.load(Ordering::SeqCst)=>{status=StatusCode::SERVICE_UNAVAILABLE;String::new()}
                         "queue" if !q.contains_key("name")=>json!({"queue":{"slots":[{"nzo_id":"one","filename":state.label.lock().unwrap().clone(),"status":"Paused","labels":["ENCRYPTED"]},{"nzo_id":"two","status":"Downloading"},{"nzo_id":"stale","status":"Paused","fail_message":"Aborted, cannot be completed"}]}}).to_string(),
                         "history" if state.completed.load(Ordering::SeqCst)=>json!({"history":{"slots":[{"nzo_id":"two","status":"Completed","storage":root.join("done/job")}]}}).to_string(),
@@ -243,6 +246,9 @@ impl Metadata for Catalogue {
     }
 }
 impl Library for Mock {
+    fn episodes(&self, id: i64) -> BoxFuture<'_, Result<std::collections::BTreeSet<EpisodeKey>>> {
+        Box::pin(async move { Ok(self.present.iter().copied().filter(|_| id == 10).collect()) })
+    }
     fn disk_usage(&self, _path: &Path) -> Result<strimi_acquire::retention::DiskUsage> {
         strimi_acquire::retention::DiskUsage::new(1024 * GIB, 500 * GIB)
     }
@@ -1537,6 +1543,103 @@ async fn capacity_refusal_precedes_remote_submission() {
         ),
         0
     );
+}
+
+#[tokio::test]
+async fn refill_searches_and_submits_only_missing_identities() {
+    for (library, native, expected) in [
+        (vec![1, 2, 3], vec![], vec![4, 5]),
+        (vec![1, 3], vec![], vec![2]),
+        (vec![1, 3], vec![2, 3], vec![4, 5]),
+    ] {
+        let dir = tempdir().unwrap();
+        let mut m = Mock::new(dir.path()).await;
+        m.present = library
+            .into_iter()
+            .map(|ep| (1, ep))
+            .chain([(2, 4)])
+            .collect();
+        let mut cfg = m.config(dir.path());
+        cfg.feeds.truncate(1);
+        let mut engine =
+            AcquireEngine::new(Connection::open_in_memory().unwrap(), cfg, River, m.clone())
+                .unwrap();
+        for ep in native {
+            engine
+                .connection()
+                .execute(
+                    "INSERT INTO acquire_files VALUES('tv',10,1,?,'existing',4)",
+                    [ep],
+                )
+                .unwrap();
+        }
+        engine.request_tv(10, &[1], "viewer").await.unwrap();
+        let report = engine.tick().await.unwrap();
+        assert_eq!(report.submitted, expected.len(), "{report:?}");
+        if expected == [2] {
+            // After filling the hole, the next two targets must skip E03.
+            fs::write(dir.path().join("done/job/River.S01E02.mkv"), VIDEO).unwrap();
+            m.completed.store(true, Ordering::SeqCst);
+            let report = engine.tick().await.unwrap();
+            assert_eq!(report.imported, 1, "{report:?}");
+            assert_eq!(report.submitted, 2, "{report:?}");
+        }
+        let searches: Vec<u32> = m
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|url| url.starts_with("/usenet?"))
+            .map(|url| {
+                url::form_urlencoded::parse(url.split_once('?').unwrap().1.as_bytes())
+                    .find(|(k, _)| k == "ep")
+                    .unwrap()
+                    .1
+                    .parse()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(
+            searches,
+            if expected == [2] {
+                vec![2, 4, 5]
+            } else {
+                expected
+            }
+        );
+        let submitted = engine
+            .connection()
+            .prepare("SELECT episode_number FROM acquire_transfers ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get::<_, u32>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(submitted, searches);
+        assert_eq!(
+            scalar::<i64>(
+                engine.connection(),
+                "SELECT ready_episodes FROM acquire_seasons"
+            ),
+            3
+        );
+    }
+}
+
+#[tokio::test]
+async fn refill_rejects_a_double_episode_that_overlaps_the_library() {
+    let dir = tempdir().unwrap();
+    let mut m = Mock::new(dir.path()).await;
+    m.present = vec![(1, 1), (1, 2), (1, 3)];
+    let mut cfg = m.config(dir.path());
+    cfg.feeds.truncate(1);
+    cfg.feeds[0].url = format!("{}/overlap", m.base).parse().unwrap();
+    let mut engine =
+        AcquireEngine::new(Connection::open_in_memory().unwrap(), cfg, River, m.clone()).unwrap();
+    engine.request_tv(10, &[1], "viewer").await.unwrap();
+    assert_eq!(engine.tick().await.unwrap().submitted, 0);
+    assert_eq!(m.hits("ep=4"), 1);
+    assert_eq!(m.hits("mode=addurl"), 0);
 }
 
 struct River;

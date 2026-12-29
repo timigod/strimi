@@ -125,6 +125,8 @@ pub struct Order {
     status: i64,
     requested_at: i64,
     pub seasons: BTreeSet<i64>,
+    pub(crate) refilling: bool,
+    pub(crate) publishing: bool,
     transfers: Vec<Transfer>,
 }
 
@@ -735,6 +737,7 @@ impl Desk {
         let facts = Facts {
             media_type: title.media_type,
             failed: order.is_some_and(|order| order.failed),
+            refilling: order.is_some_and(|order| order.refilling),
             available: order.is_some_and(|order| order.status == AVAILABLE),
             // A different season may be watchable while this request is still empty.
             watchable: watchable && (title.is_movie() || total == 0 || done > 0),
@@ -1037,8 +1040,15 @@ impl App {
         } else {
             self.requests.is_some()
         };
+        let can_join = member
+            && enabled
+            && !desk.is_theirs(&session.user_id, title)
+            && standing
+                .as_ref()
+                .is_some_and(|s| joinable(desk, title, s, shelf));
         let mut result = json!({
             "phase": phase,
+            "canJoin": can_join,
             "progress": standing.as_ref().and_then(|standing| standing.progress.percent),
             "done": standing.as_ref().map(|standing| standing.done),
             "total": standing.as_ref().map(|standing| standing.total),
@@ -1071,11 +1081,20 @@ pub(crate) fn can_retry(standing: &Standing) -> bool {
     ) || missing
 }
 
-fn pending_refill(desk: &Desk, title: Title, standing: &Standing) -> bool {
-    desk.board.native
-        && !title.is_movie()
+/// Existing playback and unfinished work can coexist. All actions use the
+/// same scope and completion check, including when a viewer already has a file.
+fn pending_request(desk: &Desk, title: Title, standing: &Standing, shelf: &Shelf) -> bool {
+    shelf.complete
+        && desk.complete(title)
         && standing.progress.phase != Phase::Ready
-        && standing.done < standing.total
+        && (desk.board.native && !title.is_movie() && standing.done < standing.total
+            || standing.done == 0 && !shelf.is_watchable(title))
+}
+
+fn joinable(desk: &Desk, title: Title, standing: &Standing, shelf: &Shelf) -> bool {
+    pending_request(desk, title, standing, shelf)
+        && !matches!(standing.progress.phase, Phase::Upcoming | Phase::Failed)
+        && !desk.order(title).is_some_and(|order| order.publishing)
 }
 
 fn can_withdraw(
@@ -1085,12 +1104,7 @@ fn can_withdraw(
     standing: &Standing,
     shelf: &Shelf,
 ) -> bool {
-    desk.shared_by(session, title)
-        && shelf.complete
-        && desk.complete(title)
-        && standing.progress.phase != Phase::Ready
-        && (pending_refill(desk, title, standing)
-            || standing.done == 0 && !shelf.is_watchable(title))
+    desk.shared_by(session, title) && pending_request(desk, title, standing, shelf)
 }
 
 fn can_cancel(
@@ -1100,13 +1114,9 @@ fn can_cancel(
     standing: &Standing,
     shelf: &Shelf,
 ) -> bool {
-    shelf.complete
-        && desk.complete(title)
-        && standing.progress.phase != Phase::Ready
-        && (pending_refill(desk, title, standing)
-            || standing.done == 0
-                && standing.progress.percent != Some(100)
-                && !shelf.is_watchable(title))
+    pending_request(desk, title, standing, shelf)
+        && !desk.order(title).is_some_and(|order| order.publishing)
+        && (desk.board.native || standing.progress.percent != Some(100))
         && desk.may_cancel(session, title)
 }
 
@@ -1190,6 +1200,8 @@ pub struct Asked {
     tmdb_id: i64,
     /// Left out for every season there is.
     seasons: Option<Vec<i64>>,
+    #[serde(default)]
+    join: bool,
 }
 
 pub async fn create(
@@ -1212,7 +1224,7 @@ pub async fn create(
         }
     }
     // A browser that goes away does not leave half a request behind.
-    App::to_the_end(async move { ask_for(&app, &session, title, seasons).await }).await
+    App::to_the_end(async move { ask_for(&app, &session, title, seasons, body.join).await }).await
 }
 
 async fn ask_for(
@@ -1220,6 +1232,7 @@ async fn ask_for(
     session: &Session,
     title: Title,
     seasons: Option<Vec<i64>>,
+    join: bool,
 ) -> Result<Response> {
     let viewer = app.viewer(session)?;
     let mut detail = match &app.catalog {
@@ -1240,7 +1253,14 @@ async fn ask_for(
     if let Some(detail) = &mut detail {
         detail.here = app.seasons_here(&viewer, title, &shelf).await;
     }
-    if is_all_here(title, detail.as_ref(), seasons.as_deref(), &shelf, &desk) {
+    let standing = desk.standing(title, &shelf, detail.as_ref().map(|d| &d.brief));
+    let pending_work = standing
+        .as_ref()
+        .filter(|s| joinable(&desk, title, s, &shelf));
+    if join && (pending_work.is_none() || app.acquire.is_none() && app.requests.is_none()) {
+        return Err(NOT_ASKED);
+    }
+    if !join && is_all_here(title, detail.as_ref(), seasons.as_deref(), &shelf, &desk) {
         let answer = json!({ "ok": true, "phase": Phase::Ready });
         return Ok(Json(answer).into_response());
     }
@@ -1295,16 +1315,23 @@ async fn ask_for(
         expected,
     };
     let save = pending.clone();
-    let external = app.acquire.is_some() || app.requests.is_some();
+    // Joining changes personal ownership and alerts only. Never open extra
+    // seasons or reset the search clock of a job already in progress.
+    let external = !join && (app.acquire.is_some() || app.requests.is_some());
     let retry = app.db.write(move |db| save.record(db, external)).await?;
     app.forget_board();
     if external {
         pending
-            .send(app, retry.then_some(desk.board.as_ref()))
+            .send(
+                app,
+                (retry || pending_work.is_some()).then_some(desk.board.as_ref()),
+            )
             .await?;
     }
     let brief = detail.as_ref().map(|detail| &detail.brief);
-    let phase = if brief.and_then(Brief::is_out) == Some(false) {
+    let phase = if let Some(work) = pending_work.filter(|_| join) {
+        work.progress.phase
+    } else if brief.and_then(Brief::is_out) == Some(false) {
         Phase::Upcoming
     } else if app.requests.is_none() && app.acquire.is_none() {
         Phase::Waiting
@@ -1730,8 +1757,7 @@ pub async fn cancel(
         let fetched = desk.film(title).is_some() || desk.show(title).is_some();
         // Nobody else can say whether there are files, so this has to do.
         let said_here = !fetched && matches!(status, Some(PARTIAL | AVAILABLE));
-        if (shelf.is_watchable(title) || said_here)
-            && !standing.as_ref().is_some_and(|s| pending_refill(&desk, title, s)) {
+        if said_here || !standing.as_ref().is_some_and(|s| can_cancel(&desk, &session, title, s, &shelf)) {
             return Err(ALREADY_HERE);
         }
         if let Some(native) = &app.acquire {

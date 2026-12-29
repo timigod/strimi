@@ -64,7 +64,7 @@ function Request(props: { item: Tracked }): JSX.Element {
   const to = () => routeOf(props.item)
   const words = createMemo((): string => {
     const { phase, message, itemId, mediaType, done, total, secondsLeft, released } = props.item
-    if (itemId && mediaType === 'tv' && done > 0 && done < total) return `Ready · ${done} of ${total} episodes`
+    if (itemId && mediaType === 'tv' && done > 0 && done < total) return `${phase === 'ready' ? 'Ready' : message} · ${done} of ${total} episodes`
     if (phase === 'ready') return 'Ready to watch'
     if (phase === 'downloading' && secondsLeft) return `About ${lengthOf(secondsLeft / 60)} left`
     if (phase === 'upcoming' && released) return `Not out yet · ${dayWords(released, today())}`
@@ -97,9 +97,9 @@ function Request(props: { item: Tracked }): JSX.Element {
       <Show when={props.item.canWithdraw && !props.item.canCancel}>
         <div class="request-do"><button class="button" type="button" disabled={busy()} onClick={act('/requests/cancel', 'You left the request')}>Leave request</button></div>
       </Show>
-      <Show when={!props.item.itemId && props.item.canRetry}>
+      <Show when={props.item.canRetry || (props.item.itemId && props.item.canCancel)}>
         <div class="request-do">
-          <button class="button" type="button" disabled={busy()} onClick={act('/requests/retry', 'Looking for it again')}><Again /> Check again</button>
+          <Show when={props.item.canRetry}><button class="button" type="button" disabled={busy()} onClick={act('/requests/retry', 'Looking for it again')}><Again /> Check again</button></Show>
           <Show when={props.item.canCancel}><button class="button" type="button" disabled={busy()} aria-label={`Cancel request for ${props.item.title}`} onClick={act('/requests/cancel', 'Request cancelled')}><Close /> Cancel request</button></Show>
         </div>
       </Show>

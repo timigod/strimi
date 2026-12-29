@@ -72,6 +72,27 @@ pub struct Inventory {
     pub intents: Intents,
 }
 pub trait Library {
+    /// Playable identities, including files this worker did not import. This
+    /// is evidence of presence only, never permission to replace or delete.
+    fn episodes(&self, id: i64) -> BoxFuture<'_, Result<BTreeSet<EpisodeKey>>> {
+        let inventory = self.inventory();
+        Box::pin(async move {
+            let mut present = BTreeSet::new();
+            if let Some(inv) = inventory.await? {
+                for show in inv.shows.into_iter().filter(|s| s.tmdb_id == id) {
+                    for (sn, season) in show.seasons {
+                        present.extend(
+                            season
+                                .episodes
+                                .into_iter()
+                                .filter_map(|(ep, (_, here))| here.then_some((sn, ep))),
+                        );
+                    }
+                }
+            }
+            Ok(present)
+        })
+    }
     /// Available and total space for the volume holding `path`.
     fn disk_usage(&self, path: &std::path::Path) -> Result<retention::DiskUsage> {
         retention::disk_usage(path)
@@ -205,6 +226,7 @@ struct Search {
     automatic: bool,
     lead: bool,
     lookahead: Option<u32>,
+    missing: BTreeSet<u32>,
 }
 impl Search {
     fn ep(&self) -> Option<u32> {
@@ -275,6 +297,25 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
         }
         Ok(title)
     }
+    async fn present(&self, id: i64) -> Result<BTreeSet<EpisodeKey>> {
+        let mut present = self.library.episodes(id).await?;
+        // The importer can already see its own published files on disk
+        // before the media server confirms them. They are still busy.
+        for job in self.jobs()?.into_iter().filter(|j| {
+            j.kind == MediaType::Tv
+                && j.tmdb == id
+                && matches!(j.status.as_str(), "verifying" | "mismatch")
+        }) {
+            for ep in job.episodes {
+                present.remove(&(job.sn, ep));
+            }
+        }
+        let mut stmt = self.db.prepare("SELECT season_number,episode_number FROM acquire_files WHERE media_type='tv' AND tmdb_id=?")?;
+        for row in stmt.query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))? {
+            present.insert(row?);
+        }
+        Ok(present)
+    }
     pub async fn request_movie(&mut self, id: i64, by: &str) -> Result<()> {
         self.request(MediaType::Movie, id, &[], by, false).await
     }
@@ -291,6 +332,11 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
         automatic: bool,
     ) -> Result<()> {
         let title = self.lookup(kind, id).await?;
+        let present = if kind == MediaType::Tv {
+            self.present(id).await?
+        } else {
+            BTreeSet::new()
+        };
         let t = &title.target;
         let now = (self.clock)();
         let tx = self.db.transaction()?;
@@ -314,10 +360,16 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
                 .filter(|s| seasons.is_empty() || seasons.contains(&s.number))
             {
                 let sn = s.number;
-                tx.execute("INSERT INTO acquire_seasons(tmdb_id,season_number,status,total_episodes,aired_episodes,updated_at,automatic)
-                 VALUES(?1,?2,'pending',?3,?4,?5,?6) ON CONFLICT(tmdb_id,season_number) DO UPDATE SET
-                 status='pending',automatic=?6,updated_at=?5,next_search=0,next_check_at=0,total_episodes=?3,aired_episodes=?4",
-                 params![id,sn,s.episodes,title.aired(sn,now).len() as i64,now,automatic])?;
+                let aired = title.aired(sn, now);
+                let owned = aired
+                    .iter()
+                    .filter(|&&ep| present.contains(&(sn, ep)))
+                    .count();
+                tx.execute("INSERT INTO acquire_seasons(tmdb_id,season_number,status,total_episodes,aired_episodes,updated_at,automatic,ready_episodes,refill)
+                 VALUES(?1,?2,'pending',?3,?4,?5,?6,?7,?8) ON CONFLICT(tmdb_id,season_number) DO UPDATE SET
+                 status='pending',automatic=?6,updated_at=?5,next_search=0,next_check_at=0,total_episodes=?3,aired_episodes=?4,
+                 ready_episodes=?7,refill=?8",
+                 params![id,sn,s.episodes,aired.len() as i64,now,automatic,owned as i64,!automatic && owned>0 && owned<aired.len()])?;
                 tx.execute(
                     "DELETE FROM acquire_evictions WHERE kind='tv' AND title=? AND season=?",
                     params![id, sn],
@@ -387,9 +439,9 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
             if status == "cancelled" {
                 tx.execute(
                     "UPDATE acquire_seasons SET status='partial'
-                    WHERE tmdb_id=?1 AND status='cancelled' AND EXISTS (
+                    WHERE tmdb_id=?1 AND status='cancelled' AND (ready_episodes>0 OR EXISTS (
                       SELECT 1 FROM acquire_files f WHERE f.media_type='tv' AND f.tmdb_id=?1
-                      AND f.season_number=acquire_seasons.season_number)",
+                      AND f.season_number=acquire_seasons.season_number))",
                     [id],
                 )?;
                 for sn in occupied {
@@ -802,10 +854,18 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
                         automatic: false,
                         lead: false,
                         lookahead: None,
+                        missing: BTreeSet::new(),
                     });
                 }
                 continue;
             }
+            let present = match self.present(id).await {
+                Ok(episodes) => episodes,
+                Err(e) => {
+                    report.errors.push(e);
+                    continue;
+                }
+            };
             let seasons=self.db.prepare("SELECT season_number,automatic,max(next_search,next_check_at) FROM acquire_seasons WHERE tmdb_id=? AND status IN ('pending','ready','active','scheduled') ORDER BY automatic,season_number")?
                 .query_map([id],|r|Ok((r.get::<_,u32>(0)?,r.get::<_,bool>(1)?,r.get::<_,i64>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
             for (index, (sn, automatic, due)) in seasons.into_iter().enumerate() {
@@ -814,8 +874,7 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
                 }
                 let aired = title.aired(sn, now);
 
-                let ready=self.db.prepare("SELECT episode_number FROM acquire_files WHERE media_type='tv' AND tmdb_id=? AND season_number=?")?
-                    .query_map(params![id,sn],|r|r.get::<_,u32>(0))?.collect::<rusqlite::Result<BTreeSet<_>>>()?;
+                let ready = |ep: &u32| present.contains(&(sn, *ep));
                 let busy: BTreeSet<_> = active
                     .iter()
                     .filter(|j| j.sn == sn)
@@ -824,14 +883,14 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
                 let missing: Vec<_> = aired
                     .iter()
                     .copied()
-                    .filter(|e| !ready.contains(e) && !busy.contains(e))
+                    .filter(|e| !ready(e) && !busy.contains(e))
                     .collect();
-                let owned = aired.iter().filter(|e| ready.contains(e)).count();
+                let owned = aired.iter().filter(|e| ready(e)).count();
                 let state = if aired.is_empty() {
                     "scheduled"
                 } else if owned == aired.len() {
                     "ready"
-                } else if aired.iter().any(|e| busy.contains(e) && !ready.contains(e)) {
+                } else if aired.iter().any(|e| busy.contains(e) && !ready(e)) {
                     "active"
                 } else {
                     "pending"
@@ -847,7 +906,8 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
                 } else {
                     now + 60
                 };
-                self.db.execute("UPDATE acquire_seasons SET status=?,aired_episodes=?,ready_episodes=?,total_episodes=?,next_check_at=?,active_job_id=? WHERE tmdb_id=? AND season_number=?",
+                self.db.execute("UPDATE acquire_seasons SET status=?,aired_episodes=?,ready_episodes=?,total_episodes=?,next_check_at=?,active_job_id=?,
+                    refill=CASE WHEN ?1='ready' THEN 0 ELSE refill END WHERE tmdb_id=? AND season_number=?",
                     params![state,aired.len() as i64,owned as i64,title.air_times.keys().filter(|k|k.0==sn && k.1>0).count() as i64,next,active.iter().find(|j|j.sn==sn).map(|j|j.id),id,sn])?;
                 if missing.is_empty()
                     || automatic
@@ -866,11 +926,12 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
                         automatic,
                         lead,
                         lookahead,
+                        missing: missing.iter().copied().collect(),
                     });
                 };
                 // Find the frontier before subtracting busy work. A transfer in
                 // flight permits just its immediate neighbour, never the next hole.
-                let Some(&front) = aired.iter().find(|e| !ready.contains(e)) else {
+                let Some(&front) = aired.iter().find(|e| !ready(e)) else {
                     continue;
                 };
                 let lookahead = busy.contains(&front);
@@ -901,7 +962,7 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
                     push(
                         Wanted::Season {
                             season: sn,
-                            episodes: missing,
+                            episodes: missing.clone(),
                         },
                         false,
                         None,
@@ -918,7 +979,7 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
     }
     fn schedule_tv(&self, id: i64) -> Result<()> {
         self.db.execute("UPDATE acquire_titles SET next_check_at=coalesce((SELECT min(max(next_search,next_check_at)) FROM acquire_seasons WHERE tmdb_id=?1 AND status IN ('pending','ready','active','scheduled')),9223372036854775807),
-            status=CASE WHEN EXISTS(SELECT 1 FROM acquire_files WHERE media_type='tv' AND tmdb_id=?1) THEN 'ready'
+            status=CASE WHEN EXISTS(SELECT 1 FROM acquire_seasons WHERE tmdb_id=?1 AND ready_episodes>0) THEN 'ready'
             WHEN EXISTS(SELECT 1 FROM acquire_seasons WHERE tmdb_id=?1 AND status IN ('pending','active')) THEN 'pending'
             ELSE 'scheduled' END WHERE media_type='tv' AND tmdb_id=?1 AND status IN ('pending','ready','scheduled')",[id])?;
         Ok(())
@@ -955,7 +1016,18 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
                 }
         };
         outcome.releases.retain(eligible);
-        let mut ranked = rank_releases(&outcome.releases, t);
+        // A matching pack or double episode may also include a file the
+        // viewer already has. Reject it before deciding whether to fall back.
+        let candidates = |outcome: &SearchOutcome, target: &Target| {
+            let mut ranked = rank_releases(&outcome.releases, target);
+            ranked.retain(|c| {
+                c.episodes
+                    .iter()
+                    .all(|(sn, ep)| *sn == s.sn && s.missing.contains(ep))
+            });
+            ranked
+        };
+        let mut ranked = candidates(&outcome, t);
         if ranked.is_empty() && !s.lead {
             let words = if s.sn == 0 {
                 t.title.clone()
@@ -965,7 +1037,7 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
             let raw = self.feeds.search_raw(Some(s.kind), &words).await;
             outcome.merge(raw);
             outcome.releases.retain(eligible);
-            ranked = rank_releases(&outcome.releases, t);
+            ranked = candidates(&outcome, t);
         }
         if ranked.is_empty()
             && let Wanted::Season { episodes, .. } = &t.wanted
@@ -984,7 +1056,7 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
                     .await;
                 outcome.merge(answer);
                 outcome.releases.retain(eligible);
-                ranked = rank_releases(&outcome.releases, &single);
+                ranked = candidates(&outcome, &single);
             }
         }
         let ep = match &t.wanted {

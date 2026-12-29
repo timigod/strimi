@@ -489,6 +489,7 @@ fn season_episode_progress_key_distinguishes_s1e1_and_s2e1() {
         state: State::Downloading,
     };
     let facts = Facts {
+        refilling: false,
         media_type: MediaType::Tv,
         failed: false,
         available: false,
@@ -507,7 +508,7 @@ fn movie(id: i64) -> Value {
 #[tokio::test]
 async fn shared_unfindable_request_personal_withdraw_frees_quota() {
     let w = World::full().await;
-    let [_, ada, ben] = w.people().await;
+    let [owner, ada, ben] = w.people().await;
     for id in 1..=6 {
         w.stand.answer(
             &format!("GET /seerr/api/v1/movie/{id}"),
@@ -519,7 +520,30 @@ async fn shared_unfindable_request_personal_withdraw_frees_quota() {
     for id in 1..=5 {
         assert_eq!(ada.post("/api/requests", movie(id)).await.0, 201);
     }
-    assert_eq!(ben.post("/api/requests", movie(1)).await.0, 201);
+    let join = |id| json!({"mediaType":"movie","tmdbId":id,"join":true});
+    assert_eq!(
+        ada.ok("/api/catalog/movie/1").await["request"]["canJoin"],
+        false
+    );
+    let page = ben.ok("/api/catalog/movie/1").await;
+    assert_eq!(page["request"]["canJoin"], true);
+    assert!(page["addedBy"].is_null());
+    assert_eq!(ben.post("/api/requests", join(1)).await.0, 201);
+    assert_eq!(w.stand.calls_to("POST /seerr/api/v1/request").len(), 5);
+    let shared = ben.ok("/api/catalog/movie/1").await;
+    assert_eq!(shared["request"]["canWithdraw"], true);
+    assert!(shared["addedBy"].is_null());
+    w.run("UPDATE users SET is_admin=1 WHERE name='Ben'");
+    assert!(ben.ok("/api/catalog/movie/1").await["addedBy"].is_null());
+    let page = owner.ok("/api/catalog/movie/1").await;
+    let mut names: Vec<_> = page["addedBy"].as_str().unwrap().split(", ").collect();
+    names.sort_unstable();
+    assert_eq!(names, ["Ada", "Ben"]);
+    assert_eq!(ben.post("/api/requests", movie(6)).await.0, 201);
+    assert_eq!(
+        ada.post("/api/requests", join(6)).await.1["code"],
+        "unwatched_limit"
+    );
     assert_eq!(ada.post("/api/requests", movie(6)).await.0, 409);
     let request = &ada.ok("/api/catalog/movie/1").await["request"];
     assert_eq!(request["canWithdraw"], true);
@@ -529,7 +553,12 @@ async fn shared_unfindable_request_personal_withdraw_frees_quota() {
         true
     );
     assert_eq!(ada.ok("/api/requests/activity").await["unwatchedCount"], 4);
-    assert_eq!(ben.ok("/api/requests/activity").await["unwatchedCount"], 1);
+    assert_eq!(ben.ok("/api/requests/activity").await["unwatchedCount"], 2);
+    let page = ben.ok("/api/catalog/movie/1").await;
+    assert_eq!(page["request"]["canCancel"], true);
+    assert_eq!(page["request"]["wished"], true);
+    assert_eq!(page["request"]["canJoin"], false);
+    assert!(page["addedBy"].is_null());
     assert_eq!(ada.post("/api/requests", movie(6)).await.0, 201);
     assert_eq!(
         w.one::<String>(
@@ -650,8 +679,79 @@ async fn local_web_lease_protects_movie_until_stopped_even_without_upstream_play
 
 #[tokio::test]
 async fn native_refill_preserves_playable_episodes_through_withdrawal_and_cancel() {
+    for indexed in [false, true] {
+        for downloading in [false, true] {
+            refill(indexed, downloading).await;
+        }
+    }
+}
+
+async fn refill(indexed: bool, downloading: bool) {
+    use std::sync::{Arc, Mutex};
     let d = tempfile::tempdir().unwrap();
-    let w = native(d.path()).await;
+    let root = d.path();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let url = base.clone();
+    let searches = Arc::new(Mutex::new(vec![]));
+    let log = searches.clone();
+    let deletes = Arc::new(Mutex::new(std::collections::BTreeSet::new()));
+    let stopped = deletes.clone();
+    let feed = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+        let (log, stopped, url) = (log.clone(), stopped.clone(), url.clone());
+        async move {
+            let q: std::collections::HashMap<_, _> =
+                url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
+                    .into_owned()
+                    .collect();
+            if uri.path() == "/feed" {
+                let Some(ep) = q.get("ep") else {
+                    return "<rss><channel/></rss>".to_owned();
+                };
+                log.lock().unwrap().push(ep.clone());
+                if !downloading {
+                    return "<rss><channel/></rss>".to_owned();
+                }
+                return format!(
+                    "<rss><channel><item><title>River.S01E{ep:0>2}.1080p.WEB-DL.x264</title>\
+                    <guid>item{ep}</guid><enclosure url='{url}/{ep}' length='1073741824'/>\
+                    </item></channel></rss>"
+                );
+            }
+            if q.get("name").is_some_and(|v| v == "delete") {
+                stopped.lock().unwrap().insert(q["value"].clone());
+                return json!({"status":true}).to_string();
+            }
+            match q["mode"].as_str() {
+                "addurl" => {
+                    json!({"status":true,"nzo_ids":[q["name"].split('/').next_back().unwrap()]})
+                }
+                "queue" => json!({"queue":{"slots":[
+                    {"nzo_id":"4","status":"Downloading"},
+                    {"nzo_id":"5","status":"Downloading"}
+                ]}}),
+                "history" => json!({"history":{"slots":[]}}),
+                _ => json!({"status":true}),
+            }
+            .to_string()
+        }
+    });
+    tokio::spawn(async move { axum::serve(listener, feed).await.unwrap() });
+    fs::create_dir_all(root.join("done")).unwrap();
+    let config = json!({
+        "roots": {
+            "movies_dir":root.join("movies"),
+            "tv_dir":root.join("tv"),
+            "staging_dir":root.join("stage")
+        },
+        "feeds":[{"id":"a","name":"A","protocol":"newznab","url":format!("{base}/feed")}],
+        "sabnzbd":{"url":base,"api_key":"test","complete_dir":root.join("done"),"min_free_gib":0}
+    });
+    let w = World::with(|c, around| {
+        around.tmdb(&mut c.services);
+        c.acquire = Some(strimi_acquire::AcquireConfig::from_json(&config.to_string()).unwrap());
+    })
+    .await;
     let [owner, ada, ben] = w.people().await;
     let mut rows = show("river", "River", 10, 1, 3);
     let paths: Vec<_> = (1..=3)
@@ -663,6 +763,31 @@ async fn native_refill_preserves_playable_episodes_through_withdrawal_and_cancel
     for (row, path) in rows[2..].iter_mut().zip(&paths) {
         *row = disk_item(row.clone(), path);
     }
+    let db = Connection::open(w.app.config.data_dir.join("acquire.db")).unwrap();
+    if indexed {
+        for (i, path) in paths.iter().enumerate() {
+            db.execute(
+                "INSERT INTO acquire_files VALUES('tv',10,1,?,?,4)",
+                params![i as i64 + 1, path.to_str()],
+            )
+            .unwrap();
+        }
+    }
+    w.stand.answer(
+        &format!("GET /jf/Users/{ADA}/Items/river-e1"),
+        200,
+        rows[2].clone(),
+    );
+    w.stand.answer(
+        "POST /jf/Items/river-e1/PlaybackInfo",
+        200,
+        json!({"MediaSources":[{"Id":"video","RunTimeTicks":world::HOUR}]}),
+    );
+    w.stand.answer(
+        "GET /jf/Videos/river-e1/master.m3u8",
+        200,
+        json!("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1024,CODECS=\"avc1,mp4a\"\nmain.m3u8\n"),
+    );
     w.stand.add(rows);
     w.stand.answer(
         "GET /tmdb/tv/10",
@@ -686,6 +811,9 @@ async fn native_refill_preserves_playable_episodes_through_withdrawal_and_cancel
     let cancel = "/api/requests/cancel";
     let title = json!({"mediaType":"tv","tmdbId":10});
     let season = |sn| json!({"mediaType":"tv","tmdbId":10,"seasons":[sn]});
+    let (status, lease) = ada.post(LEASE, json!({"itemId":"river-e1"})).await;
+    assert_eq!(status, 201, "{lease}");
+    assert!(master(&ada, &lease).await.starts_with("#EXTM3U"));
     let (status, answer) = ada.post(ask, season(1)).await;
     assert_eq!(status, 201, "{answer}");
     assert_eq!(
@@ -698,18 +826,64 @@ async fn native_refill_preserves_playable_episodes_through_withdrawal_and_cancel
     assert_eq!(first["availableCount"], 3);
     assert_eq!(first["readyEpisodes"], 3);
     assert_eq!(first["refilling"], true);
+    assert_eq!(
+        page["request"]["phase"],
+        if downloading {
+            "downloading"
+        } else {
+            "searching"
+        },
+        "{page}"
+    );
+    assert_eq!(page["request"]["done"], 3);
+    let jobs = || {
+        db.query_row(
+            "SELECT count(*) FROM acquire_transfers WHERE status IN ('queued','downloading')",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap()
+    };
+    let expected = if downloading { 2 } else { 0 };
+    assert_eq!(jobs(), expected);
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM acquire_files", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        if indexed { 3 } else { 0 }
+    );
+    let searched = searches.lock().unwrap().clone();
+    if downloading {
+        assert_eq!(searched, ["4", "5"]);
+    } else {
+        // The forced tick can retry the first hole after an empty answer.
+        assert!(!searched.is_empty() && searched.iter().all(|n| n == "4"));
+    }
+    assert_eq!(ben.ok(hub).await["request"]["canJoin"], true);
     assert_eq!(page["request"]["canCancel"], true);
     assert_eq!(ben.post(ask, season(1)).await.0, 201);
     let shared = ada.ok(hub).await;
     assert_eq!(shared["request"]["canWithdraw"], true);
     assert_eq!(shared["request"]["canCancel"], false);
-    assert_eq!(ada.post(cancel, title.clone()).await.1["withdrawn"], true);
+    let (code, reply) = ada.post(cancel, title.clone()).await;
+    assert_eq!(code, 200, "{reply}");
+    assert_eq!(reply["withdrawn"], true);
+    assert_eq!(ada.ok("/api/requests/activity").await["unwatchedCount"], 0);
+    assert_eq!(jobs(), expected);
+    assert!(master(&ada, &lease).await.starts_with("#EXTM3U"));
+    assert!(deletes.lock().unwrap().is_empty());
     assert_eq!(ben.ok(hub).await["request"]["canCancel"], true);
     assert_eq!(ben.post(cancel, title.clone()).await.0, 200);
+    assert_eq!(
+        owner.post("/api/admin/acquire/tick", json!({})).await.0,
+        200
+    );
+    assert_eq!(jobs(), 0);
+    assert_eq!(deletes.lock().unwrap().len(), expected as usize);
+    assert!(master(&ada, &lease).await.starts_with("#EXTM3U"));
     let after = ben.ok(hub).await;
     assert!(after["request"]["phase"].is_null(), "{after}");
     assert_eq!(after["library"]["seasons"][0]["availableCount"], 3);
-    let db = Connection::open(w.app.config.data_dir.join("acquire.db")).unwrap();
     assert_eq!(
         db.query_row("SELECT status FROM acquire_titles", [], |r| r
             .get::<_, String>(0))
@@ -1028,4 +1202,56 @@ async fn public_invite_redirect_preserves_safe_next_and_drops_external_targets()
             .and_then(|v| v.to_str().ok()),
         Some("/app/invite/validtoken123")
     );
+}
+
+#[tokio::test]
+async fn refill_unions_library_ranges_tagged_files_and_native_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let w = native(dir.path()).await;
+    let [owner, ada, ben] = w.people().await;
+    let mut rows = show("river", "River", 10, 1, 1);
+    rows[2]["IndexNumberEnd"] = json!(2);
+    w.stand.add(rows);
+    let folder = dir.path().join("tv/River [tmdbid-10]/Season 01");
+    fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("River [tmdbid-10] - S01E03E04.mkv");
+    fs::write(&path, b"pair").unwrap();
+    let db = Connection::open(w.app.config.data_dir.join("acquire.db")).unwrap();
+    db.execute_batch(
+        "INSERT INTO acquire_files VALUES('tv',10,1,4,'pair',4),('tv',10,1,6,'legacy',4)",
+    )
+    .unwrap();
+    w.stand.answer(
+        "GET /tmdb/tv/10",
+        200,
+        json!({
+            "id":10,"name":"River","first_air_date":"2020-01-01",
+            "seasons":[{"season_number":1,"episode_count":8,"air_date":"2020-01-01"}]
+        }),
+    );
+    let episodes: Vec<_> = (1..=8)
+        .map(|ep| json!({"id":100+ep,"episode_number":ep,"air_date":"2020-01-01"}))
+        .collect();
+    w.stand.answer(
+        "GET /tmdb/tv/10/season/1",
+        200,
+        json!({"episodes":episodes}),
+    );
+    let request = json!({"mediaType":"tv","tmdbId":10,"seasons":[1]});
+    assert_eq!(ada.post("/api/requests", request).await.0, 201);
+    assert_eq!(
+        owner.post("/api/admin/acquire/tick", json!({})).await.0,
+        200
+    );
+    let page = ben.ok("/api/catalog/tv/10").await;
+    assert_eq!(page["request"]["done"], 5, "{page}");
+    assert_eq!(page["request"]["canJoin"], true);
+    assert_eq!(page["request"]["canCancel"], false);
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM acquire_files", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+    assert_eq!(fs::read(path).unwrap(), b"pair");
 }

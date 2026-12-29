@@ -16,92 +16,92 @@
       "failed": 0
     },
     "browser": {
-      "passed": 1573,
+      "passed": 1603,
       "failed": 0
     }
   },
   "shellGzipBytes": {
-    "total": 24796,
+    "total": 24803,
     "budget": 25600,
     "files": {
       "index.html": 415,
       "theme.js": 408,
-      "assets/index.js": 20521,
+      "assets/index.js": 20528,
       "assets/index.css": 3452
     }
   },
   "laterGzipBytes": {
     "assets/abr.js": 1072,
-    "assets/add-device.js": 755,
-    "assets/alerts.js": 772,
+    "assets/add-device.js": 754,
+    "assets/alerts.js": 775,
     "assets/archivo.woff2": 90152,
+    "assets/browse.js": 2226,
     "assets/browse.css": 427,
-    "assets/browse.js": 2221,
-    "assets/cards.js": 2751,
+    "assets/cards.js": 2753,
     "assets/connect.css": 2010,
-    "assets/connect.js": 6975,
+    "assets/connect.js": 6978,
     "assets/controls.css": 2409,
-    "assets/controls.js": 6534,
-    "assets/data.js": 882,
-    "assets/devices.js": 488,
+    "assets/controls.js": 6536,
+    "assets/data.js": 885,
+    "assets/devices.js": 490,
     "assets/dialog.css": 535,
-    "assets/dialog.js": 477,
-    "assets/diary-entry.js": 2473,
+    "assets/dialog.js": 479,
+    "assets/diary-entry.js": 2475,
     "assets/diary-entry.css": 534,
-    "assets/finished.js": 326,
+    "assets/finished.js": 331,
     "assets/guides.js": 149,
     "assets/hls.light.js": 113475,
+    "assets/home.js": 1970,
     "assets/home.css": 393,
-    "assets/home.js": 1968,
-    "assets/icons.js": 1330,
-    "assets/invite.js": 1170,
+    "assets/icons.js": 1332,
+    "assets/invite.js": 1171,
+    "assets/library.js": 4336,
     "assets/library.css": 693,
-    "assets/library.js": 4318,
-    "assets/manage.js": 4065,
     "assets/manage.css": 501,
-    "assets/parts.js": 624,
-    "assets/passkey.js": 992,
-    "assets/play.js": 594,
-    "assets/playback.js": 6566,
-    "assets/qr.js": 3959,
-    "assets/save-passkey.js": 504,
+    "assets/manage.js": 4067,
+    "assets/parts.js": 627,
+    "assets/passkey.js": 995,
+    "assets/play.js": 599,
+    "assets/playback.js": 6571,
+    "assets/qr.js": 3961,
+    "assets/save-passkey.js": 505,
     "assets/save-passkey.css": 238,
-    "assets/share.js": 384,
-    "assets/shelf-grid.js": 966,
-    "assets/styled.js": 4801,
+    "assets/share.js": 387,
+    "assets/shelf-grid.js": 970,
+    "assets/styled.js": 4804,
     "assets/subtitles.css": 603,
-    "assets/subtitles.js": 801,
-    "assets/theatre-host.js": 1591,
+    "assets/subtitles.js": 803,
+    "assets/theatre-host.js": 1594,
     "assets/theatre-host.css": 578,
     "assets/title.css": 2015,
-    "assets/title.js": 7072,
-    "assets/too-many-devices.js": 540,
+    "assets/title.js": 7140,
+    "assets/too-many-devices.js": 539,
     "assets/ui.css": 2620,
     "assets/ui.js": 1087,
-    "assets/video-problem.js": 1561,
+    "assets/video-problem.js": 1563,
     "assets/you.js": 1087,
     "assets/you.css": 760,
-    "assets/you-devices.js": 1933,
-    "assets/you-diary.js": 3109,
-    "assets/you-settings.js": 2043
+    "assets/you-devices.js": 1935,
+    "assets/you-diary.js": 3112,
+    "assets/you-settings.js": 2045
   },
   "server": {
     "coldStartMs": {
-      "median": 62.1,
-      "p95": 169.7,
+      "median": 70.1,
+      "p95": 90.3,
       "runs": 15
     },
-    "binaryMiB": 20.6,
-    "idleRssMiB": 16.4,
+    "binaryMiB": 20.7,
+    "idleRssMiB": 16.8,
     "gate": {
       "requests": 3000,
       "atOnce": 16,
-      "medianMs": 8,
-      "p95Ms": 17.17,
-      "perSecond": 1759
+      "medianMs": 9.88,
+      "p95Ms": 22.99,
+      "perSecond": 1373
     },
-    "revokeToRefusalMs": 2.18,
-    "busyRssMiB": 25.4
+    "revokeToRefusalMs": 3.3,
+    "busyRssMiB": 25.2
   },
   "caddy": {
     "version": "v2.11.9"
@@ -123,45 +123,45 @@
           "bytes": 408
         },
         {
-          "path": "/assets/index-cLPwv8Ft.js",
-          "bytes": 20521
+          "path": "/assets/index-D3jZUBN8.js",
+          "bytes": 20528
         },
         {
           "path": "/assets/index-B7Nk2hDS.css",
           "bytes": 3452
         }
       ],
-      "total": 24796
+      "total": 24803
     },
     "chromium-phone": {
-      "firstPictureMs": 426,
-      "styledWhilePausedMs": 41
+      "firstPictureMs": 487,
+      "styledWhilePausedMs": 37
     },
     "chromium-tablet": {
-      "firstPictureMs": 478,
-      "styledWhilePausedMs": 42
+      "firstPictureMs": 498,
+      "styledWhilePausedMs": 45
     },
     "chromium-desktop": {
-      "firstPictureMs": 475,
-      "styledWhilePausedMs": 52
+      "firstPictureMs": 492,
+      "styledWhilePausedMs": 42
     },
-    "chromiumStepDownS": 11.5,
-    "chromiumRevocationNoticeS": 1.3,
+    "chromiumStepDownS": 13.4,
+    "chromiumRevocationNoticeS": 1.4,
     "chromiumFullScreenTested": true,
     "webkit-phone": {
-      "firstPictureMs": 1179,
-      "styledWhilePausedMs": 132
+      "firstPictureMs": 1012,
+      "styledWhilePausedMs": 69
     },
     "webkit-tablet": {
-      "firstPictureMs": 1280,
+      "firstPictureMs": 1170,
       "styledWhilePausedMs": 79
     },
     "webkit-desktop": {
-      "firstPictureMs": 2440,
-      "styledWhilePausedMs": 112
+      "firstPictureMs": 1289,
+      "styledWhilePausedMs": 81
     },
-    "webkitStepDownS": 11.2,
-    "webkitRevocationNoticeS": 0.9,
+    "webkitStepDownS": 11.4,
+    "webkitRevocationNoticeS": 1.3,
     "webkitFullScreenTested": true
   }
 }

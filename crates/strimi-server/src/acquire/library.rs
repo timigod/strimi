@@ -3,7 +3,7 @@
 use super::metadata::ServerMetadata;
 use crate::{
     db::Db,
-    upstream::Upstream,
+    upstream::{Upstream, Viewer},
     util::{now, upstream_id},
 };
 use serde_json::Value;
@@ -18,9 +18,9 @@ use strimi_acquire::{
     Error, Result,
     config::MediaRoots,
     engine::{Inventory, Library, Metadata},
-    parser::VIDEO_EXTENSIONS,
+    parser::{self, EpisodeSpec, VIDEO_EXTENSIONS},
     retention::{MediaFile, RetentionItem, Show},
-    types::{BoxFuture, MediaType},
+    types::{BoxFuture, EpisodeKey, MediaType},
 };
 
 #[derive(Clone)]
@@ -134,6 +134,74 @@ impl ServerLibrary {
 }
 
 impl Library for ServerLibrary {
+    fn episodes(&self, id: i64) -> BoxFuture<'_, Result<BTreeSet<EpisodeKey>>> {
+        Box::pin(async move {
+            let mut present = BTreeSet::new();
+            // A tagged file can predate this installation or still be waiting
+            // for a scan. Only use explicit coordinates in the right folder.
+            for (path, ((_, _, sn), _)) in
+                scan_files(&self.roots, Some((MediaType::Tv, id)), false)?
+            {
+                let name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .ok_or_else(missing)?;
+                match parser::parse(name).episode_spec {
+                    EpisodeSpec::SingleEpisode { season, episode } if season == sn => {
+                        present.insert((sn, episode));
+                    }
+                    EpisodeSpec::MultiEpisode { season, episodes } if season == sn => {
+                        present.extend(episodes.into_iter().map(|ep| (sn, ep)));
+                    }
+                    _ => {}
+                }
+            }
+            let Some(up) = &self.upstream else {
+                return Ok(present);
+            };
+            // The playback index also covers legacy folders, arbitrary file
+            // names and remote libraries. A partial read cannot prove absence.
+            let viewer = Viewer {
+                user_id: None,
+                device_id: "strimi".into(),
+            };
+            let query = [
+                ("recursive", "true"),
+                ("includeItemTypes", "Series"),
+                ("fields", "ProviderIds"),
+                ("enableImages", "false"),
+            ];
+            let (series, complete) = up
+                .library_snapshot(&viewer, "Items", &query)
+                .await
+                .map_err(|_| missing())?;
+            if !complete {
+                return Err(missing());
+            }
+            for show in series
+                .iter()
+                .filter(|r| r.kind == "Series" && r.tmdb_id() == Some(id))
+            {
+                let sid = upstream_id(&show.id).ok_or_else(missing)?;
+                let episodes = up
+                    .episodes(&viewer, &sid, None)
+                    .await
+                    .map_err(|_| missing())?;
+                for item in episodes.iter().filter(|e| e.playable_in(&sid)) {
+                    if let (Some(sn), Some(first), Some(last)) =
+                        (item.season, item.number, item.end_number())
+                        && (1..=9999).contains(&sn)
+                        && first > 0
+                        && last <= 9999
+                    {
+                        present.extend((first..=last).map(|ep| (sn as u32, ep as u32)));
+                    }
+                }
+            }
+            Ok(present)
+        })
+    }
+
     fn reserve_eviction<'a>(&'a self, _: &'a Path) -> BoxFuture<'a, Result<Option<Box<dyn Send>>>> {
         // A manual removal can hold this lock while waiting for the worker.
         // Veto a busy pass instead of waiting on our own command queue.

@@ -146,7 +146,7 @@ function Scores(props: { title: Hub }): JSX.Element {
   )
 }
 
-function Add(props: { body: object; season?: string }): JSX.Element {
+function Add(props: { body: object; season?: string; join?: boolean }): JSX.Element {
   let full!: DialogHandle
   const [busy, setBusy] = createSignal(false)
   const [refusal, setRefusal] = createSignal('')
@@ -169,7 +169,7 @@ function Add(props: { body: object; season?: string }): JSX.Element {
   return (
     <>
       <button class="button" classList={{ 'primary main': !props.season }} type="button" disabled={busy()} onClick={add}>
-        <icons.Plus /> {props.season ? `Get ${props.season}` : 'Add to Strimi'}
+        <icons.Plus /> {props.join ? 'I want this too' : props.season ? `Get ${props.season}` : 'Add to Strimi'}
       </button>
       <Dialog label="You have a few waiting" ref={(handle) => (full = handle)}>
         <p>{refusal()}</p>
@@ -229,7 +229,8 @@ function Actions(props: { title: Hub; place: Playable | undefined }): JSX.Elemen
     toast(`${title} was removed`)
     back()
   }
-  const isComing = () => !here() && request().phase !== null && request().phase !== 'upcoming'
+  const isComing = () => (!here() || props.title.library.seasons.some((season) => season.refilling))
+    && request().phase !== null && request().phase !== 'upcoming' && request().phase !== 'ready'
   const wait = () => {
     const { phase, secondsLeft } = request()
     return phase === 'downloading' && secondsLeft != null && secondsLeft > 0 ? `About ${lengthOf(secondsLeft / 60)} left` : undefined
@@ -252,6 +253,9 @@ function Actions(props: { title: Hub; place: Playable | undefined }): JSX.Elemen
       </Show>
       <Show when={!here() && !request().phase && request().canRequest && !request().notOutYet && asks()}>
         <Add body={which()} />
+      </Show>
+      <Show when={request().canJoin && asks()}>
+        <Add join body={{ ...which(), join: true }} />
       </Show>
       <Show when={isComing()}>
         <div class="coming" role="status">

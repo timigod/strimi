@@ -1,3 +1,4 @@
+import { withRefill } from '../lib/refill.mjs'
 import { gzipSync } from 'node:zlib'
 import { SHELL_BUDGET } from '../../scripts/quality/check-bundle-budget.mjs'
 import { viewerEndpoints } from '../lib/media-server.mjs'
@@ -262,4 +263,98 @@ export async function viewerPlayback({ page, origin, check, problems, shot }) {
   await page.locator('.notice[role=alert]').waitFor()
   check('another failure offers manual retry without a loop', state.leases.length === before + 1 && await button(page, 'Play again').isVisible())
   check('no player console errors', !problems.length, problems)
+}
+
+/** Two independent signed-in browsers. All changes go through visible controls. */
+export async function viewerSharing({ page: a, context, media, check, shot, viewport, engine }) {
+  await withRefill(media.origin, async (server, feed) => {
+    const other = await context.browser().newContext({ viewport, isMobile: true, hasTouch: true })
+    other.setDefaultTimeout(12_000)
+    const b = await other.newPage()
+    const title = (kind, id) => server.origin + '/app/title/' + kind + '/' + id
+    const movie = title('movie', 8002)
+    const show = title('tv', 9101)
+    const enter = async (page, name) => {
+      await page.goto(movie)
+      await page.getByRole('heading', { name: 'Sign in' }).waitFor()
+      const instead = button(page, 'Use a code instead')
+      if (await instead.count()) await instead.click()
+      await page.locator('[name=code]').fill(await server.code(name, 'jf-' + engine + '-' + name))
+      await button(page, 'Sign in').click()
+      await page.locator('.title-page').waitFor()
+    }
+    const add = async () => {
+      await button(a, 'Add to Strimi').click()
+      await button(a, 'Cancel request').waitFor()
+    }
+    const share = async (status, subject) => {
+      await button(b, 'I want this too').click()
+      await button(b, 'Leave request').waitFor()
+      await a.reload()
+      await button(a, 'Leave request').waitFor()
+      check(subject + ' is shared privately', !await button(a, 'Cancel request').count() &&
+        !await a.getByText(/^Added by /).count() && !await b.getByText(/^Added by /).count())
+      await button(a, 'Leave request').click()
+      await a.getByText('You left the request').waitFor()
+      await b.reload()
+      await button(b, 'Cancel request').waitFor()
+      check(subject + ' continues for the other friend', await b.getByText(status, { exact: true }).isVisible() &&
+        !await button(b, 'Leave request').count() && !await b.getByText(/^Added by /).count())
+    }
+    try {
+      await enter(a, 'Ada')
+      await add()
+      for (const id of [8003, 8004, 8005, 8006]) {
+        await a.goto(title('movie', id))
+        await add()
+      }
+      await a.goto(server.origin + '/app/library')
+      await a.getByText(/You have 5 titles waiting/).waitFor()
+      await a.goto(movie)
+      await enter(b, 'Ben')
+      await button(b, 'I want this too').waitFor()
+      if (engine === 'chromium') await shot('join-movie', b)
+      await share('Looking for it', 'pending movie')
+      check('the second friend keeps the arrival alert', await button(b, 'Tell me').getAttribute('aria-pressed') === 'true')
+      await a.goto(server.origin + '/app/library')
+      await a.getByText(/You can ask for one more/).waitFor()
+      await a.goto(title('movie', 8007))
+      await add()
+      check('the freed fifth place accepts another title', await button(a, 'Cancel request').isVisible())
+      await button(a, 'Cancel request').click()
+      await button(a, 'Add to Strimi').waitFor()
+      const player = await other.newPage()
+      await player.goto(show)
+      await player.locator('button.episode').first().click()
+      await player.waitForFunction(() => document.querySelector('video')?.currentTime > 0.5)
+      await press(player, 'Pause')
+      const position = await player.locator('video').evaluate((v) => v.currentTime)
+      for (const downloading of [false, true]) {
+        feed.downloading = downloading
+        feed.searches.length = 0
+        await a.goto(show)
+        await button(a, 'Get remaining episodes').click()
+        await button(a, 'Cancel request').waitFor()
+        const status = downloading ? 'Downloading' : 'Looking for it'
+        await a.getByText(status, { exact: true }).waitFor()
+        await b.goto(show)
+        await button(b, 'I want this too').waitFor()
+        if (downloading) await shot('indexed-refill')
+        await share(status, status + ' refill')
+        check(status + ' keeps the indexed episodes and work intact', await b.locator('button.episode:visible').count() === 3 &&
+          feed.searches.join() === (downloading ? '4,5' : '4') && [...feed.queue].join() === (downloading ? '4,5' : ''), feed.searches)
+        await button(b, 'Cancel request').click()
+        await button(b, 'Get remaining episodes').waitFor()
+        check(status + ' stops only the refill', await until(() => feed.queue.size === 0) && await b.locator('button.episode:visible').count() === 3)
+      }
+      check('the playback lease survived both cancellations', server.openLeases('Ben') === 1)
+      await player.bringToFront()
+      await press(player, 'Play')
+      await player.waitForFunction((at) => document.querySelector('video').currentTime > at + 0.5, position)
+      check('the original episode resumes in place', server.openLeases('Ben') === 1)
+      check('the private request server stayed healthy', !server.errors.length, server.errors)
+    } finally {
+      await other.close()
+    }
+  })
 }

@@ -123,7 +123,7 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
             let earlier = match j.episodes.as_slice() {
                 [ep] if j.kind == MediaType::Tv => {
                     let aired = title.aired(j.sn, now);
-                    self.missing_before(j, &aired, *ep)?
+                    self.missing_before(j, &aired, *ep).await?
                 }
                 _ => vec![],
             };
@@ -182,13 +182,12 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
         }
         self.publish(j, batch, now).await
     }
-    fn missing_before(&self, j: &Job, aired: &[u32], ep: u32) -> Result<Vec<u32>> {
-        let indexed = self.db.prepare("SELECT episode_number FROM acquire_files WHERE media_type='tv' AND tmdb_id=? AND season_number=?")?
-            .query_map(params![j.tmdb,j.sn], |r|r.get::<_,u32>(0))?.collect::<rusqlite::Result<BTreeSet<_>>>()?;
+    async fn missing_before(&self, j: &Job, aired: &[u32], ep: u32) -> Result<Vec<u32>> {
+        let present = self.present(j.tmdb).await?;
         Ok(aired
             .iter()
             .copied()
-            .filter(|n| *n < ep && !indexed.contains(n))
+            .filter(|n| *n < ep && !present.contains(&(j.sn, *n)))
             .collect())
     }
     fn journal(&mut self, j: &Job, manifest: &Manifest, hold: bool, now: i64) -> Result<()> {
@@ -210,7 +209,7 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
         batch.publish()?;
         Ok(self.confirm(j, now).await?.unwrap_or(false))
     }
-    fn blocked(&self, j: &Job, manifest: &Manifest, now: i64) -> Result<bool> {
+    async fn blocked(&self, j: &Job, manifest: &Manifest, now: i64) -> Result<bool> {
         let (started, due): (i64, i64) = self.db.query_row(
             "SELECT t.hold_started_at,s.next_search FROM acquire_transfers t JOIN acquire_seasons s
              USING(tmdb_id,season_number) WHERE t.id=?",
@@ -220,7 +219,9 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
         if now.saturating_sub(started) >= 900 {
             return Ok(false);
         }
-        let missing = self.missing_before(j, &manifest.earlier, j.episodes[0])?;
+        let missing = self
+            .missing_before(j, &manifest.earlier, j.episodes[0])
+            .await?;
         Ok(!missing.is_empty()
             && (due <= now + 300
                 || self.jobs()?.iter().any(|prior| {
@@ -236,7 +237,7 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
             let manifest = self
                 .manifest(j.id)?
                 .ok_or_else(|| Error::Internal("missing held import".into()))?;
-            if self.blocked(&j, &manifest, now)? {
+            if self.blocked(&j, &manifest, now).await? {
                 continue;
             }
             let resumed = tokio::task::spawn_blocking(move || manifest.resume())
@@ -389,7 +390,7 @@ fn wake(db: &Connection, j: &Job, now: i64) -> Result<()> {
         db.execute("UPDATE acquire_seasons SET active_job_id=NULL,next_check_at=0,updated_at=?1,
             next_search=CASE WHEN EXISTS(SELECT 1 FROM acquire_transfers WHERE id=?4
                 AND hold_started_at IS NOT NULL AND status='completed') THEN next_search ELSE 0 END,
-            ready_episodes=(SELECT count(*) FROM acquire_files WHERE media_type='tv' AND tmdb_id=?2 AND season_number=?3)
+            ready_episodes=max(ready_episodes,(SELECT count(*) FROM acquire_files WHERE media_type='tv' AND tmdb_id=?2 AND season_number=?3))
             WHERE tmdb_id=?2 AND season_number=?3",params![now,j.tmdb,j.sn,j.id])?;
     }
     Ok(())
