@@ -5,6 +5,7 @@ use std::{sync::Arc, time::Duration};
 use rusqlite::{Connection, params};
 
 use crate::{
+    accounts,
     app::App,
     error::Result,
     leases::{self, LEASE_SECONDS},
@@ -18,9 +19,14 @@ const CLEANUP_SECONDS: i64 = 60 * 60;
 /// About a quarter of an hour. By then the media server ended it by itself.
 const MAX_ATTEMPTS: i64 = 8;
 
-/// Reports have a loop of their own, so a slow one never keeps an encoding going.
+/// Reports and accounts have loops of their own, so a slow one never keeps an
+/// encoding going.
 pub async fn run(app: Arc<App>) {
-    tokio::join!(reports::run(Arc::clone(&app)), end_streams(app));
+    tokio::join!(
+        reports::run(Arc::clone(&app)),
+        accounts::run(Arc::clone(&app)),
+        end_streams(app)
+    );
 }
 
 async fn end_streams(app: Arc<App>) {
@@ -118,6 +124,11 @@ fn clean_up(db: &Connection, at: i64) -> Result<()> {
     db.execute("DELETE FROM sign_in_codes WHERE expires_at <= ?1", [at])?;
     db.execute("DELETE FROM watch_leases WHERE expires_at <= ?1", [at])?;
     db.execute("DELETE FROM sessions WHERE expires_at <= ?1", [at])?;
+    db.execute(
+        "DELETE FROM webauthn_challenges WHERE expires_at <= ?1",
+        [at],
+    )?;
+    db.execute("DELETE FROM device_add_codes WHERE expires_at <= ?1", [at])?;
     // No address signed with these can still be inside its own expiry.
     db.execute(
         "DELETE FROM signing_keys WHERE retired_at <= ?1",

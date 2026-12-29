@@ -107,5 +107,7 @@
 
 	reverse_proxy {$STRIMI_APP} {
 		header_up -X-Strimi-Gate-Secret
+		# A private admin page adds this one. Nobody can from out here.
+		header_up -X-Strimi-Admin-Secret
 	}
 }

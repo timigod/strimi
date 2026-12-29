@@ -468,7 +468,7 @@ impl LeaseRow {
             "SELECT EXISTS (
                SELECT 1 FROM sessions s JOIN users u ON u.id = s.user_id
                WHERE s.id = ?1 AND s.revoked_at IS NULL AND s.revocation_epoch = ?2
-                 AND u.revocation_epoch = ?3)",
+                 AND u.revocation_epoch = ?3 AND u.revoked_at IS NULL)",
             params![self.session.id, self.session.epoch, self.session.user_epoch],
             |row| row.get(0),
         )?;

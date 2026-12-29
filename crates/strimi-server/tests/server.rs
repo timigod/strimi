@@ -378,6 +378,10 @@ impl Server {
             public_url: None,
             demo: false,
             require_viewer_binding: false,
+            admin_secret: None,
+            vapid: None,
+            vapid_subject: None,
+            push_relay: None,
         };
         change(&mut config);
         let app = App::new(config).unwrap();
@@ -498,6 +502,10 @@ impl Person {
         request.send().await.unwrap().status().as_u16()
     }
 
+    async fn me(&self) -> Value {
+        name_and_role(&self.json("/api/session").await)
+    }
+
     async fn json(&self, path: &str) -> Value {
         let response = self.send(Method::GET, path).send().await.unwrap();
         assert_eq!(response.status(), 200, "{path}");
@@ -542,6 +550,12 @@ impl Person {
         assert_eq!(response.status(), 201);
         response.json().await.unwrap()
     }
+}
+
+/// The part of the answer about a session that says who somebody is.
+fn name_and_role(answer: &Value) -> Value {
+    let user = &answer["user"];
+    json!({ "user": { "name": user["name"], "role": user["role"] } })
 }
 
 fn reference(lease: &Value) -> Value {
@@ -609,7 +623,10 @@ async fn a_code_signs_in_once_and_signing_out_ends_the_session() {
         .await
         .unwrap();
     let me: Value = me.json().await.unwrap();
-    assert_eq!(me, json!({ "user": { "name": "Ada", "role": "owner" } }));
+    assert_eq!(
+        name_and_role(&me),
+        json!({ "user": { "name": "Ada", "role": "owner" } })
+    );
 
     let get = |person: Person| async move {
         person
@@ -1703,7 +1720,7 @@ async fn another_program_can_hand_somebody_over() {
     let code = answer["code"].as_str().unwrap();
     let alice = server.enter(code).await;
     let me = json!({ "user": { "name": "Alice", "role": "friend" } });
-    assert_eq!(alice.json("/api/session").await, me);
+    assert_eq!(alice.me().await, me);
     let again = server
         .http
         .post(format!("{}/api/session", server.origin))
@@ -1715,7 +1732,7 @@ async fn another_program_can_hand_somebody_over() {
     let same = server.enter(renamed["code"].as_str().unwrap()).await;
     let me = json!({ "user": { "name": "Alice B", "role": "friend" } });
     for person in [&same, &alice] {
-        assert_eq!(person.json("/api/session").await, me);
+        assert_eq!(person.me().await, me);
     }
     alice.lease(json!({})).await;
     assert!(!server.media.requests("/Users/jf-alice/Items/").is_empty());
@@ -1744,7 +1761,7 @@ async fn two_people_with_one_name_stay_two_people() {
     let second = server.handed_over("Sam", "jf-other-sam").await;
     let me = json!({ "user": { "name": "Sam", "role": "friend" } });
     for sam in [&first, &second] {
-        assert_eq!(sam.json("/api/session").await, me);
+        assert_eq!(sam.me().await, me);
     }
     let users: i64 = server
         .app
@@ -1785,7 +1802,7 @@ async fn two_people_with_one_name_stay_two_people() {
     let everywhere = first.status(Method::POST, "/api/session/everywhere", json!(null));
     assert_eq!(everywhere.await, 204);
     assert_eq!(server.status(&segment).await, 200);
-    assert_eq!(second.json("/api/session").await, me);
+    assert_eq!(second.me().await, me);
 
     // From the command line that name alone does not say who is meant.
     for (user, expected) in [(None, "name_shared"), (Some("jf-third-sam"), "name_taken")] {
@@ -1863,7 +1880,7 @@ async fn another_program_can_end_everything_of_one_viewer() {
 
     // Bob watches on.
     let me = json!({ "user": { "name": "Bob", "role": "friend" } });
-    assert_eq!(bob.json("/api/session").await, me);
+    assert_eq!(bob.me().await, me);
     let beat = bob.status(Method::POST, "/api/watch/heartbeat", reference(&bobs));
     assert_eq!(beat.await, 204);
     assert_eq!(server.status(&bobs_segment).await, 200);
@@ -1906,7 +1923,7 @@ async fn a_code_from_the_command_line_can_name_the_viewer() {
     let code = String::from_utf8(made.stdout).unwrap();
     let alice = server.enter(code.trim()).await;
     let me = json!({ "user": { "name": "Alice", "role": "owner" } });
-    assert_eq!(alice.json("/api/session").await, me);
+    assert_eq!(alice.me().await, me);
     alice.json(&format!("/api/titles/{ITEM}")).await;
     assert!(!server.media.requests("/Users/jf-alice/Items/").is_empty());
     for (args, reason) in [

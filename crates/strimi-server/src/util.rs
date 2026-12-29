@@ -40,6 +40,51 @@ pub fn sha256(bytes: &[u8]) -> Vec<u8> {
     Sha256::digest(bytes).to_vec()
 }
 
+pub fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    bytes.iter().fold(String::new(), |mut text, byte| {
+        let _ = write!(text, "{byte:02x}");
+        text
+    })
+}
+
+pub fn unhex(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(2) || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    (0..text.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(&text[at..at + 2], 16).ok())
+        .collect()
+}
+
+/// Trims what somebody typed, or none if that leaves nothing or too much.
+pub fn line(text: &str, max: usize) -> Option<String> {
+    let text = text.trim();
+    let fits = !text.is_empty() && text.chars().count() <= max;
+    (fits && !text.chars().any(char::is_control)).then(|| text.to_owned())
+}
+
+/// Seconds since 1970 for the start of a date such as `2026-03-01T10:00:00.123Z`.
+pub fn unix_time(date: &str) -> Option<i64> {
+    let number = |from: usize, to: usize| date.get(from..to)?.parse::<i64>().ok();
+    let marks = [(4, b'-'), (7, b'-'), (10, b'T'), (13, b':'), (16, b':')];
+    let bytes = date.as_bytes();
+    if !marks.iter().all(|(at, mark)| bytes.get(*at) == Some(mark)) {
+        return None;
+    }
+    let (year, month, day) = (number(0, 4)?, number(5, 7)?, number(8, 10)?);
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    // Counted from March, so that a leap day comes last.
+    let year = if month <= 2 { year - 1 } else { year };
+    let month = (month + 9) % 12;
+    let days = year * 365 + year / 4 - year / 100 + year / 400 + (month * 153 + 2) / 5 + day - 1;
+    let time = number(11, 13)? * 3600 + number(14, 16)? * 60 + number(17, 19)?;
+    Some((days - 719_468) * 86_400 + time)
+}
+
 /// The only characters Strimi puts in its own identifiers and URL parts.
 pub fn is_url_safe(text: &str, max: usize) -> bool {
     !text.is_empty()
@@ -62,6 +107,26 @@ pub fn upstream_id(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dates_become_seconds() {
+        for (date, expected) in [
+            ("1970-01-01T00:00:00Z", Some(0)),
+            ("2000-02-29T12:00:00.1234567Z", Some(951_825_600)),
+            ("2026-12-29T10:20:30Z", Some(1_798_539_630)),
+            ("2026-13-01T00:00:00Z", None),
+            ("yesterday", None),
+        ] {
+            assert_eq!(unix_time(date), expected, "{date}");
+        }
+    }
+
+    #[test]
+    fn hex_goes_both_ways() {
+        assert_eq!(unhex(&hex(&[0, 9, 255])), Some(vec![0, 9, 255]));
+        assert_eq!(unhex("0"), None);
+        assert_eq!(unhex("+1"), None);
+    }
 
     #[test]
     fn one_user_has_one_id() {

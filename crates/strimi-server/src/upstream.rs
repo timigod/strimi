@@ -13,7 +13,7 @@ use crate::{
     config::UpstreamConfig,
     error::{Error, Result},
     reports::{Report, Step},
-    util::upstream_id,
+    util::{hex, random_bytes, unix_time, upstream_id},
 };
 
 const TOKEN_PARAMETERS: &[&str] = &[
@@ -35,6 +35,24 @@ const NOT_HERE: Error = Error::new(
     "title_not_found",
     "That title is not here any more.",
 );
+
+const NO_ACCOUNT: Error = Error::new(
+    StatusCode::BAD_GATEWAY,
+    "account_not_made",
+    "Your account could not be set up. Try again.",
+);
+const MAX_DEVICE_NAME: usize = 96;
+
+/// Something somebody is signed in on with another app, such as a TV.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MediaDevice {
+    pub id: String,
+    pub name: String,
+    pub seen_at: Option<i64>,
+    /// Whether other people are signed in on it too. Removing it would sign
+    /// them out as well.
+    pub shared: bool,
+}
 
 /// Who a request is made for, and from which browser. Every call that answers
 /// for somebody, or changes something of theirs, has to name one.
@@ -286,6 +304,155 @@ impl Upstream {
         }
     }
 
+    /// A request about people or devices, made for nobody in particular.
+    fn manage(&self, method: Method, path: &str, query: &[(&str, &str)]) -> Result<RequestBuilder> {
+        let nobody = Viewer {
+            user_id: None,
+            device_id: "strimi".into(),
+        };
+        self.request(&nobody, method, path, query)
+    }
+
+    /// Makes an ordinary account that nobody can sign in to with a password,
+    /// and returns its id.
+    pub async fn create_user(&self, name: &str) -> Result<String> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "PascalCase")]
+        struct Made {
+            id: String,
+            policy: Option<Policy>,
+            configuration: Option<Value>,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "PascalCase")]
+        struct Policy {
+            is_administrator: bool,
+        }
+        let kept = |c: &char| c.is_alphanumeric() || " _.-".contains(*c);
+        let stem: String = name.chars().filter(kept).take(50).collect();
+        let stem = match stem.trim() {
+            "" => "Friend",
+            stem => stem,
+        };
+        // Two people can share a name here, and not there.
+        let body = json!({
+            "Name": format!("{stem}-{}", hex(&random_bytes::<4>())),
+            "Password": hex(&random_bytes::<48>()),
+        });
+        let request = self.manage(Method::POST, "Users/New", &[])?.json(&body);
+        let made: Made = match Self::send(request).await {
+            Err(Error::Refused { .. }) => return Err(NO_ACCOUNT),
+            answer => answer?.json().await?,
+        };
+        let id = upstream_id(&made.id).ok_or(NO_ACCOUNT)?;
+        if made.policy.is_none_or(|policy| policy.is_administrator) {
+            self.delete_user(&id).await?;
+            return Err(NO_ACCOUNT);
+        }
+        if let Some(Value::Object(mut configuration)) = made.configuration {
+            configuration.insert("AudioLanguagePreference".into(), json!("eng"));
+            configuration.insert("SubtitleLanguagePreference".into(), json!("eng"));
+            configuration.insert("PlayDefaultAudioTrack".into(), json!(false));
+            let path = format!("Users/{id}/Configuration");
+            let request = self.manage(Method::POST, &path, &[])?.json(&configuration);
+            // The account works without this. Some versions refuse it.
+            let _ = request.send().await;
+        }
+        Ok(id)
+    }
+
+    /// Deletes an account and signs it out everywhere. One that is already
+    /// gone is no error.
+    pub async fn delete_user(&self, user_id: &str) -> Result<()> {
+        let id = upstream_id(user_id)
+            .ok_or_else(|| Error::Internal("refusing to delete an unnamed account".into()))?;
+        let request = self.manage(Method::DELETE, &format!("Users/{id}"), &[])?;
+        let response = request.send().await?;
+        if response.status() != StatusCode::NOT_FOUND {
+            response.error_for_status()?;
+        }
+        Ok(())
+    }
+
+    /// What one person is signed in on with other apps. Browsers that use
+    /// Strimi are left out, because their sessions are counted here.
+    pub async fn list_devices(&self, user_id: &str) -> Result<Vec<MediaDevice>> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "PascalCase")]
+        struct Devices {
+            items: Vec<Row>,
+            #[serde(default)]
+            total_record_count: usize,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "PascalCase")]
+        struct Row {
+            id: String,
+            last_user_id: Option<String>,
+            app_name: Option<String>,
+            name: Option<String>,
+            date_last_activity: Option<String>,
+        }
+        // Asked for everybody: the filter by user names those who may use a
+        // device, not those who do.
+        let request = self.manage(Method::GET, "Devices", &[])?;
+        let all: Devices = Self::send(request).await?.json().await?;
+        if all.total_record_count > all.items.len() {
+            return Err(Error::Upstream("the list of devices was cut short".into()));
+        }
+        let own = upstream_id(user_id);
+        let is_own = |row: &Row| row.last_user_id.as_deref().and_then(upstream_id) == own;
+        let mut devices: Vec<MediaDevice> = Vec::new();
+        for row in all.items.iter().filter(|row| is_own(row)) {
+            let browser = ["strimi-", "web-"]
+                .iter()
+                .any(|mark| row.id.starts_with(mark));
+            if browser || devices.iter().any(|known| known.id == row.id) {
+                continue;
+            }
+            let names = [row.app_name.as_deref(), row.name.as_deref()];
+            devices.push(MediaDevice {
+                id: row.id.clone(),
+                name: device_name(&names),
+                seen_at: row.date_last_activity.as_deref().and_then(unix_time),
+                shared: all
+                    .items
+                    .iter()
+                    .any(|other| other.id == row.id && !is_own(other)),
+            });
+        }
+        Ok(devices)
+    }
+
+    /// Signs one device out.
+    pub async fn delete_device(&self, device_id: &str) -> Result<()> {
+        if device_id.is_empty() {
+            return Err(Error::Internal(
+                "refusing to remove an unnamed device".into(),
+            ));
+        }
+        let request = self.manage(Method::DELETE, "Devices", &[("id", device_id)])?;
+        let response = request.send().await?;
+        if response.status() != StatusCode::NOT_FOUND {
+            response.error_for_status()?;
+        }
+        Ok(())
+    }
+
+    /// Whether the media server answers, and accepts the token.
+    pub async fn is_well(&self) -> bool {
+        let Ok(request) = self.manage(Method::GET, "System/Info", &[]) else {
+            return false;
+        };
+        let answer = request.timeout(Duration::from_secs(5)).send().await;
+        answer.is_ok_and(|response| {
+            !matches!(
+                response.status(),
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+            ) && !response.status().is_server_error()
+        })
+    }
+
     /// Stops one encoding. A blank play session would stop somebody else's.
     pub async fn stop_encoding(&self, viewer: &Viewer, play_session_id: &str) -> Result<()> {
         if viewer.device_id.is_empty() || play_session_id.is_empty() {
@@ -385,6 +552,40 @@ impl Upstream {
             Err(error) => Err(error),
         }
     }
+}
+
+/// What people call the thing in their living room. The names of the programs
+/// behind Strimi mean nothing to them.
+fn device_name(parts: &[Option<&str>]) -> String {
+    const NAMES: &[(&str, &str)] = &[
+        ("jellyfin", "Strimi"),
+        ("moonfin", "Strimi"),
+        ("jellyseerr", "Strimi"),
+        ("overseerr", "Strimi"),
+        ("seerr", "Strimi"),
+        ("emby", "Strimi"),
+        ("strimi for webos", "LG TV"),
+        ("infuse-direct", "Infuse"),
+        ("infuse-library", "Infuse"),
+    ];
+    let mut name = parts
+        .iter()
+        .flatten()
+        .map(|part| part.trim())
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ");
+    name.retain(|c| !c.is_control());
+    for (from, to) in NAMES {
+        // Only ASCII is folded, so places in both strings stay the same.
+        while let Some(at) = name.to_ascii_lowercase().find(from) {
+            name.replace_range(at..at + from.len(), to);
+        }
+    }
+    if name.is_empty() {
+        return "Media player".into();
+    }
+    name.chars().take(MAX_DEVICE_NAME).collect()
 }
 
 fn names_token(pair: &str) -> bool {
@@ -521,6 +722,19 @@ mod tests {
             user_id: None,
         })
         .unwrap()
+    }
+
+    #[test]
+    fn device_names_say_nothing_about_the_media_server() {
+        for (app, device, expected) in [
+            (Some("Jellyfin for webOS"), Some("TV"), "LG TV · TV"),
+            (Some("JELLYFIN Android"), None, "Strimi Android"),
+            (Some("Infuse-Direct"), Some("Étagère"), "Infuse · Étagère"),
+            (Some("\u{7}"), Some(" "), "Media player"),
+            (None, None, "Media player"),
+        ] {
+            assert_eq!(device_name(&[app, device]), expected);
+        }
     }
 
     #[test]

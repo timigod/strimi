@@ -6,7 +6,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{delete, get, post},
 };
 use serde_json::{Value, json};
 use tokio::sync::Notify;
@@ -16,8 +16,9 @@ use crate::{
     auth,
     config::Config,
     db::Db,
+    devices,
     error::{Error, Result},
-    gate, leases, library, preferences, stream,
+    gate, leases, library, manage, passkeys, preferences, push, share, stream,
     upstream::Upstream,
     web,
 };
@@ -30,6 +31,7 @@ pub struct App {
     pub stops: Notify,
     /// Wakes the worker when the media server should hear about a player now.
     pub reports: Notify,
+    pub push: Arc<push::Sender>,
 }
 
 const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; \
@@ -40,6 +42,7 @@ const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; \
 impl App {
     pub fn new(config: Config) -> Result<Arc<Self>> {
         let db = Db::open(&config.data_dir)?;
+        let push = Arc::new(push::Sender::new(&config)?);
         let upstream = config.upstream.clone().map(Upstream::new).transpose()?;
         Ok(Arc::new(Self {
             config,
@@ -47,6 +50,7 @@ impl App {
             upstream,
             stops: Notify::new(),
             reports: Notify::new(),
+            push,
         }))
     }
 }
@@ -73,6 +77,39 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/watch/progress", post(library::progress))
         .route("/watch/heartbeat", post(leases::heartbeat))
         .route("/watch/stop", post(leases::stop).delete(leases::stop))
+        .route("/invites/{token}", get(passkeys::invite))
+        .route(
+            "/passkeys/register/options",
+            post(passkeys::register_options),
+        )
+        .route("/passkeys/register/verify", post(passkeys::register_verify))
+        .route("/passkeys/login/options", post(passkeys::login_options))
+        .route("/passkeys/login/verify", post(passkeys::login_verify))
+        .route("/passkeys/login/replace", post(passkeys::login_replace))
+        .route(
+            "/passkeys/add-device/options",
+            post(passkeys::add_device_options),
+        )
+        .route(
+            "/passkeys/add-device/verify",
+            post(passkeys::add_device_verify),
+        )
+        .route("/devices", get(devices::list))
+        .route("/devices/passkeys", get(passkeys::list))
+        .route("/devices/passkeys/options", post(passkeys::add_options))
+        .route("/devices/passkeys/verify", post(passkeys::add_verify))
+        .route("/devices/passkeys/{id}", delete(passkeys::remove))
+        .route("/devices/add-link", post(passkeys::add_link))
+        .route("/devices/{kind}/{device_id}", delete(devices::remove))
+        .route("/share", post(share::create))
+        .route("/push/public-key", get(push::public_key))
+        .route(
+            "/push/subscriptions",
+            post(push::subscribe).delete(push::unsubscribe),
+        )
+        .route("/push/test", post(push::test))
+        .route("/me/alerts", get(push::alerts).patch(push::change_alerts))
+        .merge(manage::routes(&app))
         .route("/internal/stream-gate", get(gate::stream_gate))
         .route("/internal/viewer-handoff", post(auth::viewer_handoff))
         .route("/internal/viewer-revoke", post(auth::viewer_revoke))
@@ -82,6 +119,8 @@ pub fn router(app: Arc<App>) -> Router {
 
     Router::new()
         .nest("/api", api)
+        .route("/s/{token}", get(share::open))
+        .route("/invite/{token}", get(passkeys::invite_page))
         .fallback(get(web::serve))
         .layer(CompressionLayer::new())
         // Added after compression: media must keep its exact bytes and ranges.
@@ -150,7 +189,7 @@ async fn capabilities(State(app): State<Arc<App>>) -> Result<Json<Value>> {
         .db
         .read(|db| {
             Ok(db.query_row(
-                "SELECT COUNT(*) FROM users WHERE role <> 'guest'",
+                "SELECT COUNT(*) FROM users WHERE role <> 'guest' AND revoked_at IS NULL",
                 [],
                 |row| row.get(0),
             )?)
@@ -169,6 +208,8 @@ async fn capabilities(State(app): State<Arc<App>>) -> Result<Json<Value>> {
         "reviews": { "available": false, "sources": [] },
         "diary": { "available": false, "providers": [] },
         "streaming": { "available": streaming, "burnIn": streaming },
+        "push": { "available": true },
+        "passkeys": { "available": true },
         "cast": { "available": false, "receiverId": null },
     })))
 }

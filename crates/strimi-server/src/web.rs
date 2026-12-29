@@ -6,11 +6,11 @@ use axum::{
     body::Body,
     extract::State,
     http::{HeaderMap, HeaderValue, StatusCode, Uri, header},
-    response::{IntoResponse, Redirect, Response},
+    response::{IntoResponse, Response},
 };
 use rust_embed::RustEmbed;
 
-use crate::{app::App, util::encode, util::sha256};
+use crate::{app::App, share, util::encode, util::sha256};
 
 #[derive(RustEmbed)]
 #[folder = "../../apps/web/dist"]
@@ -20,7 +20,9 @@ struct Embedded;
 pub async fn serve(State(app): State<Arc<App>>, uri: Uri, headers: HeaderMap) -> Response {
     let path = uri.path().trim_start_matches('/');
     if path.is_empty() {
-        return Redirect::temporary("/app").into_response();
+        return share::front_door(&app, uri.query(), &headers)
+            .await
+            .into_response();
     }
     let page = path == "app" || path.starts_with("app/");
     let name = if page { "index.html" } else { path };

@@ -6,12 +6,13 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::{
     app::App,
+    devices::{self, Caller},
     error::{Error, Result},
     leases,
     upstream::Viewer,
@@ -20,12 +21,14 @@ use crate::{
 
 const COOKIE: &str = "strimi_session";
 const SESSION_SECONDS: i64 = 60 * 60 * 24 * 30;
-const CODE_SECONDS: i64 = 60 * 15;
+pub const CODE_SECONDS: i64 = 60 * 15;
 /// A program passes this one on at once, so nobody has to type it in time.
 const HANDOFF_SECONDS: i64 = 60 * 2;
 /// No 0, 1, I, L, O or U, so a code survives being read aloud.
 const CODE_ALPHABET: &[u8; 30] = b"23456789ABCDEFGHJKMNPQRSTVWXYZ";
 const CODE_LENGTH: usize = 16;
+/// How old "last seen" may get before it is written down again.
+const SEEN_SECONDS: i64 = 60 * 5;
 
 #[derive(Clone, Debug)]
 pub struct Session {
@@ -38,12 +41,51 @@ pub struct Session {
     /// Who this person is on the media server, when they are somebody there.
     pub upstream_user_id: Option<String>,
     pub device_id: String,
+    pub me: Me,
 }
 
-#[derive(Serialize)]
-struct Me<'a> {
-    name: &'a str,
-    role: &'a str,
+/// What somebody is told about themselves.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Me {
+    pub id: String,
+    pub name: String,
+    pub role: String,
+    pub is_owner: bool,
+    /// Helps the owner run things, without being one.
+    pub is_admin: bool,
+    /// None means as many as they like.
+    pub device_limit: Option<i64>,
+    pub alert_mode: String,
+    pub timezone: String,
+}
+
+impl Me {
+    /// Somebody who still has their place here.
+    pub fn find(db: &Connection, user_id: &str) -> Result<Option<Self>> {
+        Ok(db
+            .prepare_cached(
+                "SELECT id, name, role, is_admin, device_limit, alert_mode, timezone
+                 FROM users WHERE id = ?1 AND revoked_at IS NULL",
+            )?
+            .query_row([user_id], Self::from_row)
+            .optional()?)
+    }
+
+    /// Reads the seven columns above, in that order, from the start of a row.
+    fn from_row(row: &Row) -> rusqlite::Result<Self> {
+        let role: String = row.get(2)?;
+        Ok(Self {
+            id: row.get(0)?,
+            name: row.get(1)?,
+            is_owner: role == "owner",
+            role,
+            is_admin: row.get(3)?,
+            device_limit: row.get(4)?,
+            alert_mode: row.get(5)?,
+            timezone: row.get(6)?,
+        })
+    }
 }
 
 const NOT_LINKED: Error = Error::new(
@@ -72,31 +114,55 @@ impl App {
         let Some(token) = session_token(headers) else {
             return Ok(None);
         };
-        self.db
+        let found = self
+            .db
             .read(move |db| {
                 Ok(db
                     .prepare_cached(
-                        "SELECT s.id, s.revocation_epoch, u.id, u.revocation_epoch, u.name, u.role,
-                           u.upstream_user_id, s.upstream_device_id
+                        "SELECT u.id, u.name, u.role, u.is_admin, u.device_limit, u.alert_mode,
+                           u.timezone, s.id, s.revocation_epoch, u.revocation_epoch,
+                           u.upstream_user_id, s.upstream_device_id, s.last_seen_at
                          FROM sessions s JOIN users u ON u.id = s.user_id
                          WHERE s.token_hash = ?1 AND s.revoked_at IS NULL
-                           AND s.expires_at > ?2 AND s.user_epoch = u.revocation_epoch",
+                           AND s.expires_at > ?2 AND s.user_epoch = u.revocation_epoch
+                           AND u.revoked_at IS NULL",
                     )?
                     .query_row(params![sha256(&token), now()], |row| {
-                        Ok(Session {
-                            id: row.get(0)?,
-                            epoch: row.get(1)?,
-                            user_id: row.get(2)?,
-                            user_epoch: row.get(3)?,
-                            name: row.get(4)?,
-                            role: row.get(5)?,
-                            upstream_user_id: row.get(6)?,
-                            device_id: row.get(7)?,
-                        })
+                        let me = Me::from_row(row)?;
+                        let session = Session {
+                            id: row.get(7)?,
+                            epoch: row.get(8)?,
+                            user_id: me.id.clone(),
+                            user_epoch: row.get(9)?,
+                            name: me.name.clone(),
+                            role: me.role.clone(),
+                            upstream_user_id: row.get(10)?,
+                            device_id: row.get(11)?,
+                            me,
+                        };
+                        Ok((session, row.get::<_, i64>(12)?))
                     })
                     .optional()?)
             })
-            .await
+            .await?;
+        let Some((session, last_seen_at)) = found else {
+            return Ok(None);
+        };
+        if last_seen_at <= now() - SEEN_SECONDS {
+            let id = session.id.clone();
+            let seen = self.db.write(move |db| {
+                db.execute(
+                    "UPDATE sessions SET last_seen_at = ?2 WHERE id = ?1",
+                    params![id, now()],
+                )?;
+                Ok(())
+            });
+            // Only a note for the list of devices, so it never stops anybody.
+            if let Err(error) = seen.await {
+                eprintln!("error: noting a device: {error}");
+            }
+        }
+        Ok(Some(session))
     }
 
     pub async fn require_session(&self, headers: &HeaderMap) -> Result<Session> {
@@ -105,7 +171,17 @@ impl App {
             .ok_or_else(Error::sign_in_required)
     }
 
-    fn cookie(&self, value: &str, max_age: i64) -> HeaderValue {
+    pub fn session_cookie(&self, token: &str) -> HeaderValue {
+        self.cookie(token, SESSION_SECONDS)
+    }
+
+    /// Has the worker act on the streams that were just ended.
+    pub fn streams_ended(&self) {
+        self.stops.notify_one();
+        self.reports.notify_one();
+    }
+
+    pub fn cookie(&self, value: &str, max_age: i64) -> HeaderValue {
         let secure = self
             .config
             .public_url
@@ -119,7 +195,7 @@ impl App {
     }
 }
 
-fn session_token(headers: &HeaderMap) -> Option<Vec<u8>> {
+pub fn session_token(headers: &HeaderMap) -> Option<Vec<u8>> {
     headers
         .get_all(header::COOKIE)
         .iter()
@@ -132,7 +208,8 @@ fn session_token(headers: &HeaderMap) -> Option<Vec<u8>> {
 pub fn create_user(db: &Connection, name: &str, role: &str) -> Result<String> {
     let id = random_id();
     db.execute(
-        "INSERT INTO users (id, name, role, created_at) VALUES (?1, ?2, ?3, ?4)",
+        "INSERT INTO users (id, name, role, created_at, device_limit)
+         VALUES (?1, ?2, ?3, ?4, CASE ?3 WHEN 'owner' THEN NULL ELSE 5 END)",
         params![id, name, role, now()],
     )?;
     Ok(id)
@@ -184,10 +261,15 @@ fn find_or_create_user(
         )
         .optional()?;
     if let Some(id) = linked {
+        // Whoever runs the program itself can let somebody back in.
+        db.execute("UPDATE users SET revoked_at = NULL WHERE id = ?1", [&id])?;
         return Ok(id);
     }
     let mut known: Vec<(String, Option<String>)> = db
-        .prepare("SELECT id, upstream_user_id FROM users WHERE name = ?1 AND role <> 'guest'")?
+        .prepare(
+            "SELECT id, upstream_user_id FROM users
+             WHERE name = ?1 AND role <> 'guest' AND revoked_at IS NULL",
+        )?
         .query_map([name], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
     if upstream_user_id.is_some() && known.iter().any(|(_, linked)| linked.is_some()) {
@@ -210,19 +292,37 @@ fn find_or_create_user(
     Ok(id)
 }
 
+const ACCESS_ENDED: Error = Error::new(
+    StatusCode::FORBIDDEN,
+    "access_ended",
+    "This person no longer has a place here.",
+);
+
 /// Another program says who somebody is by their id on the media server, and
 /// nothing else counts. Their name is only what they are called today, so two
 /// people may share one, and nobody is ever found by it.
 fn find_or_create_viewer(db: &Connection, name: &str, upstream_user_id: &str) -> Result<String> {
-    let known: Option<String> = db
+    // An account that is about to be deleted belongs to somebody who had to go.
+    let going: bool = db.query_row(
+        "SELECT EXISTS (SELECT 1 FROM upstream_removals WHERE upstream_user_id = ?1)",
+        [upstream_user_id],
+        |row| row.get(0),
+    )?;
+    if going {
+        return Err(ACCESS_ENDED);
+    }
+    let known: Option<(String, bool)> = db
         .query_row(
-            "UPDATE users SET name = ?2 WHERE upstream_user_id = ?1 RETURNING id",
+            "UPDATE users SET name = ?2 WHERE upstream_user_id = ?1
+             RETURNING id, revoked_at IS NOT NULL",
             [upstream_user_id, name],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    if let Some(id) = known {
-        return Ok(id);
+    match known {
+        Some((_, true)) => return Err(ACCESS_ENDED),
+        Some((id, false)) => return Ok(id),
+        None => {}
     }
     let id = create_user(db, name, "friend")?;
     db.execute(
@@ -233,16 +333,33 @@ fn find_or_create_viewer(db: &Connection, name: &str, upstream_user_id: &str) ->
 }
 
 fn issue_code(db: &Connection, user_id: &str, expires_at: i64) -> Result<String> {
-    let code = random_code();
+    let (code, hash) = new_code();
     db.execute(
         "INSERT INTO sign_in_codes (code_hash, user_id, expires_at) VALUES (?1, ?2, ?3)",
-        params![sha256(code.as_bytes()), user_id, expires_at],
+        params![hash, user_id, expires_at],
     )?;
+    Ok(code)
+}
+
+/// A code as people read it, and the hash it is kept as.
+pub fn new_code() -> (String, Vec<u8>) {
+    let code = random_code();
     let groups: Vec<&str> = (0..CODE_LENGTH)
         .step_by(4)
         .map(|start| &code[start..start + 4])
         .collect();
-    Ok(groups.join("-"))
+    (groups.join("-"), sha256(code.as_bytes()))
+}
+
+/// The hash of a code somebody typed, however they spaced and capitalised it.
+pub fn code_hash(typed: &str) -> Vec<u8> {
+    let code: String = typed
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_uppercase())
+        .take(CODE_LENGTH + 1)
+        .collect();
+    sha256(code.as_bytes())
 }
 
 #[derive(Deserialize)]
@@ -320,18 +437,35 @@ pub async fn viewer_revoke(
             end_everywhere(db, &user_id)
         })
         .await?;
-    app.stops.notify_one();
-    app.reports.notify_one();
+    app.streams_ended();
     Ok(StatusCode::NO_CONTENT)
 }
 
 /// Ends every session of one person, and everything they are playing.
-fn end_everywhere(db: &Connection, user_id: &str) -> Result<()> {
+pub fn end_everywhere(db: &Connection, user_id: &str) -> Result<()> {
     db.execute(
         "UPDATE users SET revocation_epoch = revocation_epoch + 1 WHERE id = ?1",
         [user_id],
     )?;
+    db.execute(
+        "DELETE FROM push_subscriptions WHERE user_id = ?1",
+        [user_id],
+    )?;
     leases::revoke_where(db, "user_id", user_id)
+}
+
+/// Ends one session, the alerts of its browser and everything it is playing.
+pub fn end_session(db: &Connection, session_id: &str) -> Result<()> {
+    db.execute(
+        "UPDATE sessions SET revoked_at = ?2, revocation_epoch = revocation_epoch + 1
+         WHERE id = ?1",
+        params![session_id, now()],
+    )?;
+    db.execute(
+        "DELETE FROM push_subscriptions WHERE session_id = ?1",
+        [session_id],
+    )?;
+    leases::revoke_where(db, "session_id", session_id)
 }
 
 fn random_code() -> String {
@@ -347,30 +481,31 @@ fn random_code() -> String {
     code
 }
 
-fn open_session(db: &Connection, user_id: &str) -> Result<String> {
+/// Opens a session for somebody who still has their place, and returns the
+/// secret its cookie carries.
+pub fn open_session(db: &Connection, user_id: &str, label: &str) -> Result<Option<String>> {
     let token = random_bytes::<32>();
     let created = now();
-    db.execute(
+    let opened = db.execute(
         "INSERT INTO sessions (id, token_hash, user_id, user_epoch, created_at, expires_at,
-           upstream_device_id)
-         SELECT ?1, ?2, id, revocation_epoch, ?4, ?5, 'strimi-' || ?1 FROM users WHERE id = ?3",
+           upstream_device_id, label, last_seen_at)
+         SELECT ?1, ?2, id, revocation_epoch, ?4, ?5, 'strimi-' || ?1, ?6, ?4
+         FROM users WHERE id = ?3 AND revoked_at IS NULL",
         params![
             random_id(),
             sha256(&token),
             user_id,
             created,
-            created + SESSION_SECONDS
+            created + SESSION_SECONDS,
+            label
         ],
     )?;
-    Ok(encode(&token))
+    Ok((opened == 1).then(|| encode(&token)))
 }
 
 pub async fn show(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Response> {
     let session = app.session(&headers).await?;
-    let user = session.as_ref().map(|session| Me {
-        name: &session.name,
-        role: &session.role,
-    });
+    let user = session.map(|session| session.me);
     Ok(Json(json!({ "user": user })).into_response())
 }
 
@@ -379,14 +514,18 @@ pub struct SignIn {
     code: String,
 }
 
-pub async fn sign_in(State(app): State<Arc<App>>, Json(body): Json<SignIn>) -> Result<Response> {
-    let code: String = body
-        .code
-        .chars()
-        .filter(char::is_ascii_alphanumeric)
-        .map(|c| c.to_ascii_uppercase())
-        .take(CODE_LENGTH + 1)
-        .collect();
+const CODE_REFUSED: Error = Error::new(
+    StatusCode::UNAUTHORIZED,
+    "code_not_accepted",
+    "That code did not work. Ask for a new one.",
+);
+
+pub async fn sign_in(
+    State(app): State<Arc<App>>,
+    caller: Caller,
+    Json(body): Json<SignIn>,
+) -> Result<Response> {
+    let hash = code_hash(&body.code);
     let token = app
         .db
         .write(move |db| {
@@ -395,16 +534,14 @@ pub async fn sign_in(State(app): State<Arc<App>>, Json(body): Json<SignIn>) -> R
                     "UPDATE sign_in_codes SET used_at = ?2
                      WHERE code_hash = ?1 AND used_at IS NULL AND expires_at > ?2
                      RETURNING user_id",
-                    params![sha256(code.as_bytes()), now()],
+                    params![hash, now()],
                     |row| row.get(0),
                 )
                 .optional()?;
-            let user_id = user_id.ok_or(Error::new(
-                StatusCode::UNAUTHORIZED,
-                "code_not_accepted",
-                "That code did not work. Ask for a new one.",
-            ))?;
-            open_session(db, &user_id)
+            let user_id = user_id.ok_or(CODE_REFUSED)?;
+            let token = open_session(db, &user_id, &caller.label)?.ok_or(CODE_REFUSED)?;
+            devices::record(db, &user_id, "sign_in", caller.ip.as_deref())?;
+            Ok(token)
         })
         .await?;
     signed_in(&app, &token)
@@ -422,7 +559,7 @@ pub async fn start_demo(State(app): State<Arc<App>>) -> Result<Response> {
         .db
         .write(|db| {
             let user_id = create_user(db, "Guest", "guest")?;
-            open_session(db, &user_id)
+            open_session(db, &user_id, "Browser")?.ok_or(CODE_REFUSED)
         })
         .await?;
     signed_in(&app, &token)
@@ -432,25 +569,15 @@ fn signed_in(app: &App, token: &str) -> Result<Response> {
     let mut response = StatusCode::NO_CONTENT.into_response();
     response
         .headers_mut()
-        .insert(header::SET_COOKIE, app.cookie(token, SESSION_SECONDS));
+        .insert(header::SET_COOKIE, app.session_cookie(token));
     Ok(response)
 }
 
 /// Signs this browser out and ends everything it is playing.
 pub async fn sign_out(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Response> {
     if let Some(session) = app.session(&headers).await? {
-        app.db
-            .write(move |db| {
-                db.execute(
-                    "UPDATE sessions SET revoked_at = ?2, revocation_epoch = revocation_epoch + 1
-                     WHERE id = ?1",
-                    params![session.id, now()],
-                )?;
-                leases::revoke_where(db, "session_id", &session.id)
-            })
-            .await?;
-        app.stops.notify_one();
-        app.reports.notify_one();
+        app.db.write(move |db| end_session(db, &session.id)).await?;
+        app.streams_ended();
     }
     signed_out(&app)
 }
@@ -464,8 +591,7 @@ pub async fn sign_out_everywhere(
     app.db
         .write(move |db| end_everywhere(db, &session.user_id))
         .await?;
-    app.stops.notify_one();
-    app.reports.notify_one();
+    app.streams_ended();
     signed_out(&app)
 }
 

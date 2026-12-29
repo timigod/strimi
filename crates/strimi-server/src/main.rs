@@ -11,6 +11,7 @@ use strimi_server::{
     auth::create_sign_in_code,
     config::Config,
     db::Db,
+    migrate_v1,
     signing::rotate_key,
     upstream::Upstream,
     util::upstream_id,
@@ -28,6 +29,8 @@ strimi-server [serve] [options]        Run the server
 strimi-server sign-in-code NAME        Print a one-time sign-in code
     [--upstream-user ID]               for this user of the media server
 strimi-server rotate-key [--drop-old]  Sign streams with a new key
+strimi-server migrate-v1 --source FILE Bring people over from the first Strimi
+    [--dry-run]                        only say what that would do
 strimi-server healthcheck              Ask a running server whether it is well
 
 Options (or the environment):
@@ -43,7 +46,10 @@ Environment only:
   STRIMI_REQUIRE_VIEWER_BINDING=1  refuses people who are not linked
 
 Environment only, each also as NAME_FILE:
-  STRIMI_MEDIA_UPSTREAM_TOKEN, STRIMI_GATE_SECRET";
+  STRIMI_MEDIA_UPSTREAM_TOKEN, STRIMI_GATE_SECRET
+  STRIMI_ADMIN_SECRET              for a private admin page, never a browser
+  STRIMI_VAPID_PUBLIC_KEY, STRIMI_VAPID_PRIVATE_KEY, STRIMI_VAPID_SUBJECT
+                                   for alerts, made and kept when left out";
 
 type Failure = Box<dyn std::error::Error>;
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(4);
@@ -99,6 +105,17 @@ async fn run() -> Result<(), Failure> {
             println!("Signing with key {}", key.kid);
             Ok(())
         }
+        "migrate-v1" => {
+            let source = take_option(&mut args, "--source")?
+                .ok_or("say where the old database is: --source FILE")?;
+            let count = args.len();
+            args.retain(|arg| arg != "--dry-run");
+            let dry_run = args.len() != count;
+            let data_dir = Config::load(&args)?.data_dir;
+            let summary = migrate_v1::run(source.as_ref(), &data_dir, dry_run).await?;
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+            Ok(())
+        }
         "healthcheck" => {
             let bind = Config::load(&args)?.bind;
             timeout(HEALTH_TIMEOUT, healthcheck(bind)).await??;
@@ -130,9 +147,12 @@ async fn serve(config: Config) -> Result<(), Failure> {
     let listener = TcpListener::bind(bind).await?;
     println!("Strimi is listening on http://{}", listener.local_addr()?);
     let worker = tokio::spawn(worker::run(Arc::clone(&app)));
-    axum::serve(listener, router(app))
-        .with_graceful_shutdown(stop_signal())
-        .await?;
+    axum::serve(
+        listener,
+        router(app).into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(stop_signal())
+    .await?;
     worker.abort();
     Ok(())
 }

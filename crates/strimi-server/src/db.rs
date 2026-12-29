@@ -25,6 +25,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0005_saved_place.sql"),
     include_str!("../migrations/0006_lease_has_progress.sql"),
     include_str!("../migrations/0007_report_at_ms.sql"),
+    include_str!("../migrations/0008_stage3_identity_and_ops.sql"),
 ];
 const READERS: usize = 4;
 
@@ -57,8 +58,7 @@ impl Db {
         writer.busy_timeout(Duration::from_secs(5))?;
         writer.pragma_update(None, "journal_mode", "WAL")?;
         writer.pragma_update(None, "synchronous", "NORMAL")?;
-        writer.pragma_update(None, "foreign_keys", true)?;
-        migrate(&mut writer)?;
+        prepare(&mut writer)?;
 
         let readers = (0..READERS)
             .map(|_| {
@@ -121,6 +121,12 @@ async fn blocking<T: Send + 'static>(
     tokio::task::spawn_blocking(run)
         .await
         .map_err(|error| Error::Internal(error.to_string()))?
+}
+
+/// Turns any older database into one of this version.
+pub fn prepare(connection: &mut Connection) -> Result<()> {
+    connection.pragma_update(None, "foreign_keys", true)?;
+    migrate(connection)
 }
 
 fn migrate(connection: &mut Connection) -> Result<()> {

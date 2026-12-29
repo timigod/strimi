@@ -20,6 +20,30 @@ pub struct Config {
     /// Refuses people who are nobody on the media server, in place of showing
     /// them the shared user's library.
     pub require_viewer_binding: bool,
+    /// Lets a private admin page in as the owner. Without it only the owner's
+    /// own session gets in there.
+    pub admin_secret: Option<String>,
+    /// The keys alerts are signed with. Left out, Strimi makes a pair and keeps it.
+    pub vapid: Option<VapidConfig>,
+    /// Who a push service can write to about the alerts it is sent.
+    pub vapid_subject: Option<String>,
+    /// Sends every alert to this server in place of its push service. For tests.
+    pub push_relay: Option<Url>,
+}
+
+/// A P-256 key pair in base64url: the open point, and the secret number.
+#[derive(Clone)]
+pub struct VapidConfig {
+    pub public_key: String,
+    pub private_key: String,
+}
+
+impl std::fmt::Debug for VapidConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VapidConfig")
+            .field("public_key", &self.public_key)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone)]
@@ -119,6 +143,26 @@ impl Config {
             demo,
             require_viewer_binding: env::var("STRIMI_REQUIRE_VIEWER_BINDING")
                 .is_ok_and(|value| value == "1"),
+            admin_secret: secret("STRIMI_ADMIN_SECRET")?,
+            vapid: match (
+                secret("STRIMI_VAPID_PUBLIC_KEY")?,
+                secret("STRIMI_VAPID_PRIVATE_KEY")?,
+            ) {
+                (Some(public_key), Some(private_key)) => Some(VapidConfig {
+                    public_key,
+                    private_key,
+                }),
+                (None, None) => None,
+                _ => return Err("set both STRIMI_VAPID keys or neither".into()),
+            },
+            vapid_subject: secret("STRIMI_VAPID_SUBJECT")?
+                .map(|subject| {
+                    let fits = subject.starts_with("mailto:") || subject.starts_with("https://");
+                    fits.then_some(subject)
+                        .ok_or("STRIMI_VAPID_SUBJECT must be a mailto: or https: address")
+                })
+                .transpose()?,
+            push_relay: None,
         })
     }
 }

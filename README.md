@@ -54,13 +54,60 @@ shows up as playing something. Places are still saved for everybody.
 | `STRIMI_MEDIA_UPSTREAM_USER_ID` | | Whose library to show to people who are not linked. Their places stay in Strimi |
 | `STRIMI_REQUIRE_VIEWER_BINDING` | | `1` refuses people who are not linked |
 | `STRIMI_GATE_SECRET` | | Shared with Caddy, for the setup below, and with programs that hand people over |
+| `STRIMI_ADMIN_SECRET` | | Lets a private admin page in as the owner. See below |
+| `STRIMI_VAPID_PUBLIC_KEY`, `STRIMI_VAPID_PRIVATE_KEY` | made once and kept | Keys that alerts are signed with |
+| `STRIMI_VAPID_SUBJECT` | the public address | A `mailto:` or `https:` address for push services to write to |
 | `STRIMI_WEB_DIR` | built in | Serve another build of the web app |
 
-Both secrets can come from a file: add `_FILE` to the name.
+Every secret can come from a file: add `_FILE` to the name.
 
 To have [Caddy](https://caddyserver.com) send video straight from the media
 server, use [`deploy/caddy/Caddyfile`](deploy/caddy/Caddyfile). Strimi still
 approves every request.
+
+### People, passkeys and devices
+
+The first code signs the owner in. Everybody after that comes in with an invite
+and makes a passkey, which signs them in from then on. Passkeys belong to the
+host name in `STRIMI_PUBLIC_URL`, so set it first and keep it. These are routes for
+now. The app does not show them yet.
+
+| | |
+| --- | --- |
+| **Invites** | Work once, for 1 to 30 days. Strimi makes an account on the media server for whoever uses one, and removes it if signing up fails |
+| **Devices** | Friends can be on five at once, browsers and TVs together. A sixth has to replace one of them. The owner has no limit, and can lift it for others |
+| **Another device** | A code from a device that is signed in brings in one more, for 15 minutes, and gives it a passkey of its own |
+| **Owner** | Manages everybody, and can make somebody an admin |
+| **Admins** | Invite friends, and manage only the ones they invited. They see everybody in the list and who signed in from where |
+| **Revoking** | Ends every session and stream at once. An account on the media server goes too if Strimi made it. One that was linked by hand is left alone |
+
+`/api/manage` is for the owner and admins. `/api/admin` has the same routes, for the
+owner and for a private admin page that sends `STRIMI_ADMIN_SECRET` as
+`X-Strimi-Admin-Secret`. Without that setting only the owner gets in. The Caddyfile
+takes the header off everything that comes from outside.
+
+**Links to a title** (`/s/<token>`) take members straight there. Anybody else sees its
+name and a way to sign in, and nothing about who sent it or whether it is here.
+
+**Alerts** go through the push service of each browser, sealed so that it cannot
+read them. Strimi only ever posts to the services browsers really use.
+
+### Come over from the first Strimi
+
+```sh
+strimi-server migrate-v1 --source old/strimi.db --data-dir ./data --dry-run
+strimi-server migrate-v1 --source old/strimi.db --data-dir ./data
+```
+
+It brings over friends with their passkeys, open invites, alerts with the keys they
+are signed with, and subtitle sizes. The old database is only read, and a dry run
+changes nothing on either side. Friends who were handed over before stay the same
+person and keep their places.
+
+Keep the same host name, or the old passkeys will not work. It can be run again, but
+do that before people use the new one: names, limits and roles are taken from the old
+database each time. Somebody who lost their place there after an earlier run has to
+be revoked here as well.
 
 ### Hand somebody over from another program
 
@@ -85,7 +132,8 @@ curl http://127.0.0.1:8640/api/internal/viewer-revoke \
   -d '{"upstreamUserId": "4c9505fcd3a342b4b9eb64e957985eb8"}'
 ```
 
-It answers 204, also for somebody who was never here. They can be handed over again.
+It answers 204, also for somebody who was never here. They can be handed over again,
+unless the owner revoked them here.
 
 Keep `/api/internal` off the public address. The Caddyfile above does.
 
@@ -114,7 +162,7 @@ The image holds one static program and runs as an ordinary user.
 
 | Folder | |
 | --- | --- |
-| `crates/strimi-server` | Axum and SQLite. Sessions, watch leases, stream signing, playlist rewriting |
+| `crates/strimi-server` | Axum and SQLite. People, passkeys, sessions, watch leases, stream signing, playlist rewriting |
 | `packages/core` | Rules with no browser in them: quality switching, subtitles, preferences |
 | `apps/web` | The SolidJS app |
 | `bench` | Test media, a stand-in media server, and the checks below |
@@ -185,7 +233,10 @@ Screenshots go to `bench/out/screenshots`. Measurements go to
 
 ## What is not here yet
 
-- Passkeys. Signing in uses a one-time code from the server.
+- Pages for passkeys, devices, invites, alerts and shared titles. The server has the
+  routes, and the app still signs in with a one-time code.
+- Places in the list of who signed in. It has addresses, and nothing looks up where
+  they are.
 - Requests, downloads and library management.
 - Artwork in the app. The server passes it on, and posters are still generated colours.
 - A check on a real iPhone. Safari's own HLS player, AirPlay and iPhone full

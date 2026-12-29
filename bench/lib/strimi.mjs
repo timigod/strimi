@@ -88,7 +88,7 @@ export async function startStrimi({ mediaOrigin, demo = false, port, dataDir } =
       const db = new DatabaseSync(path.join(env.STRIMI_DATA_DIR, 'strimi.db'), { readOnly: true })
       try {
         return db.prepare(`SELECT COUNT(*) AS open FROM watch_leases JOIN users ON users.id = user_id
-          WHERE users.name = ? AND revoked_at IS NULL`).get(name).open
+          WHERE users.name = ? AND watch_leases.revoked_at IS NULL`).get(name).open
       } finally {
         db.close()
       }

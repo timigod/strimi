@@ -1,0 +1,445 @@
+//! Where people are signed in: browsers here, and TVs on the media server.
+
+use std::{convert::Infallible, net::IpAddr, net::SocketAddr, sync::Arc};
+
+use axum::{
+    Json,
+    extract::{ConnectInfo, FromRequestParts, Path, State},
+    http::{HeaderMap, StatusCode, header, request::Parts},
+    response::{IntoResponse, Response},
+};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::Serialize;
+use serde_json::{Value, json};
+
+use crate::{
+    app::App,
+    auth::{self, Me, session_token},
+    error::{Error, Result},
+    passkeys,
+    upstream::MediaDevice,
+    util::{encode, line, now, sha256},
+};
+
+/// How long somebody has to pick the device that makes room for a new one.
+const REPLACE_SECONDS: i64 = 60 * 5;
+pub const MAX_LABEL: usize = 60;
+
+const NO_DEVICE: Error = Error::new(
+    StatusCode::NOT_FOUND,
+    "no_such_device",
+    "That device is not signed in any more.",
+);
+const SHARED: Error = Error::new(
+    StatusCode::CONFLICT,
+    "device_shared",
+    "Other people use that device too. Sign out on the device itself.",
+);
+pub const NOT_ACCEPTED: Error = Error::new(
+    StatusCode::UNAUTHORIZED,
+    "passkey_not_accepted",
+    "That did not work. Try again.",
+);
+
+/// The browser behind a request: where it is, what to call it, and the
+/// session it already has.
+#[derive(Clone, Debug, Default)]
+pub struct Caller {
+    pub ip: Option<String>,
+    pub label: String,
+    session_hash: Option<Vec<u8>>,
+}
+
+impl Caller {
+    /// Uses the name somebody gave their device, when they gave one.
+    pub fn named(mut self, label: Option<&str>) -> Self {
+        if let Some(label) = label.and_then(|label| line(label, MAX_LABEL)) {
+            self.label = label;
+        }
+        self
+    }
+}
+
+impl<S: Sync> FromRequestParts<S> for Caller {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Infallible> {
+        let peer = parts.extensions.get::<ConnectInfo<SocketAddr>>();
+        let text = |name| {
+            parts
+                .headers
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+        };
+        Ok(Self {
+            ip: peer.map(|ConnectInfo(peer)| address(peer.ip(), &parts.headers).to_string()),
+            label: browser_name(text(header::USER_AGENT).unwrap_or_default()),
+            session_hash: session_token(&parts.headers).map(|token| sha256(&token)),
+        })
+    }
+}
+
+/// A proxy next to this program says who it speaks for. Nobody else is
+/// believed, and only the last name counts: that is the one the proxy wrote.
+fn address(peer: IpAddr, headers: &HeaderMap) -> IpAddr {
+    let peer = peer.to_canonical();
+    let near = match peer {
+        IpAddr::V4(ip) => ip.is_loopback() || ip.is_private(),
+        IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local(),
+    };
+    let named = || {
+        let last = headers.get_all("x-forwarded-for").iter().next_back()?;
+        let last = last.to_str().ok()?.rsplit(',').next()?.trim();
+        Some(last.parse::<IpAddr>().ok()?.to_canonical())
+    };
+    if near { named().unwrap_or(peer) } else { peer }
+}
+
+fn browser_name(agent: &str) -> String {
+    let first = |names: &[(&str, &'static str)]| {
+        let mut names = names.iter();
+        Some(names.find(|(mark, _)| agent.contains(mark))?.1)
+    };
+    // Every browser also claims to be the ones after it.
+    let browser = first(&[
+        ("Edg", "Edge"),
+        ("Firefox", "Firefox"),
+        ("FxiOS", "Firefox"),
+        ("Chrome", "Chrome"),
+        ("CriOS", "Chrome"),
+        ("Safari", "Safari"),
+    ]);
+    let system = first(&[
+        ("Android", "Android"),
+        ("iPhone", "iPhone"),
+        ("iPad", "iPad"),
+        ("Windows", "Windows"),
+        ("Macintosh", "Mac"),
+        ("Linux", "Linux"),
+    ]);
+    let browser = browser.unwrap_or("Browser");
+    system.map_or_else(
+        || browser.to_owned(),
+        |system| format!("{browser} · {system}"),
+    )
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Device {
+    id: String,
+    kind: &'static str,
+    name: String,
+    seen_at: Option<i64>,
+    current: bool,
+    shared: bool,
+}
+
+/// The media server's own id for a device can say what program it runs.
+fn tv_id(device: &MediaDevice) -> String {
+    encode(&sha256(device.id.as_bytes()))
+}
+
+fn device_list(browsers: Vec<Device>, tvs: &[MediaDevice]) -> Vec<Device> {
+    let tvs = tvs.iter().map(|tv| Device {
+        id: tv_id(tv),
+        kind: "tv",
+        name: tv.name.clone(),
+        seen_at: tv.seen_at,
+        current: false,
+        shared: tv.shared,
+    });
+    browsers.into_iter().chain(tvs).collect()
+}
+
+fn browsers(db: &Connection, user_id: &str, current: Option<&str>) -> Result<Vec<Device>> {
+    Ok(db
+        .prepare_cached(
+            "SELECT s.id, s.label, s.last_seen_at FROM sessions s JOIN users u ON u.id = s.user_id
+             WHERE s.user_id = ?1 AND s.revoked_at IS NULL AND s.expires_at > ?2
+               AND s.user_epoch = u.revocation_epoch
+             ORDER BY s.last_seen_at DESC, s.id",
+        )?
+        .query_map(params![user_id, now()], |row| {
+            let id: String = row.get(0)?;
+            Ok(Device {
+                current: current == Some(&id),
+                id,
+                kind: "web",
+                name: row.get(1)?,
+                seen_at: row.get(2)?,
+                shared: false,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+pub fn record(db: &Connection, user_id: &str, event: &str, ip: Option<&str>) -> Result<()> {
+    db.execute(
+        "INSERT INTO access_events (user_id, user_name, at, event, ip)
+         SELECT id, name, ?2, ?3, ?4 FROM users WHERE id = ?1",
+        params![user_id, now(), event, ip],
+    )?;
+    Ok(())
+}
+
+/// How signing in ended.
+pub enum Entry {
+    Open { token: String, me: Me },
+    Full(Value),
+}
+
+/// Signs somebody in, unless they are on as many devices as they may have.
+/// Then they are offered the list, to pick one to remove.
+pub fn enter(
+    db: &Connection,
+    user_id: &str,
+    caller: &Caller,
+    tvs: &[MediaDevice],
+    event: &str,
+) -> Result<Entry> {
+    let me = Me::find(db, user_id)?.ok_or(NOT_ACCEPTED)?;
+    // The session this browser had is replaced, so it takes no room.
+    let previous: Option<(String, String)> = db
+        .query_row(
+            "SELECT id, user_id FROM sessions WHERE token_hash = ?1 AND revoked_at IS NULL",
+            [&caller.session_hash],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let previous_id = previous.as_ref().map(|(id, _)| id.as_str());
+    let open = browsers(db, user_id, previous_id)?;
+    let others = open.iter().filter(|device| !device.current).count();
+    if let Some(limit) = me.device_limit
+        && i64::try_from(others + tvs.len()).unwrap_or(i64::MAX) >= limit
+    {
+        let payload = json!({ "userId": user_id });
+        let pending = passkeys::begin(db, passkeys::Kind::Replace, "", &payload, REPLACE_SECONDS)?;
+        let message = "Remove a device to sign in on this one.";
+        return Ok(Entry::Full(json!({
+            "code": "device_limit_reached",
+            "error": { "code": "device_limit_reached", "message": message },
+            "pending": pending,
+            "limit": limit,
+            "devices": device_list(open, tvs),
+        })));
+    }
+    if let Some(id) = previous_id {
+        auth::end_session(db, id)?;
+    }
+    let token = auth::open_session(db, user_id, &caller.label)?.ok_or(NOT_ACCEPTED)?;
+    record(db, user_id, event, caller.ip.as_deref())?;
+    Ok(Entry::Open { token, me })
+}
+
+impl App {
+    /// The TVs that count towards somebody's limit. If the media server cannot
+    /// say, nobody gets past the limit.
+    pub async fn tvs(&self, user_id: &str) -> Result<Vec<MediaDevice>> {
+        let user_id = user_id.to_owned();
+        let upstream_user: Option<String> = self
+            .db
+            .read(move |db| {
+                Ok(db
+                    .query_row(
+                        "SELECT upstream_user_id FROM users WHERE id = ?1",
+                        [user_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?
+                    .flatten())
+            })
+            .await?;
+        match (&self.upstream, upstream_user) {
+            (Some(upstream), Some(user)) => upstream.list_devices(&user).await,
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    /// The same, but only asked when there is a limit to count towards.
+    pub async fn counted_tvs(&self, user_id: &str) -> Result<Vec<MediaDevice>> {
+        let id = user_id.to_owned();
+        let me = self.db.read(move |db| Me::find(db, &id)).await?;
+        match me.ok_or(NOT_ACCEPTED)?.device_limit {
+            Some(_) => self.tvs(user_id).await,
+            None => Ok(Vec::new()),
+        }
+    }
+
+    pub fn entered(&self, entry: Entry) -> Response {
+        self.streams_ended();
+        match entry {
+            Entry::Open { token, me } => {
+                let mut response = Json(json!({ "ok": true, "user": me })).into_response();
+                let cookie = self.session_cookie(&token);
+                response.headers_mut().insert(header::SET_COOKIE, cookie);
+                response
+            }
+            Entry::Full(offer) => (StatusCode::CONFLICT, Json(offer)).into_response(),
+        }
+    }
+
+    pub async fn devices_of(&self, user_id: &str, current: Option<String>) -> Result<Value> {
+        let tvs = self.tvs(user_id).await?;
+        let user_id = user_id.to_owned();
+        self.db
+            .read(move |db| {
+                let me = Me::find(db, &user_id)?.ok_or(NO_DEVICE)?;
+                let devices = device_list(browsers(db, &user_id, current.as_deref())?, &tvs);
+                Ok(json!({ "limit": me.device_limit, "devices": devices }))
+            })
+            .await
+    }
+
+    /// Signs one device of one person out. `ip` is where they did it from
+    /// themselves, or none when somebody else did it for them.
+    pub async fn remove_device(
+        &self,
+        user_id: &str,
+        kind: &str,
+        device_id: String,
+        ip: Option<String>,
+    ) -> Result<()> {
+        let id = user_id.to_owned();
+        match kind {
+            "web" => {
+                self.db
+                    .write(move |db| {
+                        let theirs = browsers(db, &id, None)?;
+                        if !theirs.iter().any(|device| device.id == device_id) {
+                            return Err(NO_DEVICE);
+                        }
+                        auth::end_session(db, &device_id)?;
+                        record(db, &id, "device_removed", ip.as_deref())
+                    })
+                    .await?;
+                self.streams_ended();
+                Ok(())
+            }
+            "tv" => {
+                let tvs = self.tvs(user_id).await?;
+                let tv = tvs.iter().find(|tv| tv_id(tv) == device_id);
+                let tv = tv.ok_or(NO_DEVICE)?;
+                if tv.shared {
+                    return Err(SHARED);
+                }
+                let upstream = self.upstream.as_ref().ok_or(NO_DEVICE)?;
+                upstream.delete_device(&tv.id).await?;
+                self.db
+                    .write(move |db| record(db, &id, "device_removed", ip.as_deref()))
+                    .await
+            }
+            _ => Err(NO_DEVICE),
+        }
+    }
+}
+
+pub async fn list(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Json<Value>> {
+    let session = app.require_session(&headers).await?;
+    let devices = app.devices_of(&session.user_id, Some(session.id)).await?;
+    Ok(Json(devices))
+}
+
+pub async fn remove(
+    State(app): State<Arc<App>>,
+    Path((kind, device_id)): Path<(String, String)>,
+    headers: HeaderMap,
+    caller: Caller,
+) -> Result<Response> {
+    let session = app.require_session(&headers).await?;
+    let signed_out = kind == "web" && device_id == session.id;
+    app.remove_device(&session.user_id, &kind, device_id, caller.ip)
+        .await?;
+    let mut response = Json(json!({ "ok": true, "signedOut": signed_out })).into_response();
+    if signed_out {
+        let cookie = app.cookie("", 0);
+        response.headers_mut().insert(header::SET_COOKIE, cookie);
+    }
+    Ok(response)
+}
+
+/// Removes the device somebody picked, and signs them in on this one.
+pub async fn replace(
+    app: &App,
+    pending: String,
+    device_id: String,
+    caller: Caller,
+) -> Result<Response> {
+    let token = pending.clone();
+    let user_id: String = app
+        .db
+        .read(move |db| {
+            let (_, payload) = passkeys::peek(db, passkeys::Kind::Replace, &token)?;
+            let user_id = payload["userId"].as_str().ok_or(NOT_ACCEPTED)?;
+            Ok(user_id.to_owned())
+        })
+        .await?;
+    let mut tvs = app.counted_tvs(&user_id).await?;
+    if tvs.iter().any(|tv| tv_id(tv) == device_id) {
+        let id = device_id.clone();
+        app.remove_device(&user_id, "tv", id, caller.ip.clone())
+            .await?;
+        tvs.retain(|tv| tv_id(tv) != device_id);
+    } else {
+        let id = device_id.clone();
+        let theirs = user_id.clone();
+        let known = app.db.read(move |db| {
+            Ok(browsers(db, &theirs, None)?
+                .iter()
+                .any(|device| device.id == id))
+        });
+        if known.await? {
+            app.remove_device(&user_id, "web", device_id, caller.ip.clone())
+                .await?;
+        } else {
+            return Err(NO_DEVICE);
+        }
+    }
+    let entry = app
+        .db
+        .write(move |db| {
+            // Used up only now, so a device that would not go can be picked again.
+            passkeys::take(db, passkeys::Kind::Replace, &pending)?;
+            enter(db, &user_id, &caller, &tvs, "sign_in")
+        })
+        .await?;
+    Ok(app.entered(entry))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_nearby_proxy_names_the_visitor() {
+        let mut headers = HeaderMap::new();
+        headers.append("x-forwarded-for", "6.6.6.6, 81.2.69.142".parse().unwrap());
+        for (peer, expected) in [
+            ("127.0.0.1", "81.2.69.142"),
+            ("::ffff:172.18.0.2", "81.2.69.142"),
+            ("203.0.113.9", "203.0.113.9"),
+        ] {
+            let seen = address(peer.parse().unwrap(), &headers);
+            assert_eq!(seen.to_string(), expected, "{peer}");
+        }
+        let nobody = address("127.0.0.1".parse().unwrap(), &HeaderMap::new());
+        assert_eq!(nobody.to_string(), "127.0.0.1");
+    }
+
+    #[test]
+    fn browsers_have_short_names() {
+        for (agent, expected) in [
+            (
+                "Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) Version/26.0 Safari/604.1",
+                "Safari · iPhone",
+            ),
+            (
+                "Mozilla/5.0 (Windows NT 10.0) Chrome/140.0 Safari/537.36 Edg/140.0",
+                "Edge · Windows",
+            ),
+            ("curl/8", "Browser"),
+        ] {
+            assert_eq!(browser_name(agent), expected);
+        }
+    }
+}
