@@ -105,7 +105,7 @@ function StillThere(props: { entries: Entry[]; refresh: () => Promise<void> }): 
 }
 
 interface Status {
-  status: 'connected' | 'disconnected' | 'reconnect'
+  status: 'connected' | 'disconnected' | 'expired' | 'reconnect'
   username: string | null
   displayName?: string | null
   autoLog: boolean
@@ -134,6 +134,7 @@ function Letterboxd(props: { refresh: () => Promise<void> }): JSX.Element {
     await props.refresh()
   }
   const isOn = () => link.value?.status === 'connected'
+  const signedOut = () => link.value?.status === 'expired' || link.value?.status === 'reconnect'
   return (
     <Show when={link.value}>
       {(status) => (
@@ -141,7 +142,7 @@ function Letterboxd(props: { refresh: () => Promise<void> }): JSX.Element {
           <div class="line">
             <span class="what">
               <h2>Letterboxd</h2>
-              <span>{isOn() ? `Connected as ${status().username}` : status().status === 'reconnect' ? 'Letterboxd signed you out. Connect again.' : 'Send what you watch to your Letterboxd diary.'}</span>
+              <span>{isOn() ? `Connected as ${status().username}` : signedOut() ? 'Letterboxd signed you out. Connect again.' : 'Send what you watch to your Letterboxd diary.'}</span>
             </span>
             <Show when={isOn()} fallback={<button class="button primary" type="button" onClick={() => dialog.open()}>Connect</button>}>
               <button class="button" type="button" disabled={busy()} onClick={() => void act(() => call('POST', '/letterboxd/disconnect', {}), 'Letterboxd is disconnected')}>Disconnect</button>
