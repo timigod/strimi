@@ -6,6 +6,7 @@
  *   node bench/browser/run.mjs [--only chromium-phone]
  */
 import fs from 'node:fs/promises'
+import os from 'node:os'
 import path from 'node:path'
 import { chromium, webkit } from 'playwright'
 import { startMediaServer } from '../lib/media-server.mjs'
@@ -31,13 +32,13 @@ const VIEWPORTS = {
   desktop: { width: 1280, height: 820 },
 }
 export const SCREENSHOTS = path.resolve(import.meta.dirname, '../out/screenshots')
-/** More pages than this at once and they would only wait for each other. */
-const AT_ONCE = 6
-const RUN_LIMIT_MS = 75_000
+/** Scale concurrency to the host so small runners do not starve browsers or stand-in servers. */
+const AT_ONCE = Math.min(6, Math.max(2, Math.floor(os.availableParallelism() / 2)))
+const RUN_LIMIT_MS = 90_000
 const FROZEN = 'The page does not answer'
 const only = process.argv.includes('--only') ? process.argv[process.argv.indexOf('--only') + 1] : undefined
 
-await main('browser', 240_000, async ({ check, measured }) => {
+await main('browser', 480_000, async ({ check, measured }) => {
   await fs.rm(SCREENSHOTS, { recursive: true, force: true })
   await fs.mkdir(SCREENSHOTS, { recursive: true })
   /** What has to be closed again, newest first, even when a later start fails. */

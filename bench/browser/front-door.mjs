@@ -48,7 +48,7 @@ export async function atHome(run) {
   check('a friend is not told who added what', await page.getByText('Added by').count() === 0)
   const score = await page.locator('.title-card .score').first().textContent()
   check('posters have a score', Number(score) > 0, score)
-  check('a show that is partly here can be started', await page.locator('.title-card', { hasText: 'Night Ferry' }).getByText('Ready · 3 eps').count() > 0)
+  check('a show that is partly here can be started', await until(async () => await page.locator('.title-card', { hasText: 'Night Ferry' }).getByText('Ready · 3 eps').count() > 0))
 
   const rail = page.getByRole('region', { name: 'Continue watching' })
   const cards = rail.locator('.going')
