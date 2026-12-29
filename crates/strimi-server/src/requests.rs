@@ -436,13 +436,23 @@ impl App {
                     asks.entry(title).or_default().push((user, at.unwrap_or(0)));
                 }
                 let wishes = rows_of(db, "wishes", "done_at")?.into_iter();
+                let people = people(db)?;
+                let pending = {
+                    let active: HashSet<&str> = people
+                        .iter()
+                        .filter(|p| p.is_here)
+                        .map(|p| p.id.as_str())
+                        .collect();
+                    rows_of(db, "pending_requests", "next_attempt_at")?
+                        .into_iter()
+                        .filter(|(u, _, _)| active.contains(u.as_str()))
+                        .map(|(_, t, _)| t)
+                        .collect()
+                };
                 Ok(Desk {
                     board,
-                    pending: rows_of(db, "pending_requests", "next_attempt_at")?
-                        .into_iter()
-                        .map(|(_, t, _)| t)
-                        .collect(),
-                    people: people(db)?,
+                    pending,
+                    people,
                     withdrawn: rows_of(db, "request_withdrawals", "withdrawn_at")?
                         .into_iter()
                         .map(|(u, t, at)| ((u, t), at.unwrap_or_default()))
@@ -691,8 +701,12 @@ impl Desk {
         brief: Option<&Brief>,
     ) -> Option<Standing> {
         let order = self.order(title);
-        let asked_at = self.asks.get(&title);
-        let asked_at = asked_at.and_then(|asks| asks.iter().map(|(_, at)| *at).max());
+        let asks = self.asks.get(&title);
+        let asked_at = asks.and_then(|asks| asks.iter().map(|(_, at)| *at).max());
+        let active_ask = asks.is_some_and(|asks| {
+            asks.iter()
+                .any(|(u, _)| self.people.iter().any(|p| p.is_here && p.id == *u))
+        });
         let film = self.film(title);
         let show = self.show(title);
         let theirs = film
@@ -700,7 +714,8 @@ impl Desk {
             .or(show.map(|show| &show.transfers));
         let transfers = theirs.or(order.map(|order| &order.transfers));
         let mut transfers = transfers.cloned().unwrap_or_default();
-        if order.is_none() && asked_at.is_none() && transfers.is_empty() {
+        if order.is_none() && !active_ask && !self.pending.contains(&title) && transfers.is_empty()
+        {
             return None;
         }
         let seasons = if title.is_movie() {
@@ -1715,14 +1730,16 @@ async fn look_again(app: &App, desk: &Desk, title: Title, standing: &Standing) -
     Ok(())
 }
 
-fn leave_request(db: &Connection, user: &str, title: Title) -> Result<()> {
+fn transfer_pending(db: &Connection, user: &str, title: Title) -> Result<()> {
     let row = params![user, title.media_type.as_str(), title.tmdb_id];
-    // Copy every unsent scope before deleting its owner cascades to the originals.
+    // Copy every unsent scope to the earliest active co-requester before removing the holder.
     db.execute(
         "WITH successor AS (
-            SELECT user_id FROM external_requesters
-            WHERE user_id <> ?1 AND media_type = ?2 AND tmdb_id = ?3
-            ORDER BY added_at, user_id LIMIT 1
+            SELECT e.user_id FROM external_requesters e
+            JOIN users u ON u.id = e.user_id
+            WHERE e.user_id <> ?1 AND e.media_type = ?2 AND e.tmdb_id = ?3
+              AND u.revoked_at IS NULL AND u.role <> 'guest'
+            ORDER BY e.added_at, e.user_id LIMIT 1
          )
          INSERT INTO pending_requests
             (user_id, media_type, tmdb_id, seasons, expected, next_attempt_at, attempts)
@@ -1733,6 +1750,40 @@ fn leave_request(db: &Connection, user: &str, title: Title) -> Result<()> {
             next_attempt_at = min(next_attempt_at, excluded.next_attempt_at)",
         row,
     )?;
+    Ok(())
+}
+
+/// Transfer any queued retries owned by a revoked member to an active co-requester,
+/// then remove the revoked member's remaining unsent retry rows so none stay stranded.
+pub(crate) fn release_pending_for_user(db: &Connection, user: &str) -> Result<()> {
+    let titles: Vec<Title> = db
+        .prepare("SELECT DISTINCT media_type, tmdb_id FROM pending_requests WHERE user_id = ?1")?
+        .query_map([user], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .into_iter()
+        .filter_map(|(kind, id)| Title::parse(&kind, &id.to_string()).ok())
+        .collect();
+    for title in titles {
+        transfer_pending(db, user, title)?;
+        let row = params![user, title.media_type.as_str(), title.tmdb_id];
+        for table in ["wishes", "external_requesters"] {
+            db.execute(
+                &format!(
+                    "DELETE FROM {table} WHERE user_id = ?1 AND media_type = ?2 AND tmdb_id = ?3"
+                ),
+                row,
+            )?;
+        }
+    }
+    db.execute("DELETE FROM pending_requests WHERE user_id = ?1", [user])?;
+    Ok(())
+}
+
+fn leave_request(db: &Connection, user: &str, title: Title) -> Result<()> {
+    let row = params![user, title.media_type.as_str(), title.tmdb_id];
+    transfer_pending(db, user, title)?;
     for table in ["wishes", "external_requesters"] {
         db.execute(
             &format!("DELETE FROM {table} WHERE user_id = ?1 AND media_type = ?2 AND tmdb_id = ?3"),

@@ -255,7 +255,9 @@ async fn und_language_english_movie_does_not_force_sdh() {
     for tag in [json!("und"), json!("mul"), Value::Null] {
         let mut s = streams();
         s[1]["Language"] = tag.clone();
-        if tag != "und" {
+        if tag == "und" {
+            s[1]["LocalizedLanguage"] = json!("Undetermined");
+        } else {
             s[1]["LocalizedLanguage"] = json!("English");
             s[1]["DisplayTitle"] = json!("English Dub");
         }
@@ -935,6 +937,144 @@ async fn shared_pending_season_survives_withdrawal_and_retries_once() {
         w.one::<i64>("SELECT count(*) FROM wishes WHERE tmdb_id=73"),
         2
     );
+}
+
+#[tokio::test]
+async fn pending_retry_skips_revoked_co_requester_and_survives_holder_revocation() {
+    use tokio::time::{Duration, sleep, timeout};
+    let d = tempfile::tempdir().unwrap();
+    let w = native(d.path()).await;
+    let [owner, ada, ben] = w.people().await;
+    let cara = w.person("Cara", None).await;
+    let ada_id = w.one::<String>("SELECT id FROM users WHERE name='Ada'");
+    let cara_id = w.one::<String>("SELECT id FROM users WHERE name='Cara'");
+    let db = Connection::open(w.app.config.data_dir.join("acquire.db")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE orders(id INTEGER, season INTEGER);
+        CREATE TRIGGER record_order BEFORE INSERT ON acquire_seasons BEGIN
+          INSERT INTO orders VALUES(new.tmdb_id,new.season_number);
+        END;",
+    )
+    .unwrap();
+    // Case A: Withdrawal skips an earlier revoked co-requester and hands off to active Ben.
+    w.asked("Cara", "tv", 71, 300);
+    w.asked("Ada", "tv", 71, 200);
+    w.asked("Ben", "tv", 71, 100);
+    w.run(
+        "INSERT INTO pending_requests SELECT id,'tv',71,'[1]','[1]',10,1 FROM users WHERE name='Ada'",
+    );
+    assert_eq!(
+        owner
+            .post(&format!("/api/manage/friends/{cara_id}/revoke"), json!({}))
+            .await
+            .0,
+        200
+    );
+    assert_eq!(
+        ada.post(
+            "/api/requests/cancel",
+            json!({"mediaType":"tv","tmdbId":71})
+        )
+        .await,
+        (200, json!({"ok":true,"withdrawn":true}))
+    );
+    assert_eq!(
+        w.one::<String>(
+            "SELECT group_concat(name) FROM users JOIN pending_requests ON id=user_id WHERE tmdb_id=71"
+        ),
+        "Ben"
+    );
+    // Clear TV 71 before Case B.
+    assert_eq!(
+        ben.post(
+            "/api/requests/cancel",
+            json!({"mediaType":"tv","tmdbId":71})
+        )
+        .await
+        .0,
+        200
+    );
+    // Case B: Revoking holder Ada transfers shared TV 72 to active Ben and clears solo TV 75.
+    for id in [72, 75] {
+        unavailable_season(&w, id);
+        assert!(
+            ada.post(
+                "/api/requests",
+                json!({"mediaType":"tv","tmdbId":id,"seasons":[1]})
+            )
+            .await
+            .0 >= 500
+        );
+    }
+    assert_eq!(
+        ben.post(
+            "/api/requests",
+            json!({"mediaType":"tv","tmdbId":72,"join":true})
+        )
+        .await
+        .0,
+        201
+    );
+    assert_eq!(
+        owner
+            .post(&format!("/api/manage/friends/{ada_id}/revoke"), json!({}))
+            .await
+            .0,
+        200
+    );
+    assert_eq!(
+        w.one::<String>(
+            "SELECT group_concat(name) FROM users JOIN pending_requests ON id=user_id WHERE tmdb_id=72"
+        ),
+        "Ben"
+    );
+    assert_eq!(
+        w.one::<i64>("SELECT count(*) FROM pending_requests WHERE tmdb_id=75"),
+        0
+    );
+    let shared_page = ben.ok("/api/catalog/tv/72").await;
+    assert_eq!(shared_page["request"]["canCancel"], true, "{shared_page}");
+    assert_eq!(
+        shared_page["request"]["canWithdraw"], false,
+        "{shared_page}"
+    );
+    let solo_page = ben.ok("/api/catalog/tv/75").await;
+    assert!(solo_page["request"]["phase"].is_null(), "{solo_page}");
+    // Even if a pre-upgrade DB holds a revoked user's pending_requests row, desk ignores it.
+    w.run(
+        "INSERT INTO external_requesters SELECT id,'tv',75,0 FROM users WHERE name='Ada';
+         INSERT INTO pending_requests SELECT id,'tv',75,'[1]','[1]',0,1 FROM users WHERE name='Ada';",
+    );
+    w.app.forget_board();
+    let legacy_solo = ben.ok("/api/catalog/tv/75").await;
+    assert!(legacy_solo["request"]["phase"].is_null(), "{legacy_solo}");
+    w.run("DELETE FROM external_requesters WHERE tmdb_id=75");
+    for sn in [1, 2] {
+        w.stand.answer(
+            &format!("GET /tmdb/tv/72/season/{sn}"),
+            200,
+            json!({"episodes":[{"id":7200+sn,"episode_number":1,"air_date":"2021-01-01"}]}),
+        );
+    }
+    w.run("UPDATE pending_requests SET next_attempt_at=0");
+    let task = tokio::spawn(strimi_server::requests::run(w.app.clone()));
+    timeout(Duration::from_secs(10), async {
+        while w.one::<i64>("SELECT count(*) FROM pending_requests") != 0 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    task.abort();
+    let orders: String = db
+        .query_row(
+            "SELECT json_group_array(json_array(id,season) ORDER BY id) FROM orders",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(orders, "[[72,1]]");
+    drop(cara);
 }
 
 #[tokio::test]

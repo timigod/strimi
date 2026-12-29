@@ -371,6 +371,7 @@ async fn revoke_friend(
         })
         .await?;
     app.streams_ended();
+    app.forget_board();
     // What became of their account on the media server, for other apps.
     let state = match account {
         None => "none",
@@ -412,6 +413,7 @@ fn revoke(db: &Connection, id: &str) -> Result<(Option<String>, bool)> {
          WHERE id = ?1",
         params![id, at],
     )?;
+    crate::requests::release_pending_for_user(db, id)?;
     if let (Some(account), true) = (&account, managed) {
         // Tried at once by the request itself, so this one can wait a little.
         accounts::remove_later(db, account, at + 60)?;

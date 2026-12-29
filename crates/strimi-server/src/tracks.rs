@@ -342,10 +342,15 @@ fn marked_default(stream: &MediaStream) -> bool {
     stream.is_default || stream.disposition.is_some_and(|d| d.default)
 }
 
+fn role(stream: &MediaStream) -> Option<String> {
+    let text = stream.role.as_deref()?.trim();
+    (!text.is_empty()).then(|| text.to_ascii_lowercase())
+}
+
 fn commentary(stream: &MediaStream) -> bool {
     stream.is_commentary
         || stream.disposition.is_some_and(|d| d.comment)
-        || stream.role.as_deref() == Some("commentary")
+        || role(stream).as_deref() == Some("commentary")
 }
 
 fn description(stream: &MediaStream) -> bool {
@@ -354,23 +359,24 @@ fn description(stream: &MediaStream) -> bool {
             .disposition
             .is_some_and(|d| d.visual_impaired || d.descriptions)
         || matches!(
-            stream.role.as_deref(),
+            role(stream).as_deref(),
             Some("description" | "audio_description" | "visual_impaired")
         )
 }
 
 fn purpose(stream: &MediaStream) -> Purpose {
     let disposition = stream.disposition.unwrap_or_default();
+    let kind = role(stream);
     if commentary(stream) {
         Purpose::Commentary
     } else if stream.is_forced
         || disposition.forced
-        || matches!(stream.role.as_deref(), Some("signs" | "forced"))
+        || matches!(kind.as_deref(), Some("signs" | "forced"))
     {
         Purpose::Signs
     } else if stream.is_hearing_impaired
         || disposition.hearing_impaired
-        || matches!(stream.role.as_deref(), Some("sdh" | "hearing_impaired"))
+        || matches!(kind.as_deref(), Some("sdh" | "hearing_impaired"))
     {
         Purpose::HardOfHearing
     } else {
@@ -437,11 +443,33 @@ pub(crate) fn infer_languages(source: &mut MediaSource, original: Option<&str>) 
     }
 }
 
+fn unspecified_code(code: &str) -> bool {
+    matches!(
+        code.trim().to_ascii_lowercase().as_str(),
+        "" | "und"
+            | "mis"
+            | "mul"
+            | "zxx"
+            | "unknown"
+            | "undefined"
+            | "undetermined"
+            | "multiple languages"
+            | "no linguistic content"
+            | "uncoded languages"
+    )
+}
+
 /// The language of a track by its English name.
 fn language(stream: &MediaStream) -> Option<String> {
     let code = stream.language.as_deref().unwrap_or_default().trim();
     // The language tag can include a region, as in pt-BR.
     let base = code.split(['-', '_', ' ', '(']).next().unwrap_or_default();
+    if unspecified_code(base) {
+        // Real Jellyfin sets LocalizedLanguage to "Undetermined" / "Multiple languages" on
+        // ISO 639-2 special codes; only accept a known concrete language there.
+        let name = stream.localized_language.as_deref()?.trim();
+        return known(name).map(str::to_owned);
+    }
     known(base)
         .map(str::to_owned)
         .or_else(|| {
@@ -462,7 +490,8 @@ fn known(word: &str) -> Option<&'static str> {
 }
 
 fn is_name(text: &str) -> bool {
-    (4..=30).contains(&text.chars().count())
+    !unspecified_code(text)
+        && (4..=30).contains(&text.chars().count())
         && text
             .chars()
             .all(|letter| letter.is_alphabetic() || matches!(letter, ' ' | '(' | ')' | '\'' | '-'))
@@ -595,8 +624,15 @@ mod tests {
             ("klingon", "", Some("Klingon")),
             ("x264-GRP", "", None),
             ("", "English", Some("English")),
+            ("", "Undetermined", None),
             ("und", "", None),
+            ("und", "Undetermined", None),
+            ("und", "English", Some("English")),
             ("mul", "en", Some("English")),
+            ("mul", "Multiple languages", None),
+            ("zxx", "No linguistic content", None),
+            ("mis", "Uncoded languages", None),
+            ("unknown", "Unknown", None),
         ] {
             let stream = json!({ "Index": 1, "Type": "Audio", "Language": language,
                 "LocalizedLanguage": localized, "Title": "English SDH", "DisplayTitle": "French" });
@@ -604,8 +640,13 @@ mod tests {
             assert_eq!(super::language(&stream).as_deref(), expected, "{stream:?}");
         }
         let nameless = json!({ "Type": "Audio" });
-        let source = source(None, &[nameless.clone(), nameless]);
-        assert_eq!(sounds(&source), ["Audio 1", "Audio 2"]);
+        let undetermined = json!({ "Type": "Audio", "Language": "und",
+            "LocalizedLanguage": "Undetermined", "Channels": 6 });
+        let sub_und = json!({ "Type": "Subtitle", "Codec": "srt", "Language": "und",
+            "LocalizedLanguage": "Undetermined" });
+        let source = source(None, &[nameless.clone(), undetermined, sub_und]);
+        assert_eq!(sounds(&source), ["Audio 1", "Audio 2, 5.1"]);
+        assert_eq!(subtitles(&source), (vec!["Subtitles 1".into()], None));
     }
 
     #[test]
@@ -711,9 +752,12 @@ mod tests {
     fn explicit_roles_and_dispositions_share_the_same_identity() {
         for (metadata, expected) in [
             (json!({"Role":"commentary"}), "Commentary"),
+            (json!({"Role":"Commentary"}), "Commentary"),
             (json!({"Disposition":{"Comment":1}}), "Commentary"),
             (json!({"Role":"description"}), "Audio description"),
+            (json!({"Role":"Description"}), "Audio description"),
             (json!({"Role":"audio_description"}), "Audio description"),
+            (json!({"Role":"Audio_Description"}), "Audio description"),
             (json!({"Role":"visual_impaired"}), "Audio description"),
             (json!({"IsAudioDescription":true}), "Audio description"),
             (json!({"IsVisualImpaired":true}), "Audio description"),
@@ -742,10 +786,14 @@ mod tests {
         }
         for (metadata, purpose, on) in [
             (json!({"Role":"signs"}), "signs", true),
+            (json!({"Role":"Signs"}), "signs", true),
             (json!({"Role":"forced"}), "signs", true),
+            (json!({"Role":"Forced"}), "signs", true),
             (json!({"Disposition":{"Forced":true}}), "signs", true),
             (json!({"Role":"sdh"}), "sdh", false),
+            (json!({"Role":"SDH"}), "sdh", false),
             (json!({"Role":"hearing_impaired"}), "sdh", false),
+            (json!({"Role":"Hearing_Impaired"}), "sdh", false),
             (
                 json!({"Disposition":{"hearing_impaired":1,"forced":0}}),
                 "sdh",
