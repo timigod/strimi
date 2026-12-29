@@ -233,6 +233,40 @@ impl Vault {
     }
 }
 
+/// Keeps the sign-in of somebody whose id changes. It is sealed for the old id,
+/// so it is opened and sealed again. One that does not open is as good as none.
+pub fn rename_login(
+    db: &Connection,
+    own: Option<&Secret<[u8; 32]>>,
+    from: &str,
+    to: &str,
+) -> Result<()> {
+    let row: Option<(Vec<u8>, Vec<u8>, i64)> = db
+        .query_row(
+            "SELECT password_nonce, password_ciphertext, generation FROM app_logins
+             WHERE user_id = ?1",
+            [from],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let Some((nonce, sealed, generation)) = row else {
+        return Ok(());
+    };
+    let vault = Vault::open(db, own)?;
+    let Some(password) = vault.unseal(from, generation, &nonce, &sealed) else {
+        eprintln!("an app sign-in was left out: STRIMI_CREDENTIAL_KEY is not the key it needs");
+        db.execute("DELETE FROM app_logins WHERE user_id = ?1", [from])?;
+        return Ok(());
+    };
+    let (nonce, sealed) = vault.seal(to, generation, &password)?;
+    db.execute(
+        "UPDATE app_logins SET user_id = ?2, password_nonce = ?3, password_ciphertext = ?4
+         WHERE user_id = ?1",
+        params![from, to, &nonce[..], sealed],
+    )?;
+    Ok(())
+}
+
 struct Login {
     username: String,
     password: String,

@@ -151,7 +151,8 @@ from Continue Watching. Reviews are sealed in the old database. Set
 `STRIMI_V1_CREDENTIAL_KEY` to the key it was run with, or they are left out and counted
 under `reviewsLeftOut`. The old database is only read, and a dry run
 changes nothing on either side. Friends who were handed over before stay the same
-person and keep their places.
+person and keep their places. If this Strimi runs with a `STRIMI_CREDENTIAL_KEY`, set
+it here too, or the app sign-ins they made have to be made again.
 
 Keep the same host name, or the old passkeys will not work. It can be run again, but
 do that before people use the new one: names, limits and roles are taken from the old

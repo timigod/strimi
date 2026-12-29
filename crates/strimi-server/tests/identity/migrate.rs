@@ -3,6 +3,7 @@ use std::{fs, path::Path, process::Command};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use strimi_server::{
+    config::Secret,
     db::Db,
     util::{encode, hex, now, now_ms, sha256},
 };
@@ -220,6 +221,19 @@ fn migrate(source: &Path, data: &Path, extra: &[&str]) -> Value {
     let errors = String::from_utf8_lossy(&run.stderr);
     assert!(run.status.success(), "{errors}");
     serde_json::from_slice(&run.stdout).unwrap()
+}
+
+/// The same with the key that seals sign-ins for apps.
+fn migrate_logins(source: &Path, data: &Path, key: &[u8; 32]) {
+    let run = Command::new(env!("CARGO_BIN_EXE_strimi-server"))
+        .arg("migrate-v1")
+        .args([Path::new("--source"), source, Path::new("--data-dir"), data])
+        .env_clear()
+        .env("STRIMI_CREDENTIAL_KEY", hex(key))
+        .output()
+        .unwrap();
+    let errors = String::from_utf8_lossy(&run.stderr);
+    assert!(run.status.success(), "{errors}");
 }
 
 /// The same with the key to the reviews.
@@ -454,4 +468,46 @@ async fn somebody_who_was_here_already_keeps_what_they_have() {
         (&json!(2), &json!(1))
     );
     assert_eq!(world.browser().login(&mut old.ada).await.0, 401);
+}
+
+#[tokio::test]
+async fn an_app_sign_in_made_here_still_opens_under_the_old_id() {
+    const OWN: [u8; 32] = [7; 32];
+    let login = "/api/connect/app-login";
+    for (sealed, given, opens) in [
+        (None, None, true),
+        (Some(OWN), Some(OWN), true),
+        // Nobody can read it without the right key, so it is as if there were none.
+        (Some(OWN), None, false),
+        (Some(OWN), Some([8; 32]), false),
+    ] {
+        let old_dir = tempfile::tempdir().unwrap();
+        let source = old_dir.path().join("strimi.db");
+        write_old(&source);
+        let world = World::with(|config| {
+            config.services.credential_key = sealed.map(Secret);
+        })
+        .await;
+        let mut timi = world.browser();
+        let signed_in = world.code_for("Timi", Some(ACCOUNT), &mut timi).await;
+        assert_eq!(signed_in.0, 204);
+        let (status, made) = timi.post(login, json!({})).await;
+        assert_eq!((status, &made["configured"]), (200, &json!(true)));
+
+        let data = world.app.config.data_dir.clone();
+        match given {
+            Some(key) => migrate_logins(&source, &data, &key),
+            None => assert_eq!(migrate(&source, &data, &[]), expected(false)),
+        }
+        // Still signed in, and known by the old id.
+        assert_eq!(timi.id().await, user_id("Timi"));
+        let (status, kept) = timi.get(login).await;
+        assert_eq!(status, 200, "{kept}");
+        if opens {
+            assert_eq!(kept, made);
+        } else {
+            assert_eq!(kept["configured"], false);
+            assert_eq!(timi.post(login, json!({})).await.0, 200);
+        }
+    }
 }

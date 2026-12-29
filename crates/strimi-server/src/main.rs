@@ -129,11 +129,13 @@ async fn run() -> Result<(), Failure> {
             let count = args.len();
             args.retain(|arg| arg != "--dry-run");
             let dry_run = args.len() != count;
-            let data_dir = Config::load(&args)?.data_dir;
+            let config = Config::load(&args)?;
+            let (data_dir, login_key) = (config.data_dir, config.services.credential_key);
             let review_key = config::secret("STRIMI_V1_CREDENTIAL_KEY")?
                 .map(|key| decode_key(&key).ok_or("STRIMI_V1_CREDENTIAL_KEY is not a key"))
                 .transpose()?;
-            let summary = migrate_v1::run(source.as_ref(), &data_dir, dry_run, review_key).await?;
+            let summary =
+                migrate_v1::run(source.as_ref(), &data_dir, dry_run, review_key, login_key).await?;
             println!("{}", serde_json::to_string_pretty(&summary)?);
             Ok(())
         }

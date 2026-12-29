@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::{
-    config::VapidConfig,
+    config::{Secret, VapidConfig},
+    connect::rename_login,
     db::Db,
     error::{Error, Result},
     migrate_v1_media::{Media, ReviewKey},
@@ -87,24 +88,26 @@ fn failed(message: impl Into<String>) -> Error {
 }
 
 /// `review_key` opens the reviews in the old diaries. Without it everything
-/// else in them still comes over.
+/// else in them still comes over. `login_key` is the one from the settings that
+/// seals the sign-ins for apps, if there is one.
 pub async fn run(
     source: &Path,
     data_dir: &Path,
     dry_run: bool,
     review_key: Option<ReviewKey>,
+    login_key: Option<Secret<[u8; 32]>>,
 ) -> Result<Summary> {
     let old = Source::read(&mut open_source(source)?, now(), review_key.as_ref())?;
     if dry_run {
         let mut copy = rehearsal(data_dir)?;
         let transaction = copy.transaction()?;
-        let summary = old.write(&transaction, now())?;
+        let summary = old.write(&transaction, now(), login_key.as_ref())?;
         // Committed in memory only, so that every last check is made as well.
         transaction.commit()?;
         return Ok(Summary { dry_run, ..summary });
     }
     Db::open(data_dir)?
-        .write(move |db| old.write(db, now()))
+        .write(move |db| old.write(db, now(), login_key.as_ref()))
         .await
 }
 
@@ -233,7 +236,12 @@ impl Source {
         })
     }
 
-    fn write(&self, db: &Connection, at: i64) -> Result<Summary> {
+    fn write(
+        &self,
+        db: &Connection,
+        at: i64,
+        login_key: Option<&Secret<[u8; 32]>>,
+    ) -> Result<Summary> {
         let mut summary = Summary {
             source_friends: self.friends.len(),
             ..Summary::default()
@@ -243,7 +251,7 @@ impl Source {
         db.pragma_update(None, "defer_foreign_keys", true)?;
         let mut people = HashSet::new();
         for friend in &self.friends {
-            if friend.save(db, at)? {
+            if friend.save(db, at, login_key)? {
                 summary.migrated_users += 1;
                 summary.migrated_passkeys += usize::from(friend.save_passkey(db, at)?);
                 people.insert(friend.id.as_str());
@@ -338,7 +346,7 @@ fn read_vapid(db: &Connection) -> Result<Option<VapidConfig>> {
 impl Friend {
     /// Returns whether this person is here now. Somebody who lost their place
     /// here since does not get it back this way.
-    fn save(&self, db: &Connection, at: i64) -> Result<bool> {
+    fn save(&self, db: &Connection, at: i64, login_key: Option<&Secret<[u8; 32]>>) -> Result<bool> {
         let account = self
             .account
             .as_deref()
@@ -356,6 +364,7 @@ impl Friend {
                 // They were handed over before, under an id made here. Their
                 // passkey knows them by the old one.
                 rename_user(db, &known, &self.id)?;
+                rename_login(db, login_key, &known, &self.id)?;
             }
         }
         let gone: Option<bool> = db
@@ -430,7 +439,8 @@ impl Friend {
     }
 }
 
-/// Every column that says who somebody is.
+/// Every column that says who somebody is, but for `app_logins`. Those are
+/// sealed for one person, so [`rename_login`] moves them.
 const USER_COLUMNS: &[(&str, &str)] = &[
     ("sign_in_codes", "user_id"),
     ("sessions", "user_id"),
@@ -544,4 +554,34 @@ fn save_size(db: &Connection, id: &str, size: &str, at: i64) -> Result<()> {
         params![id, json, at],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A table made later must not be forgotten when somebody gets another id.
+    #[test]
+    fn every_table_about_people_is_known() {
+        let mut db = Connection::open_in_memory().unwrap();
+        crate::db::prepare(&mut db).unwrap();
+        let found: Vec<(String, String)> = db
+            .prepare(
+                "SELECT t.name, f.\"from\" FROM sqlite_schema t, pragma_foreign_key_list(t.name) f
+                 WHERE t.type = 'table' AND f.\"table\" = 'users'
+                 UNION
+                 SELECT t.name, c.name FROM sqlite_schema t, pragma_table_info(t.name) c
+                 WHERE t.type = 'table' AND c.name IN ('user_id', 'invited_by', 'created_by')",
+            )
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(found.len() > USER_COLUMNS.len());
+        for (table, column) in &found {
+            let known = USER_COLUMNS.contains(&(table.as_str(), column.as_str()));
+            assert!(known || table == "app_logins", "{table}.{column}");
+        }
+    }
 }
