@@ -223,8 +223,10 @@ fn sab_slot(v: &Value) -> Result<Transfer> {
             .flat_map(|s| s.split(','))
             .any(|s| s.trim().eq_ignore_ascii_case(token))
     };
-    let encrypted = state == "encrypted" || has("encrypted") || has("password");
-    let incomplete = matches!(state.as_str(), "incomplete" | "not-complete")
+    let encrypted =
+        v["encrypted"] == true || state == "encrypted" || has("encrypted") || has("password");
+    let incomplete = v["incomplete"] == true
+        || matches!(state.as_str(), "incomplete" | "not-complete")
         || has("not-complete")
         || has("incomplete")
         || v["fail_message"]

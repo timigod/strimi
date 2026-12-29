@@ -61,6 +61,7 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
             "absences",
             "INTEGER NOT NULL DEFAULT 0",
         ),
+        ("acquire_transfers", "hold_started_at", "INTEGER"),
         ("acquire_transfers", "bulk", "INTEGER NOT NULL DEFAULT 1"),
         ("acquire_transfers", "cleanup", "INTEGER NOT NULL DEFAULT 0"),
         ("acquire_transfers", "budget", "INTEGER NOT NULL DEFAULT 0"),

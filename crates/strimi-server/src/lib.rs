@@ -25,6 +25,7 @@ pub mod manifest;
 pub mod media;
 pub mod migrate_v1;
 mod migrate_v1_media;
+mod next_episode;
 pub mod passkeys;
 pub mod players;
 pub mod preferences;

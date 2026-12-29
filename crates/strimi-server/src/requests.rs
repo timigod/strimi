@@ -550,7 +550,11 @@ impl Desk {
         films.get(&title.tmdb_id)
     }
 
-    fn show(&self, title: Title) -> Option<&Show> {
+    pub(crate) fn shows_available(&self) -> bool {
+        self.board.shows_complete
+    }
+
+    pub(crate) fn show(&self, title: Title) -> Option<&Show> {
         let shows = self.board.shows.as_ref().filter(|_| !title.is_movie())?;
         shows.get(&title.tmdb_id)
     }
@@ -1052,7 +1056,7 @@ impl App {
     }
 }
 
-fn can_retry(standing: &Standing) -> bool {
+pub(crate) fn can_retry(standing: &Standing) -> bool {
     let progress = standing.progress;
     let missing =
         progress.phase == Phase::Ready && !progress.more && standing.done < standing.total;

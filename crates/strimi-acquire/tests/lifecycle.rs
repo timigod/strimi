@@ -36,6 +36,8 @@ struct Mock {
     label: Arc<Mutex<String>>,
     fail_delete: Arc<AtomicBool>,
     fail_language: Arc<AtomicBool>,
+    frontier: Arc<AtomicBool>,
+    cloud_ready: Arc<AtomicBool>,
 }
 impl Mock {
     async fn new(root: &Path) -> Self {
@@ -50,6 +52,8 @@ impl Mock {
             label: Default::default(),
             fail_delete: Default::default(),
             fail_language: Default::default(),
+            frontier: Default::default(),
+            cloud_ready: Default::default(),
         };
         let state = service.clone();
         let root = root.to_owned();
@@ -102,6 +106,20 @@ impl Mock {
                         text+"</channel></rss>"
                     }
                     "/broken"=>{status=StatusCode::SERVICE_UNAVAILABLE;String::new()}
+                    "/frontier"|"/debrid"=>{
+                        let mut xml=String::from("<rss xmlns:x='urn:attr'><channel>");
+                        let requested=q.get("ep").and_then(|s|s.parse::<u32>().ok());
+                        let episodes=match requested {Some(n @ (3|4))=>vec![n], None=>vec![12,4],_=>vec![]};
+                        for ep in episodes {
+                            let links=if uri.path()=="/debrid" {
+                                vec![format!("magnet:?xt=urn:btih:{}", "a".repeat(40)),format!("magnet:?xt=urn:btih:{HASH}")]
+                            } else {vec![format!("{url}/nzb{ep}"),format!("{url}/repost{ep}")]};
+                            for (i,link) in links.iter().enumerate() {
+                                xml+=&format!("<item><title>River.S01E{ep:02}.1080p.WEB-DL.x264</title><guid>item{ep}-{i}</guid><enclosure url='{link}' length='1073741824'/><x:attr name='seeders' value='7'/><x:attr name='tmdbid' value='10'/></item>");
+                            }
+                        }
+                        xml+"</channel></rss>"
+                    }
                     "/usenet"|"/torrent"=>{
                         let tor=uri.path()=="/torrent";
                         let mut xml=String::from("<rss xmlns:x='urn:attr'><channel>");
@@ -116,6 +134,15 @@ impl Mock {
                         }
                         xml+"</channel></rss>"
                     }
+                    "/api" if state.frontier.load(Ordering::SeqCst)=>match q["mode"].as_str(){
+                        "addurl"=>json!({"status":true,"nzo_ids":[q["name"].chars().last().unwrap().to_string()]}).to_string(),
+                        "queue" if !q.contains_key("name")=>json!({"queue":{"slots":[{"nzo_id":"3","status":"Failed","incomplete":true}]}}).to_string(),
+                        "history" if !q.contains_key("name")=>json!({"history":{"slots":[
+                            {"nzo_id":"4","status":"Completed","storage":root.join("done/four")},
+                            {"nzo_id":"12","status":"Completed","storage":root.join("done/twelve")}
+                        ]}}).to_string(),
+                        _=>json!({"status":true}).to_string()
+                    },
                     "/api"=>match q["mode"].as_str(){
                         "addurl" if q["name"].ends_with("/bad")=>{status=StatusCode::GONE;String::new()}
                         "addurl"=>{*state.label.lock().unwrap()=q["nzbname"].clone();json!({"status":true,"nzo_ids":[if q["name"].ends_with('2'){"two"}else if q["name"].ends_with('3'){"three"}else{"one"}]}).to_string()},
@@ -126,7 +153,15 @@ impl Mock {
                         _=>json!({"status":true}).to_string()
                     },
                     "/torrents/checkcached"=>success(json!({(HASH):{"name":"River"}})),
+                    "/torrents/mylist" if state.frontier.load(Ordering::SeqCst)=>{
+                        let ready=state.cloud_ready.load(Ordering::SeqCst);
+                        success(json!([{"id":7,"download_finished":ready,"download_present":ready,
+                            "files":[{"id":9,"name":"River.S01E03.mkv","size":VIDEO.len()}]}]))
+                    },
                     "/torrents/createtorrent"=>{
+                        if state.frontier.load(Ordering::SeqCst) {
+                            assert!(String::from_utf8_lossy(&body).contains(HASH),"must prefer the cached hash");
+                        }
                         assert!(String::from_utf8_lossy(&body).contains("magnet:")||String::from_utf8_lossy(&body).contains("release.torrent"));
                         success(json!({"torrent_id":7}))
                     }
@@ -418,7 +453,7 @@ async fn restart_encrypted_failure_cloud_fallback_and_ready_while_remainder_down
     assert!(second.errors.is_empty(), "{second:?}");
     assert_eq!(
         (second.failed, second.imported, second.submitted),
-        (1, 1, 1)
+        (1, 0, 1)
     );
     assert_eq!(m.hits("value=35M"), 1);
     assert_eq!(m.hits("name=delete&value=one&del_files=1"), 1);
@@ -427,7 +462,7 @@ async fn restart_encrypted_failure_cloud_fallback_and_ready_while_remainder_down
     let status: String = db
         .query_row("SELECT status FROM acquire_titles", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(status, "ready");
+    assert_eq!(status, "pending");
     let reason: String = db
         .query_row("SELECT reason FROM acquire_blocklist", [], |r| r.get(0))
         .unwrap();
@@ -437,15 +472,29 @@ async fn restart_encrypted_failure_cloud_fallback_and_ready_while_remainder_down
             "River (2020) [tmdbid-10]/Season 01/River (2020) [tmdbid-10] - S01E{e:02}.mkv"
         ))
     };
+    assert!(!video(2).exists());
+    assert!(src.exists());
+    assert_eq!(
+        scalar::<String>(
+            db,
+            "SELECT status FROM acquire_transfers WHERE episode_number=2"
+        ),
+        "holding"
+    );
+    assert!(second.wake);
+    assert_eq!(m.hits("/torrents/checkcached"), 1);
+    drop(engine);
+    let mut engine = open();
+    let third = engine.tick().await.unwrap();
+    assert!(third.errors.is_empty(), "{third:?}");
+    assert_eq!((third.imported, third.submitted), (2, 1));
     assert_eq!(inode, video(2).metadata().unwrap().ino());
     assert_eq!(
         fs::read_to_string(video(2).with_extension("en.srt")).unwrap(),
         SRT
     );
+    engine.tick().await.unwrap();
     assert!(!src.exists());
-    let third = engine.tick().await.unwrap();
-    assert!(third.errors.is_empty(), "{third:?}");
-    assert_eq!((third.imported, third.submitted), (1, 1));
     assert_eq!(fs::read(video(1)).unwrap(), VIDEO);
     assert!(video(1).with_extension("nfo").exists());
     assert_eq!(m.hits("refresh"), 2);
@@ -1137,6 +1186,10 @@ async fn scan_then_owned_source_retirement_then_language_retry_without_video() {
     };
     let mut engine = open();
     engine.request_tv(10, &[1], "viewer").await.unwrap();
+    engine
+        .connection()
+        .execute("INSERT INTO acquire_files VALUES('tv',10,1,1,'one',1)", [])
+        .unwrap();
     engine.tick().await.unwrap();
     let source = d.path().join("done/job/River.S01E02.mkv");
     fs::write(&source, VIDEO).unwrap();
@@ -1145,7 +1198,10 @@ async fn scan_then_owned_source_retirement_then_language_retry_without_video() {
     assert_eq!(engine.tick().await.unwrap().imported, 0);
     assert_eq!(source.metadata().unwrap().nlink(), 2);
     assert_eq!(
-        scalar::<i64>(engine.connection(), "SELECT count(*) FROM acquire_files"),
+        scalar::<i64>(
+            engine.connection(),
+            "SELECT count(*) FROM acquire_files WHERE episode_number=2"
+        ),
         0
     );
     drop(engine);
@@ -1156,7 +1212,7 @@ async fn scan_then_owned_source_retirement_then_language_retry_without_video() {
     assert!(!source.exists());
     let video = std::path::PathBuf::from(scalar::<String>(
         engine.connection(),
-        "SELECT path FROM acquire_files",
+        "SELECT path FROM acquire_files WHERE episode_number=2",
     ));
     assert_eq!(video.metadata().unwrap().nlink(), 1);
     assert!(video.metadata().unwrap().blocks() > 0);
@@ -1478,4 +1534,245 @@ async fn capacity_refusal_precedes_remote_submission() {
         ),
         0
     );
+}
+
+struct River;
+impl Metadata for River {
+    fn lookup(&self, _: MediaType, _: i64) -> BoxFuture<'_, Result<CatalogueTitle>> {
+        Box::pin(async {
+            let mut t = target();
+            t.is_anime = true;
+            t.episode_map = EpisodeMap::new((1..=12).map(|ep| (1, ep)));
+            Ok(CatalogueTitle {
+                target: t,
+                details: Sidecars::default(),
+                air_times: (1..=12).map(|ep| ((1, ep), 1)).collect(),
+                anime_ids: BTreeMap::new(),
+            })
+        })
+    }
+}
+
+fn frontier_engine(root: &Path, m: &Mock, clock: &Arc<AtomicI64>) -> AcquireEngine<River, Mock> {
+    m.frontier.store(true, Ordering::SeqCst);
+    let mut cfg = m.config(root);
+    cfg.feeds[0].url = format!("{}/frontier", m.base).parse().unwrap();
+    cfg.feeds[1].url = format!("{}/debrid", m.base).parse().unwrap();
+    cfg.retention.prefetch_max_used_pct = 1.0;
+    let time = clock.clone();
+    AcquireEngine::with_clock(
+        Connection::open(root.join("jobs")).unwrap(),
+        cfg,
+        River,
+        m.clone(),
+        Arc::new(move || time.load(Ordering::SeqCst)),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn season_results_cannot_skip_the_first_hole_even_for_anime() {
+    let dir = tempdir().unwrap();
+    let m = Mock::new(dir.path()).await;
+    let mut engine = frontier_engine(dir.path(), &m, &Arc::new(AtomicI64::new(1000)));
+    engine.request_tv(10, &[1], "viewer").await.unwrap();
+    // Exercise the bulk path with broad results for 12 and 4 only.
+    engine
+        .connection()
+        .execute_batch(
+            "UPDATE acquire_seasons SET automatic=1;
+        WITH RECURSIVE ep(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ep WHERE n<12)
+        INSERT INTO acquire_files SELECT 'tv',10,1,n,'present',1 FROM ep WHERE n NOT IN (3,4,12)",
+        )
+        .unwrap();
+    let report = engine.tick().await.unwrap();
+    assert_eq!(report.submitted, 1, "{report:?}");
+    assert_eq!(
+        scalar::<i64>(
+            engine.connection(),
+            "SELECT episode_number FROM acquire_transfers"
+        ),
+        3
+    );
+    assert!(m.hits("ep=3") > 0);
+    assert_eq!(m.hits("ep=4") + m.hits("ep=12"), 0);
+}
+
+fn video(root: &Path, ep: u32) -> std::path::PathBuf {
+    root.join(format!(
+        "tv/River (2020) [tmdbid-10]/Season 01/River (2020) [tmdbid-10] - S01E{ep:02}.mkv"
+    ))
+}
+fn visible(root: &Path) -> Vec<u32> {
+    (1..=12).filter(|ep| video(root, *ep).is_file()).collect()
+}
+async fn out_of_order(root: &Path, m: &Mock, clock: &Arc<AtomicI64>) -> AcquireEngine<River, Mock> {
+    let mut engine = frontier_engine(root, m, clock);
+    engine.request_tv(10, &[1], "viewer").await.unwrap();
+    fs::create_dir_all(video(root, 1).parent().unwrap()).unwrap();
+    for n in 1..=2 {
+        fs::write(video(root, n), VIDEO).unwrap();
+        engine
+            .connection()
+            .execute(
+                "INSERT INTO acquire_files VALUES('tv',10,1,?1,?2,1)",
+                rusqlite::params![n, video(root, n).to_str()],
+            )
+            .unwrap();
+    }
+    let first = engine.tick().await.unwrap();
+    assert_eq!(first.submitted, 2, "{first:?}");
+    {
+        let log = m.seen.lock().unwrap();
+        let at = |s: &str| log.iter().position(|line| line.contains(s)).unwrap();
+        assert!(at("ep=3") < at("mode=addurl") && at("mode=addurl") < at("ep=4"));
+        assert!(!log.iter().any(|line| line.contains("ep=12")));
+    }
+    for (name, ep) in [("four", 4), ("twelve", 12)] {
+        let folder = root.join("done").join(name);
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join(format!("River.S01E{ep:02}.mkv")), VIDEO).unwrap();
+    }
+    // A legacy transfer already queued before frontier-first dispatch.
+    engine.connection().execute_batch("INSERT INTO acquire_transfers(media_type,tmdb_id,season_number,
+        episode_number,release_guid,release_title,feed_id,backend,remote_id,status,created_at,updated_at,episodes,budget)
+        VALUES('tv',10,1,12,'legacy','River.S01E12.1080p.WEB-DL','a','sabnzbd','12','queued',1,1,'[12]',1073741824)").unwrap();
+    drop(engine);
+    let mut engine = frontier_engine(root, m, clock);
+    let second = engine.tick().await.unwrap();
+    assert!(second.wake && second.errors.is_empty(), "{second:?}");
+    assert_eq!(
+        (second.failed, second.submitted, second.imported),
+        (1, 1, 0)
+    );
+    assert_eq!(m.hits("checkcached"), 1);
+    assert_eq!(m.hits("/torrents/createtorrent"), 1);
+    assert_eq!(m.hits("mode=addurl"), 2);
+    let db = engine.connection();
+    assert_eq!(
+        scalar::<String>(
+            db,
+            "SELECT value FROM acquire_meta WHERE key='usenet_failed:10:1:3'"
+        ),
+        "1000"
+    );
+    assert_eq!(scalar::<i64>(db,"SELECT count(*) FROM acquire_transfers t JOIN acquire_imports i ON t.id=i.job
+        WHERE status='holding' AND hold_started_at=1000 AND EXISTS(SELECT 1 FROM acquire_reservations WHERE job=t.id AND bytes>0)"),2);
+    assert_eq!(visible(root), [1, 2]);
+    assert!(fs::read_dir(root.join("stage")).unwrap().count() >= 4);
+    assert_eq!(
+        fs::read_dir(video(root, 1).parent().unwrap())
+            .unwrap()
+            .count(),
+        2
+    );
+    engine
+}
+
+#[tokio::test]
+async fn the_alternate_preference_expires_after_six_hours_and_is_episode_specific() {
+    for (age, preferred) in [(21_599, "torbox"), (21_600, "sabnzbd")] {
+        let d = tempdir().unwrap();
+        let m = Mock::new(d.path()).await;
+        let clock = Arc::new(AtomicI64::new(1000 + age));
+        let mut engine = frontier_engine(d.path(), &m, &clock);
+        engine.request_tv(10, &[1], "viewer").await.unwrap();
+        engine
+            .connection()
+            .execute_batch(
+                "
+            INSERT INTO acquire_files VALUES ('tv',10,1,1,'first',1),('tv',10,1,2,'second',1);
+            INSERT INTO acquire_meta VALUES ('usenet_failed:10:1:3','1000',1000);
+        ",
+            )
+            .unwrap();
+        let report = engine.tick().await.unwrap();
+        assert_eq!(report.submitted, 2, "{report:?}");
+        let backend = |ep| {
+            engine
+                .connection()
+                .query_row(
+                    "SELECT backend FROM acquire_transfers WHERE episode_number=?",
+                    [ep],
+                    |r| r.get::<_, String>(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(backend(3), preferred);
+        assert_eq!(backend(4), "sabnzbd");
+        assert_eq!(m.hits("checkcached"), usize::from(age < 21_600));
+    }
+}
+
+#[tokio::test]
+async fn incomplete_pivots_to_cached_transfer_and_holds_until_indexed_in_order() {
+    let d = tempdir().unwrap();
+    let root = d.path();
+    let m = Mock::new(root).await;
+    let clock = Arc::new(AtomicI64::new(1000));
+    drop(out_of_order(root, &m, &clock).await);
+    let mut engine = frontier_engine(root, &m, &clock);
+    m.cloud_ready.store(true, Ordering::SeqCst);
+    m.indexed.store(false, Ordering::SeqCst);
+    let r = engine.tick().await.unwrap();
+    assert_eq!(r.imported, 0, "{r:?}");
+    assert_eq!(visible(root), [1, 2, 3]);
+    assert_eq!(
+        scalar::<i64>(engine.connection(), "SELECT count(*) FROM acquire_files"),
+        2
+    );
+    m.indexed.store(true, Ordering::SeqCst);
+    let r = engine.tick().await.unwrap();
+    assert_eq!(r.imported, 2, "{r:?}");
+    assert_eq!(visible(root), [1, 2, 3, 4]);
+    assert_eq!(
+        scalar::<i64>(engine.connection(), "SELECT count(*) FROM acquire_files"),
+        4
+    );
+    assert_eq!(
+        scalar::<i64>(
+            engine.connection(),
+            "SELECT episode_number FROM acquire_transfers WHERE status='holding'"
+        ),
+        12
+    );
+}
+
+#[tokio::test]
+async fn holds_end_at_fifteen_minutes_or_on_exhaustion_and_cancel_cleans_private_files() {
+    for case in ["deadline", "exhausted", "cancel"] {
+        let d = tempdir().unwrap();
+        let root = d.path();
+        let m = Mock::new(root).await;
+        let clock = Arc::new(AtomicI64::new(1000));
+        let mut engine = out_of_order(root, &m, &clock).await;
+        match case {
+            "deadline" => {
+                clock.store(1899, Ordering::SeqCst);
+                assert_eq!(engine.tick().await.unwrap().imported, 0);
+                assert_eq!(visible(root), [1, 2]);
+                clock.store(1900, Ordering::SeqCst);
+            }
+            "exhausted" => {
+                engine.connection().execute_batch("UPDATE acquire_transfers SET status='failed',cleanup=1 WHERE backend='torbox';
+                    UPDATE acquire_seasons SET next_search=1600").unwrap();
+            }
+            _ => engine.cancel(MediaType::Tv, 10).unwrap(),
+        }
+        let r = engine.tick().await.unwrap();
+        if case == "cancel" {
+            assert_eq!(visible(root), [1, 2]);
+            assert_eq!(
+                scalar::<i64>(
+                    engine.connection(),
+                    "SELECT count(*) FROM acquire_reservations"
+                ),
+                0
+            );
+            assert_eq!(fs::read_dir(root.join("stage")).unwrap().count(), 0);
+        } else {
+            assert_eq!(r.imported, 2, "{case}: {r:?}");
+            assert_eq!(visible(root), [1, 2, 4, 12]);
+        }
+    }
 }

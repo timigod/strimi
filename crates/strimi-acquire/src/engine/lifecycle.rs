@@ -12,6 +12,21 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
         now: i64,
     ) -> Result<()> {
         let tx = self.db.transaction()?;
+        if j.backend == "sabnzbd" && matches!(reason, Some("incomplete" | "encrypted")) {
+            for ep in j
+                .episodes
+                .iter()
+                .copied()
+                .chain(j.episodes.is_empty().then_some(0))
+            {
+                let key = format!("{}:{}:{ep}", j.tmdb, j.sn);
+                db::put(&tx, &format!("usenet_failed:{key}"), &now.to_string(), now)?;
+                tx.execute(
+                    "DELETE FROM acquire_meta WHERE key=?",
+                    [format!("miss:{key}")],
+                )?;
+            }
+        }
         if let Some(reason) = reason {
             tx.execute(
                 "INSERT OR REPLACE INTO acquire_blocklist VALUES(?,?,?,?,?)",
@@ -105,6 +120,13 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
                 )
             };
             let title = self.lookup(j.kind, j.tmdb).await?;
+            let earlier = match j.episodes.as_slice() {
+                [ep] if j.kind == MediaType::Tv => {
+                    let aired = title.aired(j.sn, now);
+                    self.missing_before(j, &aired, *ep)?
+                }
+                _ => vec![],
+            };
             let mut target = title.target;
             target.wanted = match j.episodes.as_slice() {
                 _ if j.kind == MediaType::Movie => Wanted::Movie,
@@ -128,7 +150,15 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
                     storage::download(client, id, files, budget, path.clone()).await?;
                 }
                 tokio::task::spawn_blocking(move || {
-                    importer::prepare(&roots, &root, &path, &target, &title.details, Some(budget))
+                    importer::prepare(
+                        &roots,
+                        &root,
+                        &path,
+                        &target,
+                        &title.details,
+                        Some(budget),
+                        earlier,
+                    )
                 })
                 .await
                 .map_err(|_| Error::Internal("import interrupted".into()))?
@@ -145,14 +175,87 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
         };
         self.workers.remove(&j.id);
         let batch = done.map_err(|_| Error::Internal("transfer interrupted".into()))??;
-        let text = serde_json::to_string(&batch.manifest)
+        if !batch.manifest.earlier.is_empty() {
+            self.journal(j, &batch.manifest, true, now)?;
+            batch.keep();
+            return Ok(false);
+        }
+        self.publish(j, batch, now).await
+    }
+    fn missing_before(&self, j: &Job, aired: &[u32], ep: u32) -> Result<Vec<u32>> {
+        let indexed = self.db.prepare("SELECT episode_number FROM acquire_files WHERE media_type='tv' AND tmdb_id=? AND season_number=?")?
+            .query_map(params![j.tmdb,j.sn], |r|r.get::<_,u32>(0))?.collect::<rusqlite::Result<BTreeSet<_>>>()?;
+        Ok(aired
+            .iter()
+            .copied()
+            .filter(|n| *n < ep && !indexed.contains(n))
+            .collect())
+    }
+    fn journal(&mut self, j: &Job, manifest: &Manifest, hold: bool, now: i64) -> Result<()> {
+        let text = serde_json::to_string(manifest)
             .map_err(|_| Error::Internal("invalid import path".into()))?;
-        self.db.execute(
+        let tx = self.db.transaction()?;
+        tx.execute(
             "INSERT OR REPLACE INTO acquire_imports VALUES(?,?)",
             params![j.id, text],
         )?;
+        tx.execute("UPDATE acquire_transfers SET status=?1,updated_at=?2,
+            hold_started_at=CASE WHEN ?3 THEN coalesce(hold_started_at,?2) ELSE hold_started_at END WHERE id=?4",
+            params![if hold {"holding"} else {"verifying"},now,hold,j.id])?;
+        tx.commit()?;
+        Ok(())
+    }
+    async fn publish(&mut self, j: &Job, batch: importer::Batch, now: i64) -> Result<bool> {
+        self.journal(j, &batch.manifest, false, now)?;
         batch.publish()?;
         Ok(self.confirm(j, now).await?.unwrap_or(false))
+    }
+    fn blocked(&self, j: &Job, manifest: &Manifest, now: i64) -> Result<bool> {
+        let (started, due): (i64, i64) = self.db.query_row(
+            "SELECT t.hold_started_at,s.next_search FROM acquire_transfers t JOIN acquire_seasons s
+             USING(tmdb_id,season_number) WHERE t.id=?",
+            [j.id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if now.saturating_sub(started) >= 900 {
+            return Ok(false);
+        }
+        let missing = self.missing_before(j, &manifest.earlier, j.episodes[0])?;
+        Ok(!missing.is_empty()
+            && (due <= now + 300
+                || self.jobs()?.iter().any(|prior| {
+                    prior.kind == j.kind
+                        && prior.tmdb == j.tmdb
+                        && prior.sn == j.sn
+                        && prior.in_flight()
+                        && prior.episodes.iter().any(|ep| missing.contains(ep))
+                })))
+    }
+    pub(super) async fn release_holds(&mut self, now: i64, report: &mut TickReport) -> Result<()> {
+        for j in self.jobs()?.into_iter().filter(|j| j.status == "holding") {
+            let manifest = self
+                .manifest(j.id)?
+                .ok_or_else(|| Error::Internal("missing held import".into()))?;
+            if self.blocked(&j, &manifest, now)? {
+                continue;
+            }
+            let resumed = tokio::task::spawn_blocking(move || manifest.resume())
+                .await
+                .map_err(|_| Error::Internal("import interrupted".into()))?;
+            match resumed {
+                Ok(batch) => match self.publish(&j, batch, now).await {
+                    Ok(true) => report.imported += 1,
+                    Ok(false) => (),
+                    Err(e) => report.errors.push(e),
+                },
+                Err(Error::NotImportable(_) | Error::UnsafePath(_)) => {
+                    self.finish(&j, "failed", Some("unverified files"), now)?;
+                    report.failed += 1;
+                }
+                Err(e) => report.errors.push(e),
+            }
+        }
+        Ok(())
     }
     /// None means a crash interrupted publication. Re-run the preflight
     /// against the source and reuse only the byte-identical part of the batch.
@@ -268,7 +371,12 @@ fn wake(db: &Connection, j: &Job, now: i64) -> Result<()> {
         params![j.kind.as_str(), j.tmdb],
     )?;
     if j.kind == MediaType::Tv {
-        db.execute("UPDATE acquire_seasons SET active_job_id=NULL,next_search=0,next_check_at=0,updated_at=? WHERE tmdb_id=? AND season_number=?",params![now,j.tmdb,j.sn])?;
+        // Releasing a later episode must not reset an exhausted frontier.
+        db.execute("UPDATE acquire_seasons SET active_job_id=NULL,next_check_at=0,updated_at=?1,
+            next_search=CASE WHEN EXISTS(SELECT 1 FROM acquire_transfers WHERE id=?4
+                AND hold_started_at IS NOT NULL AND status='completed') THEN next_search ELSE 0 END,
+            ready_episodes=(SELECT count(*) FROM acquire_files WHERE media_type='tv' AND tmdb_id=?2 AND season_number=?3)
+            WHERE tmdb_id=?2 AND season_number=?3",params![now,j.tmdb,j.sn,j.id])?;
     }
     Ok(())
 }

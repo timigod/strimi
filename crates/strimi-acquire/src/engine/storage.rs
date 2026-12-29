@@ -35,7 +35,12 @@ pub(super) fn reserve(db: &Connection, cfg: &AcquireConfig, j: &Job, admit: bool
         entry.0 = entry.0.saturating_add(j.budget);
         Ok(())
     };
-    if j.backend == "sabnzbd" {
+    if j.backend == "sabnzbd"
+        || j.kind == MediaType::Tv
+            && j.episodes.len() == 1
+            && volume(staging)?.0 != volume(source)?.0
+            && volume(staging)?.0 != volume(library)?.0
+    {
         add(staging)?
     }
     add(source)?;

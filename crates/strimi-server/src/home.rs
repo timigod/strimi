@@ -15,12 +15,12 @@ use crate::{
     attribution::recent_for_viewer,
     auth::Session,
     bridges::{Ask, Rating},
-    continue_watching::{episode_label, still},
+    continue_watching::still,
     error::{Error, Result},
     library::{place_in, require_item_id},
     media::{MediaType, Title},
+    next_episode::{Next, Series},
     requests::Desk,
-    shelf::Shelf,
     upstream::{LibraryItem, Viewer},
 };
 
@@ -63,40 +63,6 @@ impl App {
         all.extend(shows.into_iter().filter(started));
         all.sort_by_key(|item| -item.added_at());
         Ok(all)
-    }
-
-    /// What to press play on for a title: the film, or the next episode.
-    pub async fn playable_item(
-        &self,
-        session: &Session,
-        viewer: &Viewer,
-        title: Title,
-        shelf: &Shelf,
-    ) -> Option<String> {
-        let item = shelf.find(title).filter(|_| shelf.is_watchable(title))?;
-        if title.is_movie() {
-            return Some(item.id.clone());
-        }
-        // The page is still of use without it.
-        let next = self.playable_episode(session, viewer, &item.id).await;
-        next.unwrap_or_default()
-    }
-
-    /// Where somebody goes on in a show: in the middle of an episode, or else
-    /// with the next one.
-    async fn playable_episode(
-        &self,
-        session: &Session,
-        viewer: &Viewer,
-        series_id: &str,
-    ) -> Result<Option<String>> {
-        match self.begun_episode(session, viewer, series_id).await {
-            Ok(Some(begun)) => return Ok(Some(begun)),
-            Ok(None) => {}
-            Err(error) => eprintln!("an episode in progress was not found: {error}"),
-        }
-        let upstream = self.require_upstream()?;
-        upstream.next_episode(viewer, series_id).await
     }
 }
 
@@ -144,20 +110,28 @@ fn new_card(item: &LibraryItem, session: &Session, desk: &Desk, ratings: &Rating
 
 type Ratings = HashMap<Title, Rating>;
 
-fn next_card(item: &LibraryItem, shelf: &Shelf) -> Value {
-    let series = item.series_id.as_deref().and_then(|id| shelf.by_id(id));
-    json!({
-        "itemId": item.id,
-        "kind": MediaType::Tv,
-        "mediaType": MediaType::Tv,
-        "tmdbId": series.and_then(|series| series.title).map(|title| title.tmdb_id),
-        "seriesId": item.series_id,
-        "title": item.series_name.as_ref().or(item.name.as_ref()),
-        "label": episode_label(item),
-        "episodeName": item.name,
-        "imageUrl": still(item),
-        "durationMs": item.run_time_ticks.unwrap_or(0) / TICKS_PER_MS,
-    })
+async fn next_card(series: &Series<'_>, id: &str) -> Option<Value> {
+    let parent = series.shelf.by_id(id)?;
+    let mut card = json!({"kind":"tv","mediaType":"tv","seriesId":id,"title":parent.name,
+        "tmdbId":parent.title.map(|t|t.tmdb_id)});
+    match series.next(id, None).await.ok()? {
+        Next::Ready(item) => {
+            card["itemId"] = json!(item.item_id);
+            card["label"] = json!(format!("S{} E{}", item.season_number, item.episode_number));
+            card["episodeName"] = json!(item.title);
+            card["imageUrl"] = json!(item.still_url);
+            card["durationMs"] = json!(item.duration_ms);
+            card["playable"] = json!(true);
+        }
+        Next::Blocked(gap) => {
+            card["playable"] = json!(false);
+            card["label"] = json!(format!("S{} E{}", gap.season_number, gap.episode_number));
+            card["imageUrl"] = json!(format!("/api/library/image/{id}?kind=Backdrop&w=640"));
+            card["gap"] = json!({"seasonNumber":gap.season_number,"episodeNumber":gap.episode_number,"phase":gap.phase});
+        }
+        _ => return None,
+    }
+    Some(card)
 }
 
 pub async fn home(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Json<Value>> {
@@ -222,15 +196,35 @@ pub async fn home(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Jso
         .take(NEWEST)
         .map(|item| new_card(item, &session, &desk, &ratings))
         .collect();
-    let resumed = |item: &&LibraryItem| {
-        let same = |card: &Value| item.series_id.as_deref() == card["seriesId"].as_str();
-        item.series_id.is_some() && resume.iter().any(same)
+    let series = Series {
+        app: &app,
+        session: &session,
+        viewer: &viewer,
+        shelf: &shelf,
+        desk: &desk,
     };
-    let next: Vec<Value> = next
+    let mut seen = std::collections::HashSet::new();
+    let mut ids = next
         .iter()
-        .filter(|item| !resumed(item))
-        .map(|item| next_card(item, &shelf))
-        .collect();
+        .filter_map(|hint| hint.series_id.as_deref())
+        .filter(|id| seen.insert(*id) && !resume.iter().any(|card| card["seriesId"] == *id));
+    let mut next = vec![];
+    // NextUp supplies only the order of the shows. Bound the extra reads and
+    // keep the rest of Home available if a listing stalls.
+    let read = async {
+        while let Some(id) = ids.next() {
+            let second = ids.next();
+            let (one, two) = tokio::join!(next_card(&series, id), async {
+                match second {
+                    Some(id) => next_card(&series, id).await,
+                    None => None,
+                }
+            });
+            next.extend(one);
+            next.extend(two);
+        }
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(2), read).await;
     Ok(Json(json!({
         "hero": hero,
         "continueWatching": resume,
@@ -330,8 +324,17 @@ pub async fn next_episode(
     let session = app.require_session(&headers).await?;
     let viewer = app.viewer(&session)?;
     require_item_id(&series_id)?;
-    let next = app.playable_episode(&session, &viewer, &series_id).await?;
-    Ok(Json(json!({ "itemId": next })))
+    let (shelf, desk) = tokio::try_join!(app.shelf(&viewer, false), app.desk(false))?;
+    let next = Series {
+        app: &app,
+        session: &session,
+        viewer: &viewer,
+        shelf: &shelf,
+        desk: &desk,
+    }
+    .play(&series_id, None)
+    .await?;
+    Ok(Json(json!({ "itemId": next.id(), "nextGap":next.gap() })))
 }
 
 pub async fn episodes(
@@ -350,7 +353,19 @@ pub async fn episodes(
         .episodes(&viewer, &series_id, Some(&number.to_string()))
         .await?;
     // Specials can be listed between the episodes they belong to.
-    episodes.retain(|episode| episode.season.is_none_or(|season| season == number));
+    episodes.retain(|episode| {
+        episode.playable_in(&series_id) && episode.season.is_none_or(|season| season == number)
+    });
+    let (shelf, desk) = tokio::try_join!(app.shelf(&viewer, false), app.desk(false))?;
+    let missing = Series {
+        app: &app,
+        session: &session,
+        viewer: &viewer,
+        shelf: &shelf,
+        desk: &desk,
+    }
+    .missing(&series_id, number, &episodes)
+    .await;
     let answer = app
         .db
         .read(move |db| {
@@ -363,6 +378,7 @@ pub async fn episodes(
                     Ok(json!({
                         "itemId": episode.id,
                         "episodeNumber": episode.number,
+                        "episodeNumberEnd": episode.end_number(),
                         "name": episode.name,
                         "overview": episode.overview,
                         "durationMs": length.unwrap_or(0) / TICKS_PER_MS,
@@ -379,5 +395,6 @@ pub async fn episodes(
         "seriesId": series_id,
         "seasonNumber": number,
         "episodes": answer,
+        "missingEpisodes": missing,
     })))
 }

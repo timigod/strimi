@@ -29,7 +29,7 @@ impl Snapshot {
         let mut active = vec![];
         let mut stmt=db.prepare("SELECT media_type,tmdb_id,season_number,episode_number,status,size_bytes,updated_at,value
             FROM acquire_transfers LEFT JOIN (SELECT key,value FROM acquire_meta) ON key='progress:'||id
-            WHERE status IN ('queued','downloading','extracting','stopping') ORDER BY id")?;
+            WHERE status IN ('queued','downloading','extracting','stopping','submitting','verifying','holding') ORDER BY id")?;
         let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
             let t = Title::parse(&r.get::<_, String>(0)?, &r.get::<_, i64>(1)?.to_string())?;
@@ -48,7 +48,7 @@ impl Snapshot {
             }
             let state = match status.as_str() {
                 _ if now() - at > 900 => State::Stuck,
-                "extracting" => State::Finishing,
+                "extracting" | "verifying" | "holding" => State::Finishing,
                 "downloading" => State::Downloading,
                 _ => State::Queued,
             };
