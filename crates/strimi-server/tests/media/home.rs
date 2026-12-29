@@ -60,9 +60,9 @@ async fn the_first_page_begins_with_what_somebody_asked_for() {
     assert_eq!(home["hero"][1]["ratings"]["score"], 84);
     assert_eq!(
         each(&home["recentlyAdded"], "itemId"),
-        ["new", "road", "ours", "old"]
+        ["ours", "new", "road", "old"]
     );
-    let road = &home["recentlyAdded"][1];
+    let road = &home["recentlyAdded"][2];
     assert_eq!(
         (
             &road["readyEpisodes"],

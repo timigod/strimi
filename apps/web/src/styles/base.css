@@ -10,6 +10,9 @@
     touch-action: manipulation;
     background: var(--bg);
   }
+  @media (display-mode: standalone), (display-mode: fullscreen) {
+    html, body { height: 100vh; }
+  }
 
   body {
     color: var(--text);

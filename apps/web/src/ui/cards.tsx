@@ -116,11 +116,15 @@ export function Rail(props: { name: string; wide?: boolean; extra?: JSX.Element;
   const [ends, setEnds] = createSignal({ start: true, end: true })
   const look = (): void => void setEnds({ start: rail.scrollLeft < 8, end: rail.scrollLeft > rail.scrollWidth - rail.clientWidth - 8 })
   onMount(() => {
-    const observer = new ResizeObserver(look)
+    let frame = 0
+    const later = (): void => {
+      if (!frame) frame = requestAnimationFrame(() => ((frame = 0), look()))
+    }
+    const observer = new ResizeObserver(later)
     observer.observe(rail)
-    const changes = new MutationObserver(look)
+    const changes = new MutationObserver(later)
     changes.observe(rail, { childList: true })
-    onCleanup(() => (observer.disconnect(), changes.disconnect()))
+    onCleanup(() => (cancelAnimationFrame(frame), observer.disconnect(), changes.disconnect()))
   })
   const move = (way: number) => () => rail.scrollBy({ left: way * rail.clientWidth * 0.85, behavior: 'smooth' })
   return (

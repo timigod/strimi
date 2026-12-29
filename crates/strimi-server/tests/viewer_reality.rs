@@ -821,3 +821,41 @@ async fn external_replacement_requires_a_single_file_and_matching_grab() {
         assert_eq!(calls("POST", "command")[0].body, command);
     }
 }
+
+#[tokio::test]
+async fn public_invite_redirect_preserves_safe_next_and_drops_external_targets() {
+    let w = identity::World::start().await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let keep = client
+        .get(format!(
+            "{}/invite/validtoken123?next=%2Fapp%2Ftitle%2Fmovie%2F9001%3Ffrom%3Dshare",
+            w.origin
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(keep.status(), 307);
+    assert_eq!(
+        keep.headers().get("location").and_then(|v| v.to_str().ok()),
+        Some("/app/invite/validtoken123?next=%2Fapp%2Ftitle%2Fmovie%2F9001%3Ffrom%3Dshare")
+    );
+    let drop_evil = client
+        .get(format!(
+            "{}/invite/validtoken123?next=%2F%2Fevil.example%2Fphish",
+            w.origin
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(drop_evil.status(), 307);
+    assert_eq!(
+        drop_evil
+            .headers()
+            .get("location")
+            .and_then(|v| v.to_str().ok()),
+        Some("/app/invite/validtoken123")
+    );
+}

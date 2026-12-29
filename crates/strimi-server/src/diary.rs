@@ -634,6 +634,7 @@ impl App {
         user_id: String,
         id: String,
         undone: bool,
+        queue: bool,
     ) -> Result<Entry> {
         let app = Arc::clone(self);
         let entry = self
@@ -653,7 +654,9 @@ impl App {
                     } else {
                         own(db, &id)?;
                     }
-                    queue_sync(db, &app, &id)?;
+                    if queue {
+                        queue_sync(db, &app, &id)?;
+                    }
                 }
                 Entry::find(db, &user_id, &id)
             })
@@ -718,7 +721,7 @@ pub async fn undo(
     headers: HeaderMap,
 ) -> Result<Json<Value>> {
     let session = app.require_session(&headers).await?;
-    let entry = app.set_undone(session.user_id, id, true).await?;
+    let entry = app.set_undone(session.user_id, id, true, true).await?;
     Ok(Json(json!({ "ok": true, "entry": entry.json() })))
 }
 
@@ -728,7 +731,7 @@ pub async fn restore(
     headers: HeaderMap,
 ) -> Result<Json<Value>> {
     let session = app.require_session(&headers).await?;
-    let entry = app.set_undone(session.user_id, id, false).await?;
+    let entry = app.set_undone(session.user_id, id, false, true).await?;
     Ok(Json(json!({ "ok": true, "entry": entry.json() })))
 }
 
@@ -1558,7 +1561,8 @@ pub async fn sync_undo(
     let session = app.require_session(&headers).await?;
     app.require_diary_bridge()?;
     let user_id = session.user_id.clone();
-    app.set_undone(user_id, body.entry_id.clone(), true).await?;
+    app.set_undone(user_id, body.entry_id.clone(), true, false)
+        .await?;
     let entry = finish_sync(app, session.user_id, body.entry_id).await?;
     let pending = entry.remote_status == "pending";
     Ok(Json(if entry.remote_id.is_none() {

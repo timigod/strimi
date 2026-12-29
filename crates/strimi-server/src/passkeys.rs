@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, StatusCode, header},
     response::Response,
 };
@@ -753,11 +753,40 @@ pub async fn add_device_verify(
     Ok(app.entered(entry))
 }
 
+#[derive(Deserialize, Default)]
+pub struct InviteQuery {
+    next: Option<String>,
+}
+
+fn safe_next(value: &str) -> Option<&str> {
+    let trimmed = value.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 512
+        || !(trimmed == "/app" || trimmed.starts_with("/app/") || trimmed.starts_with("/app?"))
+        || trimmed.starts_with("//")
+        || trimmed.contains('\\')
+        || trimmed.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(trimmed)
+}
+
 /// Invites are sent as `/invite/<token>`, which older ones already were.
-pub async fn invite_page(Path(token): Path<String>) -> Response {
+pub async fn invite_page(Path(token): Path<String>, Query(query): Query<InviteQuery>) -> Response {
     use axum::response::{IntoResponse, Redirect};
     if !is_url_safe(&token, 64) {
         return Redirect::temporary("/app").into_response();
     }
-    Redirect::temporary(&format!("/app/invite/{token}")).into_response()
+    let mut target = format!("/app/invite/{token}");
+    if let Some(next) = query.next.as_deref().and_then(safe_next)
+        && let Ok(mut parsed) = Url::parse("https://strimi.local")
+    {
+        parsed.set_path(&target);
+        parsed.query_pairs_mut().append_pair("next", next);
+        if let Some(encoded) = parsed.query() {
+            target = format!("/app/invite/{token}?{encoded}");
+        }
+    }
+    Redirect::temporary(&target).into_response()
 }

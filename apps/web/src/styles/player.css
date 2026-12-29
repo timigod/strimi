@@ -126,7 +126,7 @@
    */
   @media (orientation: portrait) {
     .theatre:has(.panel) {
-      --panel-most: min(600px, max(40dvh, 100dvh - 56.25vw - 124px - var(--safe-top) - var(--safe-bottom)));
+      --panel-most: min(600px, max(40vh, 100vh - 56.25vw - 124px - var(--safe-top) - var(--safe-bottom)));
       display: flex;
       flex-direction: column;
       padding-block: calc(58px + var(--safe-top)) calc(66px + var(--safe-bottom));

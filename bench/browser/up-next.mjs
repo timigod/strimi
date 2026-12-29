@@ -160,12 +160,9 @@ export async function missingEpisode(run) {
   check('the blocked card has no play icon or later episode label', !await rail.locator('.glyph').count() && !(await rail.innerText()).includes('E4'))
   await rail.scrollIntoViewIfNeeded()
   await shot('dark-gap-home')
-  await button(page, 'See episodes').click()
-  await page.getByText('Getting S1 E3').waitFor()
-  await page.goBack()
   await rail.click()
   await page.locator('.episode-gap').waitFor()
-  check('both entry points lead to a non-playable gap in order', !opened.length && !await page.locator('.title-do .main').count() &&
+  check('a blocked Next up card leads to a non-playable gap in order', !opened.length && !await page.locator('.title-do .main').count() &&
     await page.locator('.episodes li').evaluateAll((rows) => rows.map((row) => row.innerText.trim().split('.')[0]).join() === '1,2,3,4,12'
       && !rows[2].querySelector('button') && rows[2].innerText.includes('3. The Order · Getting it')))
   await page.locator('.episode-gap').scrollIntoViewIfNeeded()
@@ -247,7 +244,11 @@ export async function terminalCredits({ page, check, origin, shot }) {
   await choose(page, 'English, Styled')
   await choose(page, 'Plain')
   await page.locator('input[name=audio-track]').last().check({ force: true })
-  await page.waitForFunction(() => [...document.querySelectorAll('input[name=audio-track]')].at(-1)?.checked && !document.querySelector('video').paused)
+  await page.waitForFunction(() => {
+    const video = document.querySelector('video')
+    return [...document.querySelectorAll('input[name=audio-track]')].at(-1)?.checked
+      && video.readyState >= 3 && !video.seeking && !video.paused
+  })
   await press(page, 'Subtitles and sound')
   await jump(page, 12.2)
   await page.getByText('Next in 8s').waitFor()

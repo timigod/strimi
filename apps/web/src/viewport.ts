@@ -10,10 +10,12 @@ export function followViewport(): void {
   if (!visible) return
   const update = (): void => {
     const layout = shellLayout({ innerHeight, visibleHeight: visible.height, scale: visible.scale })
-    // Without a keyboard, the browser's own dvh is right in more cases than any
-    // number read here, a Home Screen app on iOS above all.
-    const height = layout.keyboard ? `${layout.height}px` : '100dvh'
+    // Fill the fixed body edge-to-edge when no keyboard is open so iOS standalone
+    // PWAs never stop short of the bottom safe area due to WebKit's 100dvh bug.
+    const height = layout.keyboard ? `${layout.height}px` : '100%'
+    const keyboardBottom = layout.keyboard ? Math.max(0, Math.round(innerHeight - layout.height - visible.offsetTop)) : 0
     document.documentElement.style.setProperty('--app-h', height)
+    document.documentElement.style.setProperty('--kb-bottom', `${keyboardBottom}px`)
     setKeyboardOpen(layout.keyboard)
     document.documentElement.style.setProperty('--vv-top', `${layout.keyboard ? visible.offsetTop : 0}px`)
   }

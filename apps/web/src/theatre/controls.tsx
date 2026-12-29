@@ -183,15 +183,18 @@ export function Controls(props: { playback: Playback; root: HTMLElement }): JSX.
   })
 
   onMount(() => {
+    let frame = 0
     const measure = (): void => {
       const { top } = props.root.getBoundingClientRect()
       const button = middle.querySelector('.big') as HTMLElement
       setStage({ height: props.root.clientHeight, middleEndsAt: button.getBoundingClientRect().bottom - top })
     }
-    const observer = new ResizeObserver(measure)
+    const observer = new ResizeObserver(() => {
+      if (!frame) frame = requestAnimationFrame(() => ((frame = 0), measure()))
+    })
     observer.observe(props.root)
     observer.observe(middle)
-    onCleanup(() => observer.disconnect())
+    onCleanup(() => (cancelAnimationFrame(frame), observer.disconnect()))
   })
   /** Captions stay between the buttons in the middle and the bar at the bottom. */
   const room = () => captionRoom({

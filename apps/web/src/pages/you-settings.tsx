@@ -25,9 +25,12 @@ export default function Settings(): JSX.Element {
   let preview!: HTMLDivElement
   let sure!: DialogHandle
   onMount(() => {
-    const observer = new ResizeObserver(() => setHeight((preview.clientWidth * 9) / 16))
+    let frame = 0
+    const observer = new ResizeObserver(() => {
+      if (!frame) frame = requestAnimationFrame(() => ((frame = 0), setHeight((preview.clientWidth * 9) / 16)))
+    })
     observer.observe(preview)
-    onCleanup(() => observer.disconnect())
+    onCleanup(() => (cancelAnimationFrame(frame), observer.disconnect()))
   })
   const leave = async (everywhere: boolean): Promise<void> => {
     await turnOffAlerts().catch(() => undefined)

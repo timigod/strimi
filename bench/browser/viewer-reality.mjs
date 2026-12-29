@@ -60,7 +60,7 @@ export async function viewerEntry({ page, context, origin, check, person, server
   await press(page, 'Back')
   await page.waitForFunction(() => !document.querySelector('.app-shell').inert)
   await enter('/app?next=//evil.com')
-  await page.locator('.hero').waitFor()
+  await page.locator('.rail').first().waitFor()
   check('a protocol-relative destination is discarded', page.url() === origin + '/app' && !outside.length)
   await page.route('**/api/invites/test', (route) => route.fulfill({ json: { valid: true, label: 'Mira' } }))
   const title = '/app/title/movie/9001?from=share#cast'

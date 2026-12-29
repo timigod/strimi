@@ -172,7 +172,7 @@ pub async fn home(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Jso
     };
     heroes = recent_for_viewer(heroes, key, is_theirs);
     heroes.truncate(HERO);
-    let recent = recent_for_viewer(newest, key, |_| false);
+    let recent = recent_for_viewer(newest, key, is_theirs);
     let asks = heroes.iter().chain(&recent).filter_map(|item| {
         Some(Ask {
             title: item.title()?,

@@ -38,13 +38,9 @@ export async function atHome(run) {
     await api('POST', '/api/watch/stop', { leaseId, generation })
   }
   await page.goto(`${origin}/app`)
-  const name = page.locator('.hero h1')
-  await name.waitFor()
-  const turns = page.locator('.hero-turns button')
-  check('several new titles take turns at the top', await turns.count() > 2, await turns.count())
-  const first = await name.textContent()
-  await turns.nth(2).click()
-  check('and a tap goes to one of them', await until(async () => (await name.textContent()) !== first && await turns.nth(2).getAttribute('aria-current') === 'true'))
+  const recent = page.getByRole('region', { name: 'Recently added' })
+  await recent.waitFor()
+  check('Home opens straight into rows with no hero banner', await page.locator('.hero').count() === 0 && await recent.locator('.title-card').count() > 2)
   check('a friend is not told who added what', await page.getByText('Added by').count() === 0)
   const score = await page.locator('.title-card .score').first().textContent()
   check('posters have a score', Number(score) > 0, score)
@@ -453,7 +449,7 @@ export async function roomForOneMore(run) {
     await dialog(door).waitFor({ state: 'detached' })
     await button(door, 'Choose a device to sign out').click()
     await dialog(door).getByRole('button', { name: /^Sign out .*Kitchen/ }).click()
-    await door.locator('.hero').waitFor()
+    await door.locator('.rail').first().waitFor()
     check('and lets them in once one has', true)
     const now = (await run.api('GET', '/api/devices')).body.devices
     check('with five devices again', now.length === 5 && now.every((device) => !device.name.includes('Kitchen')), now)
@@ -493,8 +489,9 @@ export async function runningIt(run) {
     const [name, value] = cookie.split('=')
     await context.addCookies([{ name, value, url: origin, httpOnly: true, sameSite: 'Lax' }])
     await page.goto(`${origin}/app`)
-    await page.locator('.hero').waitFor()
-    check('the owner sees who added a title', await page.locator('.hero').getByText('Added by Timi').count() === 1)
+    const recent = page.getByRole('region', { name: 'Recently added' })
+    await recent.waitFor()
+    check('the owner sees who added a title', await recent.getByText('Added by Timi').count() >= 1)
     const { mode } = (await client(strimi.origin, cookie)('GET', '/api/capabilities')).body
     await openPage(own, 'You')
     const friends = page.getByRole('link', { name: 'Friends', exact: true })
@@ -538,13 +535,13 @@ export async function runningIt(run) {
     check('the invite knows who it is for', await door.getByLabel('Your name').inputValue() === 'Kemi')
     if (engine === 'chromium') {
       await button(door, 'Join with a passkey').click()
-      await door.locator(run.size === 'desktop' ? '.title-page h1' : '.hero').waitFor()
+      await door.locator(run.size === 'desktop' ? '.title-page h1' : '.rail').first().waitFor()
       check('a friend joins with a passkey at the intended page', door.url() === origin + invitedTo)
       const kemi = { ...own, page: door }
       await openSettings(kemi)
       await button(door, 'Sign out here').click()
       await button(door, 'Use your passkey').click()
-      await door.locator('.hero').waitFor()
+      await door.locator('.rail').first().waitFor()
       check('and signs in with it again', true)
       await openPage(kemi, 'You')
       await button(door, 'Devices').click()
@@ -563,7 +560,7 @@ export async function runningIt(run) {
       await heading(second, 'Too many devices').waitFor()
       check('a code does not stay in the address', new URL(second.url()).hash === '', second.url())
       await dialog(second).getByRole('button', { name: /^Sign out/ }).click()
-      await second.locator('.hero').waitFor()
+      await second.locator('.rail').first().waitFor()
       check('one device makes room for another', true)
       const onSecond = { ...own, page: second }
       await openPage(onSecond, 'You')
@@ -610,7 +607,7 @@ export async function runningIt(run) {
 export async function onItsOwn(run) {
   const { page, origin, check, shot, problems, api } = run
   await page.goto(`${origin}/app`)
-  await page.locator('.hero').waitFor()
+  await page.locator('.rail').first().waitFor()
   await openPage(run, 'Browse')
   await page.locator('.title-card').first().waitFor()
   check('Browse is the library', await button(page, 'Trending').count() === 0 && await page.getByText('Scored 70+').count() === 0)

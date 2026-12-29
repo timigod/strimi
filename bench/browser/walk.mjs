@@ -8,7 +8,7 @@ export async function walk(run) {
   const { page, origin, check, problems, outside } = run
   await seed(run)
   await page.goto(`${origin}/app`)
-  await page.locator('.hero').waitFor()
+  await page.locator('.rail').first().waitFor()
   await page.evaluate(() => {
     window.kept = { video: document.querySelector('video'), canvas: document.querySelector('canvas') }
   })
@@ -562,7 +562,7 @@ async function comingBack(run) {
   check('closing the page stops its encoding', wasStopped(), play)
   check('no stop was ever sent without a name', media.stops.every((stop) => stop.deviceId && stop.playSessionId))
   await page.goto(`${origin}/app`)
-  await page.locator('.hero').waitFor()
+  await page.locator('.rail').first().waitFor()
 }
 
 /** A picture of every page, top and bottom, for somebody to look at. */
