@@ -174,7 +174,8 @@ The id alone says who it is. The name is what Strimi calls them from then on, an
 two people can have the same one.
 
 When somebody loses their place in that program, it can end everything they have
-open here. They are signed out on every device and their streams stop:
+open here. They are signed out on every device, their streams stop, and their passkeys
+and codes for another device no longer work:
 
 ```sh
 curl http://127.0.0.1:8640/api/internal/viewer-revoke \
@@ -182,8 +183,8 @@ curl http://127.0.0.1:8640/api/internal/viewer-revoke \
   -d '{"upstreamUserId": "4c9505fcd3a342b4b9eb64e957985eb8"}'
 ```
 
-It answers 204, also for somebody who was never here. They can be handed over again,
-unless the owner revoked them here.
+It answers 204, also for somebody who was never here. They can be handed over again
+and add a new passkey, unless the owner revoked them here.
 
 Keep `/api/internal` off the public address. The Caddyfile above does.
 

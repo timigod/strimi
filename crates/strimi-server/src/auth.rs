@@ -429,10 +429,21 @@ pub async fn viewer_revoke(
             let Some(user_id) = user_id else {
                 return Ok(());
             };
-            // A code that is still on its way would sign them straight back in.
+            // A code that is still on its way would sign them straight back in,
+            // and so would a passkey, or a sign-in that only waits for room.
+            for codes in ["sign_in_codes", "device_add_codes"] {
+                db.execute(
+                    &format!(
+                        "UPDATE {codes} SET used_at = ?2 WHERE user_id = ?1 AND used_at IS NULL"
+                    ),
+                    params![user_id, now()],
+                )?;
+            }
+            db.execute("DELETE FROM passkeys WHERE user_id = ?1", [&user_id])?;
             db.execute(
-                "UPDATE sign_in_codes SET used_at = ?2 WHERE user_id = ?1 AND used_at IS NULL",
-                params![user_id, now()],
+                "DELETE FROM webauthn_challenges
+                 WHERE kind = 'replace_device' AND payload_json ->> '$.userId' = ?1",
+                [&user_id],
             )?;
             end_everywhere(db, &user_id)
         })

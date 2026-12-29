@@ -393,3 +393,93 @@ async fn an_owner_is_never_held_to_a_number_of_devices() {
     let named = json!({ "name": "Timi A" });
     assert_eq!(owner.patch(&own, named).await.0, 200);
 }
+
+#[tokio::test]
+async fn nothing_made_before_another_program_revokes_lets_anybody_back_in() {
+    let world = World::start().await;
+    let account = "4c9505fcd3a342b4b9eb64e957985eb8";
+    world.media.accounts.lock().unwrap().push(account.into());
+    let secret = [("x-strimi-gate-secret", "gate-secret")];
+    let mut program = world.browser();
+    let mut hand_over = async |world: &World| -> Browser {
+        let handoff = json!({ "name": "Grace", "upstreamUserId": account });
+        let path = "/api/internal/viewer-handoff";
+        let answer = program
+            .raw(Method::POST, path, &secret, Some(handoff))
+            .await;
+        assert_eq!(answer.status(), 201);
+        let code: Value = answer.json().await.unwrap();
+        let mut browser = world.browser();
+        let body = json!({ "code": code["code"] });
+        assert_eq!(browser.post("/api/session", body).await.0, 204);
+        browser
+    };
+    let add_passkey = async |browser: &mut Browser| -> Authenticator {
+        let (_, start) = browser
+            .post("/api/devices/passkeys/options", json!({}))
+            .await;
+        let mut key = Authenticator::new();
+        let body =
+            json!({ "ceremony": start["ceremony"], "response": key.create(&start["options"]) });
+        let verify = "/api/devices/passkeys/verify";
+        assert_eq!(browser.post(verify, body).await.0, 200);
+        key
+    };
+
+    let mut grace = hand_over(&world).await;
+    let mut key = add_passkey(&mut grace).await;
+    assert_eq!(world.browser().login(&mut key).await.0, 200);
+    let mut owner = world.owner().await;
+    let (_, mut bobs) = world.join(&mut owner, "Bob").await;
+    let (_, link) = grace.post("/api/devices/add-link", json!({})).await;
+    let code = json!({ "code": link["code"] });
+    let options = "/api/passkeys/add-device/options";
+    let (status, begun) = world.browser().post(options, code.clone()).await;
+    assert_eq!(status, 200);
+    // One browser is in the middle of making room for itself.
+    *world.media.devices.lock().unwrap() =
+        vec![["tv-1", account, "Jellyfin for WebOS", "Living room"]];
+    world
+        .db()
+        .execute("UPDATE users SET device_limit = 1 WHERE name = 'Grace'", [])
+        .unwrap();
+    let (status, full) = world.browser().login(&mut key).await;
+    assert_eq!(status, 409, "{full}");
+    let devices = full["devices"].as_array().unwrap();
+    let tv = devices.iter().find(|device| device["kind"] == "tv");
+    let pick = json!({ "pending": full["pending"], "removeDeviceId": tv.unwrap()["id"] });
+
+    let body = json!({ "upstreamUserId": account });
+    let answer = world
+        .browser()
+        .raw(
+            Method::POST,
+            "/api/internal/viewer-revoke",
+            &secret,
+            Some(body),
+        )
+        .await;
+    assert_eq!(answer.status(), 204);
+    assert_eq!(grace.me().await, Value::Null);
+    assert_eq!(world.browser().login(&mut key).await.0, 401);
+    assert_eq!(world.browser().post(options, code).await.0, 410);
+    let answer = Authenticator::new().create(&begun["options"]);
+    let late = json!({ "ceremony": begun["ceremony"], "response": answer });
+    let verify = "/api/passkeys/add-device/verify";
+    assert_eq!(world.browser().post(verify, late).await.0, 410);
+    let replace = "/api/passkeys/login/replace";
+    assert_eq!(world.browser().post(replace, pick).await.0, 401);
+    assert_eq!(world.browser().login(&mut bobs).await.0, 200, "only Grace");
+
+    // The other program may let them back in. What they had stays gone.
+    world.media.devices.lock().unwrap().clear();
+    let mut back = hand_over(&world).await;
+    assert_eq!(back.me().await["name"], "Grace");
+    assert_eq!(world.browser().login(&mut key).await.0, 401);
+    let mut new = add_passkey(&mut back).await;
+    world
+        .db()
+        .execute("UPDATE users SET device_limit = 5 WHERE name = 'Grace'", [])
+        .unwrap();
+    assert_eq!(world.browser().login(&mut new).await.0, 200);
+}
