@@ -5,6 +5,8 @@ import { api, ApiError, call } from './api.ts'
 import type { ActivityRow, Capabilities, User } from './api.ts'
 import { toast } from './ui/toasts.tsx'
 
+export const [recovered, setRecovered] = createSignal(false)
+
 const LIVE_MS = 4_000
 
 const [capabilities, setCapabilities] = createSignal<Capabilities>()
@@ -74,6 +76,7 @@ export async function signedIn(): Promise<void> {
 }
 
 export function forget(): void {
+  setRecovered(false)
   kept.clear()
   setActivity([])
   names.clear()

@@ -87,7 +87,7 @@ export function GoingCard(props: { going: Going; extra?: JSX.Element }): JSX.Ele
   }
   const open = () => {
     const { itemId, seriesId, title } = props.going
-    if (itemId && !blocked(props.going)) watch(itemId, title)
+    if (itemId && !blocked(props.going)) watch(itemId, title, props.going.tmdbId ? { mediaType: props.going.mediaType, tmdbId: props.going.tmdbId } : undefined)
     else go(routeOf({ ...props.going, itemId: seriesId ?? itemId ?? null }))
   }
   return (

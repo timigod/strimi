@@ -1,5 +1,5 @@
 /** The two ways a player signs in: a code it shows, or a name and a password it wants. */
-import { createSignal, For, Show } from 'solid-js'
+import { createSignal, For, onMount, Show } from 'solid-js'
 import type { JSX } from 'solid-js'
 import { ApiError, call } from '../api.ts'
 import type { Refusal } from '../api.ts'
@@ -14,8 +14,9 @@ import { Check, Copy } from './icons.tsx'
 import { copy } from './share.ts'
 import { Words } from './words.tsx'
 
-export function CodeEntry(props: { words: Guides['code']; flow: Guides['flow'] }): JSX.Element {
+export function CodeEntry(props: { words: Guides['code']; flow: Guides['flow']; initialCode?: string }): JSX.Element {
   let input!: HTMLInputElement
+  let submit!: HTMLButtonElement
   let sheet!: DialogHandle
   const [busy, setBusy] = createSignal(false)
   const [error, setError] = createSignal<string>()
@@ -44,6 +45,7 @@ export function CodeEntry(props: { words: Guides['code']; flow: Guides['flow'] }
       await send()
     }
   }
+  onMount(() => { if (props.initialCode) submit.focus() })
   return (
     <div class="connect-card">
       <Show when={!done()} fallback={
@@ -55,9 +57,9 @@ export function CodeEntry(props: { words: Guides['code']; flow: Guides['flow'] }
         <form class="code-form" onSubmit={(event) => (event.preventDefault(), void send())}>
           <label class="field">
             <span>{props.words.label}</span>
-            <input class="input digits" ref={input} name="tv-code" required inputmode="numeric" pattern="[0-9 ]{6,7}" maxlength="7" autocomplete="off" placeholder="000000" />
+            <input class="input digits" ref={input} name="tv-code" required inputmode="numeric" pattern="[0-9 ]{6,7}" maxlength="7" autocomplete="off" placeholder="000000" value={props.initialCode ?? ''} />
           </label>
-          <button class="button primary" type="submit" disabled={busy()}>{props.words.button}</button>
+          <button class="button primary" ref={submit} type="submit" disabled={busy()}>{props.words.button}</button>
         </form>
         <Show when={error()}>{(text) => <p class="error" role="alert">{text()}</p>}</Show>
       </Show>

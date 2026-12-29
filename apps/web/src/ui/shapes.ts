@@ -49,6 +49,10 @@ export interface Finale {
 }
 
 export interface Lease extends LeaseRef {
+  mediaType?: Kind
+  tmdbId?: number | null
+  seasonNumber?: number
+  episodeNumber?: number
   nextEpisode?: NextEpisode | null
   nextEpisodeGap?: NextEpisodeGap | null
   finale?: Finale | null
@@ -160,6 +164,7 @@ export interface TitleRequest {
   total: number
   canRetry: boolean
   canCancel: boolean
+  canWithdraw?: boolean
   canRequest: boolean
   notOutYet: boolean
   wished: boolean
@@ -216,6 +221,7 @@ export interface Tracked {
   mine: boolean
   canRetry: boolean
   canCancel: boolean
+  canWithdraw?: boolean
   addedBy?: string
 }
 

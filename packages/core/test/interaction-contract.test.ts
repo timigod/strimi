@@ -122,6 +122,11 @@ describe('previews and markers', () => {
     expect(trickplayFrame(sheet, -5)).toEqual({ url: 'a', x: 0, y: 0 })
     expect(trickplayFrame({ ...sheet, urls: [] }, 0)).toBeUndefined()
   })
+  it('keeps a recap available until the last second', () => {
+    const recap = { kind: 'recap', startMs: 0, endMs: 9000 }
+    expect(skipAt([recap], 7999)).toStrictEqual({ label: 'Skip recap', toMs: 9000 })
+    expect(skipAt([recap], 8000)).toBeUndefined()
+  })
   it('offers to skip only while it saves something', () => {
     const markers = [{ kind: 'commercial', startMs: 0, endMs: 9000 }, { kind: 'intro', startMs: 2000, endMs: 7000 }]
     expect(skipAt(markers, 1999)).toBeUndefined()

@@ -45,7 +45,7 @@ type AirPlayVideo = HTMLVideoElement & {
 
 export const createPlayback = (elements: TheatreElements) => createRoot(() => build(elements))
 
-function build({ root, video, canvas, track }: TheatreElements) {
+function build({ root, video, canvas }: TheatreElements) {
   const [status, setStatus] = createSignal<Status>('loading')
   const [waiting, setWaiting] = createSignal(true)
   const [failure, setFailure] = createSignal('')
@@ -111,6 +111,12 @@ function build({ root, video, canvas, track }: TheatreElements) {
   let styled: StyledTrack | undefined
   /** Goes up whenever other subtitles are asked for, or the same ones another way. */
   let asked = 0
+  let manualSubtitle = false
+  let chooseDefault = false
+  let reconnected = false
+  let reconnecting = false
+  let stalledAt: number | undefined
+  const tracks = new Map<number, HTMLTrackElement>()
 
   const now = () => performance.now()
   const phone = video as AirPlayVideo
@@ -191,7 +197,9 @@ function build({ root, video, canvas, track }: TheatreElements) {
     episodeLabel = `S${next.seasonNumber} E${next.episodeNumber}`
     settleWatch(true)
     // The host observes the replacement and opens the new ID on this same element.
-    replaceWatching(id, [next.seriesTitle, episodeLabel, next.title].filter(Boolean).join(' · '))
+    replaceWatching(id, [next.seriesTitle, episodeLabel, next.title].filter(Boolean).join(' · '), next.tmdbId ? {
+      mediaType: 'tv', tmdbId: next.tmdbId, seasonNumber: next.seasonNumber, episodeNumber: next.episodeNumber,
+    } : undefined)
   }
 
   async function open(id: string): Promise<void> {
@@ -212,6 +220,12 @@ function build({ root, video, canvas, track }: TheatreElements) {
     setTapToPlay('')
     run += 1
     itemId = id
+    if (!carried) manualSubtitle = false
+    chooseDefault = false
+    reconnecting = false
+    reconnected = false
+    stalledAt = undefined
+    removeTracks()
     choice = {}
     engine = chooseEngine()
     opening = true
@@ -307,7 +321,11 @@ function build({ root, video, canvas, track }: TheatreElements) {
         if (selected?.kind === 'image') choice.burnInIndex = selected.index
         setLease(next)
         if (choice.audioIndex !== undefined || choice.burnInIndex !== undefined) return load()
-      } else if (first) setSubtitle(next.subtitles.find((one) => one.isDefault))
+      } else if (first || chooseDefault) {
+        chooseDefault = false
+        setSubtitle(next.subtitles.find((one) => one.isDefault))
+      }
+      installTracks(next)
       setTitle(next.title)
       setLease(next)
       clearInterval(countdown)
@@ -388,17 +406,40 @@ function build({ root, video, canvas, track }: TheatreElements) {
         mediaRecovered = true
         return player.recoverMediaError()
       }
-      fail('Playback stopped. Check your connection.')
+      reconnect()
     })
   }
 
+  /** Replace the current generation once. A revoked lease cannot be restarted this way. */
+  function reconnect(): void {
+    if (!held || swapping || advancing || video.ended) return
+    if (reconnecting) return
+    if (reconnected) return fail('Playback stopped. Check your connection.')
+    reconnecting = true
+    reconnected = true
+    stalledAt = undefined
+    const mine = run
+    const resume = () => {
+      clearTimeout(expiry)
+      removeEventListener('online', resume)
+      reconnecting = false
+      if (mine !== run || !held || swapping || advancing) return
+      if (!navigator.onLine) return fail('Playback stopped. Check your connection.')
+      reload()
+    }
+    const expiry = setTimeout(resume, 12_000)
+    if (navigator.onLine) resume()
+    else addEventListener('online', resume, { once: true })
+  }
+
   /** A refused stream was ended by somebody, or only left alone for too long. The server knows which. */
-  async function refused(message: string): Promise<void> {
+  async function refused(message: string, recover = false): Promise<void> {
     const mine = run
     hls?.stopLoad()
     const answer = held && (await api.heartbeat(held).catch((error: unknown) => error))
     if (mine !== run) return
     if (hasLapsed(answer)) renew()
+    else if (recover && (!(answer instanceof ApiError) || !answer.status || answer.status >= 500)) reconnect()
     else fail(message)
   }
 
@@ -433,7 +474,7 @@ function build({ root, video, canvas, track }: TheatreElements) {
     const code = video.error?.code
     if (code !== MediaError.MEDIA_ERR_DECODE && code !== MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED) return false
     if (swapping || !held) return true
-    if (!usingHevc || hevcFailed) fail('This title could not be played.')
+    if (!usingHevc || hevcFailed) reconnect()
     else {
       hevcFailed = true
       reload()
@@ -479,7 +520,7 @@ function build({ root, video, canvas, track }: TheatreElements) {
    */
   function reload(): void {
     if (advancing || !itemId || status() === 'ended' || status() === 'failed') return
-    startAtMs = placeMs()
+    startAtMs = video.readyState ? placeMs() : positionMs()
     save()
     run += 1
     void load()
@@ -487,6 +528,8 @@ function build({ root, video, canvas, track }: TheatreElements) {
 
   /** Plays from `startAtMs` after an end or a failure, when no stream is open. */
   function restart(): void {
+    reconnecting = false
+    reconnected = false
     run += 1
     wantsToPlay = true
     abr = startAbr({ engine, device, quality: quality(), now: now() })
@@ -511,6 +554,10 @@ function build({ root, video, canvas, track }: TheatreElements) {
   }
 
   function tick(): void {
+    if (waiting() && !video.paused && !video.seeking && !swapping && !startup && !phone.webkitCurrentPlaybackTargetIsWireless) {
+      stalledAt ??= now()
+      if (now() - stalledAt >= 12_000) return reconnect()
+    } else stalledAt = undefined
     feed({ type: 'tick' })
     setBufferedMs(bufferEnd() * 1000)
     if (!video.paused && now() - savedAt >= SAVE_MS) save()
@@ -594,6 +641,7 @@ function build({ root, video, canvas, track }: TheatreElements) {
     abr = undefined
     batch(() => {
       clearCaptions()
+      removeTracks()
       setLease(undefined)
       setSubtitle(undefined)
     })
@@ -653,12 +701,15 @@ function build({ root, video, canvas, track }: TheatreElements) {
   }
 
   function setAudio(index: number): void {
-    choice = { ...choice, audioIndex: index }
+    chooseDefault = !manualSubtitle
+    choice = chooseDefault ? { audioIndex: index } : { ...choice, audioIndex: index }
     reload()
   }
 
   /** Somebody's own choice. A styled track starts out the way it was made. */
   function setSubtitles(next: SubtitleTrack | undefined): void {
+    manualSubtitle = true
+    chooseDefault = false
     setPlain(false)
     void showSubtitle(next)
   }
@@ -688,28 +739,30 @@ function build({ root, video, canvas, track }: TheatreElements) {
     // A new lease has new addresses for the same track.
     const current = lease()
     const fresh = current?.subtitles.find((one) => one.index === next?.index)
+    setSubtitle(fresh)
+    syncTracks()
     const now = planSubtitles(fresh, { styled: !plain() })
     try {
       if (now.draw === 'stage') {
         const text = await textOf(now.url)
         if (late()) return
         setAllCues(parseCues(text))
-        useTrack(now.url)
       } else if (now.draw === 'styled') {
         const { openStyled } = await import('./styled.ts')
         if (late()) return
-        const opened = await openStyled(canvas, now.url, allowedFonts(current?.fonts ?? []))
+        const opened = await openStyled(canvas, now.url, allowedFonts(current?.fonts ?? []), drawStyled)
         if (late()) return opened.close()
         styled = opened
-        canvas.hidden = false
+        canvas.hidden = nativeCaptions()
         // At once, because a paused film has no next frame to wait for.
         drawStyled()
-        if (now.captionsUrl) useTrack(now.captionsUrl)
       }
     } catch {
       if (!late()) {
+        if (now.draw === 'styled' && now.captionsUrl) return setPlainSubtitles(true)
         clearCaptions()
         setSubtitle(undefined)
+        syncTracks()
         toast('Those subtitles did not load')
       }
     }
@@ -720,19 +773,46 @@ function build({ root, video, canvas, track }: TheatreElements) {
     styled?.close()
     styled = undefined
     canvas.hidden = true
-    track.track.mode = 'disabled'
-    track.removeAttribute('src')
   }
 
-  /** The same captions for full screen on an iPhone and for AirPlay. */
-  function useTrack(url: string): void {
-    track.src = url
-    track.track.mode = nativeCaptions() ? 'showing' : 'hidden'
+  function removeTracks(): void {
+    for (const track of tracks.values()) track.remove()
+    tracks.clear()
   }
+
+  function installTracks(current: Lease): void {
+    removeTracks()
+    for (const one of current.subtitles) {
+      const url = one.captionsUrl ?? (one.kind === 'text' && one.url)
+      if (!url) continue
+      const element = document.createElement('track')
+      element.kind = 'subtitles'
+      element.label = one.label
+      element.srclang = one.language || 'und'
+      element.src = url
+      tracks.set(one.index, element)
+      video.append(element)
+    }
+    syncTracks()
+  }
+
+  function syncTracks(): void {
+    for (const [index, element] of tracks) {
+      const mode = index !== subtitle()?.index ? 'disabled' : nativeCaptions() ? 'showing' : 'hidden'
+      if (element.track.mode !== mode) element.track.mode = mode
+    }
+  }
+
+  video.textTracks.addEventListener('change', () => {
+    if (!nativeCaptions() || !held || swapping || startup) return
+    const picked = lease()?.subtitles.find((one) => tracks.get(one.index)?.track.mode === 'showing')
+    if (picked?.index !== subtitle()?.index && (picked || tracks.has(subtitle()?.index ?? -1))) setSubtitles(picked)
+  })
 
   function captionsBelongToTheBrowser(theirs: boolean): void {
     setNativeCaptions(theirs)
-    if (track.hasAttribute('src')) track.track.mode = theirs ? 'showing' : 'hidden'
+    canvas.hidden = theirs || !styled
+    syncTracks()
   }
 
   function holdSpeed(rate: number | undefined): void {
@@ -769,7 +849,16 @@ function build({ root, video, canvas, track }: TheatreElements) {
   }
 
   function drawStyled(): void {
-    styled?.draw(video.currentTime * 1000, picture())
+    try {
+      styled?.draw(video.currentTime * 1000, picture())
+    } catch {
+      if (subtitle()?.captionsUrl) setPlainSubtitles(true)
+      else {
+        clearCaptions()
+        setSubtitle(undefined)
+        toast('Those subtitles did not load')
+      }
+    }
   }
 
   /** Follows the picture closely while it moves, for captions and the time. */
@@ -786,6 +875,7 @@ function build({ root, video, canvas, track }: TheatreElements) {
   const on = (name: string, run: () => void): void => video.addEventListener(name, run)
   on('playing', () => {
     if (advancing || !held) return
+    wantsToPlay = true
     setTapToPlay('')
     moved = true
     confirmedPause = undefined
@@ -805,6 +895,7 @@ function build({ root, video, canvas, track }: TheatreElements) {
     feed({ type: 'idle' })
     if (!held || swapping || video.ended || video.readyState === 0) return
     if (status() === 'playing' && !startup) interact()
+    if (!video.error && !startup && !reconnecting) wantsToPlay = false
     setStatus('paused')
     save()
   })
@@ -825,14 +916,17 @@ function build({ root, video, canvas, track }: TheatreElements) {
     clearInterval(timer)
     setPositionMs(durationMs())
     setStatus('ended')
+    if (phone.webkitDisplayingFullscreen) void leaveFullScreen()
     finish()
     void release()
     updateOffer()
   })
   on('error', () => {
+    if (!held || swapping || advancing) return
+    if (video.error?.code === MediaError.MEDIA_ERR_NETWORK) return reconnect()
     if (retryCodec()) return
     // Without hls.js the browser reports a refused segment here.
-    if (engine === 'native' && video.hasAttribute('src')) void refused('Playback stopped. It may have been ended somewhere else.')
+    if (engine === 'native' && video.hasAttribute('src')) void refused('Playback stopped. It may have been ended somewhere else.', true)
   })
   // An iPhone knows whether the video can fill the screen only once it has one.
   const checkFullScreen = (): void => void setCanFullScreen(document.fullscreenEnabled || phone.webkitSupportsFullscreen === true)

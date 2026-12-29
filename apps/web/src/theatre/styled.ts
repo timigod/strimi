@@ -3,8 +3,6 @@ import type { AssCue, AssLook, AssScript, AssSpan, Rect } from '@strimi/core'
 
 /** Used for a font the video names and does not bring, and that is not on this device. */
 const FALLBACK = 'Arial, "Liberation Sans", system-ui, sans-serif'
-/** Words come first: fonts slower than this are swapped in when they arrive. */
-const FONT_WAIT_MS = 250
 const RIGHT_TO_LEFT = /^[^\p{L}]*[\p{Script=Arabic}\p{Script=Hebrew}\p{Script=Syriac}\p{Script=Thaana}]/u
 /** After a space, and between the letters of scripts that do not use any. */
 const BREAKS = /(?<=\s)|(?<=[\u3040-\u30ff\u3400-\u9fff\uff00-\uffef])/
@@ -30,18 +28,20 @@ interface Row {
 }
 
 /** Draws a styled track on the player's canvas, with the browser's own text. */
-export async function openStyled(canvas: HTMLCanvasElement, url: string, fontUrls: string[]): Promise<StyledTrack> {
+export async function openStyled(canvas: HTMLCanvasElement, url: string, fontUrls: string[], redraw: () => void): Promise<StyledTrack> {
   const context = canvas.getContext('2d')
   if (!context) throw new Error('This browser cannot draw here')
   const ink = context
   const faces: FontFace[] = []
   let closed = false
   let drawn = ''
-  let last: [ms: number, picture: Rect] | undefined
+  const script: AssScript = parseAss(await (await fetchOk(url)).text())
+  if (!script.cues.length) throw new Error('No readable subtitles')
   /** Height over and under the baseline, for a font one pixel in size. */
   let shapes = new Map<string, { ascent: number; descent: number }>()
 
-  const fonts = Promise.all(fontUrls.map(async (address) => {
+  // Paint immediately, then measure again when the attached fonts arrive.
+  void Promise.all(fontUrls.map(async (address) => {
     try {
       const attachment = await (await fetchOk(address)).arrayBuffer()
       for (const file of fontFaces(attachment)) {
@@ -63,13 +63,10 @@ export async function openStyled(canvas: HTMLCanvasElement, url: string, fontUrl
   })).then(() => {
     shapes = new Map()
     drawn = ''
-    if (last && !closed) draw(...last)
+    if (!closed) redraw()
   })
-  const script: AssScript = parseAss(await (await fetchOk(url)).text())
-  await Promise.race([fonts, new Promise((done) => setTimeout(done, FONT_WAIT_MS))])
 
   function draw(ms: number, picture: Rect): void {
-    last = [ms, picture]
     const width = Math.round(picture.width * devicePixelRatio)
     const height = Math.round(picture.height * devicePixelRatio)
     if (width === 0 || height === 0) return
@@ -85,20 +82,24 @@ export async function openStyled(canvas: HTMLCanvasElement, url: string, fontUrl
     canvas.height = height
     const across = width / script.width
     const scale = height / script.height
-    /** What earlier lines already take up, from the bottom and from the top. */
-    const taken = [0, 0, 0]
-    for (const cue of cues) {
+    // Centre the whole stack, including cues that wrap onto several rows.
+    const measured = cues.map((cue) => {
       const rows = rowsOf(cue, scale, width - (cue.marginL + cue.marginR) * across)
       const tall = rows.reduce((sum, row) => sum + row.height, 0)
       const column = (cue.alignment - 1) % 3
       const band = Math.floor((cue.alignment - 1) / 3)
+      return { cue, rows, tall, column, band }
+    })
+    const middle = measured.reduce((sum, line) => sum + (!line.cue.at && line.band === 1 ? line.tall : 0), 0)
+    const taken = [0, (height - middle) / 2, 0]
+    for (const { cue, rows, tall, column, band } of measured) {
       const [least, most] = [cue.marginL * across, width - cue.marginR * across]
       const x = cue.at ? cue.at.x * across : least + ((most - least) * column) / 2
       let top: number
       if (cue.at) top = cue.at.y * scale - (tall * (2 - band)) / 2
       else {
         const edge = cue.marginV * scale + (taken[band] as number)
-        top = band === 0 ? height - edge - tall : band === 1 ? (height - tall) / 2 : edge
+        top = band === 0 ? height - edge - tall : band === 1 ? taken[1]! : edge
         taken[band] = (taken[band] as number) + tall
       }
       paint(cue, rows, x, top, column, scale)

@@ -197,6 +197,7 @@ async function shell(run) {
   check('a modal form stays above the keyboard', modalKeyboard.focused && modalKeyboard.inputBottom < keyboardTop && modalKeyboard.submitBottom < keyboardTop, modalKeyboard)
   await page.keyboard.press('Escape')
   await resize(undefined)
+  await page.waitForFunction(() => !document.querySelector('dialog[open]') && document.querySelector('.app-shell').dataset.keyboard === 'closed')
   gaps.push(await tabBarGap(page))
   check('the tab bar sits exactly on the bottom, before and after a keyboard', gaps.every(({ gap, height }) => gap === 0 && height >= 54), gaps)
   check('the address is still the app', page.url().startsWith(origin))
@@ -290,6 +291,10 @@ async function player(run) {
     video.currentTime = 9.5
   })
 
+  await page.waitForFunction(() => {
+    const video = document.querySelector('video')
+    return !video.seeking && video.readyState >= 2 && Math.abs(video.currentTime - 9.5) < 0.1
+  })
   // Text subtitles, drawn by the app.
   await openPanel('Subtitles and sound')
   await choose('English')
@@ -337,15 +342,21 @@ async function player(run) {
   const fontsBefore = media.requests.filter((request) => request.raw.includes('/Attachments/')).length
   const drawnAfter = await page.evaluate(() => new Promise((done) => {
     const canvas = document.querySelector('canvas')
+    // Timestamp the draw, excluding the cost of reading the whole canvas back.
+    const option = [...document.querySelectorAll('.panel label')].find((label) => label.textContent === 'English, Styled')
     const started = performance.now()
-    const look = () => {
-      const ink = canvas.width && !canvas.hidden ? canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height).data : []
-      if (ink.some((value, index) => index % 4 === 3 && value > 0)) done(performance.now() - started)
-      else if (performance.now() - started > 5_000) done(Infinity)
-      else setTimeout(look, 10)
-    }
-    ;[...document.querySelectorAll('.panel label')].find((label) => label.textContent === 'English, Styled').querySelector('input').click()
-    look()
+    const observer = new MutationObserver(() => {
+      if (!canvas.width || canvas.hidden) return
+      const elapsed = performance.now() - started
+      const ink = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height).data
+      if (!ink.some((value, index) => index % 4 === 3 && value > 0)) return
+      observer.disconnect()
+      clearTimeout(timeout)
+      done(elapsed)
+    })
+    observer.observe(canvas, { attributes: true, attributeFilter: ['hidden', 'width', 'height'] })
+    const timeout = setTimeout(() => { observer.disconnect(); done(Infinity) }, 5_000)
+    option.querySelector('input').click()
   }))
   measured[`${engine}-${size}`].styledWhilePausedMs = round(drawnAfter, 0)
   check('styled subtitles show at once in a paused film', drawnAfter < 500 && await page.evaluate(() => document.querySelector('video').paused), drawnAfter)
@@ -404,18 +415,23 @@ async function player(run) {
       await page.mouse.click(x, middle.y)
       await page.mouse.click(x, middle.y)
       const gap = await page.evaluate(() => window.taps.at(-1) - window.taps.at(-2))
-      await page.waitForTimeout(120)
+      await page.waitForFunction(() => !document.querySelector('video').seeking)
       if (gap < 250) return (await time(page)) - before
     }
     throw new Error('Two taps never landed close enough together')
   }
+  // Stop the clock between samples. A late animation frame should not be measured as a seek.
+  await page.evaluate(() => document.querySelector('video').pause())
   await seekTo(3)
+  await page.waitForFunction(() => !document.querySelector('video').seeking && Math.abs(document.querySelector('video').currentTime - 3) < 0.1)
   const forward = await doubleTap(viewport.width - 60)
   // A seek lands on a frame, and the fixtures have 24 of them in a second.
   const frame = 1 / 24
   check('two taps on the right go ten seconds on', forward >= 10 - frame && forward < 11.5, forward)
   const back = await doubleTap(60)
   check('two taps on the left go ten seconds back', back <= -8.5 && back >= -10 - frame, back)
+
+  await page.evaluate(() => document.querySelector('video').play())
 
   // Scrub preview, taken from the title's own sheet of pictures.
   await wake()
@@ -501,7 +517,7 @@ async function comingBack(run) {
   const scrollDown = () => page.evaluate(async () => {
     const scroller = document.querySelector('.app-scroll')
     scroller.scrollTop = 120
-    await new Promise((done) => setTimeout(done, 60))
+    await new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)))
     return scroller.scrollTop
   })
   const card = page.locator('.title-card', { hasText: 'Northbound, Slowly' })

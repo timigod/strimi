@@ -81,7 +81,7 @@ export function planSubtitles(
   return url ? { draw: 'stage', url } : { draw: 'nothing' }
 }
 
-const FONT_URL = /^\/stream\/v1\/[\w/-]+\/font\.(?:ttf|otf|ttc)$/
+const FONT_URL = /^\/stream\/v1\/[\w/-]+\/font\.(?:ttf|otf|ttc|woff|woff2)$/
 
 /**
  * The only fonts the styled renderer may load: signed files from this title.

@@ -15,6 +15,7 @@ import { EntryEditor } from '../ui/diary-entry.tsx'
 import type { EditorHandle } from '../ui/diary-entry.tsx'
 import * as icons from '../ui/icons.tsx'
 import { share as portion } from '../ui/parts.tsx'
+import { VideoProblem } from '../ui/video-problem.tsx'
 import { play } from '../ui/play.ts'
 import { send } from '../ui/share.ts'
 import type { Card, Diary, Hub, Kind, NextAnswer, Season, SeasonAnswer } from '../ui/shapes.ts'
@@ -105,6 +106,9 @@ function Page(props: { title: Hub; place: Playable | undefined }): JSX.Element {
           <Show when={props.title.overview}><p class="overview">{props.title.overview}</p></Show>
           <Scores title={props.title} />
         </div>
+        <Show when={props.title.mediaType === 'movie' && props.title.tmdbId > 0 && props.title.library.available}>
+          <VideoProblem target={{ mediaType: 'movie', tmdbId: props.title.tmdbId }} />
+        </Show>
         <Show when={props.title.mediaType === 'tv'}><Seasons title={props.title} place={props.place} /></Show>
         <Show when={props.title.cast.length > 0}>
           <section class="section" aria-label="Cast">
@@ -192,7 +196,7 @@ function Actions(props: { title: Hub; place: Playable | undefined }): JSX.Elemen
   }
   const start = (): void => {
     const id = props.title.library.playableItemId
-    if (id) watch(id, props.title.title)
+    if (id) watch(id, props.title.title, which())
     else void play({ ...which(), itemId: props.title.library.itemId, title: props.title.title })
   }
   const act = async (run: () => Promise<unknown>, said?: string): Promise<void> => {
@@ -263,6 +267,9 @@ function Actions(props: { title: Hub; place: Playable | undefined }): JSX.Elemen
         <Show when={request().canRetry || gap()?.canRetry}>
           <button type="button" disabled={busy()} onClick={() => void act(() => call('POST', '/requests/retry', which()), 'Looking for it again')}><icons.Again /><span>Check again</span></button>
         </Show>
+        <Show when={request().canWithdraw && !request().canCancel}>
+          <button type="button" disabled={busy()} onClick={() => void act(() => call('POST', '/requests/cancel', which()), 'You left the request')}><icons.Close /><span>Leave request</span></button>
+        </Show>
         <Show when={request().canCancel}>
           <button type="button" disabled={busy()} onClick={() => void act(() => call('POST', '/requests/cancel', which()), 'Request cancelled')}><icons.Close /><span>Cancel request</span></button>
         </Show>
@@ -313,7 +320,7 @@ function Seasons(props: { title: Hub; place: Playable | undefined }): JSX.Elemen
   }
   /** One season that can neither be watched nor told about says nothing. */
   const listEpisodes = () => Boolean(season()?.availableCount || (props.title.library.nextGap && props.title.library.nextGap.seasonNumber === season()?.seasonNumber))
-  const hasSomething = () => seasons().length > 1 || listEpisodes() || season()?.released === false || season()?.status === 'requested' || (season()?.status === 'none' && props.title.library.available && capabilities()?.requests.available)
+  const hasSomething = () => season()?.status === 'partial' || seasons().length > 1 || listEpisodes() || season()?.released === false || season()?.status === 'requested' || (season()?.status === 'none' && props.title.library.available && capabilities()?.requests.available)
   const episodes = useApi<SeasonAnswer>(() => {
     const at = season()
     return seriesId() && at && listEpisodes() ? `/library/shows/${seriesId()}/seasons/${at.seasonNumber}` : undefined
@@ -331,7 +338,7 @@ function Seasons(props: { title: Hub; place: Playable | undefined }): JSX.Elemen
             </div>
           </Show>
           <SeasonState title={props.title} season={open()} />
-          <Show when={listEpisodes()}><Episodes of={props.title.title} answer={episodes} /></Show>
+          <Show when={listEpisodes()}><Episodes tmdbId={props.title.tmdbId} season={open().seasonNumber} of={props.title.title} answer={episodes} /></Show>
         </section>
       )}
     </Show>
@@ -343,20 +350,22 @@ function SeasonState(props: { title: Hub; season: Season }): JSX.Element {
   const words = () => {
     const { availableCount, episodeCount, released, airDate, status } = props.season
     if (availableCount && availableCount > 0) return availableCount < episodeCount ? `${availableCount} of ${episodeCount} episodes are ready` : undefined
+    if (status === 'partial') return 'Some episodes are missing'
     if (released === false) return airDate ? `Starts ${dayWords(airDate, today())}` : 'Not out yet'
     return status === 'requested' ? 'On its way' : undefined
   }
-  const canGet = () => (props.season.availableCount ?? 0) === 0 && props.season.released !== false && props.season.status === 'none'
-    && props.title.library.available && capabilities()?.requests.available
+  const partial = () => props.season.status === 'partial' || (props.season.status === 'none' && Boolean(props.season.availableCount))
+  const canGet = () => (partial() || props.season.status === 'none') && props.season.released !== false
+    && props.title.tmdbId > 0 && props.title.library.available && capabilities()?.requests.available
   return (
     <>
       <Show when={words()}>{(text) => <p class="season-state">{text()}</p>}</Show>
-      <Show when={canGet()}><div class="buttons"><Add season={props.season.name} body={{ mediaType: 'tv', tmdbId: props.title.tmdbId, seasons: [props.season.seasonNumber] }} /></div></Show>
+      <Show when={canGet()}><div class="buttons"><Add season={partial() ? 'remaining episodes' : props.season.name} body={{ mediaType: 'tv', tmdbId: props.title.tmdbId, seasons: [props.season.seasonNumber] }} /></div></Show>
     </>
   )
 }
 
-function Episodes(props: { of: string; answer: Answer<SeasonAnswer> }): JSX.Element {
+function Episodes(props: { tmdbId: number; season: number; of: string; answer: Answer<SeasonAnswer> }): JSX.Element {
   return (
     <Show when={props.answer.value} fallback={props.answer.error ? <Failed text={props.answer.error} retry={props.answer.refresh} /> : <Waiting shape="rows" count={3} />}>
       {(value) => (
@@ -368,7 +377,7 @@ function Episodes(props: { of: string; answer: Answer<SeasonAnswer> }): JSX.Elem
               </li>
             ) : (
               <li>
-                <button type="button" class="episode" aria-label={`${episode.positionMs ? 'Resume' : 'Watch'} episode ${episode.episodeNumber}, ${episode.name}`} onClick={() => watch(episode.itemId, props.of)}>
+                <button type="button" class="episode" aria-label={`${episode.positionMs ? 'Resume' : 'Watch'} episode ${episode.episodeNumber}, ${episode.name}`} onClick={() => watch(episode.itemId, props.of, { mediaType: 'tv', tmdbId: props.tmdbId, seasonNumber: props.season, ...(episode.episodeNumber != null && { episodeNumber: episode.episodeNumber }) })}>
                   <div class="wide">
                     <Art src={episode.stillUrl} name={episode.name ?? props.of} words={false} />
                     <span class="glyph"><icons.Play /></span>
@@ -383,6 +392,9 @@ function Episodes(props: { of: string; answer: Answer<SeasonAnswer> }): JSX.Elem
                     <p>{episode.overview}</p>
                   </div>
                 </button>
+                <Show when={props.tmdbId > 0 && episode.episodeNumber != null}>
+                  <VideoProblem target={{ mediaType: 'tv', tmdbId: props.tmdbId, seasonNumber: props.season, episodeNumber: episode.episodeNumber! }} />
+                </Show>
               </li>
             )}
           </For>

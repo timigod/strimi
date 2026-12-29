@@ -55,7 +55,7 @@ describe('choosing how to draw', () => {
       '/stream/v1/k/l/1/h/99/t/font.exe', '/stream/v1/../../font.ttf', `${good}?x=1`,
     ]
     const others = ['otf', 'ttc', 'woff', 'woff2'].map((kind) => ({ url: good.replace('ttf', kind) }))
-    expect(allowedFonts(others)).toEqual([good.replace('ttf', 'otf'), good.replace('ttf', 'ttc')])
+    expect(allowedFonts(others)).toEqual(others.map(({ url }) => url))
     expect(allowedFonts([good, ...bad].map((url) => ({ url })))).toEqual([good])
   })
 })

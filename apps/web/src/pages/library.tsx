@@ -94,6 +94,9 @@ function Request(props: { item: Tracked }): JSX.Element {
       <Show when={!props.item.itemId && props.item.canCancel && !props.item.canRetry}>
         <button class="round" type="button" disabled={busy()} aria-label={`Cancel request for ${props.item.title}`} onClick={act('/requests/cancel', 'Request cancelled')}><Close /></button>
       </Show>
+      <Show when={props.item.canWithdraw && !props.item.canCancel}>
+        <div class="request-do"><button class="button" type="button" disabled={busy()} onClick={act('/requests/cancel', 'You left the request')}>Leave request</button></div>
+      </Show>
       <Show when={!props.item.itemId && props.item.canRetry}>
         <div class="request-do">
           <button class="button" type="button" disabled={busy()} onClick={act('/requests/retry', 'Looking for it again')}><Again /> Check again</button>

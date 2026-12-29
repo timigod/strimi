@@ -8,6 +8,10 @@ export const Rewind = icon(() => <><path d="M4.5 9.2A8.2 8.2 0 1 1 3.8 13" /><pa
 export const Forward = icon(() => <><path d="M19.5 9.2a8.2 8.2 0 1 0 .7 3.8" /><path d="M20 4.6v4.8h-4.8" /><Ten /></>)
 export const Captions = icon(() => <><rect x="3" y="5" width="18" height="14" rx="2.4" /><path d="M7 11.5h4M14 11.5h3M7 15h2.5M12.5 15H17" /></>)
 export const Quality = icon(() => <><path d="M4 7.5h9M17.5 7.5H20M4 16.5h2.5M11 16.5h9" /><circle cx="15.2" cy="7.5" r="2.2" /><circle cx="8.8" cy="16.5" r="2.2" /></>)
+const Speaker = () => <path d="M3 9h4l5-4v14l-5-4H3z" />
+export const Volume = icon(() => <><Speaker /><path d="M16 9a5 5 0 0 1 0 6m3-9a9 9 0 0 1 0 12" /></>)
+export const Muted = icon(() => <><Speaker /><path d="m16 10 5 5m0-5-5 5" /></>)
+export const AirPlay = icon(() => <path d="M6 17H3V4h18v13h-3M6 21l6-7 6 7z" />)
 export const Expand = icon(() => <path d="M4 9V4.5h4.5M15.5 4.5H20V9M20 15v4.5h-4.5M8.5 19.5H4V15" />)
 
 export const Next = icon(() => <path d="m9.5 5 7 7-7 7" />)

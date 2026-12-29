@@ -13,6 +13,8 @@ import { land, leaveWatching, route } from '../router.ts'
 import { capabilities, messageOf } from '../store.ts'
 import { Art, labelOf, routeOf } from '../ui/cards.tsx'
 import { refreshTitles, today } from '../ui/data.ts'
+import { platform } from '../ui/guides.ts'
+import { VideoProblem } from '../ui/video-problem.tsx'
 import * as icons from '../ui/icons.tsx'
 import { clock, OtherPlayer, Segments, share } from '../ui/parts.tsx'
 import { SubtitleControls, SubtitleStage } from '../ui/subtitles.tsx'
@@ -27,13 +29,48 @@ type Panel = 'subtitles' | 'quality'
 
 export function Controls(props: { playback: Playback; root: HTMLElement }): JSX.Element {
   const { playback } = props
+  const video = playback.video
+  const volumeControl = platform() !== 'ios'
+  const [level, setLevel] = createSignal(video.volume)
+  const [muted, setMuted] = createSignal(video.muted)
+  const picker = (video as HTMLVideoElement & { webkitShowPlaybackTargetPicker?: () => void }).webkitShowPlaybackTargetPicker
+  const [airPlay, setAirPlay] = createSignal(Boolean(picker) && !('WebKitPlaybackTargetAvailabilityEvent' in window))
+  const toggleMute = () => {
+    if (!video.volume) return volume(0.1)
+    video.muted = !video.muted
+  }
+  const volume = (next: number) => {
+    video.volume = Math.max(0, Math.min(100, Math.round(next * 100))) / 100
+    video.muted = !video.volume
+  }
+  onMount(() => {
+    const changed = () => {
+      setLevel(video.volume)
+      setMuted(video.muted)
+      try { localStorage.setItem('strimi-sound', JSON.stringify([video.volume, video.muted])) } catch { /* Private browsing. */ }
+    }
+    if (volumeControl) {
+      try {
+        const [value, silent] = JSON.parse(localStorage.getItem('strimi-sound') ?? '[]')
+        if (Number.isFinite(value) && value >= 0 && value <= 1) video.volume = value
+        video.muted = silent === true
+      } catch { /* Keep the browser's volume. */ }
+      changed()
+      video.addEventListener('volumechange', changed)
+      onCleanup(() => video.removeEventListener('volumechange', changed))
+    }
+    const availability = (event: Event) => setAirPlay((event as Event & { availability: string }).availability === 'available')
+    video.addEventListener('webkitplaybacktargetavailabilitychanged', availability)
+    onCleanup(() => video.removeEventListener('webkitplaybacktargetavailabilitychanged', availability))
+  })
+  const [reporting, setReporting] = createSignal(false)
   const [shown, setShown] = createSignal(true)
   const [panel, setPanel] = createSignal<Panel>()
   const [closed, setClosed] = createSignal(false)
   const phase = () => playback.upNext().phase
   const cardOpen = () => phase() !== 'hidden' && !closed() && !panel()
   createEffect(() => {
-    const busy = Boolean(panel())
+    const busy = Boolean(panel() || reporting())
     untrack(() => playback.pauseOffer(busy))
   })
   createEffect(() => {
@@ -71,7 +108,7 @@ export function Controls(props: { playback: Playback; root: HTMLElement }): JSX.
   const seekBy = (ms: number): void => playback.seek(playback.positionMs() + ms)
   const onKey = (event: KeyboardEvent): void => {
     const target = event.target as HTMLElement
-    if (event.metaKey || event.ctrlKey || event.altKey) return
+    if (reporting() || event.metaKey || event.ctrlKey || event.altKey) return
     if (event.key === 'Escape') {
       playback.interact()
       if (panel()) setPanel(undefined)
@@ -81,6 +118,15 @@ export function Controls(props: { playback: Playback; root: HTMLElement }): JSX.
         else setClosed(true)
       } else if (!document.fullscreenElement) leaveWatching()
       return
+    }
+    if (volumeControl && !target.closest('input:not(.volume), select, textarea')) {
+      const key = event.key.toLowerCase()
+      if (key === 'm' || key === 'arrowup' || key === 'arrowdown') {
+        event.preventDefault()
+        if (key === 'm') toggleMute()
+        else volume(video.volume + (key === 'arrowup' ? 0.1 : -0.1))
+        return wake()
+      }
     }
     // Leave the keys of a focused button or slider to that control.
     if (target.closest('button, input')) return wake()
@@ -170,6 +216,7 @@ export function Controls(props: { playback: Playback; root: HTMLElement }): JSX.
         <div class="chrome-top">
           <button class="icon" type="button" aria-label="Back" onClick={leaveWatching}><icons.Back /></button>
           <h1>{playback.title()}</h1>
+          <Show when={playback.lease()}>{(current) => <VideoProblem lease={current()} video={video} onOpen={setReporting} />}</Show>
         </div>
         <div class="chrome-middle" ref={middle} data-hidden={spinning() || failed()}>
           <button class="icon" type="button" aria-label="Back 10 seconds" onClick={() => seekBy(-GESTURES.seekMs)}><icons.Rewind /></button>
@@ -182,6 +229,13 @@ export function Controls(props: { playback: Playback; root: HTMLElement }): JSX.
           <Scrub playback={playback} wake={wake} />
           <div class="chrome-bar">
             <span class="time">{clock(playback.positionMs())} / {clock(playback.durationMs())}</span>
+            <Show when={volumeControl}>
+              <button class="icon sound" type="button" aria-label={muted() ? 'Unmute' : 'Mute'} onClick={toggleMute}>
+                <Show when={muted()} fallback={<icons.Volume />}><icons.Muted /></Show>
+              </button>
+              <input class="range volume" type="range" min="0" max="100" step="1" value={muted() ? 0 : Math.round(level() * 100)} aria-label="Volume" onInput={(event) => volume(event.currentTarget.valueAsNumber / 100)} />
+            </Show>
+            <Show when={picker && airPlay()}><button class="icon" type="button" aria-label="AirPlay" onClick={() => picker?.call(video)}><icons.AirPlay /></button></Show>
             <button class="icon" type="button" aria-label="Subtitles and sound" aria-expanded={panel() === 'subtitles'} onClick={() => setPanel(panel() === 'subtitles' ? undefined : 'subtitles')}><icons.Captions /></button>
             <button class="icon" type="button" aria-label="Quality" aria-expanded={panel() === 'quality'} onClick={() => setPanel(panel() === 'quality' ? undefined : 'quality')}><icons.Quality /></button>
             <Show when={playback.canFullScreen()}>

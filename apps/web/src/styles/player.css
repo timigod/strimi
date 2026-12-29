@@ -13,6 +13,9 @@
   .chrome button, .chrome input { pointer-events: auto; }
   .chrome-top { display: flex; align-items: center; gap: 6px; min-width: 0; }
   .chrome-top h1 { overflow: hidden; font-size: 1.0625rem; text-overflow: ellipsis; white-space: nowrap; }
+  .chrome-top .link { margin-left: auto; flex: none; color: inherit; min-height: var(--tap); }
+  .chrome-bar .volume { width: clamp(80px, 10vw, 140px); margin-right: 12px; }
+  @media (max-width: 560px) { .chrome-bar :is(.volume, .sound) { display: none; } }
   .chrome-middle[data-hidden='true'] { visibility: hidden; }
   .chrome-middle { display: flex; align-items: center; justify-content: center; gap: clamp(20px, 8vw, 56px); }
   .chrome-bottom { display: grid; gap: 2px; }

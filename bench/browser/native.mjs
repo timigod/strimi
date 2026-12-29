@@ -6,7 +6,7 @@ import { choose, panel, press } from './one-thing.mjs'
  */
 export async function nativePlayback({ page, origin, check, problems }) {
   await page.addInitScript(() => {
-    const media = HTMLMediaElement.prototype
+    const media = HTMLVideoElement.prototype
     const events = []
     const state = window.native = { events, loads: 0, paused: true, time: 0, ready: 0, wireless: false }
     const fire = (name) => document.querySelector('video').dispatchEvent(new Event(name))
@@ -97,13 +97,14 @@ export async function nativePlayback({ page, origin, check, problems }) {
     Object.assign(window.native, { ended: true, paused: true, fullscreen: true, time: 24 })
     window.originalVideo.dispatchEvent(new Event('ended'))
   })
+  check('the next episode is visible outside native fullscreen', await page.evaluate(() => !window.native.fullscreen))
   check('offers replay as well as the next episode', await page.getByRole('button', { name: 'Play again' }).isVisible())
   const firstRefresh = page.waitForRequest('**/api/home')
   await page.getByRole('button', { name: 'Play next' }).click()
   await loaded(4)
   await firstRefresh
-  check('keeps the player in full screen for the next episode', leases[3].itemId === next && await page.evaluate(() =>
-    window.originalVideo === document.querySelector('video') && window.native.fullscreen))
+  check('leaves native fullscreen and reuses the video for the next episode', leases[3].itemId === next && await page.evaluate(() =>
+    window.originalVideo === document.querySelector('video') && !window.native.fullscreen))
   // Hold the stop beyond both former polling delays. Home must only read
   // the new position once the release has reached the server.
   const stop = Promise.withResolvers()

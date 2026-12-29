@@ -1,5 +1,5 @@
 import { agoWords, dayWords, eventWords } from '@strimi/core/wording'
-import { createMemo, createSignal, For, Show } from 'solid-js'
+import { createMemo, createSignal, For, onCleanup, Show } from 'solid-js'
 import type { JSX } from 'solid-js'
 import { call } from '../api.ts'
 import { back, query, setSearch } from '../router.ts'
@@ -58,6 +58,7 @@ function People(): JSX.Element {
   let sheet!: DialogHandle
   const [open, setOpen] = createSignal<string>()
   const chosen = () => friends.value?.friends.find((one) => one.id === open())
+  const canOpen = (friend: Friend) => friend.canManage || user()?.isOwner || (user()?.isAdmin && !friend.isOwner)
   const cancel = async (invite: Invite): Promise<void> => {
     if (await attempt(() => call('POST', `/manage/invites/${invite.hash}/cancel`, {}))) toast('Invite cancelled')
     await invites.refresh()
@@ -95,10 +96,10 @@ function People(): JSX.Element {
               <For each={value().friends}>
                 {(friend) => (
                   <li>
-                    <button class="person" type="button" disabled={!friend.canManage} onClick={() => (setOpen(friend.id), sheet.open())}>
+                    <button class="person" type="button" disabled={!canOpen(friend)} onClick={() => (setOpen(friend.id), sheet.open())}>
                       <span class="initial" aria-hidden="true">{[...friend.name][0]?.toUpperCase()}</span>
                       <span class="what"><b>{friend.name}</b><span>{about(friend)}</span></span>
-                      <Show when={friend.canManage}><Next /></Show>
+                      <Show when={canOpen(friend)}><Next /></Show>
                     </button>
                   </li>
                 )}
@@ -107,7 +108,11 @@ function People(): JSX.Element {
           </section>
           <Dialog label={chosen()?.name ?? 'Friend'} ref={(handle) => (sheet = handle)} onClose={() => setOpen(undefined)}>
             <Show when={open()} keyed>
-              <Show when={chosen()}>{(friend) => <Person friend={friend()} refresh={friends.refresh} close={() => sheet.close()} />}</Show>
+              <Show when={chosen()}>{(friend) => (
+                <Show when={friend().canManage} fallback={<Recovery friend={friend()} />}>
+                  <Person friend={friend()} refresh={friends.refresh} close={() => sheet.close()} />
+                </Show>
+              )}</Show>
             </Show>
           </Dialog>
         </>
@@ -162,6 +167,35 @@ function InviteButton(props: { made: () => Promise<void> }): JSX.Element {
         </Show>
       </Dialog>
     </>
+  )
+}
+
+function Recovery(props: { friend: Friend }): JSX.Element {
+  const [busy, setBusy] = createSignal(false)
+  let expiry: ReturnType<typeof setTimeout>
+  onCleanup(() => clearTimeout(expiry))
+  const [recovery, setRecovery] = createSignal<{ code: string; expiresAt: number }>()
+  const recover = async (): Promise<void> => {
+    setBusy(true)
+    const made = await attempt(() => call<{ code: string; expiresAt: number }>('POST', `/manage/users/${props.friend.id}/sign-in-code`, {}))
+    if (made?.code) {
+      setRecovery(made)
+      expiry = setTimeout(() => setRecovery(undefined), Math.max(0, made.expiresAt * 1000 - Date.now()))
+    }
+    setBusy(false)
+  }
+  return (
+    <Show when={user()?.isOwner || (user()?.isAdmin && !props.friend.isOwner)}>
+      <Show when={recovery()} fallback={<button class="button" type="button" disabled={busy()} onClick={recover}>Make sign-in code</button>}>
+        {(made) => (
+          <div class="form">
+            <p>Send this only to {props.friend.name}. It works once for 15 minutes.</p>
+            <strong class="link-text">{made().code}</strong>
+            <button class="button" type="button" onClick={() => void copy(made().code, 'Code copied')}><Copy /> Copy</button>
+          </div>
+        )}
+      </Show>
+    </Show>
   )
 }
 
@@ -220,6 +254,7 @@ function Person(props: { friend: Friend; refresh: () => Promise<void>; close: ()
       <Show when={user()?.isOwner && !props.friend.isOwner}>
         <label class="switch"><span>Can invite friends<small>And manage the ones they invited</small></span><input type="checkbox" checked={props.friend.isAdmin} disabled={busy()} onChange={(event) => void admin(event.currentTarget)} /></label>
       </Show>
+      <Recovery friend={props.friend} />
       <Show when={devices.value?.devices.length}>
         <div>
           <h3>Devices</h3>

@@ -82,7 +82,7 @@ function Hero(props: { cards: HeroCard[]; going: Going[] }): JSX.Element {
   const start = (): void => {
     const going = begun()
     if (blocked(going)) return go(routeOf(card()))
-    if (going?.itemId) watch(going.itemId, card().title)
+    if (going?.itemId) watch(going.itemId, card().title, going.tmdbId ? { mediaType: going.mediaType, tmdbId: going.tmdbId } : undefined)
     else void play(card())
   }
   const facts = () => [

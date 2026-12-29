@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { pathTo, routeAt, safeNext, tabOf, watchedAt } from '../src/routes.ts'
+import { quickCode, pathTo, routeAt, safeNext, tabOf, watchedAt } from '../src/routes.ts'
 import type { Route } from '../src/routes.ts'
 
 const LONG = 'a'.repeat(64)
@@ -52,10 +52,10 @@ describe('the tab somebody is on', () => {
 })
 
 describe('where to go after signing in', () => {
-  it.each(['/app', '/app/title/movie/123', '/app/you', `/app/${TOKEN}`])('%s', (path) => {
+  it.each(['/app/watch/film/?a=2#here', '/app/connect?code=123456', '/app/title/tv/42#episodes', '/app/watch/film#here', '/app/title/movie/1?x=y', '/app', '/app/title/movie/123', '/app/you', `/app/${TOKEN}`])('%s', (path) => {
     expect(safeNext(path)).toBe(path)
   })
-  it.each([null, '', '/', '/app/', '/application', '//app', '/app//x', '/app/..', '/app/a?b', '/app/a#b', '/app/%2e', '/app/a/', 'https://x/app', ' /app', '/app\n', '/x/app', `/app/${TOKEN}b`])('not %s', (path) => {
+  it.each(['//evil.com', '/app/title/tv/1/../..#here', '/app/connectx?code=123456', '/app/watch/a\\b?x', '/app/watch/a?'+TOKEN.repeat(4), null, '', '/', '/app/', '/application', '//app', '/app//x', '/app/..', '/app/a?b', '/app/a#b', '/app/%2e', '/app/a/', 'https://x/app', ' /app', '/app\n', '/x/app', `/app/${TOKEN}b`])('not %s', (path) => {
     expect(safeNext(path)).toBeUndefined()
   })
   it('is not longer than the server takes', () => {
@@ -63,5 +63,27 @@ describe('where to go after signing in', () => {
     expect(longest).toHaveLength(512)
     expect(safeNext(longest)).toBe(longest)
     expect(safeNext(`${longest}a`)).toBeUndefined()
+  })
+})
+
+describe('TV links', () => {
+  it('reads either fragment before the query, preserving leading zeroes', () => {
+    expect(quickCode('#/quickconnect?code=000123', '?code=123456')).toBe('000123')
+    expect(quickCode('#code=234567&x=1', '')).toBe('234567')
+    expect(quickCode('', '?code=234567&x=1')).toBe('234567')
+    expect(quickCode('#code=234567', '')).toBe('234567')
+    expect(quickCode('', '?a=1&code=123456')).toBe('123456')
+  })
+  it.each(['', '12345', '1234567', 'A123456', '123456x', '12a456'])('rejects %s', (code) => {
+    expect(quickCode('#code=' + code, '')).toBeUndefined()
+    expect(quickCode('', '?code=' + code)).toBeUndefined()
+  })
+  it('ignores other fragments', () => {
+    expect(quickCode('bad#code=123456', '')).toBeUndefined()
+    expect(quickCode('', '?decode=123456')).toBeUndefined()
+    expect(quickCode('#/other?code=123456', '')).toBeUndefined()
+    expect(quickCode('##code=123456', '')).toBeUndefined()
+    expect(quickCode('#/quickconnectcode=123456', '')).toBeUndefined()
+    expect(quickCode('#other#code=123456', '')).toBeUndefined()
   })
 })
