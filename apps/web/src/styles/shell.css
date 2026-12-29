@@ -50,7 +50,7 @@
     display: grid;
     grid-auto-flow: column;
     grid-auto-columns: minmax(0, 1fr);
-    padding: 0 var(--safe-right) max(0px, calc(var(--safe-bottom) - 12px)) var(--safe-left);
+    padding: 0 var(--safe-right) max(0px, calc(var(--safe-bottom) - 16px)) var(--safe-left);
     background: var(--bg);
     border-top: 1px solid var(--line);
   }
@@ -70,8 +70,8 @@
 
   @media (max-width: 899px) {
     /* The tabs say where somebody is. Other pages keep the space for themselves. */
-    .app-shell:is([data-page='browse'], [data-page='library'], [data-page='connect'], [data-page='you']) { --top: var(--safe-top); }
-    .app-shell:not([data-page='home'], [data-page='entry']) .wordmark { display: none; }
+    .app-shell:is([data-page='home'], [data-page='browse'], [data-page='library'], [data-page='connect'], [data-page='you']) { --top: var(--safe-top); }
+    .app-shell:not([data-page='entry']) .wordmark { display: none; }
   }
   @media (min-width: 900px) {
     .app-tabbar { display: none; }

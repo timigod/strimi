@@ -60,12 +60,15 @@ export async function atHome(run) {
   check('and comes back with Undo', await until(async () => await cards.count() === 3), await cards.count())
   const onTop = await rail.locator('.glyph').first().evaluate((mark) => {
     const [scroller, bar] = ['.app-scroll', '.app-topbar'].map((name) => document.querySelector(name))
+    const hadNoTop = bar.getBoundingClientRect().height < 1
+    if (hadNoTop) document.documentElement.style.setProperty('--safe-top', '59px')
     const middle = (box) => box.top + box.height / 2
     scroller.scrollTop += middle(mark.getBoundingClientRect()) - middle(bar.getBoundingClientRect())
     const { left, width } = mark.getBoundingClientRect()
     const met = bar.contains(document.elementFromPoint(left + width / 2, middle(bar.getBoundingClientRect())))
     const moved = scroller.scrollTop
     scroller.scrollTop = 0
+    if (hadNoTop) document.documentElement.style.removeProperty('--safe-top')
     return { met, moved }
   })
   check('what scrolls goes under the bar at the top', onTop.met && onTop.moved > 0, onTop)
