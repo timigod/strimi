@@ -1,5 +1,28 @@
 /** What the server tells the pages. Every address in here is on this site. */
+import type { Marker, SubtitleTrack, Trickplay } from '@strimi/core'
 import type { Phase } from '@strimi/core/wording'
+
+export interface LeaseRef {
+  leaseId: string
+  generation: number
+}
+
+export interface Lease extends LeaseRef {
+  nextEpisode?: { itemId: string; title: string; seasonNumber: number; episodeNumber: number }
+  itemId: string
+  title: string
+  durationMs: number
+  /** Where this person left off, in any app. */
+  resumeMs: number
+  maxBitrate: number | null
+  burnInIndex: number | null
+  masterUrl: string
+  audio: { index: number; label: string; language: string | null; selected: boolean }[]
+  subtitles: SubtitleTrack[]
+  fonts: { name: string; url: string }[]
+  trickplay: Trickplay | null
+  segments: Marker[]
+}
 
 export type Kind = 'movie' | 'tv'
 
@@ -61,7 +84,7 @@ export interface Season {
   seasonNumber: number
   name: string
   episodeCount: number
-  availableCount: number
+  availableCount?: number | null
   watchedCount?: number
   airDate?: string | null
   released?: boolean
@@ -114,7 +137,7 @@ export interface Hub {
     available: boolean
     itemId: string | null
     playableItemId: string | null
-    partial: boolean
+    partial?: boolean
     readyEpisodes: number | null
     totalEpisodes: number | null
     seasons: Season[]
@@ -131,7 +154,7 @@ export interface Tracked {
   itemId: string | null
   phase: Phase
   progress: number | null
-  secondsLeft: number | null
+  secondsLeft?: number | null
   /** Whether more of it is still to come. */
   more: boolean
   done: number

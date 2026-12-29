@@ -5,8 +5,8 @@
  *
  *   node bench/browser/run.mjs [--only chromium-phone]
  */
+import { createHash } from 'node:crypto'
 import fs from 'node:fs/promises'
-import os from 'node:os'
 import path from 'node:path'
 import { chromium, webkit } from 'playwright'
 import { startMediaServer } from '../lib/media-server.mjs'
@@ -14,10 +14,11 @@ import { startOtherServices } from '../lib/other-services.mjs'
 import { main, round } from '../lib/report.mjs'
 import { client, startStrimi } from '../lib/strimi.mjs'
 import { anotherApp, darkAndLight, edges, endOfFilm, fullScreen, longSilence, lostPicture, mouseDrags, quickChoices, slowStart, subtitlesOnAPhone, timeline } from './one-thing.mjs'
-import { atHome, connecting, onItsOwn, roomForOneMore, runningIt, whatWasWatched, wholeTitle } from './front-door.mjs'
+import { atHome, catalogUpdates, connecting, onItsOwn, roomForOneMore, runningIt, whatWasWatched, wholeTitle } from './front-door.mjs'
 import { manyTracks, sessionRanOut, signUnderTheTitle, waysOut, wordsBesideThePanel } from './real-files.mjs'
 import { recovery, revocation } from './slow-network.mjs'
 import { walk } from './walk.mjs'
+import { nativePlayback } from './native.mjs'
 
 const ENGINES = { chromium, webkit }
 /**
@@ -32,9 +33,11 @@ const VIEWPORTS = {
   desktop: { width: 1280, height: 820 },
 }
 export const SCREENSHOTS = path.resolve(import.meta.dirname, '../out/screenshots')
-/** Scale concurrency to the host so small runners do not starve browsers or stand-in servers. */
-const AT_ONCE = Math.min(6, Math.max(2, Math.floor(os.availableParallelism() / 2)))
+// WebKit media and the local fixture servers are more reliable when a small
+// number of real playback pages share the host. Keep the run deterministic.
+const AT_ONCE = 2
 const RUN_LIMIT_MS = 90_000
+const diagnostic = (text) => String(text).replace(/\/stream\/[^\s"']+/g, '/stream/...')
 const FROZEN = 'The page does not answer'
 const only = process.argv.includes('--only') ? process.argv[process.argv.indexOf('--only') + 1] : undefined
 
@@ -94,8 +97,26 @@ await main('browser', 480_000, async ({ check, measured }) => {
       const page = await context.newPage()
       const problems = []
       const outside = []
-      page.on('pageerror', (error) => problems.push(String(error)))
-      page.on('console', (message) => message.type() === 'error' && problems.push(message.text()))
+      page.on('pageerror', (error) => check(`${label}: uncaught page error`, false, diagnostic(error)))
+      page.on('console', (message) => {
+        if (message.type() !== 'error') return
+        problems.push(diagnostic(message.text()))
+        // Browser network diagnostics also use the error level. Only script
+        // calls have arguments. Fail these even on walks that test refused requests.
+        if (message.args().length) check(`${label}: console.error`, false, diagnostic(message.text()))
+      })
+      // WebKit screenshots insert exactly this empty rule to synchronise animations.
+      // Permit only that rule on test documents, keeping every console error visible.
+      if (engine === 'webkit' && (run === walk || run === onItsOwn)) {
+        await page.route(/\/app(?:\/|$)/, async (route) => {
+          if (route.request().resourceType() !== 'document') return route.continue()
+          const response = await route.fetch()
+          const headers = response.headers()
+          const hash = createHash('sha256').update('body {}').digest('base64')
+          headers['content-security-policy'] = headers['content-security-policy'].replace("style-src 'self'", `style-src 'self' 'sha256-${hash}'`)
+          await route.fulfill({ response, headers })
+        })
+      }
       page.on('request', (request) => {
         if (!request.url().startsWith(server.origin) && !/^(blob|data|about):/.test(request.url())) outside.push(request.url())
       })
@@ -148,6 +169,7 @@ await main('browser', 480_000, async ({ check, measured }) => {
       [strimi, media, engine, 'phone', atHome],
       [strimi, media, engine, 'desktop', atHome],
       [strimi, media, engine, 'phone', wholeTitle],
+      [strimi, media, engine, 'phone', catalogUpdates],
       [strimi, media, engine, 'desktop', connecting],
       [strimi, media, engine, 'phone', connecting],
       [strimi, media, engine, 'phone', whatWasWatched],
@@ -177,6 +199,7 @@ await main('browser', 480_000, async ({ check, measured }) => {
     ])
     // Only hls.js has a patience of its own to set. First, because it only waits.
     runs.unshift([strimi, media, 'chromium', 'desktop', slowStart])
+    runs.unshift([strimi, media, 'webkit', 'phone', nativePlayback])
     await Promise.all(Array.from({ length: AT_ONCE }, async () => {
       while (runs.length > 0) await inPage(...runs.shift())
     }))

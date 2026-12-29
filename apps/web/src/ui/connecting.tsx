@@ -4,7 +4,7 @@ import type { JSX } from 'solid-js'
 import { ApiError, call } from '../api.ts'
 import type { Refusal } from '../api.ts'
 import { messageOf } from '../store.ts'
-import { attempt, useApi } from './data.ts'
+import { attempt, refreshDevices, useApi } from './data.ts'
 import { DeviceLine } from './devices.tsx'
 import type { Device } from './devices.tsx'
 import { Dialog } from './dialog.tsx'
@@ -26,6 +26,7 @@ export function CodeEntry(props: { words: Guides['code']; flow: Guides['flow'] }
     setError(undefined)
     try {
       await call('POST', '/connect/quick-connect', { code: input.value })
+      refreshDevices()
       setDone(true)
     } catch (reason) {
       if (reason instanceof ApiError && reason.code === 'device_limit_reached') {
@@ -38,7 +39,10 @@ export function CodeEntry(props: { words: Guides['code']; flow: Guides['flow'] }
   }
   const makeRoom = async (device: Device): Promise<void> => {
     sheet.close()
-    if (await attempt(() => call('DELETE', `/devices/${device.kind}/${encodeURIComponent(device.id)}`))) await send()
+    if (await attempt(() => call('DELETE', `/devices/${device.kind}/${encodeURIComponent(device.id)}`))) {
+      refreshDevices()
+      await send()
+    }
   }
   return (
     <div class="connect-card">

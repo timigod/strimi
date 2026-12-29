@@ -6,7 +6,7 @@ import {
 import type { GestureEvent, GestureState, Quality } from '@strimi/core'
 import { batch, createEffect, createMemo, createSignal, For, onCleanup, onMount, Show } from 'solid-js'
 import type { JSX } from 'solid-js'
-import { leaveWatching } from '../router.ts'
+import { leaveWatching, showWatching } from '../router.ts'
 import * as icons from '../ui/icons.tsx'
 import { clock, OtherPlayer, Segments, share } from '../ui/parts.tsx'
 import { SubtitleControls, SubtitleStage } from '../ui/subtitles.tsx'
@@ -38,7 +38,7 @@ export function Controls(props: { playback: Playback; root: HTMLElement }): JSX.
     }, HIDE_MS)
   }
   createEffect(() => {
-    playback.status()
+    if (playback.status() === 'ended') setPanel(undefined)
     panel()
     wake()
   })
@@ -173,7 +173,10 @@ export function Controls(props: { playback: Playback; root: HTMLElement }): JSX.
         <SubtitleStage cues={playback.cues()} height={playback.picture().height} place="over-picture" />
       </div>
 
-      <Show when={!panel() && !failed() && playback.skip()}>
+      <Show when={playback.status() === 'ended' && playback.lease()?.nextEpisode}>
+        {(next) => <button class="button primary skip" type="button" onClick={() => showWatching(next().itemId)}>Next episode</button>}
+      </Show>
+      <Show when={!panel() && !failed() && playback.status() !== 'ended' && playback.skip()}>
         {(skip) => <button class="button skip" type="button" onClick={() => playback.seek(skip().toMs)}>{skip().label}</button>}
       </Show>
       <Show when={panel() === 'subtitles' && !failed()}><SubtitlePanel playback={playback} /></Show>

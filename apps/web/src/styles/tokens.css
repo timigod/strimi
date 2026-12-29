@@ -25,6 +25,10 @@
     --focus: #ffd3a3;
     --shade: rgb(0 0 0 / 0.5);
   }
+  :root[data-theme='light'] .dark-room {
+    --bg: #0c0c0e;
+    --stage-radius: 28px;
+  }
   :root {
     --gutter: 20px;
     --radius: 16px;

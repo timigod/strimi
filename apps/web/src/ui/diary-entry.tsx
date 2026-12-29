@@ -126,15 +126,15 @@ function Form(props: { what: Entry | NewEntry; changed: () => void; done: () => 
   const [busy, setBusy] = createSignal(false)
   let date!: HTMLInputElement
   let rewatch!: HTMLInputElement
-  let spoilers: HTMLInputElement | undefined
-  let shown: HTMLInputElement | undefined
+  const [spoilers, setSpoilers] = createSignal(entry?.containsSpoilers ?? false)
+  const [shown, setShown] = createSignal(entry?.publishReview ?? false)
 
   const save = async (event: SubmitEvent): Promise<void> => {
     event.preventDefault()
     const written = text().trim()
     const body = {
       watchedDate: date.value, rating: rating(), liked: liked(), reviewText: written,
-      containsSpoilers: written !== '' && spoilers?.checked === true, publishReview: written !== '' && shown?.checked === true,
+      containsSpoilers: written !== '' && spoilers(), publishReview: written !== '' && capabilities()?.mode !== 'solo' && shown(),
       ...(entry || rewatch.checked ? { rewatch: rewatch.checked } : {}),
     }
     setBusy(true)
@@ -172,9 +172,9 @@ function Form(props: { what: Entry | NewEntry; changed: () => void; done: () => 
       <Show when={text().trim() !== ''}>
         <div>
           <Show when={capabilities()?.mode !== 'solo'}>
-            <label class="switch"><span>Show my review to friends</span><input type="checkbox" ref={shown} checked={entry?.publishReview ?? false} /></label>
+            <label class="switch"><span>Show my review to friends</span><input type="checkbox" checked={shown()} onChange={(event) => setShown(event.currentTarget.checked)} /></label>
           </Show>
-          <label class="switch"><span>It gives the story away</span><input type="checkbox" ref={spoilers} checked={entry?.containsSpoilers ?? false} /></label>
+          <label class="switch"><span>It gives the story away</span><input type="checkbox" checked={spoilers()} onChange={(event) => setSpoilers(event.currentTarget.checked)} /></label>
         </div>
       </Show>
       <Show when={sent()}>{(now) => <NotSent entry={now()} onAnswer={(next) => (setSent(next), props.changed())} />}</Show>

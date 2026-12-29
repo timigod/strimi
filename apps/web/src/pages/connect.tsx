@@ -212,9 +212,13 @@ const Outside = (props: { name: string; url: string }): JSX.Element => <a class=
 function AppSteps(props: { app: PlayerApp; all: Guides }): JSX.Element {
   let phone!: DialogHandle
   const isHere = () => props.app.browser?.on === platform()
+  // Older guides use the previous labels for the two browser actions.
+  const steps = () => props.app.browser ? props.app.steps.map((step) => ({
+    ...step, text: step.text.replace('**Watch in Browser**, or **Watch Now**', '**Watch** or **Resume**'),
+  })) : props.app.steps
   return (
     <>
-      <Show when={isHere() && props.app.browser} fallback={<Steps steps={props.app.steps} all={props.all} />}>
+      <Show when={isHere() && props.app.browser} fallback={<Steps steps={steps()} all={props.all} />}>
         {(browser) => (
           <section class="panel-box">
             <h2>{browser().title}</h2>

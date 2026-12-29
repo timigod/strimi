@@ -233,7 +233,16 @@ export async function whatWasWatched(run) {
   await stars.focus()
   for (let step = 0; step < 7; step += 1) await page.keyboard.press('ArrowRight')
   await button(page, 'Like').click()
-  await page.getByLabel('Review', { exact: true }).fill('The rain came in the last minute.')
+  const review = page.getByLabel('Review', { exact: true })
+  await review.fill('First draft')
+  const spoiler = page.getByLabel('It gives the story away')
+  const publish = page.getByLabel('Show my review to friends')
+  await spoiler.check()
+  await publish.check()
+  await review.fill('')
+  await review.fill('The rain came in the last minute.')
+  check('rewriting a review keeps both choices', await spoiler.isChecked() && await publish.isChecked())
+  await publish.uncheck()
   await sound(run, 'the diary page')
   await shot('dark-diary-entry')
   await button(page, 'Save').click()
@@ -615,5 +624,52 @@ export async function onItsOwn(run) {
   await page.getByRole('heading', { name: 'Your diary as a file' }).waitFor()
   check('the diary has no other diary to connect', await heading(page, 'Letterboxd').count() === 0)
   await shot('dark-solo-you')
-  check('no errors in the console', run.engine === 'webkit' || problems.length === 0, problems)
+  check('no errors in the console', problems.length === 0, problems)
+}
+
+/** Sparse pages and optional fields can arrive independently of a server upgrade. */
+export async function catalogUpdates(run) {
+  const { page, origin, check } = run
+  const pages = []
+  await page.route('**/api/catalog/browse?*', async (route) => {
+    const number = Number(new URL(route.request().url()).searchParams.get('page'))
+    pages.push(number)
+    await route.fulfill({ json: { items: [], nextPage: number < 21 ? number + 4 : null } })
+  })
+  await page.goto(`${origin}/app/browse?good=1`)
+  const more = button(page, 'Show more')
+  await more.waitFor()
+  await page.waitForTimeout(450)
+  check('a sparse shelf stops with Show more still in view', pages.length <= 2 && await more.isVisible(), pages)
+  const count = pages.length
+  await more.click()
+  check('a tap asks for one more batch', await until(() => pages.length === count + 1), pages)
+
+  await page.route('**/api/catalog/tv/9101', async (route) => {
+    const response = await route.fetch()
+    const title = await response.json()
+    title.overview = null
+    Object.assign(title.library.seasons[1], { availableCount: null, released: true, status: 'none' })
+    await route.fulfill({ response, json: title })
+  })
+  await page.route('**/api/requests', (route) => route.fulfill({
+    status: 409, json: { error: { code: 'unwatched_limit', message: 'Watch a title first.' } },
+  }))
+  await page.goto(`${origin}/app/title/tv/9101`)
+  await button(page, 'Season 2').click()
+  check('scores still appear without an overview', await page.locator('.scores .score').isVisible())
+  await button(page, 'Get Season 2').click()
+  await dialog(page).getByText('Watch a title first.').waitFor()
+  check('a season with no count offers the same way out at the limit', await button(dialog(page), 'See what is waiting').isVisible())
+
+  await page.route('**/api/catalog/movie/9001', async (route) => {
+    const response = await route.fetch()
+    const title = await response.json()
+    title.library.available = false
+    Object.assign(title.request, { phase: 'downloading', secondsLeft: 840 })
+    await route.fulfill({ response, json: title })
+  })
+  await page.goto(`${origin}/app/title/movie/9001`)
+  await page.locator('.coming').waitFor()
+  check('the title says how long is left', await page.getByText('About 14 min left').isVisible())
 }

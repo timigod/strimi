@@ -6,7 +6,7 @@ import { call } from '../api.ts'
 import { go, watch, watching } from '../router.ts'
 import { capabilities } from '../store.ts'
 import { Art, Empty, Failed, GoingCard, Rail, routeOf, Score, TitleCard, Waiting } from '../ui/cards.tsx'
-import { afterWatching, attempt, every, useApi } from '../ui/data.ts'
+import { attempt, refreshTitles, every, useApi } from '../ui/data.ts'
 import type { Answer } from '../ui/data.ts'
 import { Dialog } from '../ui/dialog.tsx'
 import type { DialogHandle } from '../ui/dialog.tsx'
@@ -19,10 +19,9 @@ import { toast } from '../ui/toasts.tsx'
 import '../styles/home.css'
 
 export default function Home(): JSX.Element {
+  let editor!: EditorHandle
   const home = useApi<HomeAnswer>(() => '/home')
   const diary = useApi<Diary>(() => '/diary')
-  const refresh = () => Promise.all([home.refresh(), diary.refresh()])
-  afterWatching(refresh)
   every(60_000, home.refresh)
   const films = () => home.value?.recentlyAdded.filter((card) => card.mediaType !== 'tv') ?? []
   const shows = () => home.value?.recentlyAdded.filter((card) => card.mediaType === 'tv') ?? []
@@ -40,7 +39,8 @@ export default function Home(): JSX.Element {
             text={capabilities()?.streaming.available ? 'Films and shows appear here as soon as your library has some.' : 'This Strimi is not connected to a media server yet.'}
           />
         </Show>
-        <Show when={diary.value?.pendingPrompt} keyed>{(film) => <HowWasIt film={film} diary={diary} />}</Show>
+        <EntryEditor ref={(handle) => (editor = handle)} onSaved={refreshTitles} />
+        <Show when={diary.value?.pendingPrompt} keyed>{(film) => <HowWasIt film={film} editor={editor} />}</Show>
         <KeepWatching home={home} />
         <Show when={home.value?.nextUp.length}>
           <Rail name="Next up" wide><For each={home.value?.nextUp}>{(going) => <GoingCard going={going} />}</For></Rail>
@@ -61,7 +61,13 @@ function Hero(props: { cards: HeroCard[]; going: Going[] }): JSX.Element {
   const [at, setAt] = createSignal(0)
   const [seen, setSeen] = createSignal(new Set([0]))
   const still = matchMedia('(prefers-reduced-motion: reduce)').matches
-  const card = () => props.cards[at()] ?? (props.cards[0] as HeroCard)
+  const current = () => at() < props.cards.length ? at() : 0
+  const card = () => props.cards[current()] as HeroCard
+  const thumbnail = (address: string): string => {
+    const url = new URL(address, location.origin)
+    url.searchParams.set('w', '320')
+    return url.pathname + url.search
+  }
   const show = (next: number): void => {
     setSeen((before) => new Set([...before, next, turn(next, 1, props.cards.length)]))
     setAt(next)
@@ -91,13 +97,13 @@ function Hero(props: { cards: HeroCard[]; going: Going[] }): JSX.Element {
       onPointerUp={(event) => {
         const way = from ? swipe(event.clientX - from.x, event.clientY - from.y) : 0
         from = undefined
-        if (way !== 0 && event.pointerType !== 'mouse') show(turn(at(), way, props.cards.length))
+        if (way !== 0 && event.pointerType !== 'mouse') show(turn(current(), way, props.cards.length))
       }}
     >
       <div class="hero-pictures" aria-hidden="true">
         <For each={props.cards}>
           {(one, index) => (
-            <div class="hero-picture" data-on={index() === at()}>
+            <div class="hero-picture" data-on={index() === current()}>
               <Show when={seen().has(index())}><Art src={one.backdropUrl} name={one.title} words={false} eager /></Show>
             </div>
           )}
@@ -120,9 +126,9 @@ function Hero(props: { cards: HeroCard[]; going: Going[] }): JSX.Element {
         <div class="hero-turns" role="group" aria-label="New titles">
           <For each={props.cards}>
             {(one, index) => (
-              <button type="button" aria-label={one.title} aria-current={index() === at()} onClick={() => show(index())}>
-                <span class="wide"><Art src={one.backdropUrl.replace(/w=\d+$/, 'w=320')} name={one.title} words={false} /></span>
-                <span class="bar"><span classList={{ filling: index() === at() && !still }} onAnimationEnd={() => show(turn(at(), 1, props.cards.length))} /></span>
+              <button type="button" aria-label={one.title} aria-current={index() === current()} onClick={() => show(index())}>
+                <span class="wide"><Art src={thumbnail(one.backdropUrl)} name={one.title} words={false} /></span>
+                <span class="bar"><span classList={{ filling: index() === current() && !still }} onAnimationEnd={() => show(turn(current(), 1, props.cards.length))} /></span>
               </button>
             )}
           </For>
@@ -132,15 +138,14 @@ function Hero(props: { cards: HeroCard[]; going: Going[] }): JSX.Element {
   )
 }
 
-function HowWasIt(props: { film: Entry; diary: Answer<Diary> }): JSX.Element {
-  let editor!: EditorHandle
+function HowWasIt(props: { film: Entry; editor: EditorHandle }): JSX.Element {
   const change = async (body: object): Promise<void> => {
     await attempt(() => call('PATCH', `/diary/${props.film.id}`, { ...body, dismissed: true }))
-    await props.diary.refresh()
+    refreshTitles()
   }
   const rate = (rating: number | null): void => {
     const film = { ...props.film, rating }
-    void change({ rating }).then(() => toast(`${film.title}: ${rating} of 5`, { label: 'Say more', run: () => editor.open(film) }))
+    void change({ rating }).then(() => toast(`${film.title}: ${rating} of 5`, { label: 'Say more', run: () => props.editor.open(film) }))
   }
   return (
     <section class="how-was-it" aria-label={`How was ${props.film.title}?`}>
@@ -148,11 +153,10 @@ function HowWasIt(props: { film: Entry; diary: Answer<Diary> }): JSX.Element {
       <h2>How was {props.film.title}?</h2>
       <Stars value={props.film.rating} onChange={rate} />
       <div class="buttons">
-        <button class="link" type="button" onClick={() => editor.open(props.film)}>Write about it</button>
-        <button class="link" type="button" onClick={() => void takeOut(props.film, props.diary.refresh)}>Not me</button>
+        <button class="link" type="button" onClick={() => props.editor.open(props.film)}>Write about it</button>
+        <button class="link" type="button" onClick={() => void takeOut(props.film, refreshTitles)}>Not me</button>
       </div>
       <button class="round" type="button" aria-label="Close" onClick={() => void change({})}><Close /></button>
-      <EntryEditor ref={(handle) => (editor = handle)} onSaved={() => void props.diary.refresh()} />
     </section>
   )
 }
@@ -169,14 +173,13 @@ function KeepWatching(props: { home: Answer<HomeAnswer> }): JSX.Element {
   const [preview, setPreview] = createSignal<Preview>()
   const undo = (operationId: string) => ({
     label: 'Undo',
-    run: () => void attempt(() => call('POST', '/me/continue-watching/undo', { operationId })).then(props.home.refresh),
+    run: () => void attempt(() => call('POST', '/me/continue-watching/undo', { operationId })).then(refreshTitles),
   })
   const remove = async (going: Going): Promise<void> => {
-    // Once the list is fetched again, `going` is whichever title took this place.
     const { itemId, title } = going
     const done = await attempt(() => call<{ operationId: string | null }>('POST', `/me/continue-watching/${itemId}/remove`, {}))
     if (!done) return
-    await props.home.refresh()
+    refreshTitles()
     toast(`${title} removed`, done.operationId ? undo(done.operationId) : undefined)
   }
   const ask = async (): Promise<void> => {
@@ -189,7 +192,7 @@ function KeepWatching(props: { home: Answer<HomeAnswer> }): JSX.Element {
     const snapshot = preview()?.snapshot
     dialog.close()
     const done = await attempt(() => call<{ operationId: string | null; cleared: number }>('POST', '/me/continue-watching/clear', { snapshot }))
-    await props.home.refresh()
+    refreshTitles()
     if (done?.cleared) toast('Continue watching is clear', done.operationId ? undo(done.operationId) : undefined)
   }
   const count = () => preview()?.removable ?? 0

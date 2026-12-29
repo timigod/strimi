@@ -33,8 +33,8 @@ self.addEventListener('notificationclick', (event) => {
   event.notification.close()
   const url = local(event.notification.data?.url)
   event.waitUntil((async () => {
-    const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true })
-    const open = windows.find((one) => new URL(one.url).pathname.startsWith('/app'))
+    const windows = await self.clients.matchAll({ type: 'window' })
+    const open = windows.find((one) => /^\/app(?:\/(?!invite(?:\/|$))|$)/.test(new URL(one.url).pathname))
     if (!open) return self.clients.openWindow(url)
     // The page moves by itself, so a film that is playing is not cut off by a reload.
     open.postMessage({ open: url })

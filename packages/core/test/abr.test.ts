@@ -142,8 +142,10 @@ describe('stepping up', () => {
   })
   it('waits twice as long where throughput cannot be measured', () => {
     const native = { device: 'mobile', engine: 'native' } as const
-    expect(run([[179.9, tick]], native).changes).toEqual([])
-    expect(run([[180, tick]], native).changes).toEqual([[180, 6_000_000, 'recovered']])
+    expect(run([[180, tick], [360, tick]], native).changes).toEqual([])
+    const recovering: Timed[] = [[20, stalled], [22, tick], [201.9, tick], [202, tick]]
+    expect(run(recovering, native).changes).toEqual([[22, 2_500_000, 'starved'], [202, 4_000_000, 'recovered']])
+    expect(run(recovering, { engine: 'native' }).changes.at(-1)).toEqual([202, 10_000_000, 'recovered'])
   })
   it('starts counting again after any stall', () => {
     const events: Timed[] = [[50, stalled], [51, playing], [60, slow(20e6, 30)], [140, tick], [141, tick]]

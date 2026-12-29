@@ -4,7 +4,7 @@ import { call } from '../api.ts'
 import { query, setSearch } from '../router.ts'
 import { capabilities, kept, messageOf } from '../store.ts'
 import { Failed, Tabs, TitleCard, Waiting } from '../ui/cards.tsx'
-import { useApi } from '../ui/data.ts'
+import { onInvalidate, useApi } from '../ui/data.ts'
 import type { Card, Kind } from '../ui/shapes.ts'
 import { ShelfGrid } from '../ui/shelf-grid.tsx'
 import '../styles/forms.css'
@@ -13,11 +13,18 @@ import '../styles/browse.css'
 type Shelf = 'trending' | Kind
 const SHELVES = [['trending', 'Trending'], ['movie', 'Movies'], ['tv', 'TV']] as const satisfies (readonly [Shelf, string])[]
 const PAUSE_MS = 220
-/** What was typed stays when somebody opens a title and comes back. */
-const [text, setText] = createSignal('')
-
 export default function Browse(): JSX.Element {
-  const hasCatalog = capabilities()?.catalog.available === true
+  const [text, setText] = createSignal((kept.get('search') as string | undefined) ?? '')
+  const filters = () => query() || (kept.get('filters') as string | undefined) || ''
+  const setFilters = (search: string): void => {
+    kept.set('filters', search)
+    setSearch(search && `?${search}`)
+  }
+  createEffect(() => {
+    kept.set('search', text())
+    if (query()) kept.set('filters', query())
+  })
+  const hasCatalog = () => capabilities()?.catalog.available === true
   const [asked, setAsked] = createSignal(text().trim())
   createEffect(on(text, (typed) => {
     const timer = setTimeout(() => setAsked(typed.trim()), typed.trim() === '' ? 0 : PAUSE_MS)
@@ -31,7 +38,7 @@ export default function Browse(): JSX.Element {
         aria-label="Search films and shows" placeholder="Search films and shows" value={text()}
         onInput={(event) => setText(event.currentTarget.value)} onKeyDown={(event) => event.key === 'Enter' && event.currentTarget.blur()}
       />
-      <Show when={asked() !== ''} fallback={hasCatalog ? <Shelves /> : <ShelfGrid />}>
+      <Show when={asked() !== ''} fallback={hasCatalog() ? <Shelves filters={filters()} change={setFilters} /> : <ShelfGrid />}>
         <Found words={asked()} />
       </Show>
     </div>
@@ -58,12 +65,12 @@ interface Page {
   nextPage: number | null
 }
 
-function Shelves(): JSX.Element {
-  const chosen = createMemo(() => new URLSearchParams(query()))
+function Shelves(props: { filters: string; change: (search: string) => void }): JSX.Element {
+  const chosen = createMemo(() => new URLSearchParams(props.filters))
   const shelf = (): Shelf => SHELVES.find(([name]) => name === chosen().get('type'))?.[0] ?? 'trending'
   const change = (next: Record<string, string>): void => {
     const search = new URLSearchParams(Object.entries(next).filter(([, value]) => value !== '')).toString()
-    setSearch(search && `?${search}`)
+    props.change(search)
   }
   const now = () => ({ type: shelf(), genre: chosen().get('genre') ?? '', good: chosen().get('good') ?? '' })
   const genres = useApi<{ genres: { id: number; name: string }[] }>(() => (shelf() === 'trending' ? undefined : `/catalog/genres?type=${shelf()}`))
@@ -99,6 +106,8 @@ function Shelves(): JSX.Element {
 /** One shelf, longer each time somebody gets to its end. */
 function Pages(props: { at: string }): JSX.Element {
   const key = `pages ${props.at}`
+  let controller = new AbortController()
+  onCleanup(() => controller.abort())
   const before = kept.get(key) as Page | undefined
   const [page, setPage] = createSignal<Page | undefined>(before)
   const [error, setError] = createSignal<string>()
@@ -106,20 +115,29 @@ function Pages(props: { at: string }): JSX.Element {
   const more = async (): Promise<void> => {
     const next = page()?.nextPage ?? 1
     if (busy() || (page() && !page()?.nextPage)) return
+    const { signal } = controller
     setBusy(true)
     setError(undefined)
     try {
-      const answer = await call<Page>('GET', `${props.at}&page=${next}`)
+      const answer = await call<Page>('GET', `${props.at}&page=${next}`, undefined, false, signal)
+      if (signal.aborted) return
       const known = new Set(page()?.items.map((card) => `${card.mediaType}${card.tmdbId}`))
       const joined = { ...answer, items: [...(page()?.items ?? []), ...answer.items.filter((card) => !known.has(`${card.mediaType}${card.tmdbId}`))] }
       kept.set(key, joined)
       setPage(joined)
     } catch (reason) {
-      setError(messageOf(reason))
+      if (!signal.aborted) setError(messageOf(reason))
     } finally {
-      setBusy(false)
+      if (!signal.aborted) setBusy(false)
     }
   }
+  onInvalidate(key, () => {
+    controller.abort()
+    controller = new AbortController()
+    setBusy(false)
+    setPage(undefined)
+    void more()
+  })
   if (!before) void more()
   return (
     <>
@@ -139,10 +157,13 @@ function Pages(props: { at: string }): JSX.Element {
 function End(props: { seen: () => Promise<void>; busy: boolean }): JSX.Element {
   let button!: HTMLButtonElement
   onMount(() => {
-    const observer = new IntersectionObserver(([entry]) => entry?.isIntersecting && void props.seen(), { root: button.closest('.app-scroll'), rootMargin: '600px' })
+    const root = button.closest('.app-scroll')
+    // Observe once. If a sparse page leaves the button in view, only a tap
+    // or scrolling back into the margin can request another batch.
+    const observer = new IntersectionObserver(([entry]) => {
+      if (entry?.isIntersecting) void props.seen()
+    }, { root, rootMargin: '600px' })
     observer.observe(button)
-    // A page of few titles leaves the button in view, which tells an observer nothing new.
-    createEffect(() => !props.busy && (observer.unobserve(button), observer.observe(button)))
     onCleanup(() => observer.disconnect())
   })
   return <button class="button more" type="button" ref={button} disabled={props.busy} onClick={() => void props.seen()}>Show more</button>

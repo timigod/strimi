@@ -4,7 +4,7 @@ import type { JSX } from 'solid-js'
 import { call } from '../api.ts'
 import { capabilities } from '../store.ts'
 import { Failed, Waiting } from '../ui/cards.tsx'
-import { attempt, useApi } from '../ui/data.ts'
+import { attempt, refreshDevices, useApi } from '../ui/data.ts'
 import { DeviceLine, seconds } from '../ui/devices.tsx'
 import type { Device } from '../ui/devices.tsx'
 import { Dialog } from '../ui/dialog.tsx'
@@ -30,7 +30,7 @@ export default function Devices(): JSX.Element {
   const remove = async (device: Device): Promise<void> => {
     sure.close()
     if (await attempt(() => call('DELETE', `/devices/${device.kind}/${encodeURIComponent(device.id)}`))) toast(`${device.name} is signed out`)
-    await answer.refresh()
+    refreshDevices()
   }
   return (
     <Show when={answer.value} fallback={answer.error ? <Failed text={answer.error} retry={answer.refresh} /> : <Waiting shape="rows" count={4} />}>
@@ -42,7 +42,7 @@ export default function Devices(): JSX.Element {
               <For each={value().devices}>
                 {(device) => (
                   <DeviceLine device={device}>
-                    <Show when={!device.current}><button class="button" type="button" aria-label={`Sign out ${device.name}`} onClick={() => (setLeaving(device), sure.open())}>Sign out</button></Show>
+                    <Show when={!device.current}><button class="button" type="button" aria-label={`Sign out ${device.name}`} onClick={() => (setLeaving({ ...device }), sure.open())}>Sign out</button></Show>
                   </DeviceLine>
                 )}
               </For>
@@ -101,13 +101,13 @@ function Passkeys(): JSX.Element {
   const add = async (): Promise<void> => {
     setBusy(true)
     if (await attempt(() => makePasskey('/devices/passkeys', {}))) toast('Passkey added')
-    await answer.refresh()
+    refreshDevices()
     setBusy(false)
   }
   const remove = async (passkey: Passkey): Promise<void> => {
     sure.close()
     if (await attempt(() => call('DELETE', `/devices/passkeys/${encodeURIComponent(passkey.id)}`))) toast('Passkey removed')
-    await answer.refresh()
+    refreshDevices()
   }
   return (
     <Show when={answer.value}>

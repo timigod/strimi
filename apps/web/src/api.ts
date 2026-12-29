@@ -1,4 +1,6 @@
-import type { Marker, Preferences, SubtitleTrack, Trickplay } from '@strimi/core'
+import type { Preferences } from '@strimi/core'
+import type { Lease, LeaseRef } from './ui/shapes.ts'
+export type { Lease, LeaseRef } from './ui/shapes.ts'
 
 /** What the server can do. Controls appear only for what is here. */
 export interface Capabilities {
@@ -36,33 +38,12 @@ export interface ActivityRow {
   playing: boolean
 }
 
-export interface LeaseRef {
-  leaseId: string
-  generation: number
-}
-
 /** Where a player is. */
 export interface Place {
   title: string
   positionMs: number
   durationMs: number
   paused: boolean
-}
-
-export interface Lease extends LeaseRef {
-  itemId: string
-  title: string
-  durationMs: number
-  /** Where this person left off, in any app. */
-  resumeMs: number
-  maxBitrate: number | null
-  burnInIndex: number | null
-  masterUrl: string
-  audio: { index: number; label: string; language: string | null; selected: boolean }[]
-  subtitles: SubtitleTrack[]
-  fonts: { name: string; url: string }[]
-  trickplay: Trickplay | null
-  segments: Marker[]
 }
 
 export interface LeaseRequest {
@@ -87,12 +68,13 @@ export class ApiError extends Error {
 /** The whole answer to a call that was refused, for the few that say more than why. */
 export type Refusal = ApiError & { answer?: unknown }
 
-export async function call<T>(method: string, path: string, body?: unknown, keepalive = false): Promise<T> {
+export async function call<T>(method: string, path: string, body?: unknown, keepalive = false, signal?: AbortSignal): Promise<T> {
   let response: Response
   try {
     response = await fetch(`/api${path}`, {
       method,
       keepalive,
+      signal: signal ?? null,
       ...(body !== undefined && { headers: { 'Content-Type': typeof body === 'string' ? 'text/csv' : 'application/json' }, body: typeof body === 'string' ? body : JSON.stringify(body) }),
     })
   } catch {

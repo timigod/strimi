@@ -286,9 +286,15 @@ export async function sessionRanOut(run) {
 export async function waysOut(run) {
   const { page, origin, check, shot } = run
   const link = page.getByRole('link', { name: 'Switch to classic player' })
-  const start = async (query) => {
+  const start = async (query, playable = true) => {
     await page.goto(`${origin}/app/watch/${RELEASE.Id}${query}`)
     await page.getByRole('button', { name: 'Quality', exact: true }).waitFor({ state: 'attached' })
+    // Exercise each exit on a working stream. Navigating during the initial
+    // fetch can cancel a segment as WebKit tears the document down.
+    if (playable) await videoIs(page, () => {
+      const { buffered } = document.querySelector('video')
+      return buffered.length > 0 && buffered.end(buffered.length - 1) > 23.5
+    })
     await page.evaluate(() => (window.samePage = true))
   }
   const at = () => page.evaluate(() => ({ path: location.pathname + location.search, samePage: window.samePage === true }))
@@ -324,11 +330,11 @@ export async function waysOut(run) {
   check('and the link goes there', true)
 
   await page.route('**/api/watch/leases', (route) => route.fulfill({ status: 502, contentType: 'application/json', body: '{}' }))
-  await start('?fallback=/watch/42')
+  await start('?fallback=/watch/42', false)
   await page.locator('.notice').waitFor()
   check('it is offered when a film does not play', await page.locator('.notice').getByRole('link').getAttribute('href') === '/watch/42')
   await shot('dark-player-failed-other-player')
-  await start('')
+  await start('', false)
   await page.locator('.notice').waitFor()
   check('and by itself that offers nothing more', await page.locator('.notice').getByRole('link').count() === 0)
 }

@@ -9,7 +9,7 @@ import { toast } from './toasts.tsx'
 export async function nextEpisode(seriesId: string): Promise<Episode | undefined> {
   const base = `/library/shows/${seriesId}/seasons`
   const { seasons } = await call<{ seasons: (Season & { watchedCount: number })[] }>('GET', base)
-  const season = seasonToOpen(seasons)
+  const season = seasonToOpen(seasons.map((one) => ({ ...one, availableCount: one.availableCount ?? 0 })))
   if (!season) return undefined
   return episodeToPlay((await call<{ episodes: Episode[] }>('GET', `${base}/${season.seasonNumber}`)).episodes)
 }

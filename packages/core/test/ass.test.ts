@@ -129,7 +129,7 @@ describe('colours', () => {
   })
   it('makes words see-through, all of it or one part', () => {
     expect(look('\\alpha&HFF&')).toMatchObject({ fill: 0xffffffff, outlineColour: 0xff102030, shadowColour: 0xff000000 })
-    expect(look('\\alpha&HFF&\\alpha')).toMatchObject({ fill: 0xffffff, shadowColour: 0 })
+    expect(look('\\alpha&HFF&\\alpha')).toMatchObject({ fill: 0xffffff, outlineColour: 0x102030, shadowColour: 0x80000000 })
     expect(look('\\1a&H40&')).toMatchObject({ fill: 0x40ffffff, outlineColour: 0x102030 })
     expect(look('\\3a&H40&').outlineColour).toBe(0x40102030)
     expect(look('\\4a&H40&\\4a').shadowColour).toBe(0x80000000)
@@ -177,7 +177,8 @@ describe('tags', () => {
     ['\\blur2\\be1\\iclip(1,2,3,4)\\clip(1,2,3,4)\\frz30\\k20\\fad(100,200)\\q2', { bold: false, italic: false, size: 20 }],
     ['\\fnComic Neue', { font: 'Comic Neue' }], ['\\fn@Mincho', { font: 'Mincho' }], ['\\fnX\\fn', { font: 'Gill' }],
     ['\\fn A@B ', { font: 'A@B' }], ['\\fnX\\t(\\fs9)', { font: 'X' }],
-    ['\\rSign', { font: 'Futura', size: 40 }], ['\\fs9\\r', { size: 20 }], ['\\fs9\\rNope', { size: 20 }],
+    ['\\rSign', { font: 'Futura', size: 40 }], ['\\fs9\\r', { size: 20 }], ['\\fs9\\rNope', { size: 9 }],
+    ['\\fs72\\b1\\1c&H0000FF00&\\rnd8\\rndx\\rndy\\rndz', { size: 72, bold: true, fill: 0xff00 }],
   ])('reads %s', (tags, expected) => expect(look(tags)).toMatchObject(expected))
   it('puts back what the style says, and not a plain default', () => {
     expect(look('\\b0\\i0\\b\\i', 'Sign')).toMatchObject({ bold: true, italic: true })

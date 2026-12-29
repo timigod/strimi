@@ -9,6 +9,22 @@ const SERVER = process.env['STRIMI_DEV_SERVER'] ?? 'http://127.0.0.1:8640'
 const REPOSITORY = path.join(import.meta.dirname, '../..')
 const ALLOWED = new Set(['MIT', 'Apache-2.0', 'ISC', 'BSD-2-Clause', 'BSD-3-Clause'])
 
+// Follow actual chunk edges, even when a shared chunk has an unrelated name.
+function shellGraph(): Plugin {
+  return {
+    name: 'strimi-shell-graph',
+    generateBundle(_, bundle) {
+      const graph = Object.fromEntries(Object.values(bundle).flatMap((chunk) => {
+        if (chunk.type !== 'chunk') return []
+        const player = Object.entries(chunk.modules).some(([id, module]) =>
+          module.renderedLength > 0 && /\/(?:theatre\/(?!theatre-host\.tsx)|node_modules\/hls\.js\/|core\/src\/(?:abr|ass|font-names)\.ts)/.test(id))
+        return [[chunk.fileName, { imports: chunk.imports, player }]]
+      }))
+      this.emitFile({ type: 'asset', fileName: 'bundle-modules.json', source: JSON.stringify(graph) })
+    },
+  }
+}
+
 /**
  * Writes the licences of every package that ends up in the app, and stops the
  * build when one of them does not fit this project's own licence.
@@ -44,7 +60,7 @@ function notices(): Plugin {
 }
 
 export default defineConfig({
-  plugins: [solid(), notices()],
+  plugins: [solid(), notices(), shellGraph()],
   build: { target: 'es2023', modulePreload: { polyfill: false }, assetsInlineLimit: 0, chunkSizeWarningLimit: 700 },
   server: { proxy: { '/api': SERVER, '/stream': SERVER } },
 })

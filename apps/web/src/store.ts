@@ -1,8 +1,6 @@
-import { keepOrder } from '@strimi/core/interaction-contract'
 import { DEFAULT_PREFERENCES } from '@strimi/core/subtitles'
 import type { Preferences } from '@strimi/core/subtitles'
 import { createSignal } from 'solid-js'
-import { createStore, reconcile } from 'solid-js/store'
 import { api, ApiError, call } from './api.ts'
 import type { ActivityRow, Capabilities, User } from './api.ts'
 import { toast } from './ui/toasts.tsx'
@@ -13,8 +11,8 @@ const [capabilities, setCapabilities] = createSignal<Capabilities>()
 /** Undefined until the server has answered, then a person or nobody. */
 const [user, setUser] = createSignal<User | null>()
 const [failure, setFailure] = createSignal<string>()
-const [activity, setActivity] = createStore<{ rows: ActivityRow[] }>({ rows: [] })
-const [preferences, setPreferences] = createStore<Preferences>({ ...structuredClone(DEFAULT_PREFERENCES), theme: window.strimiTheme.saved() })
+const [activity, setActivity] = createSignal<ActivityRow[]>([])
+const [preferences, setPreferences] = createSignal<Preferences>({ ...structuredClone(DEFAULT_PREFERENCES), theme: window.strimiTheme.saved() })
 
 export { activity, capabilities, failure, preferences, setUser, user }
 
@@ -32,46 +30,65 @@ export const kept = new Map<string, unknown>()
 export async function start(): Promise<void> {
   setFailure(undefined)
   try {
-    const [can, session] = await Promise.all([api.capabilities(), api.session()])
-    setCapabilities(can)
-    if (!session.user && can.mode === 'demo') {
+    const [can, session] = await Promise.all([
+      api.capabilities().then((can) => {
+        setCapabilities(can)
+        return can
+      }),
+      api.session().then((session) => {
+        if (session.user) enter(session.user)
+        return session
+      }),
+    ])
+    if (session.user) return
+    if (can.mode === 'demo') {
       await call('POST', '/session/demo')
       session.user = (await api.session()).user
     }
-    await enter(session.user)
+    enter(session.user)
   } catch (error) {
     setFailure(messageOf(error))
   }
 }
 
-async function enter(next: User | null): Promise<void> {
+let preferenceVersion = 0
+function enter(next: User | null): void {
+  setUser(next)
   if (next) {
-    const [saved] = await Promise.all([api.preferences(), refreshActivity()])
-    setPreferences(reconcile(saved))
+    const version = ++preferenceVersion
+    void api.preferences().then((saved) => {
+      if (version === preferenceVersion) setPreferences(saved)
+    }).catch(() => undefined)
+    void refreshActivity().catch(() => undefined)
     // Days in the diary are days where this person is.
     const { timeZone } = Intl.DateTimeFormat().resolvedOptions()
     if (timeZone && timeZone !== next.timezone) call('PATCH', '/me/timezone', { timezone: timeZone }).catch(() => undefined)
   }
-  setUser(next)
 }
 
 /** Once the server has let somebody in, by whichever way. */
 export async function signedIn(): Promise<void> {
   const [can, session] = await Promise.all([api.capabilities(), api.session()])
   setCapabilities(can)
-  await enter(session.user)
+  enter(session.user)
 }
 
 export function forget(): void {
   kept.clear()
-  setActivity('rows', [])
+  setActivity([])
+  names.clear()
+  clearTimeout(saving)
+  preferenceVersion += 1
+  activityVersion += 1
   setUser(null)
 }
 
-/** Changes rows in place. A button somebody is about to press stays put. */
+let activityVersion = 0
 export async function refreshActivity(): Promise<void> {
+  const version = ++activityVersion
   const { rows } = await api.activity()
-  setActivity('rows', reconcile(keepOrder(activity.rows, rows), { key: 'key' }))
+  if (version !== activityVersion || !user()) return
+  setActivity(rows)
 }
 
 setInterval(() => {
@@ -85,11 +102,12 @@ setInterval(() => {
 let saving: ReturnType<typeof setTimeout> | undefined
 
 export function changePreferences(change: (draft: Preferences) => Preferences): void {
-  setPreferences(reconcile(change({ theme: preferences.theme, subtitles: { ...preferences.subtitles } })))
+  preferenceVersion += 1
+  setPreferences(change(preferences()))
   clearTimeout(saving)
   if (!user()) return
   saving = setTimeout(() => {
-    api.savePreferences({ theme: preferences.theme, subtitles: { ...preferences.subtitles } }).catch((error: unknown) => {
+    api.savePreferences(preferences()).catch((error: unknown) => {
       toast(`That was not saved. ${messageOf(error)}`)
     })
   }, 350)

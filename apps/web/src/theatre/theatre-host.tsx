@@ -35,6 +35,8 @@ export function TheatreHost(): JSX.Element {
 
   createEffect(
     on(watching, (id, before) => {
+      if (id) document.querySelector<HTMLMetaElement>('meta[name="theme-color"]')!.content = '#000000'
+      else if (before) window.strimiTheme.use(window.strimiTheme.saved())
       if (id && !before) {
         openedFrom = document.activeElement
         setWanted(true)
@@ -56,7 +58,7 @@ export function TheatreHost(): JSX.Element {
     const playback = player()?.playback
     if (!playback || !id) return
     untrack(() => void playback.open(id))
-    onCleanup(() => playback.close())
+    onCleanup(() => void playback.close(Boolean(itemId())))
   })
 
   return (
