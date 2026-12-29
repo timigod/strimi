@@ -2,9 +2,9 @@ import { createEffect, createMemo, createSignal, ErrorBoundary, For, lazy, Match
 import type { Component, JSX } from 'solid-js'
 import { Dynamic } from 'solid-js/web'
 import type { Tab } from '@strimi/core/routes'
-import { pathTo, safeNext } from '@strimi/core/routes'
-import { back, land, onLinkClick, placeKey, places, query, route, tab, watching } from './router.ts'
-import { capabilities, failure, heading, preferences, start, user } from './store.ts'
+import { pathTo } from '@strimi/core/routes'
+import { back, destination, land, onLinkClick, signInAtCurrentPage, placeKey, places, query, route, tab, watching } from './router.ts'
+import { capabilities, failure, heading, preferences, recovered, start, user } from './store.ts'
 import { TheatreHost } from './theatre/theatre-host.tsx'
 import * as icons from './ui/shell-icons.tsx'
 import { ToastViewport } from './ui/toasts.tsx'
@@ -26,6 +26,7 @@ const CODE = {
 void CODE[route().page]().catch(() => undefined)
 const PAGES: Record<string, Component> = Object.fromEntries(Object.entries(CODE).map(([name, load]) => [name, lazy(load)]))
 const SignIn = lazy(() => import('./pages/sign-in.tsx'))
+const SavePasskey = lazy(() => import('./ui/save-passkey.tsx'))
 const Finished = lazy(() => import('./ui/finished.tsx'))
 
 const TABS: [Tab, string, Component][] = [
@@ -64,6 +65,9 @@ export function App(): JSX.Element {
   createEffect(on(user, (next, before) => {
     if (before && next === null && route().page === 'browse') land('/app')
   }))
+  createEffect(() => {
+    if (user() === null && !watching() && (route().page === 'title' || route().page === 'connect')) signInAtCurrentPage()
+  })
   followTheme()
   rememberScroll(() => scroller)
   onMount(() => {
@@ -75,8 +79,7 @@ export function App(): JSX.Element {
   })
   createEffect(() => {
     if (!user()) return
-    const next = safeNext(new URLSearchParams(location.search).get('next'))
-    if (next) land(next)
+    if (location.pathname === '/app' && new URLSearchParams(location.search).has('next')) land(destination())
     // The rest of the app, while somebody looks at the first page.
     if ((navigator as Navigator & { connection?: { saveData?: boolean } }).connection?.saveData) return
     const warm = setTimeout(() => Object.values(CODE).slice(0, 6).forEach((load) => void load().catch(() => undefined)), 1_500)
@@ -126,6 +129,9 @@ export function App(): JSX.Element {
           </nav>
         </Show>
       </div>
+      <Show when={inside() && recovered() && !watching() && route().page !== 'you'}>
+        <Suspense><SavePasskey prompt /></Suspense>
+      </Show>
       <TheatreHost />
       <Show when={user() && hasWatched()}><Suspense><Finished /></Suspense></Show>
       <ToastViewport />

@@ -1,4 +1,4 @@
-import { pathTo } from '@strimi/core/routes'
+import { pathTo, quickCode } from '@strimi/core/routes'
 import { createMemo, createSignal, For, Match, Show, Switch } from 'solid-js'
 import type { JSX } from 'solid-js'
 import { Dynamic } from 'solid-js/web'
@@ -34,6 +34,16 @@ export default function Connect(): JSX.Element {
     <Show when={guides.value} fallback={<div class="page narrow"><h1>Connect</h1>{guides.error ? <Failed text={guides.error} retry={guides.refresh} /> : <Waiting shape="rows" count={5} />}</div>}>
       {(all) => (
         <Switch fallback={<Picker all={all()} />}>
+          <Match when={quickCode('', query())} keyed>
+            {(code) => (
+              <section class="page narrow">
+                <BackTo to="">All devices</BackTo>
+                <h1>Connect this TV</h1>
+                <p>Only confirm if this code is on your TV.</p>
+                <CodeEntry words={all().code} flow={all().flow} initialCode={code} />
+              </section>
+            )}
+          </Match>
           <Match when={all().finder.checks.find((one) => one.id === asked().get('find'))} keyed>
             {(check) => <Finder check={check} all={all()} from={asked().get('from')} />}
           </Match>

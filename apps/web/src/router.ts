@@ -1,4 +1,4 @@
-import { pathTo, routeAt, tabOf, watchedAt } from '@strimi/core/routes'
+import { pathTo, quickCode, routeAt, safeNext, tabOf, watchedAt } from '@strimi/core/routes'
 import type { Route, Tab } from '@strimi/core/routes'
 import { safePath } from '@strimi/core/way-out'
 import type { WayOut } from '@strimi/core/way-out'
@@ -7,12 +7,18 @@ import { toast } from './ui/toasts.tsx'
 import { nameTitle } from './store.ts'
 
 const HOME: Route = { page: 'home' }
+const initialCode = quickCode(location.hash, location.pathname === '/app/connect' ? '' : location.search)
+if (initialCode) history.replaceState(null, '', `/app/connect?code=${initialCode}`)
 const sameRoute = (one: Route, other: Route): boolean => pathTo(one) === pathTo(other)
 
 const [route, setRoute] = createSignal<Route>(routeAt(location.pathname) ?? HOME, { equals: sameRoute })
 const [query, setQuery] = createSignal(routeAt(location.pathname) ? location.search : '')
 const [tab, setTab] = createSignal<Tab>(tabOf(route(), 'home'))
 const [watching, setWatching] = createSignal(watchedAt(location.pathname))
+export const destination = () => safeNext(new URLSearchParams(location.search).get('next')) ?? '/app'
+
+export interface WatchContext { mediaType: 'movie' | 'tv'; tmdbId: number; seasonNumber?: number; episodeNumber?: number }
+export const watchContext = (): WatchContext | undefined => history.state?.media
 
 /** The page under the player. Watching something does not change it. */
 export { query, route, tab, watching }
@@ -45,6 +51,10 @@ addEventListener('popstate', () => {
   leftBehind = pathTo(route())
   follow()
 })
+addEventListener('hashchange', () => {
+  const code = quickCode(location.hash, location.search)
+  if (code) land(`/app/connect?code=${code}`)
+})
 
 export function go(target: Route, search = ''): void {
   const path = pathTo(target) + search
@@ -57,6 +67,12 @@ export function go(target: Route, search = ''): void {
 /** Goes somewhere for good. Back does not return to a page that let somebody in. */
 export function land(path: string): void {
   history.replaceState(null, '', path)
+  // A direct watch link has no page behind it. Leave the sign-in address behind.
+  if (watchedAt(location.pathname)) {
+    setRoute(HOME)
+    setTab('home')
+    setQuery('')
+  }
   follow()
 }
 
@@ -87,17 +103,17 @@ export function back(): void {
   follow()
 }
 
-export function watch(itemId: string, name?: string): void {
+export function watch(itemId: string, name?: string, context?: WatchContext): void {
   if (name) nameTitle(itemId, name)
   openedHere = true
-  history.pushState(null, '', `/app/watch/${itemId}`)
+  history.pushState({ media: context }, '', `/app/watch/${itemId}`)
   follow()
 }
 
 /** Continue on the same player history entry, keeping its original way back. */
-export function replaceWatching(itemId: string, name?: string): void {
+export function replaceWatching(itemId: string, name?: string, context?: WatchContext): void {
   if (name) nameTitle(itemId, name)
-  history.replaceState(history.state, '', `/app/watch/${itemId}${location.search}`)
+  history.replaceState({ media: context }, '', `/app/watch/${itemId}${location.search}`)
   follow()
 }
 
@@ -121,6 +137,12 @@ export function showPage(): void {
   openedHere = false
   history.replaceState(null, '', pathTo(route()) + query())
   follow()
+}
+
+/** Move an unsigned viewer to the entry screen without losing the intended page. */
+export function signInAtCurrentPage(): void {
+  const target = safeNext(location.pathname + location.search + location.hash)
+  land(target ? `/app?next=${encodeURIComponent(target)}` : '/app')
 }
 
 /** Lets links work as links, with a new tab or a modifier key left alone. */

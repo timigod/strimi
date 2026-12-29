@@ -9,6 +9,7 @@ import { alertsAreBlocked, alertsAreOn, canGetAlerts, needsHomeScreen, turnOffAl
 import { attempt } from '../ui/data.ts'
 import { Dialog } from '../ui/dialog.tsx'
 import type { DialogHandle } from '../ui/dialog.tsx'
+import SavePasskey from '../ui/save-passkey.tsx'
 import { Segments } from '../ui/parts.tsx'
 import { SubtitleControls, SubtitleStage } from '../ui/subtitles.tsx'
 import { toast } from '../ui/toasts.tsx'
@@ -54,6 +55,7 @@ export default function Settings(): JSX.Element {
         </div>
         <SubtitleControls name="you" />
       </section>
+      <SavePasskey />
       <section class="section" aria-label="Signing out">
         <div class="buttons">
           <button class="button" type="button" onClick={() => void leave(false)}>Sign out here</button>

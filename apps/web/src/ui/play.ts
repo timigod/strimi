@@ -22,14 +22,15 @@ export async function nextEpisode(seriesId: string): Promise<Pick<Episode, 'item
 }
 
 /** Plays a film, or the right episode of a show. Call it inside a tap. */
-export async function play(card: Pick<Card, 'itemId' | 'mediaType' | 'title'>): Promise<void> {
+export async function play(card: Pick<Card, 'itemId' | 'mediaType' | 'title' | 'tmdbId'>): Promise<void> {
   if (!card.itemId) return
-  if (card.mediaType !== 'tv') return watch(card.itemId, card.title)
+  const context = card.tmdbId && card.mediaType ? { mediaType: card.mediaType, tmdbId: card.tmdbId } : undefined
+  if (card.mediaType !== 'tv') return watch(card.itemId, card.title, context)
   // Which episode is asked for first. Safari lets the video start after that
   // only when it was touched during the tap itself.
   document.querySelector('video')?.load()
   const seriesId = card.itemId
   const answer = await attempt(async () => ({ episode: await nextEpisode(seriesId) }))
-  if (answer?.episode) watch(answer.episode.itemId, card.title)
+  if (answer?.episode) watch(answer.episode.itemId, card.title, context)
   else if (answer) toast('No episode is ready yet.')
 }

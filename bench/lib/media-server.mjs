@@ -284,3 +284,60 @@ export async function startMediaServer({ port = 0 } = {}) {
     },
   }
 }
+
+/** Per-page fixtures for app endpoints that an older bench binary does not serve. */
+export async function viewerEndpoints(page) {
+  const state = { calls: [], playing: true, joined: true, role: 'admin', leases: [] }
+  const post = (path, result) => page.route('**/api/' + path, (route) => {
+    const request = route.request()
+    if (request.method() !== 'POST') return route.continue()
+    const body = request.postDataJSON()
+    state.calls.push({ path, body })
+    return route.fulfill(result(body))
+  })
+  const change = (path, update) => page.route('**/api/' + path, async (route) => {
+    if (route.request().method() !== 'GET' && path !== 'watch/leases') return route.continue()
+    const response = await route.fetch()
+    const json = await response.json()
+    update(json, route.request())
+    await route.fulfill({ response, json })
+  })
+  const ok = () => ({ json: { ok: true } })
+  await change('session', ({ user }) => {
+    if (user) Object.assign(user, { isOwner: state.role === 'owner', isAdmin: state.role === 'admin' })
+  })
+  const friend = { id: 'one', name: 'Mira', isOwner: false, canManage: true, deviceLimit: 5 }
+  await page.route('**/api/manage/friends', (route) => route.fulfill({ json: { friends: [friend, { ...friend, id: 'two', name: 'Jo', isOwner: true }] } }))
+  await page.route('**/api/manage/invites', (route) => route.fulfill({ json: { invites: [] } }))
+  await page.route('**/api/manage/friends/*/devices', (route) => route.fulfill({ json: { devices: [] } }))
+  await post('manage/users/one/sign-in-code', () => ({ json: { code: 'TEST-ONLY', expiresAt: Math.floor(Date.now() / 1000) + 900 } }))
+  const options = { challenge: 'AQ', user: { id: 'Ag', name: 'Mira', displayName: 'Mira' }, excludeCredentials: [] }
+  await post('passkeys/add/start', () => ({ json: { ceremony: 'test', options } }))
+  await post('passkeys/add/finish', ok)
+  await post('media/report', ok)
+  await post('media/replace', () => state.playing ? { status: 409, json: { error: { code: 'playing' } } } : ok())
+  await post('requests/cancel', () => {
+    state.joined = false
+    return { json: { ok: true, withdrawn: true, removed: false } }
+  })
+  await post('requests', ok)
+  await page.route('**/api/requests/activity', (route) => route.fulfill({ json: {
+    unwatchedLimit: 5, unwatchedCount: state.joined ? 5 : 4,
+    items: [{ mediaType: 'movie', tmdbId: 9023, title: 'The Understudy', phase: 'waiting', message: 'Waiting', itemId: null,
+      mine: state.joined, canCancel: false, canWithdraw: state.joined, canRetry: false }],
+  } }))
+  await change('catalog/movie/9023', ({ request }) => Object.assign(request, { canCancel: false, canWithdraw: state.joined }))
+  await change('catalog/tv/9101', ({ library }) => Object.assign(library.seasons[0], { status: 'partial', availableCount: 3 }))
+  await change('watch/leases', (lease, request) => {
+    state.leases.push(request.postDataJSON())
+    const font = lease.fonts[0]
+    if (font) for (const extension of ['woff', 'woff2']) {
+      lease.fonts.push({ name: 'Test.' + extension, url: font.url.replace(/ttf$/, extension) })
+    }
+    const japanese = lease.audio[1].selected
+    Object.assign(lease.audio[1], { label: 'Japanese', language: 'jpn' })
+    Object.assign(lease.subtitles[0], { label: 'Dialogue', isDefault: japanese })
+    lease.subtitles.push({ ...lease.subtitles[0], index: 9, label: 'Signs', isDefault: !japanese })
+  })
+  return state
+}

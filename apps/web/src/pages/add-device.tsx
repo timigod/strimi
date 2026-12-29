@@ -1,6 +1,6 @@
 import { createSignal, Show } from 'solid-js'
 import type { JSX } from 'solid-js'
-import { land } from '../router.ts'
+import { destination, land } from '../router.ts'
 import { Entry, useWayIn } from '../ui/entry.tsx'
 import { Key } from '../ui/icons.tsx'
 import { canUsePasskeys, makePasskey } from '../ui/passkey.ts'
@@ -10,8 +10,8 @@ export default function AddDevice(): JSX.Element {
   // After the # it never leaves this browser. It goes from the address bar too.
   const [code, setCode] = createSignal(decodeURIComponent(location.hash.slice(1)))
   const brought = code() !== ''
-  history.replaceState(history.state, '', location.pathname)
-  const way = useWayIn(() => land('/app'))
+  history.replaceState(history.state, '', location.pathname + location.search)
+  const way = useWayIn(() => land(destination()))
   const add = (event: SubmitEvent): void => {
     event.preventDefault()
     void way.enter(() => makePasskey('/passkeys/add-device', { code: code() }))

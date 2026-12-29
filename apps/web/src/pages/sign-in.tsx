@@ -1,24 +1,29 @@
 import { createSignal, Show } from 'solid-js'
 import type { JSX } from 'solid-js'
 import { call } from '../api.ts'
-import { capabilities } from '../store.ts'
+import { capabilities, setRecovered } from '../store.ts'
 import { Entry, useWayIn } from '../ui/entry.tsx'
 import { Key } from '../ui/icons.tsx'
 import { canUsePasskeys, usePasskey } from '../ui/passkey.ts'
 
 export default function SignIn(): JSX.Element {
-  const way = useWayIn()
+  let byCode = false
+  const way = useWayIn(() => setRecovered(byCode))
   const passkeys = () => capabilities()?.passkeys.available === true && canUsePasskeys()
   const [typing, setTyping] = createSignal(!passkeys())
   let code: HTMLInputElement | undefined
   const submit = (event: SubmitEvent): void => {
     event.preventDefault()
-    void way.enter(async () => (await call('POST', '/session', { code: code?.value ?? '' }), true))
+    void way.enter(async () => {
+      byCode = true
+      await call('POST', '/session', { code: code?.value ?? '' })
+      return true
+    })
   }
   return (
     <Entry name="Sign in">
       <Show when={passkeys()}>
-        <button class="button primary wide-button" type="button" disabled={way.busy()} onClick={() => void way.enter(usePasskey)}><Key /> Use your passkey</button>
+        <button class="button primary wide-button" type="button" disabled={way.busy()} onClick={() => { byCode = false; void way.enter(usePasskey) }}><Key /> Use your passkey</button>
       </Show>
       <Show when={typing()} fallback={<button class="link" type="button" onClick={() => (setTyping(true), code?.focus())}>Use a code instead</button>}>
         <form class="form" onSubmit={submit}>

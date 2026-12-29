@@ -526,13 +526,20 @@ export async function runningIt(run) {
     await button(dialog(page), 'Close').click()
     check('an invite is listed until it is used', await page.locator('.line', { hasText: 'Kemi' }).count() === 1)
 
-    const door = await comeIn(link, engine === 'chromium')
+    const invitedTo = run.size === 'desktop' ? '/app/title/movie/9001?shared=1#cast' : '/app'
+    // The public shortcut redirects to the app without a query. Cover both entry points.
+    const invite = new URL(link)
+    if (run.size === 'desktop') {
+      invite.pathname = '/app' + invite.pathname
+      invite.searchParams.set('next', invitedTo)
+    }
+    const door = await comeIn(invite.href, engine === 'chromium')
     await heading(door, 'You are invited').waitFor()
     check('the invite knows who it is for', await door.getByLabel('Your name').inputValue() === 'Kemi')
     if (engine === 'chromium') {
       await button(door, 'Join with a passkey').click()
-      await door.locator('.hero').waitFor()
-      check('a friend joins with a passkey and is in', new URL(door.url()).pathname === '/app', door.url())
+      await door.locator(run.size === 'desktop' ? '.title-page h1' : '.hero').waitFor()
+      check('a friend joins with a passkey at the intended page', door.url() === origin + invitedTo)
       const kemi = { ...own, page: door }
       await openSettings(kemi)
       await button(door, 'Sign out here').click()

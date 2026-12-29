@@ -45,9 +45,17 @@ export function tabOf(route: Route, before: Tab): Tab {
   return Object.hasOwn(TABS, route.page) ? (route.page as Tab) : 'home'
 }
 
-/**
- * Where to go after signing in. Anybody can write an address, so only a plain
- * path inside the app comes through. The server holds links to the same rule.
- */
-export const safeNext = (next: string | null): string | undefined =>
-  next !== null && next.length <= 512 && /^\/app(?:\/[\w-]{1,128})*$/.test(next) ? next : undefined
+/** Keep the server's plain paths. Query and fragment belong only to real app destinations. */
+export function safeNext(next: string | null): string | undefined {
+  if (next === null || next.length > 512) return
+  if (/^\/app(?:\/[\w-]{1,128})*$/.test(next)) return next
+  const path = next.split(/[?#]/, 1)[0] as string
+  if (watchedAt(path) || routeAt(path)?.page === 'title' || path === TABS.connect) return next
+  return undefined
+}
+
+/** A TV can put its six digits in the fragment or in the query string. */
+export function quickCode(hash: string, search: string): string | undefined {
+  const found = /^#(?:\/quickconnect\?)?code=(\d{6})(?:&|$)/.exec(hash)
+  return found?.[1] ?? /[?&]code=(\d{6})(?:&|$)/.exec(search)?.[1]
+}

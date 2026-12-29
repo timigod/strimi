@@ -45,15 +45,16 @@ const whole = (credential: PublicKeyCredential, response: Record<string, string>
 
 /** Makes a passkey on this device. Answers false when somebody thought better of it. */
 export async function makePasskey(base: string, body: object): Promise<boolean> {
-  const { ceremony, options } = await call<Ceremony<Creation>>('POST', `${base}/options`, body)
+  const adding = base === '/passkeys/add'
+  const { ceremony, options } = await call<Ceremony<Creation>>('POST', `${base}/${adding ? 'start' : 'options'}`, body)
   const credential = await ask(navigator.credentials.create({
     publicKey: {
-      ...options, challenge: bytes(options.challenge), user: { ...options.user, id: bytes(options.user.id) }, excludeCredentials: named(options.excludeCredentials),
+      ...options, challenge: bytes(options.challenge), user: { ...options.user, id: bytes(options.user.id) }, excludeCredentials: named(options.excludeCredentials ?? []),
     },
   }))
   if (!credential) return false
   const { clientDataJSON, attestationObject } = credential.response as AuthenticatorAttestationResponse
-  await call('POST', `${base}/verify`, { ceremony, response: whole(credential, { clientDataJSON: text(clientDataJSON), attestationObject: text(attestationObject) }) })
+  await call('POST', `${base}/${adding ? 'finish' : 'verify'}`, { ceremony, response: whole(credential, { clientDataJSON: text(clientDataJSON), attestationObject: text(attestationObject) }) })
   return true
 }
 

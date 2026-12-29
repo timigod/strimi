@@ -1,6 +1,6 @@
 import { createEffect, createResource, createSignal, on, Show, untrack } from 'solid-js'
 import type { Component, JSX } from 'solid-js'
-import { leaveWatching, showPage, watching, wayOut } from '../router.ts'
+import { leaveWatching, signInAtCurrentPage, watching, wayOut } from '../router.ts'
 import { user } from '../store.ts'
 import { OtherPlayer } from '../ui/parts.tsx'
 import type { Playback } from './playback.ts'
@@ -9,7 +9,6 @@ export interface TheatreElements {
   root: HTMLElement
   video: HTMLVideoElement
   canvas: HTMLCanvasElement
-  track: HTMLTrackElement
 }
 
 /** The player's code arrives the first time something is watched. */
@@ -27,10 +26,9 @@ export function TheatreHost(): JSX.Element {
   let root!: HTMLElement
   let video!: HTMLVideoElement
   let canvas!: HTMLCanvasElement
-  let track!: HTMLTrackElement
   let openedFrom: Element | null = null
   const [wanted, setWanted] = createSignal(false)
-  const [player, { refetch }] = createResource(wanted, () => loadPlayer({ root, video, canvas, track }))
+  const [player, { refetch }] = createResource(wanted, () => loadPlayer({ root, video, canvas }))
   const itemId = () => (user() ? watching() : undefined)
 
   createEffect(
@@ -65,9 +63,7 @@ export function TheatreHost(): JSX.Element {
 
   return (
     <section class="theatre" aria-label="Player" tabindex="-1" ref={root} data-open={watching() !== undefined} inert={watching() === undefined}>
-      <video ref={video} playsinline webkit-playsinline preload="auto" x-webkit-airplay="allow">
-        <track ref={track} kind="subtitles" label="Subtitles" />
-      </video>
+      <video ref={video} playsinline webkit-playsinline preload="auto" x-webkit-airplay="allow" />
       <canvas ref={canvas} hidden />
       <Show when={watching()}>
         <Show when={user() !== null && !player.error && player()} fallback={<Waiting failed={Boolean(player.error)} retry={() => void refetch()} />}>
@@ -101,7 +97,7 @@ function Waiting(props: { failed: boolean; retry: () => void }): JSX.Element {
               <button class="button" classList={{ primary: !props.failed && !fallback() }} type="button" onClick={leaveWatching}>Go back</button>
             </Show>
             <Show when={!props.failed && !back() && !fallback()}>
-              <button class="button" type="button" onClick={showPage}>Sign in</button>
+              <button class="button" type="button" onClick={signInAtCurrentPage}>Sign in</button>
             </Show>
           </div>
         </Show>
