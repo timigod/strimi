@@ -34,6 +34,8 @@ pub const MAX_REVIEW: usize = 10_000;
 const MAX_ROWS: usize = 10_000;
 /// Films an import may look up in the catalog. Doing it again goes on from there.
 const MAX_LOOKUPS: usize = 300;
+/// How long a film the catalog did not know is not asked for again.
+const MISS_SECONDS: i64 = 60 * 60 * 24;
 /// How long a finished film is asked about.
 const PROMPT_SECONDS: i64 = 60 * 60 * 24 * 3;
 const TICK: Duration = Duration::from_secs(5);
@@ -695,6 +697,49 @@ fn read_table(text: &str, last_day: &str) -> Result<(Vec<Imported>, Vec<usize>)>
 
 type Named = (String, Option<String>);
 
+impl App {
+    /// Which of these the catalog did not know a short while ago.
+    async fn missed_lately(&self, films: Vec<Named>) -> Result<HashSet<Named>> {
+        self.db
+            .read(move |db| {
+                let mut asked = db.prepare_cached(
+                    "SELECT EXISTS (SELECT 1 FROM catalog_import_misses
+                       WHERE title_key = ?1 AND year = ?2 AND expires_at > ?3)",
+                )?;
+                let mut missed = HashSet::new();
+                for (name, year) in films {
+                    let film = params![name, year.as_deref().unwrap_or_default(), now()];
+                    if asked.query_row(film, |row| row.get(0))? {
+                        missed.insert((name, year));
+                    }
+                }
+                Ok(missed)
+            })
+            .await
+    }
+
+    async fn remember_missed(&self, films: Vec<Named>) -> Result<()> {
+        self.db
+            .write(move |db| {
+                let at = now();
+                db.execute(
+                    "DELETE FROM catalog_import_misses WHERE expires_at <= ?1",
+                    [at],
+                )?;
+                for (name, year) in films {
+                    db.execute(
+                        "INSERT INTO catalog_import_misses (title_key, year, expires_at)
+                         VALUES (?1, ?2, ?3)
+                         ON CONFLICT DO UPDATE SET expires_at = excluded.expires_at",
+                        params![name, year.unwrap_or_default(), at + MISS_SECONDS],
+                    )?;
+                }
+                Ok(())
+            })
+            .await
+    }
+}
+
 /// Brings in a table from another diary. Doing it twice changes nothing.
 pub async fn import(
     State(app): State<Arc<App>>,
@@ -723,8 +768,12 @@ pub async fn import(
         let key = named(&entry.name, entry.year.as_deref());
         known.insert(key, (entry.title.tmdb_id, entry.poster));
     }
-    let (mut lookups, mut not_found) = (0, HashSet::new());
-    let mut left = 0;
+    let asked = rows
+        .iter()
+        .map(|row| named(&row.name, row.year.as_deref()))
+        .collect();
+    let mut not_found = app.missed_lately(asked).await?;
+    let (mut lookups, mut left, mut missed) = (0, 0, Vec::new());
     let mut films = Vec::new();
     for row in rows {
         let key = named(&row.name, row.year.as_deref());
@@ -738,8 +787,17 @@ pub async fn import(
             }
             (None, None) => {
                 lookups += 1;
-                let found = app.film_named(&row.name, row.year.as_deref()).await?;
-                found.map(|brief| (brief.title.tmdb_id, brief.poster))
+                match app.film_named(&row.name, row.year.as_deref()).await {
+                    Ok(Some(brief)) => Some((brief.title.tmdb_id, brief.poster)),
+                    Ok(None) => {
+                        missed.push(key.clone());
+                        None
+                    }
+                    Err(error) => {
+                        app.remember_missed(missed).await?;
+                        return Err(error);
+                    }
+                }
             }
         };
         match film {
@@ -753,6 +811,7 @@ pub async fn import(
             }
         }
     }
+    app.remember_missed(missed).await?;
     let user_id = session.user_id;
     let (mut unmatched, mut to_add) = (Vec::new(), Vec::new());
     for (row, film) in films {

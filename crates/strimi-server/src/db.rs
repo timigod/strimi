@@ -27,6 +27,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0007_report_at_ms.sql"),
     include_str!("../migrations/0008_stage3_identity_and_ops.sql"),
     include_str!("../migrations/0009_stage3_media_diary_requests.sql"),
+    include_str!("../migrations/0010_csv_import_cache.sql"),
 ];
 const READERS: usize = 4;
 

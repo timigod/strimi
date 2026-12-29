@@ -512,6 +512,55 @@ async fn a_refusal_ends_the_tries_in_the_background_too() {
 }
 
 #[tokio::test]
+async fn films_nobody_knows_do_not_hold_up_the_rest_of_a_table() {
+    let world = World::full().await;
+    let [_, ada, _] = world.people().await;
+    let search = "GET /seerr/api/v1/search";
+    let found = json!({ "page": 1, "totalPages": 1, "results": [
+        { "id": 77, "mediaType": "movie", "title": "The Last Row", "releaseDate": "2020-05-01" } ] });
+    world.stand.answer(search, 200, found);
+    let mut table = String::from("Date,Name,Year\n");
+    for number in 0..300 {
+        table += &format!("2026-11-02,Nobody Knows {number},1950\n");
+    }
+    table += "2026-11-03,The Last Row,2020\n";
+    let import = async || -> Value {
+        let request = ada.request(Method::POST, "/api/diary/import.csv");
+        let request = request
+            .header(header::CONTENT_TYPE, "text/csv")
+            .body(table.clone());
+        request.send().await.unwrap().json().await.unwrap()
+    };
+    let first = import().await;
+    assert_eq!(
+        (&first["imported"], &first["left"]),
+        (&json!(0), &json!(1)),
+        "one go looks up 300"
+    );
+    let second = import().await;
+    assert_eq!(
+        (&second["imported"], &second["left"]),
+        (&json!(1), &json!(0)),
+        "the same file goes on from there"
+    );
+    assert_eq!(second["notFound"].as_array().unwrap().len(), 300);
+    assert_eq!(second["notFound"][0]["name"], "Nobody Knows 0");
+    assert_eq!(world.stand.calls_to(search).len(), 301);
+    assert_eq!(each(&ada.ok("/api/diary").await["entries"], "tmdbId"), [77]);
+
+    // A day later the catalog may know more, and old answers are cleared out.
+    world.run("UPDATE catalog_import_misses SET expires_at = 1");
+    let third = import().await;
+    assert_eq!(
+        (&third["alreadyThere"], &third["left"]),
+        (&json!(1), &json!(0))
+    );
+    assert_eq!(world.stand.calls_to(search).len(), 601);
+    let old = "SELECT COUNT(*) FROM catalog_import_misses WHERE expires_at = 1";
+    assert_eq!(world.one::<i64>(old), 0);
+}
+
+#[tokio::test]
 async fn nothing_is_sent_that_nobody_wants_sent() {
     let world = synced().await;
     let [_, ada, _] = world.people().await;
