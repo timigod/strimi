@@ -12,6 +12,8 @@ export const SERVICE_KEY = 'bench-service-key-93d0'
 const BRIDGE_SECRET = 'bench-bridge-secret-5f12'
 const MINUTE = 60_000
 const iso = (minutesAgo) => new Date(Date.now() - minutesAgo * MINUTE).toISOString()
+/** The film the other diary does not let go of at the first try. */
+export const HELD_ON_TO = 'Salt and Signal'
 const OLD = { missing: 3 * 24 * 60, downloading: 95, searching: 0 }
 
 export async function startOtherServices() {
@@ -21,7 +23,9 @@ export async function startOtherServices() {
   let orders = TITLES.filter((title) => title.by).map((title, index) => ({
     id: index + 10, title, by: `jf-${title.by}`, at: iso(OLD[title.order] ?? (title.here + 0.4) * 24 * 60),
   }))
-  let diary = { status: 'disconnected' }
+  /** Everybody's other diary, and the copies in all of them. */
+  const diaries = new Map()
+  const copies = new Map()
 
   const orderOf = (title) => orders.find((order) => order.title === title)
   /** 5 is here, 4 is partly here, 3 is on its way. */
@@ -109,11 +113,28 @@ export async function startOtherServices() {
         return json(isOut(title) ? criticsOf(title, Number(query.get('season')) || undefined) : { unreleased: true })
       }
       if (rest[1] === 'letterboxd') {
-        const said = request.method === 'POST' ? await body() : {}
-        if (rest[2] === 'connect') diary = { status: 'connected', username: said.username, displayName: said.username, autoLog: true }
-        if (rest[2] === 'settings') diary = { ...diary, autoLog: said.autoLog }
-        if (rest[2] === 'disconnect') diary = { status: 'disconnected' }
-        return json(rest[2] === 'status' ? diary : { ok: true, ...diary })
+        const said = request.method === 'GET' ? { userId: query.get('userId') } : await body()
+        const known = diaries.get(said.userId) ?? { connected: false, status: 'disconnected' }
+        const now = {
+          connect: { connected: true, status: 'connected', username: said.username, displayName: said.username, autoLog: true },
+          settings: { ...known, autoLog: said.autoLog },
+          disconnect: { connected: false, status: 'disconnected' },
+        }[rest[2]] ?? known
+        diaries.set(said.userId, now)
+        if (rest[2] === 'sync') {
+          const remoteEntryId = said.entry.remoteEntryId ?? `copy-${copies.size + 1}`
+          copies.set(remoteEntryId, { held: find(said.entry.tmdbId)?.name === HELD_ON_TO })
+          return json({ ok: true, remoteEntryId })
+        }
+        if (rest[2] === 'undo') {
+          const copy = copies.get(said.remoteEntryId)
+          if (copy?.held) {
+            copy.held = false
+            return json({ ok: false, retryable: false, message: 'Letterboxd did not accept this diary entry.' }, 422)
+          }
+          return json({ ok: true })
+        }
+        return json(rest[2] === 'status' ? now : { ok: true, ...now })
       }
       return json({}, 404)
     } catch (error) {

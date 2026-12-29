@@ -577,6 +577,8 @@ pub enum Synced {
 
 const UNCONFIRMED: &str =
     "Strimi could not confirm whether this was saved to Letterboxd. Check your diary there.";
+const NOT_TAKEN_OUT: &str = "Letterboxd did not take this film out. Check your diary there.";
+const NOT_CONNECTED: &str = "Connect Letterboxd again to take this film out there too.";
 
 impl App {
     /// Writes an entry to the other diary, or takes it out again when `entry`
@@ -594,18 +596,23 @@ impl App {
         if entry.is_none() && remote_id.is_none() {
             return Synced::Done(None);
         }
+        let leaving = entry.is_none();
         let status = self.ask_diary(Method::GET, "status", user_id, json!({}));
         match status.await {
             Ok(status) if status.status.is_success() => {
                 let status = status.body;
                 let auto = status["autoLog"] == true || wanted || remote_id.is_some();
-                if status["connected"] != true || !auto {
+                let connected = status["connected"] == true;
+                if leaving && !connected {
+                    // Its copy is still there, so this is no time to say it is done.
+                    return Synced::Failed(NOT_CONNECTED.into());
+                }
+                if !connected || !auto {
                     return Synced::NotWanted;
                 }
             }
             _ => return Synced::Later(None),
         }
-        let leaving = entry.is_none();
         let (route, body) = match entry {
             Some(mut entry) => {
                 entry["remoteEntryId"] = json!(remote_id);
@@ -633,14 +640,23 @@ impl App {
             let id = answer.body["remoteEntryId"].as_str().map(str::to_owned);
             return Synced::Done(if leaving { None } else { id });
         }
-        // Whatever took it out before, it is out.
-        if leaving && matches!(answer.status.as_u16(), 404 | 410 | 422) {
-            return Synced::Done(None);
-        }
-        if answer.body["retryable"] == true {
+        let again = if leaving {
+            match answer.status.as_u16() {
+                // Whatever took it out before, it is out.
+                404 | 410 => return Synced::Done(None),
+                // Taking it out twice comes to the same, so any fault is worth a try.
+                408 | 429 | 500.. => true,
+                200..300 => answer.body["retryable"] == true,
+                _ => false,
+            }
+        } else {
+            answer.body["retryable"] == true
+        };
+        if again {
             return Synced::Later(answer.retry_after);
         }
-        let said = answer.body["message"].as_str().unwrap_or(UNCONFIRMED);
+        let unsaid = if leaving { NOT_TAKEN_OUT } else { UNCONFIRMED };
+        let said = answer.body["message"].as_str().unwrap_or(unsaid);
         Synced::Failed(said.chars().take(300).collect())
     }
 }

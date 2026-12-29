@@ -8,7 +8,7 @@ import { afterWatching, attempt, today, useApi } from '../ui/data.ts'
 import { Dialog } from '../ui/dialog.tsx'
 import type { DialogHandle } from '../ui/dialog.tsx'
 import { EntryEditor, Rated } from '../ui/diary-entry.tsx'
-import type { EditorHandle } from '../ui/diary-entry.tsx'
+import type { EditorHandle, TakenOut } from '../ui/diary-entry.tsx'
 import { Again, Heart } from '../ui/icons.tsx'
 import type { Diary, Entry } from '../ui/shapes.ts'
 import { toast } from '../ui/toasts.tsx'
@@ -48,7 +48,10 @@ export default function DiaryView(): JSX.Element {
           <Show when={!all() && entries().length > FIRST}><button class="button" type="button" onClick={() => setAll(true)}>Show all {entries().length}</button></Show>
         </Show>
       </Show>
-      <Show when={capabilities()?.diary.providers.includes('letterboxd')}><Letterboxd refresh={diary.refresh} /></Show>
+      <Show when={capabilities()?.diary.providers.includes('letterboxd')}>
+        <Show when={diary.value?.leftBehind.length}><StillThere entries={diary.value?.leftBehind ?? []} refresh={diary.refresh} /></Show>
+        <Letterboxd refresh={diary.refresh} />
+      </Show>
       <Files hasAny={entries().length > 0} refresh={diary.refresh} />
       <EntryEditor ref={(handle) => (editor = handle)} onSaved={() => void diary.refresh()} />
     </>
@@ -71,6 +74,33 @@ function Line(props: { entry: Entry; open: () => void }): JSX.Element {
         <Show when={props.entry.remoteError}>{(text) => <span class="error">{text()}</span>}</Show>
       </span>
     </button>
+  )
+}
+
+/** Films taken out here that are in the other diary still. */
+function StillThere(props: { entries: Entry[]; refresh: () => Promise<void> }): JSX.Element {
+  const [busy, setBusy] = createSignal(false)
+  const again = async ({ id, title }: Entry): Promise<void> => {
+    setBusy(true)
+    const answer = await attempt(() => call<TakenOut>('POST', '/letterboxd/undo', { entryId: id }))
+    await props.refresh()
+    setBusy(false)
+    if (answer) toast(answer.ok ? `${title} is off Letterboxd` : String(answer.message))
+  }
+  return (
+    <section class="section" aria-label="Still on Letterboxd">
+      <h2>Still on Letterboxd</h2>
+      <div class="lines">
+        <For each={props.entries}>
+          {(entry) => (
+            <div class="line">
+              <span class="what"><b>{entry.title}</b><span>{entry.remoteError}</span></span>
+              <button class="button" type="button" disabled={busy()} aria-label={`Take ${entry.title} off Letterboxd`} onClick={() => void again(entry)}>Try again</button>
+            </div>
+          )}
+        </For>
+      </div>
+    </section>
   )
 }
 

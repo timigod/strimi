@@ -42,6 +42,8 @@ const HEADINGS: [&str; 7] = [
     "Date", "Name", "Year", "Rating", "Rewatch", "Review", "Tags",
 ];
 
+const NOT_OUT_YET: &str = "Letterboxd could not take this film out yet. Strimi will try again.";
+
 const NO_ENTRY: Error = Error::new(
     StatusCode::NOT_FOUND,
     "no_such_entry",
@@ -146,6 +148,19 @@ impl Entry {
             .collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Taken out here, while the copy in the other diary would not go.
+    fn left_behind(db: &Connection, user_id: &str) -> Result<Vec<Self>> {
+        Ok(db
+            .prepare_cached(&format!(
+                "SELECT {COLUMNS} FROM diary_entries
+                 WHERE user_id = ?1 AND undone_at IS NOT NULL AND remote_entry_id IS NOT NULL
+                   AND remote_error IS NOT NULL
+                 ORDER BY undone_at DESC, id LIMIT 100"
+            ))?
+            .query_map([user_id], Self::from_row)?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     fn json(&self) -> Value {
         json!({
             "id": self.id,
@@ -165,6 +180,7 @@ impl Entry {
             "publishReview": self.published,
             "automatic": self.is_automatic,
             "undone": self.undone,
+            "inOtherDiary": self.remote_id.is_some(),
             "remoteStatus": self.remote_status,
             "remoteError": self.remote_error,
             "createdAt": self.created_at,
@@ -211,9 +227,12 @@ fn queue_sync(db: &Connection, app: &App, entry_id: &str) -> Result<()> {
 
 pub async fn list(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Json<Value>> {
     let session = app.require_session(&headers).await?;
-    let entries = app
+    let (entries, left_behind) = app
         .db
-        .read(move |db| Entry::all(db, &session.user_id, None))
+        .read(move |db| {
+            let entries = Entry::all(db, &session.user_id, None)?;
+            Ok((entries, Entry::left_behind(db, &session.user_id)?))
+        })
         .await?;
     let prompt = entries
         .iter()
@@ -224,10 +243,11 @@ pub async fn list(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Jso
                 && entry.created_at > now() - PROMPT_SECONDS
         })
         .max_by_key(|entry| entry.created_at);
-    let shown: Vec<Value> = entries.iter().map(Entry::json).collect();
+    let shown = |entries: &[Entry]| entries.iter().map(Entry::json).collect::<Vec<_>>();
     Ok(Json(json!({
-        "entries": shown,
+        "entries": shown(&entries),
         "pendingPrompt": prompt.map(Entry::json),
+        "leftBehind": shown(&left_behind),
     })))
 }
 
@@ -521,8 +541,10 @@ impl App {
             .db
             .write(move |db| {
                 Entry::find(db, &user_id, &id)?;
+                // A refusal was about the entry as it stood until now.
                 let changed = db.execute(
-                    "UPDATE diary_entries SET undone_at = CASE WHEN ?2 THEN ?3 END, updated_at = ?3
+                    "UPDATE diary_entries SET undone_at = CASE WHEN ?2 THEN ?3 END, updated_at = ?3,
+                       remote_error = CASE WHEN remote_entry_id IS NULL THEN remote_error END
                      WHERE id = ?1 AND (undone_at IS NOT NULL) <> ?2",
                     params![id, undone, now()],
                 )?;
@@ -1003,6 +1025,7 @@ async fn sync_entry(app: &Arc<App>, id: String, wanted: bool) -> Result<()> {
         return Ok(());
     }
     let content = (!entry.undone && entry.title.is_movie()).then(|| entry.for_bridge());
+    let not_yet = content.is_none().then_some(NOT_OUT_YET);
     let result = app
         .sync_diary(&entry.user_id, entry.remote_id.as_deref(), content, wanted)
         .await;
@@ -1034,7 +1057,7 @@ async fn sync_entry(app: &Arc<App>, id: String, wanted: bool) -> Result<()> {
                     say("failed", Some(message))?;
                 }
                 Synced::Later(wait) => {
-                    say("pending", None)?;
+                    say("pending", not_yet)?;
                     // A button that did not get through is tried again as well.
                     db.execute(
                         "INSERT INTO diary_syncs (entry_id, attempts, next_attempt_at)
@@ -1085,10 +1108,13 @@ pub async fn sync_now(
     if entry.undone {
         return Err(NO_ENTRY);
     }
-    finish_sync(app, session.user_id, body.entry_id).await
+    let entry = finish_sync(app, session.user_id, body.entry_id).await?;
+    let fine = entry.remote_status == "synced";
+    Ok(Json(json!({ "ok": fine, "entry": entry.json() })))
 }
 
-/// Takes one entry out here and there, now.
+/// Takes one entry out here and there, now. It is only said to be removed once
+/// the other diary has let go of it.
 pub async fn sync_undo(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
@@ -1098,18 +1124,25 @@ pub async fn sync_undo(
     app.require_diary_bridge()?;
     let user_id = session.user_id.clone();
     app.set_undone(user_id, body.entry_id.clone(), true).await?;
-    finish_sync(app, session.user_id, body.entry_id).await
+    let entry = finish_sync(app, session.user_id, body.entry_id).await?;
+    let pending = entry.remote_status == "pending";
+    Ok(Json(if entry.remote_id.is_none() {
+        json!({ "ok": true, "status": "removed", "entry": entry.json() })
+    } else {
+        json!({
+            "ok": false,
+            "pending": pending,
+            "status": if pending { "pending" } else { "failed" },
+            "message": entry.remote_error,
+            "entry": entry.json(),
+        })
+    }))
 }
 
-async fn finish_sync(app: Arc<App>, user_id: String, id: String) -> Result<Json<Value>> {
+async fn finish_sync(app: Arc<App>, user_id: String, id: String) -> Result<Entry> {
     App::to_the_end(async move {
         sync_entry(&app, id.clone(), true).await?;
-        let entry = app
-            .db
-            .read(move |db| Entry::find(db, &user_id, &id))
-            .await?;
-        let fine = entry.remote_status == "synced" || entry.undone;
-        Ok(Json(json!({ "ok": fine, "entry": entry.json() })))
+        app.db.read(move |db| Entry::find(db, &user_id, &id)).await
     })
     .await
 }

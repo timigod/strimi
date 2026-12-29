@@ -58,12 +58,30 @@ export interface EditorHandle {
   open: (what: Entry | NewEntry) => void
 }
 
+export interface TakenOut {
+  ok: boolean
+  /** Why the copy in the other diary is still there. */
+  message?: string
+}
+
+/** Takes an entry out, and says so when its copy in the other diary would not go. */
+export async function takeOut(entry: Entry, refresh: () => unknown): Promise<void> {
+  // The entry may be another one as soon as the diary is fetched again.
+  const { id, inOtherDiary } = entry
+  const both = inOtherDiary && capabilities()?.diary.providers.includes('letterboxd')
+  const answer = await attempt(() => (both ? call<TakenOut>('POST', '/letterboxd/undo', { entryId: id }) : call<TakenOut>('POST', `/diary/${id}/undo`, {})))
+  if (!answer) return
+  await refresh()
+  toast(answer.ok ? 'Taken out of your diary' : `Taken out here. ${answer.message}`, { label: 'Undo', run: () => void attempt(() => call('POST', `/diary/${id}/restore`, {})).then(refresh) })
+}
+
 const isEntry = (what: Entry | NewEntry): what is Entry => 'id' in what
 
 export function EntryEditor(props: { ref: (handle: EditorHandle) => void; onSaved: () => void }): JSX.Element {
   let dialog!: DialogHandle
   const [what, setWhat] = createSignal<Entry | NewEntry>()
-  props.ref({ open: (next) => (setWhat(next), dialog.open()) })
+  // A copy, since the diary can change underneath while somebody writes.
+  props.ref({ open: (next) => (setWhat({ ...next }), dialog.open()) })
   return (
     <Dialog label={what()?.title ?? 'Diary'} ref={(handle) => (dialog = handle)} onClose={() => setWhat(undefined)}>
       <Show when={what()} keyed>
@@ -102,12 +120,10 @@ function Form(props: { what: Entry | NewEntry; done: () => void }): JSX.Element 
     toast('Saved in your diary')
     props.done()
   }
-  const takeOut = async (): Promise<void> => {
-    if (!entry) return
-    const gone = await attempt(() => call('POST', `/diary/${entry.id}/undo`, {}))
-    if (!gone) return
-    props.done()
-    toast('Taken out of your diary', { label: 'Undo', run: () => void attempt(() => call('POST', `/diary/${entry.id}/restore`, {})).then(props.done) })
+  const leave = async (gone: Entry): Promise<void> => {
+    setBusy(true)
+    await takeOut(gone, props.done)
+    setBusy(false)
   }
   return (
     <form class="entry-form" onSubmit={save}>
@@ -136,7 +152,7 @@ function Form(props: { what: Entry | NewEntry; done: () => void }): JSX.Element 
       </Show>
       <div class="buttons">
         <button class="button primary" type="submit" disabled={busy()}>Save</button>
-        <Show when={entry}><button class="button" type="button" onClick={takeOut}>{entry?.automatic ? 'Not me' : 'Take it out'}</button></Show>
+        <Show when={entry}>{(gone) => <button class="button" type="button" disabled={busy()} onClick={() => void leave(gone())}>{gone().automatic ? 'Not me' : 'Take it out'}</button>}</Show>
       </div>
     </form>
   )

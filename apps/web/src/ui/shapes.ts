@@ -166,6 +166,8 @@ export interface Entry {
   containsSpoilers: boolean
   publishReview: boolean
   automatic: boolean
+  /** Whether there is a copy of it in the other diary. */
+  inOtherDiary: boolean
   remoteStatus: string | null
   remoteError: string | null
 }
@@ -173,4 +175,6 @@ export interface Entry {
 export interface Diary {
   entries: Entry[]
   pendingPrompt: Entry | null
+  /** Taken out here, while the copy in the other diary would not go. */
+  leftBehind: Entry[]
 }

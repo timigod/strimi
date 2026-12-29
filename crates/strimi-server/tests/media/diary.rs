@@ -62,7 +62,10 @@ async fn a_finished_film_is_written_down_once() {
     assert_eq!(progress(&ada, &again, 119).await.0, 204);
     write_down(&world.app).await.unwrap();
     let diary = ada.ok("/api/diary").await;
-    assert_eq!(diary, json!({ "entries": [], "pendingPrompt": null }));
+    assert_eq!(
+        diary,
+        json!({ "entries": [], "pendingPrompt": null, "leftBehind": [] })
+    );
 
     // Episodes are not films.
     let lease = world.watching("Ada", "road-e1");
@@ -340,6 +343,172 @@ async fn entries_follow_to_the_other_diary() {
     );
     until(&world, "SELECT remote_entry_id IS NULL FROM diary_entries").await;
     assert_eq!(world.stand.calls_to(undo)[0].body["remoteEntryId"], "far-1");
+}
+
+const STATUS: &str = "GET /bridge/internal/letterboxd/status";
+const UNDO: &str = "POST /bridge/internal/letterboxd/undo";
+const COPIES: &str = "SELECT COALESCE(remote_entry_id, '') || '/' || remote_status || '/'
+  || COALESCE(remote_error, '') FROM diary_entries";
+const WAITING: &str = "SELECT COUNT(*) FROM diary_syncs";
+
+/// Ada, with one film that is in her other diary as well.
+async fn copied(world: &World) -> (crate::world::Browser, String) {
+    let [_, ada, _] = world.people().await;
+    let on = json!({ "connected": true, "autoLog": true });
+    world.stand.answer(STATUS, 200, on);
+    let new = json!({ "tmdbId": 1, "title": "Harbour Lights" });
+    let (_, answer) = ada.post("/api/diary", new).await;
+    assert_eq!(answer["entry"]["inOtherDiary"], false);
+    world.run("UPDATE diary_entries SET remote_entry_id = 'far-1', remote_status = 'synced'");
+    world.run("DELETE FROM diary_syncs");
+    (ada, answer["entry"]["id"].as_str().unwrap().to_owned())
+}
+
+#[tokio::test]
+async fn a_copy_that_is_gone_is_forgotten() {
+    let gone = [
+        (200, json!({ "ok": true })),
+        (204, json!(null)),
+        (404, json!({ "ok": false, "message": "Not there." })),
+    ];
+    for (status, body) in gone {
+        for path in ["/api/diary/sync/undo", "/api/letterboxd/undo"] {
+            let world = synced().await;
+            let (ada, id) = copied(&world).await;
+            assert_eq!(
+                ada.ok("/api/diary").await["entries"][0]["inOtherDiary"],
+                true
+            );
+            world.stand.answer(UNDO, status, body.clone());
+            let (code, answer) = ada.post(path, json!({ "entryId": id })).await;
+            assert_eq!((code, &answer["ok"]), (200, &json!(true)), "{answer}");
+            assert_eq!(answer["status"], "removed", "{answer}");
+            assert_eq!(world.stand.calls_to(UNDO)[0].body["remoteEntryId"], "far-1");
+            assert_eq!(world.one::<String>(COPIES), "/local/");
+            assert_eq!(world.one::<i64>(WAITING), 0);
+            assert_eq!(ada.ok("/api/diary").await["leftBehind"], json!([]));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_copy_that_may_not_go_is_kept_and_said() {
+    let lost =
+        json!({ "ok": false, "retryable": false, "authLost": true, "message": "Reconnect." });
+    let no = json!({ "ok": false, "retryable": false, "message": "Not accepted." });
+    for (status, body, message) in [
+        (422, no.clone(), "Not accepted."),
+        (400, no, "Not accepted."),
+        (409, lost, "Reconnect."),
+        (
+            422,
+            json!(null),
+            "Letterboxd did not take this film out. Check your diary there.",
+        ),
+    ] {
+        let world = synced().await;
+        let (ada, id) = copied(&world).await;
+        world.stand.answer(UNDO, status, body);
+        let which = json!({ "entryId": id });
+        let (code, answer) = ada.post("/api/diary/sync/undo", which.clone()).await;
+        assert_eq!(code, 200);
+        assert_eq!(
+            (&answer["ok"], &answer["pending"], &answer["status"]),
+            (&json!(false), &json!(false), &json!("failed")),
+            "{answer}"
+        );
+        assert_eq!(answer["message"], message);
+        assert_eq!(
+            world.one::<String>(COPIES),
+            format!("far-1/failed/{message}")
+        );
+        assert_eq!(world.one::<i64>(WAITING), 0, "nothing tries it again");
+        // The page still knows about it, although the entry itself is out.
+        let diary = ada.ok("/api/diary").await;
+        assert_eq!(diary["entries"], json!([]));
+        assert_eq!(diary["leftBehind"][0]["id"], json!(id));
+        assert_eq!(diary["leftBehind"][0]["remoteError"], message);
+
+        // Asked for once more, it goes.
+        world.stand.answer(UNDO, 200, json!({ "ok": true }));
+        let (_, answer) = ada.post("/api/diary/sync/undo", which).await;
+        assert_eq!(answer["status"], "removed", "{answer}");
+        assert_eq!(world.one::<String>(COPIES), "/local/");
+    }
+}
+
+#[tokio::test]
+async fn a_copy_nobody_may_reach_is_not_called_gone() {
+    let world = synced().await;
+    let (ada, id) = copied(&world).await;
+    let off = json!({ "connected": false, "status": "reconnect" });
+    world.stand.answer(STATUS, 200, off);
+    let (_, answer) = ada
+        .post("/api/letterboxd/undo", json!({ "entryId": id }))
+        .await;
+    assert_eq!(
+        (&answer["ok"], &answer["status"]),
+        (&json!(false), &json!("failed")),
+        "{answer}"
+    );
+    assert!(world.stand.calls_to(UNDO).is_empty());
+    assert!(world.one::<String>(COPIES).starts_with("far-1/failed/"));
+
+    // Put back in, there is nothing left to complain about.
+    let restore = format!("/api/diary/{id}/restore");
+    let (_, answer) = ada.post(&restore, json!({})).await;
+    assert_eq!(answer["entry"]["remoteError"], json!(null));
+    assert_eq!(ada.ok("/api/diary").await["leftBehind"], json!([]));
+}
+
+#[tokio::test]
+async fn a_copy_that_cannot_go_yet_is_tried_again() {
+    for status in [429, 500, 502, 503] {
+        let world = synced().await;
+        let (ada, id) = copied(&world).await;
+        // Whatever the body says, or when it says nothing.
+        world.stand.answer(UNDO, status, json!(null));
+        let (code, answer) = ada
+            .post("/api/diary/sync/undo", json!({ "entryId": id }))
+            .await;
+        assert_eq!(code, 200);
+        assert_eq!(
+            (&answer["ok"], &answer["pending"], &answer["status"]),
+            (&json!(false), &json!(true), &json!("pending")),
+            "{status}: {answer}"
+        );
+        let message = answer["message"].as_str().unwrap();
+        assert!(message.contains("try again"), "{message}");
+        assert_eq!(
+            world.one::<String>(COPIES),
+            format!("far-1/pending/{message}")
+        );
+        assert_eq!(world.one::<i64>(WAITING), 1);
+        let diary = ada.ok("/api/diary").await;
+        assert_eq!(diary["leftBehind"][0]["remoteStatus"], "pending");
+
+        world.stand.answer(UNDO, 200, json!({ "ok": true }));
+        world.run("UPDATE diary_syncs SET next_attempt_at = 0");
+        world.work();
+        until(&world, "SELECT remote_entry_id IS NULL FROM diary_entries").await;
+        assert_eq!(world.one::<String>(COPIES), "/local/");
+        assert_eq!(world.one::<i64>(WAITING), 0);
+    }
+}
+
+#[tokio::test]
+async fn a_refusal_ends_the_tries_in_the_background_too() {
+    let world = synced().await;
+    let (ada, id) = copied(&world).await;
+    let no = json!({ "ok": false, "retryable": false, "message": "Not accepted." });
+    world.stand.answer(UNDO, 422, no);
+    let undo = format!("/api/diary/{id}/undo");
+    assert_eq!(ada.post(&undo, json!({})).await.0, 200);
+    world.work();
+    until(&world, "SELECT remote_status = 'failed' FROM diary_entries").await;
+    assert_eq!(world.one::<String>(COPIES), "far-1/failed/Not accepted.");
+    assert_eq!(world.one::<i64>(WAITING), 0);
+    assert_eq!(world.stand.calls_to(UNDO).len(), 1);
 }
 
 #[tokio::test]
