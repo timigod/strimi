@@ -313,7 +313,7 @@ fn superseded(
     if t_ms > at_ms as f64 {
         return Ok(true);
     }
-    let whole_second_tie = !date.contains('.') && t_ms == (at_unix * 1000) as f64;
+    let whole_second_tie = t_ms == (at_unix * 1000) as f64;
     if retry && (t_ms == at_ms as f64 || whole_second_tie) {
         let ours_earlier: bool = upstream_user_id
             .map(|uid| {

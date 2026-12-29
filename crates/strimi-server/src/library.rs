@@ -118,10 +118,10 @@ pub fn find_place(db: &Connection, session: &Session, item: &Item) -> Result<Pla
                OR updated_at > unixepoch(?3)
                OR (
                  updated_at = unixepoch(?3) AND (
-                   (unixepoch(?3, 'subsec') * 1000.0 < updated_at_ms AND instr(?3, '.') > 0)
+                   (unixepoch(?3, 'subsec') * 1000.0 < updated_at_ms
+                     AND unixepoch(?3, 'subsec') * 1000.0 <> updated_at * 1000.0)
                    OR (
                      unixepoch(?3, 'subsec') * 1000.0 = updated_at * 1000.0
-                     AND instr(?3, '.') = 0
                      AND EXISTS (
                        SELECT 1 FROM watch_leases
                        WHERE upstream_user_id = ?4 AND item_id = ?2

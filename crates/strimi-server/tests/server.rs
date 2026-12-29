@@ -1572,13 +1572,21 @@ async fn the_later_of_two_places_counts() {
     assert_eq!(resume().await, 9_000, "ours is later");
     put(12_345, "2099-01-01T00:00:00.5Z");
     assert_eq!(resume().await, 12_345, "theirs is later");
-    // Another app took it off the list, and left our date on it.
+    // Another app took it off the list, and left our date on it (both Z and Jellyfin .0000000Z).
     let told = server.media.told(3).await;
     let ours = told
         .iter()
-        .find_map(|(_, body)| body["LastPlayedDate"].as_str());
-    put(0, ours.unwrap());
+        .find_map(|(_, body)| body["LastPlayedDate"].as_str())
+        .unwrap();
+    put(0, ours);
     assert_eq!(resume().await, 0, "on a tie theirs counts");
+    let jellyfin_whole = format!("{}.0000000Z", ours.trim_end_matches('Z'));
+    put(0, &jellyfin_whole);
+    assert_eq!(
+        resume().await,
+        0,
+        "on a Jellyfin .0000000Z tie theirs counts too"
+    );
 }
 
 #[tokio::test]
