@@ -2,6 +2,7 @@
 //! here. In production the reverse proxy serves the media itself, and this
 //! passes the same bytes along when there is no proxy in front.
 
+use rusqlite::OptionalExtension;
 use std::sync::Arc;
 
 use axum::{
@@ -14,11 +15,10 @@ use axum::{
 use crate::{
     app::App,
     error::{Error, Result},
-    gate::{Grant, Kind, authorize},
+    gate::{Grant, Kind, grant_for},
     leases::{Minter, save_resources},
     manifest::{self, Child, Refused},
     upstream::Upstream,
-    util::now,
 };
 
 const MAX_PLAYLIST_BYTES: usize = 16 * 1024 * 1024;
@@ -47,7 +47,7 @@ pub async fn serve(
         .path_and_query()
         .map_or("", |both| both.as_str())
         .to_owned();
-    let grant = app.db.read(move |db| authorize(db, &path, now())).await?;
+    let grant = grant_for(&app, path, false).await?;
     let upstream = app
         .upstream
         .as_ref()
@@ -59,6 +59,23 @@ pub async fn serve(
 }
 
 async fn playlist(app: &App, upstream: &Upstream, grant: Grant) -> Result<Response> {
+    if let Some(local) = grant.upstream_path.strip_prefix("webvtt:") {
+        let (ms, handle) = local.split_once(':').ok_or(Refused("bad caption"))?;
+        let ms = ms.parse().map_err(|_| Refused("bad duration"))?;
+        let p = &grant.path;
+        let vtt = grant.key.url(
+            &p.lease_id,
+            p.generation,
+            handle,
+            p.expires_at,
+            "subtitles.vtt",
+        );
+        return respond(
+            StatusCode::OK,
+            "m3u8",
+            Body::from(manifest::webvtt(ms, &vtt)),
+        );
+    }
     let mut answer = upstream
         .fetch(Method::GET, &grant.upstream_path, &HeaderMap::new())
         .await?;
@@ -86,6 +103,47 @@ async fn playlist(app: &App, upstream: &Upstream, grant: Grant) -> Result<Respon
         let leaf = child_leaf(kind, uri).ok_or(Refused("a segment has an unknown type"))?;
         minter.mint(kind.kind(), &grant.upstream_path, uri, leaf)
     })?;
+    let rewritten = if grant.path.leaf == "master.m3u8" && rewritten.contains("#EXT-X-STREAM-INF:")
+    {
+        let id = grant.path.lease_id.clone();
+        let generation = grant.path.generation;
+        let (map, duration): (String, Option<i64>) = app.db.read(move |db| db.query_row(
+            "SELECT resource_map_json,runtime_ms FROM watch_leases WHERE lease_id=? AND generation=?",
+            rusqlite::params![id,generation],|r|Ok((r.get(0)?,r.get(1)?))
+        ).optional()?.ok_or(crate::leases::LEASE_GONE)).await?;
+        let map: serde_json::Value =
+            serde_json::from_str(&map).map_err(|_| Refused("bad track list"))?;
+        let mut lines = String::new();
+        if let (Some(tracks), Some(ms)) = (map["captions"].as_array(), duration.filter(|n| *n > 0))
+        {
+            for track in tracks {
+                let handle = track["handle"].as_str().ok_or(Refused("bad caption"))?;
+                let local = format!("webvtt:{ms}:{handle}");
+                let url = minter.register(Kind::Playlist, local, "subtitles.m3u8");
+                let name = track["label"]
+                    .as_str()
+                    .unwrap_or("Subtitles")
+                    .replace(['"', '\r', '\n'], "");
+                let lang = track["language"]
+                    .as_str()
+                    .filter(|l| {
+                        !l.is_empty()
+                            && l.len() <= 16
+                            && l.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+                    })
+                    .unwrap_or("und");
+                let default = if track["default"] == true {
+                    "YES"
+                } else {
+                    "NO"
+                };
+                lines.push_str(&format!("#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"{name}\",LANGUAGE=\"{lang}\",DEFAULT={default},AUTOSELECT={default},URI=\"{url}\"\n"));
+            }
+        }
+        manifest::subtitles(&rewritten, &lines)?
+    } else {
+        rewritten
+    };
     // Nothing should be left to find. If something is, nobody receives it.
     if rewritten.contains(upstream.token()) || rewritten.contains(&upstream.origin()) {
         return Err(Refused("an upstream address was left in").into());

@@ -148,6 +148,10 @@ pub struct Resource {
 impl Minter<'_> {
     pub fn mint(&mut self, kind: Kind, from: &str, uri: &str, leaf: &str) -> Result<String> {
         let upstream_path = self.upstream.resolve(from, uri)?;
+        Ok(self.register(kind, upstream_path, leaf))
+    }
+
+    pub fn register(&mut self, kind: Kind, upstream_path: String, leaf: &str) -> String {
         let handle = self
             .key
             .handle(self.lease_id, self.generation, &upstream_path);
@@ -162,7 +166,7 @@ impl Minter<'_> {
             kind,
             upstream_path,
         });
-        Ok(url)
+        url
     }
 }
 
@@ -325,6 +329,55 @@ fn select_source<'a>(
         })
 }
 
+fn replacement<'a>(
+    request: &mut LeaseRequest,
+    sources: &'a [MediaSource],
+    id: &str,
+    map: &serde_json::Value,
+) -> Option<&'a MediaSource> {
+    let audio = request
+        .audio_index
+        .or_else(|| i32::try_from(map["selectedAudio"].as_i64()?).ok());
+    for same in [true, false] {
+        for source in sources.iter().filter(|s| (s.id == id) == same) {
+            let must_encode = request.max_bitrate.is_some()
+                || request.burn_in_index.is_some()
+                || video(source, request.hevc) >= Video::Encode
+                || source.supports_direct_stream == Some(false);
+            if must_encode && source.supports_transcoding == Some(false) {
+                continue;
+            }
+            let remap = |index: Option<i32>, kind: &str| {
+                let Some(index) = index else {
+                    return Some(None);
+                };
+                let key = map["tracks"][index.to_string()].as_str();
+                source
+                    .media_streams
+                    .iter()
+                    .find(|s| {
+                        s.kind == kind
+                            && if same {
+                                s.index == index
+                            } else {
+                                key.is_some() && tracks::identity(s).as_deref() == key
+                            }
+                    })
+                    .map(|s| Some(s.index))
+            };
+            if let (Some(sound), Some(sub)) = (
+                remap(audio, "Audio"),
+                remap(request.burn_in_index, "Subtitle"),
+            ) {
+                request.audio_index = sound;
+                request.burn_in_index = sub;
+                return Some(source);
+            }
+        }
+    }
+    None
+}
+
 const VIDEO_FLOOR: u32 = 200_000;
 const AUDIO_FLOOR: u32 = 100_000;
 
@@ -376,7 +429,6 @@ impl Plan<'_> {
             .request
             .max_bitrate
             .map_or(AUDIO_BITRATE, |max| AUDIO_BITRATE.min(max - VIDEO_FLOOR));
-        let surround = self.request.max_bitrate.is_none();
         let mut query = form_urlencoded::Serializer::new(String::new());
         query
             .append_pair("MediaSourceId", &self.source.id)
@@ -387,10 +439,7 @@ impl Plan<'_> {
             .append_pair("StartTimeTicks", "0")
             .append_pair("EnableAdaptiveBitrateStreaming", "false")
             .append_pair("AudioCodec", "aac")
-            .append_pair(
-                "TranscodingMaxAudioChannels",
-                if surround { "6" } else { "2" },
-            )
+            .append_pair("TranscodingMaxAudioChannels", "2")
             .append_pair("AudioBitrate", &audio.to_string())
             .append_pair("BreakOnNonKeyFrames", "true");
         let hevc = self.copy_video() && video(self.source, true) == Video::Hevc;
@@ -424,7 +473,7 @@ impl Plan<'_> {
 pub async fn create(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
-    Json(request): Json<LeaseRequest>,
+    Json(mut request): Json<LeaseRequest>,
 ) -> Result<(StatusCode, Json<Lease>)> {
     let session = app.require_session(&headers).await?;
     let upstream = app.require_upstream()?;
@@ -439,8 +488,9 @@ pub async fn create(
             "That quality is out of range.",
         ));
     }
+    let _playing = app.playback.read().await;
     let item_id = request.item_id.as_str();
-    let (item, info, markers) = tokio::try_join!(
+    let (item, mut info, markers) = tokio::try_join!(
         upstream.item(&viewer, item_id),
         upstream.playback_info(&viewer, item_id, request.max_bitrate),
         async {
@@ -452,8 +502,33 @@ pub async fn create(
     if info.media_sources.is_empty() {
         return Err(Error::Upstream("the title has no playable file".into()));
     }
-    let source = select_source(&request, &info.media_sources)
-        .ok_or_else(|| Error::bad_request("bad_track", "That track is not in this title."))?;
+    for source in &mut info.media_sources {
+        tracks::infer_languages(source, item.original_language.as_deref());
+    }
+    let previous =
+        if let Some(old) = request.replaces.clone() {
+            let sid = session.id.clone();
+            let id = item.id.clone();
+            app.db
+                .read(move |db| {
+                    Ok(db.query_row(
+            "SELECT media_source_id, resource_map_json, expires_at FROM watch_leases
+             WHERE lease_id=? AND generation=? AND session_id=? AND item_id=?",
+            params![old.lease_id,old.generation,sid,id],
+            |r| Ok((r.get::<_,String>(0)?, r.get::<_,String>(1)?, r.get::<_,i64>(2)?))
+        ).optional()?)
+                })
+                .await?
+        } else {
+            None
+        };
+    let bad_track = || Error::bad_request("bad_track", "That track is not in this title.");
+    let source = if let Some((id, map, _)) = &previous {
+        let map: serde_json::Value = serde_json::from_str(map).map_err(|_| bad_track())?;
+        replacement(&mut request, &info.media_sources, id, &map).ok_or_else(bad_track)?
+    } else {
+        select_source(&request, &info.media_sources).ok_or_else(bad_track)?
+    };
     let streams = &source.media_streams;
     let audio_index = request
         .audio_index
@@ -491,7 +566,7 @@ pub async fn create(
         Some(old) => old.generation.checked_add(1).ok_or(LEASE_GONE)?,
         None => 1,
     };
-    let expires_at = now() + LEASE_SECONDS;
+    let expires_at = previous.map_or_else(|| now() + LEASE_SECONDS, |old| old.2);
     let key = app.db.write(|db| active_key(db)).await?;
     let plan = Plan {
         request: &request,
@@ -512,7 +587,7 @@ pub async fn create(
         expires_at,
         rows: HashMap::new(),
     };
-    let base = upstream.video_base(item_id);
+    let base = upstream.video_base(&request.item_id);
     let master_url = minter.mint(
         Kind::Playlist,
         &base,
@@ -550,6 +625,21 @@ pub async fn create(
         .collect();
     let duration_ms = source.run_time_ticks.or(item.run_time_ticks).unwrap_or(0) / TICKS_PER_MS;
     let title = crate::library::title(&item);
+    let movie_tmdb_id = item
+        .provider_ids
+        .as_ref()
+        .and_then(|ids| {
+            ids["Tmdb"]
+                .as_i64()
+                .or_else(|| ids["Tmdb"].as_str()?.parse().ok())
+        })
+        .filter(|n| item.kind == "Movie" && crate::media::is_tmdb_id(*n));
+    let item_kind = item.kind.clone();
+    let series_id = item.series_id.clone();
+    let pre_state = item.user_data.as_ref().filter(|_| session.upstream_user_id.is_some()).map(|before| serde_json::json!({
+        "played":before.played, "playCount":before.play_count,
+        "lastPlayedDate":before.last_played_date, "playbackPositionTicks":before.playback_position_ticks
+    }).to_string());
     let (session, item_id, place) = app
         .db
         .read(move |db| {
@@ -583,7 +673,12 @@ pub async fn create(
         media_source_id: source.id.clone(),
         play_method: plan.play_method(),
         position_ms: place.resume_ms,
-        resource_map: resource_map(&lease),
+        resource_map: resource_map(&lease, source),
+        movie_tmdb_id,
+        pre_state,
+        duration_ms,
+        series_id,
+        item_kind,
         device_id: plan.device_id.clone(),
         play_session_id: plan.play_session_id.clone(),
         expires_at,
@@ -596,7 +691,7 @@ pub async fn create(
     Ok((StatusCode::CREATED, Json(lease)))
 }
 
-const LEASE_GONE: Error = Error::new(
+pub(crate) const LEASE_GONE: Error = Error::new(
     StatusCode::CONFLICT,
     "lease_replaced",
     "This was stopped or is playing somewhere newer.",
@@ -619,6 +714,11 @@ struct LeaseRow {
     play_method: Option<&'static str>,
     position_ms: i64,
     resource_map: String,
+    movie_tmdb_id: Option<i64>,
+    pre_state: Option<String>,
+    duration_ms: i64,
+    series_id: Option<String>,
+    item_kind: String,
     device_id: String,
     play_session_id: String,
     expires_at: i64,
@@ -671,6 +771,12 @@ impl LeaseRow {
                     self.play_method,
                 ],
             )?;
+            db.execute("UPDATE watch_leases SET movie_tmdb_id=?2, pre_state_json=?3,
+                runtime_ms=?4, series_id=?5, item_kind=?6, sampled_at_ms=?7,
+                played_ms=coalesce((SELECT p.played_ms FROM watch_progress p WHERE
+                  p.user_id=watch_leases.user_id AND p.item_id=watch_leases.item_id AND NOT p.finished),0)
+                WHERE lease_id=?1", params![self.lease_id,self.movie_tmdb_id,self.pre_state,
+                    self.duration_ms,self.series_id,self.item_kind,now_ms()])?;
             reports::queue(db, &self.lease_id, Step::Start, now())?;
         }
         save_resources(db, &self.lease_id, self.generation, &self.rows)
@@ -681,7 +787,7 @@ impl LeaseRow {
         let at = now();
         let (old_play, live, ended): (String, bool, bool) = db
             .query_row(
-                "SELECT play_session_id, revoked_at IS NULL AND live_until > ?5,
+                "SELECT play_session_id, revoked_at IS NULL AND live_until > ?5 AND expires_at > ?5,
                    COALESCE(revoked_at < live_until, 0)
                  FROM watch_leases
                  WHERE lease_id = ?1 AND generation = ?2 AND session_id = ?3 AND item_id = ?4",
@@ -723,10 +829,17 @@ impl LeaseRow {
 }
 
 /// The handles behind a lease by role, without their signatures.
-fn resource_map(lease: &Lease) -> String {
+fn resource_map(lease: &Lease, source: &MediaSource) -> String {
     let handle = |url: &str| url.split('/').nth(6).unwrap_or_default().to_owned();
     serde_json::json!({
         "master": handle(&lease.master_url),
+        "tracks": source.media_streams.iter().filter_map(|s| Some((s.index.to_string(), tracks::identity(s)?)))
+            .collect::<HashMap<_,_>>(),
+        "selectedAudio": lease.audio.iter().find(|a| a.selected).map(|a| a.index),
+        "captions": lease.subtitles.iter().filter_map(|t| Some(serde_json::json!({
+            "handle":handle(t.captions_url.as_deref()?), "label":t.label,
+            "language":t.language, "default":t.is_default && lease.burn_in_index.is_none()
+        }))).collect::<Vec<_>>(),
         "subtitles": lease.subtitles.iter()
             .filter_map(|track| Some((track.index.to_string(), handle(track.url.as_deref()?))))
             .collect::<std::collections::BTreeMap<_, _>>(),
@@ -886,7 +999,7 @@ pub fn renew(
     let renewed = db.execute(
         "UPDATE watch_leases SET live_until = MIN(expires_at, ?4 + ?5)
          WHERE lease_id = ?1 AND generation = ?2 AND user_id = ?3
-           AND revoked_at IS NULL AND live_until > ?4",
+           AND revoked_at IS NULL AND live_until > ?4 AND expires_at > ?4",
         params![lease_id, generation, user_id, at, LIVE_SECONDS],
     )?;
     if renewed == 1 {
@@ -1042,7 +1155,7 @@ mod tests {
         };
         let (method, query) = plan(&request, &sources);
         assert_eq!(query["MediaSourceId"], "sdr");
-        assert_eq!(query["TranscodingMaxAudioChannels"], "6");
+        assert_eq!(query["TranscodingMaxAudioChannels"], "2");
         assert_eq!(query["SegmentContainer"], "mp4");
         assert_eq!(method, Some("DirectStream"));
         for source in &sources[..2] {

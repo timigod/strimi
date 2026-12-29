@@ -617,13 +617,16 @@ impl Catalog {
         Ok(self.detail_metadata(show).await?.episode_groups)
     }
 
+    pub(crate) async fn episode_group(&self, group: &EpisodeGroup) -> Result<Value> {
+        self.one(&format!("tv/episode_group/{}", group.id), &[])
+            .await
+    }
+
     pub(crate) async fn absolute_order(
         &self,
         group: &EpisodeGroup,
     ) -> Result<Vec<(u32, (u32, u32))>> {
-        let data: Value = self
-            .one(&format!("tv/episode_group/{}", group.id), &[])
-            .await?;
+        let data = self.episode_group(group).await?;
         let mut groups = data["groups"].as_array().ok_or(UNAVAILABLE)?.clone();
         groups.sort_by_key(|g| g["order"].as_u64());
         let mut order = vec![];

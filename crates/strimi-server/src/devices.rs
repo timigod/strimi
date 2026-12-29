@@ -243,6 +243,21 @@ pub fn record(db: &Connection, user_id: &str, event: &str, from: Option<&Caller>
     Ok(())
 }
 
+pub(crate) fn tv_slots(db: &Connection, user_id: &str, tvs: &[MediaDevice]) -> Result<usize> {
+    let count = tvs.iter().filter(|tv| tv.infuse).count();
+    if count > 1
+        && db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM app_logins WHERE user_id=?)",
+            [user_id],
+            |r| r.get::<_, bool>(0),
+        )?
+    {
+        Ok(tvs.len() - count + 1)
+    } else {
+        Ok(tvs.len())
+    }
+}
+
 /// How signing in ended.
 pub enum Entry {
     Open { token: String, me: Me },
@@ -271,7 +286,7 @@ pub fn enter(
     let open = browsers(db, user_id, previous_id)?;
     let others = open.iter().filter(|device| !device.current).count();
     if let Some(limit) = me.device_limit
-        && i64::try_from(others + tvs.len()).unwrap_or(i64::MAX) >= limit
+        && i64::try_from(others + tv_slots(db, user_id, tvs)?).unwrap_or(i64::MAX) >= limit
     {
         let payload = json!({ "userId": user_id });
         let pending = passkeys::begin(db, passkeys::Kind::Replace, "", &payload, REPLACE_SECONDS)?;
@@ -293,6 +308,16 @@ pub fn enter(
 }
 
 impl App {
+    /// One app login can be synced across a household's Apple devices.
+    /// Keep individual registrations for sign-out, but count the group once.
+    pub async fn device_slots(&self, user_id: &str) -> Result<usize> {
+        let tvs = self.tvs(user_id).await?;
+        let id = user_id.to_owned();
+        self.db
+            .read(move |db| Ok(browsers(db, &id, None)?.len() + tv_slots(db, &id, &tvs)?))
+            .await
+    }
+
     /// The TVs that count towards somebody's limit. If the media server cannot
     /// say, nobody gets past the limit.
     pub async fn tvs(&self, user_id: &str) -> Result<Vec<MediaDevice>> {

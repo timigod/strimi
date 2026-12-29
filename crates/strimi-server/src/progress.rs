@@ -176,7 +176,9 @@ fn percent(facts: &Facts) -> i64 {
         let mut best: HashMap<(Option<i64>, i64), f64> = HashMap::new();
         for (at, transfer) in (0..).zip(&facts.transfers) {
             // One without a number is some episode of its own.
-            let place = transfer.episode.map_or((None, -1 - at), |n| (Some(n), 0));
+            let place = transfer.episode.map_or((None, -1 - at), |n| {
+                (Some(n), transfer.season.unwrap_or_default())
+            });
             let share = best.entry(place).or_default();
             *share = share.max(fraction(transfer));
         }

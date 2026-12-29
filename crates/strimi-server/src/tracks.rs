@@ -245,7 +245,7 @@ pub fn subtitle_tracks(streams: &[MediaStream], audio_index: Option<i32>) -> Vec
 }
 
 /// Foreign sound gets the whole film in English. English sound gets only the
-/// signs. Beyond those, an English track that its file marks is kept.
+/// signs. An unknown language never forces dialogue subtitles.
 fn default_subtitle(tracks: &[Subtitle], spoken: Option<&str>) -> Option<i32> {
     let english = || {
         tracks.iter().filter(|track| {
@@ -277,7 +277,6 @@ fn default_subtitle(tracks: &[Subtitle], spoken: Option<&str>) -> Option<i32> {
         .filter(|track| Some(track.purpose) == wanted)
         // Pictures need a new stream, so words come before them.
         .min_by_key(|track| (track.kind == SubtitleKind::Image, !track.stream.is_default))
-        .or_else(|| english().find(|track| track.stream.is_default))
         .map(|track| track.stream.index)
 }
 
@@ -385,6 +384,63 @@ fn words(text: &str) -> impl Iterator<Item = String> {
         .map(str::to_lowercase)
 }
 
+/// A file-local index only has meaning inside its own source.
+pub(crate) fn identity(stream: &MediaStream) -> Option<String> {
+    let role = if stream.kind == "Audio" {
+        if commentary(stream) {
+            "commentary"
+        } else if description(stream) {
+            "description"
+        } else {
+            "dialogue"
+        }
+    } else {
+        match purpose(stream) {
+            Purpose::Everything => "full",
+            Purpose::Signs => "signs",
+            Purpose::HardOfHearing => "sdh",
+            Purpose::Commentary => "commentary",
+        }
+    };
+    let bitmap = stream.codec.as_deref().and_then(subtitle_kind) == Some(SubtitleKind::Image);
+    Some(format!(
+        "{}:{}:{role}:{bitmap}",
+        stream.kind,
+        language(stream)?
+    ))
+}
+
+pub(crate) fn infer_languages(source: &mut MediaSource, original: Option<&str>) {
+    let single = audio(&source.media_streams).count() == 1;
+    for stream in &mut source.media_streams {
+        if !matches!(stream.kind.as_str(), "Audio" | "Subtitle")
+            || !matches!(
+                stream
+                    .language
+                    .as_deref()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "" | "und" | "mul"
+            )
+        {
+            continue;
+        }
+        let inferred = language(stream).or_else(|| {
+            (single && stream.kind == "Audio")
+                .then(|| known(original?))
+                .flatten()
+                .map(str::to_owned)
+        });
+        if let Some(name) = inferred
+            && let Some((_, codes)) = LANGUAGES.iter().find(|(n, _)| *n == name)
+        {
+            stream.language = Some(codes[0].to_owned());
+        }
+    }
+}
+
 /// The language of a track by its English name.
 fn language(stream: &MediaStream) -> Option<String> {
     let code = stream.language.as_deref().unwrap_or_default().trim();
@@ -393,11 +449,14 @@ fn language(stream: &MediaStream) -> Option<String> {
         "" | "und" | "mis" | "mul" | "zxx"
     );
     if !said {
-        // Some files say it only in the name of the track. Codes do not count
-        // there, because `it` and `no` are words too.
-        return names(stream)
-            .find_map(|name| words(name).find_map(|word| known(&word).filter(|_| word.len() > 3)))
-            .map(str::to_owned);
+        // Some files say it only in the name of the track. Two-letter codes do not
+        // count there, because `it` and `no` are words too.
+        let mut tokens = names(stream)
+            .flat_map(words)
+            .filter(|word| word.len() >= 3)
+            .filter_map(|word| known(&word));
+        let first = tokens.next()?;
+        return tokens.all(|name| name == first).then(|| first.to_owned());
     }
     // `pt-BR` and `Spanish (Latin America)` are known by how they begin.
     let base = code.split(['-', '_', ' ', '(']).next().unwrap_or_default();
@@ -782,7 +841,7 @@ mod tests {
             on(&[&tariana, &marked, &forced]).as_deref(),
             Some("English, Signs")
         );
-        assert_eq!(on(&[&tariana, &marked]).as_deref(), Some("English"));
+        assert_eq!(on(&[&tariana, &marked]), None);
         assert_eq!(on(&[&commentary]), None);
     }
 
@@ -794,6 +853,6 @@ mod tests {
         let quiet = source(Some(1), &[unknown.clone(), full.clone(), forced]);
         assert_eq!(subtitles(&quiet).1, None);
         let marked = source(Some(1), &[unknown, with(full, "IsDefault")]);
-        assert_eq!(subtitles(&marked).1.as_deref(), Some("English"));
+        assert_eq!(subtitles(&marked).1, None);
     }
 }

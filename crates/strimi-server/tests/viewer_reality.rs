@@ -1,0 +1,823 @@
+//! Viewer scenarios against disposable databases and protocol stand-ins.
+#![forbid(unsafe_code)]
+
+#[path = "identity/authenticator.rs"]
+mod authenticator;
+#[allow(dead_code)]
+#[path = "identity/world.rs"]
+mod identity;
+#[allow(dead_code)]
+#[path = "media/world.rs"]
+mod world;
+
+use reqwest::Method;
+use rusqlite::{Connection, params};
+use serde_json::{Value, json};
+use std::{fs, path::Path};
+use strimi_server::{
+    diary,
+    media::MediaType,
+    progress::{Facts, State, Transfer, progress},
+    util::now,
+};
+use world::{ADA, BEN, Browser, World, film, show};
+
+const LEASE: &str = "/api/watch/leases";
+const STATUS: &str = "/api/admin/acquire/status";
+const PLAN: &str = "/api/admin/retention/plan";
+const REPLACE: &str = "/api/media/replace";
+const REMOVE: &str = "/api/owner/media/remove";
+
+#[tokio::test]
+async fn public_users_policy_hidden_on_create() {
+    let w = identity::World::start().await;
+    let mut owner = w.owner().await;
+    w.join(&mut owner, "Ada").await;
+    let policies = w.media.policies.lock().unwrap();
+    assert_eq!(policies.len(), 1);
+    assert_eq!(
+        policies[0],
+        json!({"IsAdministrator":false,"EnableVideoPlaybackTranscoding":true,
+        "IsHidden":true,"IsHiddenRemotely":true,"EnableSharedDeviceControl":false})
+    );
+}
+
+#[tokio::test]
+async fn admin_mints_recovery_code_and_friend_adds_passkey() {
+    let w = identity::World::start().await;
+    let mut owner = w.owner().await;
+    let (mut admin, _) = w.join(&mut owner, "Nora").await;
+    let path = format!("/api/manage/friends/{}", admin.id().await);
+    assert_eq!(owner.patch(&path, json!({"isAdmin":true})).await.0, 200);
+    let (mut friend, _) = w.join(&mut admin, "Ada").await;
+    let route = |id: String| format!("/api/manage/users/{id}/sign-in-code");
+    let target = route(friend.id().await);
+    assert_eq!(friend.post(&target, json!({})).await.0, 403);
+    assert_eq!(admin.post(&route(owner.id().await), json!({})).await.0, 403);
+    let (status, issued) = admin.post(&target, json!({})).await;
+    assert_eq!(status, 200);
+    assert!((895..=900).contains(&(issued["expiresAt"].as_i64().unwrap() - now())));
+    let mut new = w.browser();
+    let start = "/api/passkeys/add/start";
+    assert_eq!(new.post(start, json!({})).await.0, 401);
+    let code = json!({"code":issued["code"]});
+    assert_eq!(new.post("/api/session", code.clone()).await.0, 204);
+    assert_ne!(w.browser().post("/api/session", code).await.0, 204);
+    let (_, options) = new.post(start, json!({})).await;
+    let mut key = authenticator::Authenticator::new();
+    let registration =
+        json!({"ceremony":options["ceremony"],"response":key.create(&options["options"])});
+    assert_eq!(
+        new.post("/api/passkeys/add/finish", registration).await.0,
+        200
+    );
+    let mut third = w.browser();
+    assert_eq!(third.login(&mut key).await.0, 200);
+    assert_eq!(third.id().await, friend.id().await);
+}
+
+fn source(id: &str, streams: Value) -> Value {
+    json!({"Id":id,"RunTimeTicks":2*world::HOUR,"MediaStreams":streams})
+}
+fn streams() -> Value {
+    json!([{"Index":0,"Type":"Video","Codec":"h264"},
+        {"Index":1,"Type":"Audio","Codec":"eac3","Language":"eng","Channels":6},
+        {"Index":2,"Type":"Subtitle","Language":"eng","Codec":"srt","IsDefault":true},
+        {"Index":3,"Type":"Subtitle","Language":"eng","Codec":"pgssub","IsDefault":true},
+        {"Index":4,"Type":"Subtitle","Language":"eng","Codec":"ass","Title":"SDH","IsDefault":true}])
+}
+fn playback(w: &World, sources: Value) {
+    w.stand.answer(
+        "POST /jf/Items/one/PlaybackInfo",
+        200,
+        json!({"MediaSources":sources}),
+    );
+}
+async fn watch(streams: Value) -> (World, Browser, Value) {
+    let w = World::with(|c, _| c.gate_secret = Some("test-gate".into())).await;
+    let [_, ada, _] = w.people().await;
+    let mut item = film("one", "River", 1, 1);
+    item["OriginalLanguage"] = json!("en");
+    item["UserData"] = json!({"Played":false,"PlayCount":0,"PlaybackPositionTicks":123});
+    w.stand
+        .answer(&format!("GET /jf/Users/{ADA}/Items/one"), 200, item.clone());
+    w.stand.add([item]);
+    playback(&w, json!([source("a", streams)]));
+    w.stand.answer(
+        "GET /jf/Videos/one/master.m3u8",
+        200,
+        json!("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1024,CODECS=\"avc1,mp4a\"\nmain.m3u8\n"),
+    );
+    w.stand.answer(
+        "GET /jf/Videos/one/main.m3u8",
+        200,
+        json!("#EXTM3U\n#EXTINF:4,\nvideo.ts\n"),
+    );
+    w.stand
+        .answer("GET /jf/Videos/one/video.ts", 200, json!({}));
+    let (status, lease) = ada.post(LEASE, json!({"itemId":"one"})).await;
+    assert_eq!(status, 201, "{lease}");
+    (w, ada, lease)
+}
+async fn master(ada: &Browser, lease: &Value) -> String {
+    ada.ok(lease["masterUrl"].as_str().unwrap())
+        .await
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+#[tokio::test]
+async fn airplay_locked_iphone_survives_past_90s() {
+    let (w, ada, l) = watch(streams()).await;
+    let master = master(&ada, &l).await;
+    let playlist = master.lines().last().unwrap();
+    let media = ada.ok(playlist).await;
+    let segment = media.as_str().unwrap().lines().last().unwrap();
+    let gate = || {
+        ada.request(Method::GET, "/api/internal/stream-gate")
+            .header("x-strimi-gate-secret", "test-gate")
+            .header("x-forwarded-method", "GET")
+            .header("x-forwarded-uri", segment)
+    };
+    // Age the live deadline by 40 seconds before every receiver request.
+    for step in 0..6 {
+        w.run("UPDATE watch_leases SET live_until=live_until-40");
+        match step % 3 {
+            0 => assert_eq!(gate().send().await.unwrap().status(), 200),
+            1 => assert_eq!(ada.get(playlist).await.0, 200),
+            _ => assert_eq!(ada.get(segment).await.0, 200),
+        }
+        assert!(w.one::<i64>("SELECT live_until FROM watch_leases") >= now() + 88);
+    }
+    w.run("UPDATE watch_leases SET live_until=unixepoch()+42,expires_at=unixepoch()+45");
+    assert_eq!(ada.get(segment).await.0, 200);
+    assert!(w.one::<bool>("SELECT live_until=expires_at FROM watch_leases"));
+    w.run("UPDATE watch_leases SET live_until=unixepoch()");
+    assert_eq!(gate().send().await.unwrap().status(), 403);
+    w.run("UPDATE watch_leases SET live_until=unixepoch()+20, revoked_at=unixepoch()");
+    assert_eq!(ada.get(segment).await.0, 403);
+    w.run("UPDATE watch_leases SET revoked_at=NULL; UPDATE users SET revoked_at=unixepoch() WHERE name='Ada'");
+    assert_eq!(ada.get(segment).await.0, 403);
+}
+
+#[tokio::test]
+async fn english_movie_with_default_full_or_pgs_sub_starts_off() {
+    let (_w, _, l) = watch(streams()).await;
+    assert_eq!(l["subtitles"].as_array().unwrap().len(), 3);
+    assert!(
+        l["subtitles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t["isDefault"] == false)
+    );
+    assert!(l["burnInIndex"].is_null());
+}
+#[tokio::test]
+async fn english_movie_with_forced_signs_enables_forced() {
+    let mut s = streams();
+    s[2]["IsForced"] = json!(true);
+    let (_w, _, l) = watch(s).await;
+    let selected: Vec<_> = l["subtitles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|t| t["isDefault"] == true)
+        .map(|t| t["index"].clone())
+        .collect();
+    assert_eq!(selected, [2]);
+}
+#[tokio::test]
+async fn und_language_english_movie_does_not_force_sdh() {
+    for tag in [json!("und"), json!("mul"), Value::Null] {
+        let mut s = streams();
+        s[1]["Language"] = tag.clone();
+        if tag != "und" {
+            s[1]["DisplayTitle"] = json!("English Dub");
+        }
+        let (_w, _, l) = watch(s).await;
+        assert_eq!(l["audio"][0]["language"], "eng");
+        assert!(
+            l["subtitles"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|t| t["isDefault"] == false)
+        );
+    }
+}
+#[tokio::test]
+async fn best_quality_5_1_audio_uses_clean_stereo() {
+    let (w, ada, l) = watch(streams()).await;
+    master(&ada, &l).await;
+    let query = &w.stand.calls_to("GET /jf/Videos/one/master.m3u8")[0].query;
+    assert_eq!(query["TranscodingMaxAudioChannels"], "2");
+    assert_eq!(query["AudioBitrate"], "192000");
+}
+#[tokio::test]
+async fn airplay_manifest_injects_webvtt_subtitles() {
+    let (w, ada, l) = watch(streams()).await;
+    let m = master(&ada, &l).await;
+    assert!(m.contains("CODECS=\"avc1,mp4a\",SUBTITLES=\"subs\""));
+    let renditions: Vec<_> = m
+        .lines()
+        .filter(|l| l.starts_with("#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\""))
+        .collect();
+    assert_eq!(renditions.len(), 2);
+    for tag in renditions {
+        let url = tag.split("URI=\"").nth(1).unwrap().trim_end_matches('"');
+        assert!(url.starts_with("/stream/") && url.ends_with(".m3u8"));
+        let p = ada.ok(url).await;
+        let text = p.as_str().unwrap();
+        assert!(text.contains("#EXTINF:7200.000,") && text.ends_with("#EXT-X-ENDLIST\n"));
+        let vtt = text.lines().find(|s| s.starts_with("/stream/")).unwrap();
+        assert!(
+            l["subtitles"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["captionsUrl"] == vtt)
+        );
+        w.stand.answer(
+            "GET /jf/Videos/one/a/Subtitles/2/0/Stream.vtt",
+            200,
+            json!("WEBVTT\n"),
+        );
+        w.stand.answer(
+            "GET /jf/Videos/one/a/Subtitles/4/0/Stream.vtt",
+            200,
+            json!("WEBVTT\n"),
+        );
+        assert_eq!(ada.ok(vtt).await, "WEBVTT\n");
+    }
+}
+
+#[tokio::test]
+async fn quality_change_locks_source_then_remaps_language_and_role() {
+    let (w, ada, l) = watch(streams()).await;
+    let mut other = streams();
+    other[1]["Language"] = json!("jpn");
+    other[3]["Title"] = json!("Commentary");
+    other.as_array_mut().unwrap().extend([
+        json!({"Index":7,"Type":"Audio","Language":"eng"}),
+        json!({"Index":8,"Type":"Subtitle","Codec":"pgssub","Language":"eng"}),
+    ]);
+    playback(
+        &w,
+        json!([source("b", other.clone()), source("a", streams())]),
+    );
+    let change = |generation| {
+        json!({"itemId":"one","maxBitrate":500000,"audioIndex":1,"burnInIndex":3,
+        "replaces":{"leaseId":l["leaseId"],"generation":generation}})
+    };
+    assert_eq!(ada.post(LEASE, change(1)).await.0, 201);
+    assert_eq!(
+        w.one::<String>("SELECT media_source_id FROM watch_leases"),
+        "a"
+    );
+    playback(&w, json!([source("b", other)]));
+    let (status, next) = ada.post(LEASE, change(2)).await;
+    assert_eq!(status, 201);
+    assert_eq!(next["burnInIndex"], 8);
+    assert_eq!(next["audio"][1]["selected"], true);
+}
+
+async fn position(ada: &Browser, l: &Value, min: i64, paused: bool) {
+    let body = json!({"leaseId":l["leaseId"],"generation":l["generation"],"title":"River",
+        "durationMs":120*60_000,"positionMs":min*60_000,"paused":paused});
+    assert_eq!(ada.post("/api/watch/progress", body).await.0, 204);
+}
+#[tokio::test]
+async fn seeking_to_95_percent_does_not_auto_log_diary() {
+    let (w, ada, l) = watch(streams()).await;
+    position(&ada, &l, 114, true).await;
+    diary::write_down(&w.app).await.unwrap();
+    assert_eq!(
+        w.one::<i64>("SELECT position_ms FROM watch_progress"),
+        114 * 60_000
+    );
+    assert_eq!(w.one::<i64>("SELECT count(*) FROM diary_finishes"), 0);
+    assert_eq!(w.one::<i64>("SELECT count(*) FROM diary_syncs"), 0);
+    assert_eq!(
+        w.one::<i64>("SELECT sum(mark_played) FROM playback_reports"),
+        0
+    );
+    assert_eq!(ada.ok("/api/diary").await["entries"], json!([]));
+    let (_, next) = ada.post(LEASE, json!({"itemId":"one"})).await;
+    assert_eq!(next["resumeMs"], 114 * 60_000);
+}
+
+#[tokio::test]
+async fn episode_completion_syncs_without_a_movie_diary_entry() {
+    let (w, ada, l) = watch(streams()).await;
+    w.run("UPDATE watch_leases SET item_kind='Episode', movie_tmdb_id=NULL");
+    position(&ada, &l, 120, true).await;
+    assert!(w.one::<bool>("SELECT watched FROM watch_leases"));
+    assert_eq!(w.one::<i64>("SELECT count(*) FROM diary_finishes"), 0);
+}
+
+#[tokio::test]
+async fn final_frame_replays_from_start_without_claiming_a_watch() {
+    let (w, ada, l) = watch(streams()).await;
+    let end = 120 * 60_000;
+    let saved = json!({"leaseId":l["leaseId"],"generation":l["generation"],"title":"River",
+        "durationMs":end,"positionMs":end-100,"paused":true});
+    assert_eq!(ada.post("/api/watch/progress", saved).await.0, 204);
+    assert_eq!(
+        w.one::<i64>("SELECT position_ms FROM watch_progress"),
+        i64::from(end - 100)
+    );
+    assert_eq!(w.one::<i64>("SELECT count(*) FROM diary_finishes"), 0);
+    let (_, next) = ada.post(LEASE, json!({"itemId":"one"})).await;
+    assert_eq!(next["resumeMs"], 0);
+}
+
+#[tokio::test]
+async fn diary_not_me_on_web_watch_restores_unwatched_and_clears_progress() {
+    let (w, ada, l) = watch(streams()).await;
+    w.elapsed(l["leaseId"].as_str().unwrap(), 60);
+    position(&ada, &l, 60, true).await;
+    let (status, next) = ada.post(LEASE, json!({"itemId":"one"})).await;
+    assert_eq!(status, 201);
+    w.elapsed(next["leaseId"].as_str().unwrap(), 54);
+    position(&ada, &next, 114, false).await;
+    assert_eq!(w.one::<i64>("SELECT movie_tmdb_id FROM diary_finishes"), 1);
+    w.stand.answer(
+        "GET /jf/Items",
+        200,
+        json!({"Items":[],"TotalRecordCount":0}),
+    );
+    diary::write_down(&w.app).await.unwrap();
+    assert_eq!(w.one::<i64>("SELECT attempts FROM diary_finishes"), 1);
+    w.run("UPDATE diary_finishes SET next_attempt_at=0");
+    w.stand.answer_as_usual("GET /jf/Items");
+    diary::write_down(&w.app).await.unwrap();
+    let id = w.one::<String>("SELECT id FROM diary_entries");
+    let restore = "POST /jf/Strimi/RestoreWatchState";
+    w.stand.answer(restore, 204, Value::Null);
+    assert_eq!(
+        ada.post(&format!("/api/diary/{id}/undo"), json!({}))
+            .await
+            .0,
+        200
+    );
+    diary::restore_places(&w.app).await.unwrap();
+    position(&ada, &next, 115, true).await;
+    assert_eq!(w.one::<i64>("SELECT count(*) FROM watch_progress"), 0);
+    let calls = w.stand.calls_to(restore);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0].body["preState"],
+        json!({"played":false,"playCount":0,"lastPlayedDate":null,"playbackPositionTicks":123})
+    );
+}
+
+#[tokio::test]
+async fn missing_movie_stays_visible_after_finish_retries() {
+    let (w, ada, l) = watch(streams()).await;
+    w.elapsed(l["leaseId"].as_str().unwrap(), 110);
+    position(&ada, &l, 110, false).await;
+    w.stand.answer(
+        "GET /jf/Items",
+        200,
+        json!({"Items":[{"Id":"one","Type":"Movie"}],"TotalRecordCount":1}),
+    );
+    for _ in 0..10 {
+        w.run("UPDATE diary_finishes SET next_attempt_at=0");
+        diary::write_down(&w.app).await.unwrap();
+    }
+    assert_eq!(w.one::<i64>("SELECT attempts FROM diary_finishes"), 8);
+    assert_eq!(
+        ada.ok("/api/diary").await["failedFinishes"][0]["itemId"],
+        "one"
+    );
+}
+
+#[tokio::test]
+async fn csv_round_trip_keeps_two_same_day_watches() {
+    let w = World::start().await;
+    w.stand.add([film("one", "River", 1, 1)]);
+    let [_, ada, ben] = w.people().await;
+    for rating in [3, 4] {
+        assert_eq!(ada.post("/api/diary",json!({"tmdbId":1,"title":"River","year":"2024","watchedDate":"2026-12-01","rating":rating})).await.0,201);
+    }
+    let csv = ada
+        .request(Method::GET, "/api/diary/export.csv")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    for expected in [2, 0] {
+        let result: Value = ben
+            .request(Method::POST, "/api/diary/import.csv")
+            .header("content-type", "text/csv")
+            .body(csv.clone())
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(result["imported"], expected, "{result}");
+        assert_eq!(
+            ben.ok("/api/diary").await["entries"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+}
+
+#[tokio::test]
+async fn infuse_icloud_five_devices_never_lock_out_web_signin() {
+    let w = World::start().await;
+    let [_, ada, ben] = w.people().await;
+    w.run("UPDATE users SET device_limit=1 WHERE name='Ben'");
+    assert_eq!(ben.post("/api/connect/app-login", json!({})).await.0, 409);
+    assert_eq!(ada.post("/api/connect/app-login", json!({})).await.0, 200);
+    *w.stand.devices.lock().unwrap()=(0..5).map(|i|json!({"Id":format!("apple-{i}"),"LastUserId":ADA,"Name":"TV","AppName":"Infuse-Library"})).collect();
+    let second = w.person("Ada", Some(ADA)).await;
+    assert_eq!(second.ok("/api/session").await["user"]["name"], "Ada");
+    let id = w.one::<String>("SELECT id FROM users WHERE name='Ada'");
+    assert_eq!(w.app.device_slots(&id).await.unwrap(), 3);
+}
+
+#[test]
+fn season_episode_progress_key_distinguishes_s1e1_and_s2e1() {
+    let half = |s| Transfer {
+        episode: Some(1),
+        season: Some(s),
+        size: 100.,
+        left: 50.,
+        ends_at: None,
+        state: State::Downloading,
+    };
+    let facts = Facts {
+        media_type: MediaType::Tv,
+        failed: false,
+        available: false,
+        watchable: false,
+        done: 0,
+        total: 2,
+        released: true,
+        requested_at: 1,
+        transfers: vec![half(1), half(1), half(2)],
+    };
+    assert_eq!(progress(&facts, 200).percent, Some(50));
+}
+fn movie(id: i64) -> Value {
+    json!({"mediaType":"movie","tmdbId":id})
+}
+#[tokio::test]
+async fn shared_unfindable_request_personal_withdraw_frees_quota() {
+    let w = World::full().await;
+    let [_, ada, ben] = w.people().await;
+    for id in 1..=6 {
+        w.stand.answer(
+            &format!("GET /seerr/api/v1/movie/{id}"),
+            200,
+            json!({"id":id,"title":"River","releaseDate":"2020-01-01"}),
+        );
+    }
+    w.stand.answer("POST /seerr/api/v1/request", 201, json!({}));
+    for id in 1..=5 {
+        assert_eq!(ada.post("/api/requests", movie(id)).await.0, 201);
+    }
+    assert_eq!(ben.post("/api/requests", movie(1)).await.0, 201);
+    assert_eq!(ada.post("/api/requests", movie(6)).await.0, 409);
+    let request = &ada.ok("/api/catalog/movie/1").await["request"];
+    assert_eq!(request["canWithdraw"], true);
+    assert_eq!(request["canCancel"], false);
+    assert_eq!(
+        ada.post("/api/requests/cancel", movie(1)).await.1["withdrawn"],
+        true
+    );
+    assert_eq!(ada.ok("/api/requests/activity").await["unwatchedCount"], 4);
+    assert_eq!(ben.ok("/api/requests/activity").await["unwatchedCount"], 1);
+    assert_eq!(ada.post("/api/requests", movie(6)).await.0, 201);
+    assert_eq!(
+        w.one::<String>(
+            "SELECT name FROM users JOIN wishes ON users.id=wishes.user_id WHERE tmdb_id=1"
+        ),
+        "Ben"
+    );
+    assert!(
+        !w.stand
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.what.starts_with("DELETE "))
+    );
+}
+
+#[tokio::test]
+async fn owner_removal_blocks_active_viewer() {
+    let w = World::start().await;
+    let [owner, ada, _] = w.people().await;
+    w.stand.add([film("one", "River", 1, 1)]);
+    w.watching("Ada", "one");
+    assert_eq!(
+        owner.post(REMOVE, movie(1)).await.1["error"]["code"],
+        "currently_playing"
+    );
+    w.run("UPDATE watch_leases SET revoked_at=unixepoch()");
+    w.stand
+        .sessions
+        .lock()
+        .unwrap()
+        .push(json!({"NowPlayingItem":{"Id":"one","Type":"Movie"}}));
+    assert_eq!(owner.post(REMOVE, movie(1)).await.0, 409);
+    let mut force = movie(1);
+    force["force"] = json!(true);
+    assert_eq!(ada.post(REMOVE, force.clone()).await.0, 403);
+    assert!(w.stand.calls_to("DELETE /jf/Items/one").is_empty());
+    assert_eq!(owner.post(REMOVE, force).await.0, 200);
+}
+
+async fn native(root: &Path) -> World {
+    World::with(|c,around|{
+        around.tmdb(&mut c.services);
+        c.acquire=Some(strimi_acquire::AcquireConfig::from_json(&json!({"roots":{
+            "movies_dir":root.join("movies"),"tv_dir":root.join("tv"),"staging_dir":root.join("stage")},
+            "retention":{"low_pct":0.0,"high_pct":0.000001}}).to_string()).unwrap());
+    }).await
+}
+fn inventory(w: &World, viewers: &[&str], rows: &[Value]) {
+    w.stand.answer(
+        "GET /jf/Users",
+        200,
+        json!(
+            viewers
+                .iter()
+                .map(|id| json!({"Id":id}))
+                .collect::<Vec<_>>()
+        ),
+    );
+    for viewer in viewers {
+        w.stand.answer(
+            &format!("GET /jf/Users/{viewer}/Items"),
+            200,
+            json!({"Items":rows,"TotalRecordCount":rows.len()}),
+        );
+    }
+}
+fn disk_item(mut row: Value, path: &Path) -> Value {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, b"film").unwrap();
+    row["DateCreated"] = json!("2020-01-01T00:00:00Z");
+    row["Path"] = json!(path);
+    row["UserData"] =
+        json!({"IsFavorite":false,"Played":false,"PlayCount":0,"PlaybackPositionTicks":0});
+    row
+}
+#[tokio::test]
+async fn single_unmatched_movie_pins_itself_without_halting_retention() {
+    let d = tempfile::tempdir().unwrap();
+    let w = native(d.path()).await;
+    let [owner, _, _] = w.people().await;
+    let disk = |id| {
+        disk_item(
+            film(&format!("id{id}"), "Film", id, 1),
+            &d.path().join(format!("movies/Film [tmdbid-{id}]/film.mkv")),
+        )
+    };
+    let _unmatched = disk(2);
+    inventory(&w, &[ADA], &[disk(1)]);
+    let plan = owner.ok(PLAN).await;
+    assert_eq!(plan["complete"], true, "{plan}");
+    assert_eq!(plan["evictions"].as_array().unwrap().len(), 1);
+    assert_eq!(plan["evictions"][0]["tmdbId"], 1);
+    assert_eq!(owner.ok(STATUS).await["unmatchedFiles"], 1);
+}
+#[tokio::test]
+async fn viewer_removed_requires_individual_404() {
+    let d = tempfile::tempdir().unwrap();
+    let w = native(d.path()).await;
+    let [owner, _, _] = w.people().await;
+    inventory(&w, &[ADA, BEN], &[]);
+    assert_eq!(owner.ok(PLAN).await["complete"], true);
+    inventory(&w, &[ADA], &[]);
+    let path = format!("GET /jf/Users/{BEN}");
+    for (status, allowed) in [(200, false), (500, false), (404, true)] {
+        w.stand.answer(&path, status, json!({}));
+        assert_eq!(owner.ok(PLAN).await["complete"], allowed);
+    }
+    assert_eq!(w.stand.calls_to(&path).len(), 3);
+}
+#[tokio::test]
+async fn active_tv_session_by_series_id_protects_show() {
+    let d = tempfile::tempdir().unwrap();
+    let w = native(d.path()).await;
+    let [owner, _, _] = w.people().await;
+    let mut rows = show("river", "River", 10, 1, 1);
+    rows[0]["UserData"] = json!({"IsFavorite":false});
+    rows[1]["UserData"] = json!({"IsFavorite":false});
+    rows[2] = disk_item(
+        rows[2].clone(),
+        &d.path().join("tv/River [tmdbid-10]/Season 01/part.mkv"),
+    );
+    rows[2]["IndexNumberEnd"] = json!(2);
+    inventory(&w, &[ADA], &rows);
+    w.stand.answer(
+        "GET /tmdb/tv/10",
+        200,
+        json!({"id":10,"name":"River","seasons":[{"season_number":1,"episode_count":2}]}),
+    );
+    w.stand.answer("GET /tmdb/tv/10/season/1",200,json!({"episodes":[{"episode_number":1,"air_date":"2020-01-01"},{"episode_number":2,"air_date":"2020-01-02"}]}));
+    assert_eq!(owner.ok(PLAN).await["evictions"][0]["tmdbId"], 10);
+    for series in ["river", "unknown"] {
+        *w.stand.sessions.lock().unwrap() =
+            vec![json!({"NowPlayingItem":{"Id":"old","SeriesId":series,"Type":"Episode"}})];
+        assert_eq!(owner.ok(PLAN).await["evictions"], json!([]));
+    }
+}
+
+#[tokio::test]
+async fn replace_bad_episode_blocklists_and_refuses_while_playing() {
+    let d = tempfile::tempdir().unwrap();
+    let w = native(d.path()).await;
+    let [owner, ada, ben] = w.people().await;
+    w.stand.add(show("river", "River", 10, 1, 2));
+    let target = json!({"mediaType":"tv","tmdbId":10,"seasonNumber":1,"episodeNumber":2});
+    let mut report = target.clone();
+    report["reason"] = json!("Out of sync");
+    report["positionMs"] = json!(95000);
+    assert_eq!(ada.post("/api/media/report", report).await.0, 200);
+    assert_eq!(
+        w.one::<i64>("SELECT position_ms FROM media_reports WHERE resolved_at IS NULL"),
+        95000
+    );
+    assert_eq!(ada.post(REPLACE, target.clone()).await.0, 403);
+    let db = Connection::open(w.app.config.data_dir.join("acquire.db")).unwrap();
+    db.execute_batch("INSERT INTO acquire_titles(media_type,tmdb_id,title,quality_profile,status,requested_by,created_at,updated_at)
+        VALUES('tv',10,'River','default','ready','Ada',1,1);
+        INSERT INTO acquire_seasons(tmdb_id,season_number,status,total_episodes,aired_episodes,ready_episodes,updated_at)
+        VALUES(10,1,'ready',2,2,2,1);
+        INSERT INTO acquire_transfers(media_type,tmdb_id,season_number,episode_number,release_guid,release_title,feed_id,backend,
+            remote_id,status,created_at,updated_at,episodes) VALUES('tv',10,1,2,'bad','River','feed','sabnzbd','id','completed',1,1,'[2]');").unwrap();
+    let folder = d.path().join("tv/River [tmdbid-10]/Season 01");
+    fs::create_dir_all(&folder).unwrap();
+    let path = |n| folder.join(format!("River [tmdbid-10] - S01E{n:02}.mkv"));
+    for n in [1, 2] {
+        fs::write(path(n), b"film").unwrap();
+        db.execute("INSERT INTO acquire_files(media_type,tmdb_id,season_number,episode_number,path,size_bytes) VALUES('tv',10,1,?1,?2,4)",
+            params![n,path(n).to_str()]).unwrap();
+    }
+    w.watching("Ada", "river-e2");
+    assert_eq!(
+        owner.post(REPLACE, target.clone()).await.1["error"]["code"],
+        "currently_playing"
+    );
+    w.run("UPDATE watch_leases SET revoked_at=unixepoch()");
+    w.stand
+        .sessions
+        .lock()
+        .unwrap()
+        .push(json!({"NowPlayingItem":{"Type":"Episode","Id":"old","SeriesId":"river"}}));
+    assert_eq!(owner.post(REPLACE, target.clone()).await.0, 409);
+    assert!(path(2).exists());
+    w.stand.sessions.lock().unwrap().clear();
+    w.run("UPDATE users SET is_admin=1 WHERE name='Ben'");
+    let (status, answer) = ben.post(REPLACE, target).await;
+    assert_eq!(status, 200, "{answer}");
+    assert!(!path(2).exists() && path(1).exists());
+    assert_eq!(
+        db.query_row("SELECT release_guid FROM acquire_blocklist", [], |r| r
+            .get::<_, String>(
+            0
+        ))
+        .unwrap(),
+        "bad"
+    );
+    assert_eq!(
+        db.query_row("SELECT episode_number FROM acquire_files", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        db.query_row("SELECT ready_episodes FROM acquire_seasons", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        w.one::<i64>("SELECT count(*) FROM media_reports WHERE resolved_at IS NOT NULL"),
+        1
+    );
+}
+
+#[tokio::test]
+async fn worker_status_counts_all_in_flight_jobs_and_partial_seasons() {
+    let d = tempfile::tempdir().unwrap();
+    let w = native(d.path()).await;
+    let [owner, _, _] = w.people().await;
+    inventory(&w, &[ADA], &[]);
+    let db = Connection::open(w.app.config.data_dir.join("acquire.db")).unwrap();
+    db.execute_batch("INSERT INTO acquire_titles(media_type,tmdb_id,title,quality_profile,status,requested_by,created_at,updated_at)
+        VALUES('tv',10,'River','default','ready','Ada',1,1);
+        INSERT INTO acquire_seasons(tmdb_id,season_number,status,total_episodes,aired_episodes,ready_episodes,updated_at)
+        VALUES(10,1,'partial',12,9,3,1);").unwrap();
+    let states = [
+        "verifying",
+        "submitting",
+        "reconciling",
+        "holding",
+        "stalled",
+        "mismatch",
+    ];
+    for (n, state) in states.iter().enumerate() {
+        db.execute("INSERT INTO acquire_transfers(media_type,tmdb_id,season_number,episode_number,release_guid,release_title,feed_id,
+           backend,remote_id,status,created_at,updated_at,episodes) VALUES('tv',10,1,?1,?2,'River','feed','sabnzbd',?2,?2,1,unixepoch(),json_array(?1))",
+           params![n as i64 + 4, state]).unwrap();
+    }
+    owner.ok(PLAN).await;
+    let status = owner.ok(STATUS).await;
+    assert_eq!(status["activeTransfers"], states.len());
+    assert_eq!(status["stalledJobs"], 2);
+    assert!(status["lastSuccessAt"].is_i64(), "{status}");
+    assert_eq!(status["consecutiveFailures"], 0);
+    assert_eq!(
+        status["seasons"],
+        json!([{"tmdbId":10,"seasonNumber":1,"readyEpisodes":3,"airedEpisodes":9,"status":"partial"}])
+    );
+}
+
+#[tokio::test]
+async fn external_replacement_requires_a_single_file_and_matching_grab() {
+    let w = World::full().await;
+    let [owner, _, _] = w.people().await;
+    w.stand.add(show("river", "River", 10, 1, 2));
+    w.stand.add([film("one", "one", 1, 1)]);
+    for (service, kind, file, key, parent, target, command) in [
+        (
+            "sonarr",
+            "series",
+            "episodefile",
+            "seriesId",
+            json!({"id":7,"tmdbId":10,"seasons":[]}),
+            json!({"mediaType":"tv","tmdbId":10,"seasonNumber":1,"episodeNumber":2}),
+            json!({"name":"EpisodeSearch","episodeIds":[9]}),
+        ),
+        (
+            "radarr",
+            "movie",
+            "moviefile",
+            "movieId",
+            json!({"id":7,"tmdbId":1,"hasFile":true,"movieFile":{"id":11}}),
+            movie(1),
+            json!({"name":"MoviesSearch","movieIds":[7]}),
+        ),
+    ] {
+        let answer = |method: &str, path: &str, body: Value| {
+            w.stand
+                .answer(&format!("{method} /{service}/api/v3/{path}"), 200, body)
+        };
+        answer("GET", kind, json!([parent]));
+        answer("GET", &format!("{kind}/7"), parent);
+        let file_path = format!("{file}/11");
+        answer(
+            "GET",
+            &file_path,
+            json!({"id":11,key:7,"path":"current.mkv"}),
+        );
+        answer("DELETE", &file_path, json!({}));
+        answer("POST", "history/failed/13", json!({}));
+        let history = format!("history/{kind}");
+        let events = |path: &str| {
+            json!([
+                {"id":13,key:7,"eventType":"grabbed","downloadId":"download"},
+                {"id":14,key:7,"eventType":"downloadFolderImported","downloadId":"download","data":{"importedPath":path}}
+            ])
+        };
+        if service == "sonarr" {
+            let episodes = |first| {
+                json!([
+                    {"seriesId":7,"id":8,"seasonNumber":1,"episodeNumber":1,"episodeFileId":first},
+                    {"seriesId":7,"id":9,"seasonNumber":1,"episodeNumber":2,"episodeFileId":11}
+                ])
+            };
+            answer("GET", "episode", episodes(11));
+            assert_eq!(owner.post(REPLACE, target.clone()).await.0, 409);
+            answer("GET", "episode", episodes(10));
+        }
+        answer("GET", &history, events("other.mkv"));
+        assert_eq!(owner.post(REPLACE, target.clone()).await.0, 409);
+        let calls = |method: &str, path: &str| {
+            w.stand
+                .calls_to(&format!("{method} /{service}/api/v3/{path}"))
+        };
+        assert!(calls("POST", "history/failed/13").is_empty());
+        assert!(calls("DELETE", &file_path).is_empty());
+        answer("GET", &history, events("current.mkv"));
+        let (status, result) = owner.post(REPLACE, target).await;
+        assert_eq!(status, 200, "{result}");
+        assert_eq!(calls("POST", "history/failed/13").len(), 1);
+        assert_eq!(calls("DELETE", &file_path).len(), 1);
+        assert_eq!(calls("POST", "command")[0].body, command);
+    }
+}

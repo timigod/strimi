@@ -1,5 +1,5 @@
-//! Match the files on disk to every viewer's library. Any gap in the
-//! evidence makes the whole pass unavailable, including prefetch.
+//! Match disk files to every viewer. Pin unindexed files individually and
+//! refuse the pass when a viewer or page cannot be verified.
 use super::metadata::ServerMetadata;
 use crate::{upstream::Upstream, util::upstream_id};
 use serde_json::Value;
@@ -8,7 +8,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::Arc,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use strimi_acquire::{
     Error, Result,
@@ -25,6 +25,7 @@ pub(super) struct ServerLibrary {
     pub roots: MediaRoots,
     pub metadata: ServerMetadata,
     pub refresh_pending: Arc<AtomicBool>,
+    pub unmatched_count: Arc<AtomicUsize>,
 }
 fn missing() -> Error {
     Error::Internal("incomplete library information".into())
@@ -121,7 +122,7 @@ impl Library for ServerLibrary {
             let Some(up) = &self.upstream else {
                 return Ok(false);
             };
-            Ok(viewers(up).await.is_some_and(|ids| !ids.contains(id)))
+            Ok(up.viewer_absent(id).await.unwrap_or(false))
         })
     }
     fn refresh(&self, _: MediaType, _: i64) -> BoxFuture<'_, Result<()>> {
@@ -371,6 +372,16 @@ impl Record {
     }
 }
 
+fn range(row: &Value) -> Option<(u32, u32)> {
+    let first = u32::try_from(row["IndexNumber"].as_u64()?).ok()?;
+    let end = if row["IndexNumberEnd"].is_null() {
+        first
+    } else {
+        u32::try_from(row["IndexNumberEnd"].as_u64()?).ok()?
+    };
+    (first > 0 && end >= first && end - first < 1000).then_some((first, end))
+}
+
 impl ServerLibrary {
     pub async fn flush(&self) -> Result<bool> {
         if !self.refresh_pending.load(Ordering::Acquire) {
@@ -409,7 +420,7 @@ impl ServerLibrary {
                 series.insert(sid.to_owned(), tid);
             }
         }
-        let mut indexed = BTreeMap::<PathBuf, Option<u32>>::new();
+        let mut indexed = BTreeMap::<PathBuf, Option<(u32, u32)>>::new();
         for row in &rows {
             let Some(path) = row["Path"].as_str().map(PathBuf::from) else {
                 continue;
@@ -427,10 +438,7 @@ impl ServerLibrary {
                             == Some(id)
                         && row["ParentIndexNumber"].as_u64() == Some(u64::from(sn)) =>
                 {
-                    let ep = row["IndexNumber"]
-                        .as_u64()
-                        .and_then(|n| u32::try_from(n).ok())
-                        .filter(|n| *n > 0);
+                    let ep = range(row);
                     if ep.is_some() {
                         indexed.insert(path, ep);
                     }
@@ -440,8 +448,13 @@ impl ServerLibrary {
         }
         files.iter().all(|file| match indexed.get(&file.path) {
             Some(None) => kind == MediaType::Movie,
-            Some(Some(ep)) => {
-                kind == MediaType::Tv && file.episodes.first().is_some_and(|key| key.1 == *ep)
+            Some(Some((first, end))) => {
+                kind == MediaType::Tv
+                    && file
+                        .episodes
+                        .iter()
+                        .copied()
+                        .eq((*first..=*end).map(|ep| (sn, ep)))
             }
             None => false,
         })
@@ -463,6 +476,8 @@ impl ServerLibrary {
         let mut favorites = BTreeSet::new();
 
         let mut known = BTreeMap::new();
+        let mut all_series = BTreeMap::new();
+        let mut unmatched = BTreeSet::new();
         for (index, user) in roster.iter().enumerate() {
             let rows = pages(up, &format!("Users/{user}/Items"), false).await?;
             let mut series = BTreeMap::new();
@@ -471,6 +486,12 @@ impl ServerLibrary {
             for row in rows.iter().filter(|v| v["Type"] == "Series") {
                 if let Some(id) = tmdb(row) {
                     let key = row["Id"].as_str()?.to_owned();
+                    if all_series
+                        .insert(key.clone(), id)
+                        .is_some_and(|old| old != id)
+                    {
+                        return None;
+                    }
                     if series.insert(key, id).is_some_and(|old| old != id) {
                         return None;
                     }
@@ -529,36 +550,40 @@ impl ServerLibrary {
                     return None;
                 }
                 let item = row["Id"].as_str()?.to_owned();
-                let ep = if kind == MediaType::Movie {
-                    if row["Type"] != "Movie" || tmdb(row) != Some(id) {
-                        return None;
+                let covered = match kind {
+                    MediaType::Movie if row["Type"] == "Movie" && tmdb(row) == Some(id) => {
+                        Some((0, 0))
                     }
-                    0
-                } else {
-                    if row["Type"] != "Episode"
-                        || series.get(row["SeriesId"].as_str()?) != Some(&id)
-                        || row["ParentIndexNumber"].as_u64()? != u64::from(sn)
+                    MediaType::Tv
+                        if row["Type"] == "Episode"
+                            && row["SeriesId"].as_str().and_then(|s| series.get(s))
+                                == Some(&id)
+                            && row["ParentIndexNumber"].as_u64() == Some(u64::from(sn)) =>
                     {
-                        return None;
+                        range(row)
                     }
-                    u32::try_from(row["IndexNumber"].as_u64()?)
-                        .ok()
-                        .filter(|n| *n > 0)?
+                    _ => None,
+                };
+                let Some((first, end)) = covered else {
+                    unmatched.insert(path);
+                    continue;
                 };
                 let key = (kind, id, sn);
-                if index == 0 {
-                    known.insert(path, (item.clone(), ep));
-                } else if known.get(&path) != Some(&(item.clone(), ep)) {
-                    return None;
+                if known
+                    .insert(path.clone(), (item.clone(), first, end))
+                    .is_some_and(|old| old != (item.clone(), first, end))
+                {
+                    unmatched.insert(path);
+                    continue;
                 }
                 ids.insert(item, key);
-                if records.entry(key).or_default().observe(row, ep)? && kind == MediaType::Tv {
-                    watched.entry((id, sn)).or_default().insert(ep);
+                for ep in first..=end {
+                    if records.entry(key).or_default().observe(row, ep)? && kind == MediaType::Tv {
+                        watched.entry((id, sn)).or_default().insert(ep);
+                    }
                 }
             }
-            if matched.len() != files.len() {
-                return None;
-            }
+            unmatched.extend(files.keys().filter(|p| !matched.contains(*p)).cloned());
             for (key, seen) in watched {
                 let record = records.get_mut(&(MediaType::Tv, key.0, key.1))?;
                 if seen != record.episodes {
@@ -600,20 +625,38 @@ impl ServerLibrary {
                 inv.shows.push(show);
             }
         }
+        for path in &unmatched {
+            let key = files.get(path)?.0;
+            records.entry(key).or_default().active = true;
+            if key.0 == MediaType::Tv {
+                inv.shows.retain(|show| show.tmdb_id != key.1);
+            }
+        }
+        self.unmatched_count
+            .store(unmatched.len(), Ordering::Release);
         for item in playing(up).await? {
-            let id = item["Id"].as_str()?;
-            if let Some(key) = ids.get(id) {
+            if let Some(key) = item["Id"].as_str().and_then(|id| ids.get(id)) {
                 records.get_mut(key)?.playing = true;
-            } else if let Some(tid) = tmdb(&item) {
-                let kind = if item["Type"] == "Movie" {
-                    MediaType::Movie
-                } else {
-                    MediaType::Tv
-                };
-                for (&(k, t, _), rec) in &mut records {
-                    if k == kind && t == tid {
-                        rec.playing = true;
-                    }
+                continue;
+            }
+            let series = item["SeriesId"]
+                .as_str()
+                .and_then(|id| all_series.get(id))
+                .copied();
+            let kind = match item["Type"].as_str() {
+                Some("Movie") => Some(MediaType::Movie),
+                Some("Episode" | "Series") => Some(MediaType::Tv),
+                _ if series.is_some() => Some(MediaType::Tv),
+                _ => None,
+            };
+            let target =
+                series.or_else(|| (item["Type"] != "Episode").then(|| tmdb(&item)).flatten());
+            let mapped = records
+                .keys()
+                .any(|&(k, t, _)| Some(k) == kind && Some(t) == target);
+            for (&(k, t, _), record) in &mut records {
+                if kind.is_none_or(|x| x == k) && (!mapped || Some(t) == target) {
+                    record.playing = true;
                 }
             }
         }

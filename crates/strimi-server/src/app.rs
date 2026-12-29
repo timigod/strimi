@@ -94,6 +94,8 @@ pub struct App {
     pub pictures: reqwest::Client,
     pub caches: Caches,
     pub turns: Turns,
+    /// Serialize destructive library operations against new playback leases.
+    pub playback: tokio::sync::RwLock<()>,
     /// When somebody last asked to look for a title again.
     pub looked_for: Mutex<HashMap<Title, i64>>,
     pub buckets: Buckets,
@@ -142,6 +144,7 @@ impl App {
             pictures: client,
             caches: Caches::new(),
             turns: Turns::default(),
+            playback: Default::default(),
             looked_for: Mutex::default(),
             buckets: Buckets::default(),
             finishes: Notify::new(),
@@ -210,6 +213,8 @@ fn media_routes() -> Router<Arc<App>> {
             "/library/shows/{series_id}/seasons/{season_number}",
             get(home::episodes),
         )
+        .route("/media/report", post(removal::report))
+        .route("/media/replace", post(removal::replace))
         .route("/owner/media/remove", post(removal::remove))
         .route(
             "/me/continue-watching/clear-preview",
@@ -297,6 +302,8 @@ pub fn router(app: Arc<App>) -> Router {
             post(passkeys::add_device_verify),
         )
         .route("/devices", get(devices::list))
+        .route("/passkeys/add/start", post(passkeys::add_options))
+        .route("/passkeys/add/finish", post(passkeys::add_verify))
         .route("/devices/passkeys", get(passkeys::list))
         .route("/devices/passkeys/options", post(passkeys::add_options))
         .route("/devices/passkeys/verify", post(passkeys::add_verify))

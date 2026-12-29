@@ -27,9 +27,11 @@ impl Snapshot {
         let usage = filesystem_usage(&cfg.roots.staging_dir).map_err(super::internal)?;
         let mut transfers = HashMap::<Title, Vec<Transfer>>::new();
         let mut active = vec![];
+        let mut stalled = 0;
+        let mut details = vec![];
         let mut stmt=db.prepare("SELECT media_type,tmdb_id,season_number,episode_number,status,size_bytes,updated_at,value
             FROM acquire_transfers LEFT JOIN (SELECT key,value FROM acquire_meta) ON key='progress:'||id
-            WHERE status IN ('queued','downloading','extracting','stopping','submitting','verifying','holding') ORDER BY id")?;
+            WHERE status IN ('queued','downloading','extracting','stopping','submitting','verifying','holding','reconciling','stalled','mismatch') ORDER BY id")?;
         let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
             let t = Title::parse(&r.get::<_, String>(0)?, &r.get::<_, i64>(1)?.to_string())?;
@@ -47,7 +49,10 @@ impl Snapshot {
                 continue;
             }
             let state = match status.as_str() {
-                _ if now() - at > 900 => State::Stuck,
+                _ if now() - at > 900 || matches!(status.as_str(), "stalled" | "mismatch") => {
+                    stalled += 1;
+                    State::Stuck
+                }
                 "extracting" | "verifying" | "holding" => State::Finishing,
                 "downloading" => State::Downloading,
                 _ => State::Queued,
@@ -62,9 +67,11 @@ impl Snapshot {
             });
         }
         let mut seasons = HashMap::<i64, Vec<ShowSeason>>::new();
-        let mut stmt=db.prepare("SELECT tmdb_id,season_number,ready_episodes,aired_episodes,total_episodes FROM acquire_seasons WHERE status IN ('pending','active','ready') ORDER BY season_number")?;
+        let mut stmt=db.prepare("SELECT tmdb_id,season_number,ready_episodes,aired_episodes,total_episodes,status FROM acquire_seasons WHERE status IN ('pending','active','ready','partial') ORDER BY season_number")?;
         let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
+            details.push(json!({"tmdbId":r.get::<_,i64>(0)?,"seasonNumber":r.get::<_,i64>(1)?,
+                "readyEpisodes":r.get::<_,i64>(2)?,"airedEpisodes":r.get::<_,i64>(3)?,"status":r.get::<_,String>(5)?}));
             seasons.entry(r.get(0)?).or_default().push(ShowSeason {
                 number: r.get(1)?,
                 monitored: true,
@@ -122,6 +129,8 @@ impl Snapshot {
         let used_pct =
             (u128::from(usage.used_bytes) * 100).div_ceil(u128::from(usable.max(1))) as u64;
         let status = json!({
+            "stalledJobs":stalled,"unmatchedFiles":0,"lastSuccessAt":null,"consecutiveFailures":0,
+            "seasons":details,
             "activeTitles":titles.len(), "activeTransfers":active.len(),
             "titles":titles, "transfers":active, "feedHealth":feeds,
             "disk":{"totalBytes":usage.total_bytes,"usedBytes":usage.used_bytes,

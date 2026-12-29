@@ -254,10 +254,15 @@ async fn only_what_nobody_else_wants_can_be_cancelled() {
     world.asked("Ada", "movie", 1, 30);
     assert_eq!(ben.post("/api/requests/cancel", ask(1)).await.0, 403);
     world.asked("Ben", "movie", 1, 30);
-    assert_eq!(ada.post("/api/requests/cancel", ask(1)).await.0, 403);
-    world.run(
-        "DELETE FROM external_requesters
-         WHERE user_id = (SELECT id FROM users WHERE name = 'Ben')",
+    assert_eq!(
+        ben.post("/api/requests/cancel", ask(1)).await.1["withdrawn"],
+        true
+    );
+    assert!(
+        world
+            .stand
+            .calls_to("DELETE /radarr/api/v3/movie/70")
+            .is_empty()
     );
     let (status, answer) = ada.post("/api/requests/cancel", ask(1)).await;
     assert_eq!((status, &answer["ok"]), (200, &json!(true)), "{answer}");
@@ -336,6 +341,7 @@ async fn saying_a_film_was_seen_does_not_make_room() {
     world.stand.add([film("one", "Film 1", 1, 1)]);
     world.app.caches.shelves.clear();
     let lease = world.watching("Ada", "one");
+    world.elapsed(&lease, 119);
     let end = json!({ "leaseId": lease, "generation": 1, "title": "Film 1",
         "positionMs": 119 * 60_000, "durationMs": 120 * 60_000 });
     assert_eq!(ada.post("/api/watch/progress", end).await.0, 204);

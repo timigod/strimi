@@ -172,9 +172,6 @@ impl Order {
 struct Person {
     id: String,
     name: String,
-    is_owner: bool,
-    is_admin: bool,
-    invited_by: Option<String>,
     account: Option<String>,
     is_here: bool,
 }
@@ -186,6 +183,7 @@ pub struct Desk {
     asks: HashMap<Title, Vec<(String, i64)>>,
     /// Who wants to hear about what, and when they were told.
     wishes: HashMap<(String, Title), Option<i64>>,
+    withdrawn: HashMap<(String, Title), i64>,
     looked_for: HashMap<Title, i64>,
     pending: HashSet<Title>,
 }
@@ -443,6 +441,10 @@ impl App {
                         .map(|(_, t, _)| t)
                         .collect(),
                     people: people(db)?,
+                    withdrawn: rows_of(db, "request_withdrawals", "withdrawn_at")?
+                        .into_iter()
+                        .map(|(u, t, at)| ((u, t), at.unwrap_or_default()))
+                        .collect(),
                     asks,
                     wishes: wishes
                         .map(|(user, title, at)| ((user, title), at))
@@ -471,7 +473,7 @@ impl App {
 fn people(db: &Connection) -> Result<Vec<Person>> {
     Ok(db
         .prepare_cached(
-            "SELECT id, name, role = 'owner', is_admin, invited_by, upstream_user_id,
+            "SELECT id, name, upstream_user_id,
                revoked_at IS NULL
              FROM users WHERE role <> 'guest'",
         )?
@@ -479,11 +481,8 @@ fn people(db: &Connection) -> Result<Vec<Person>> {
             Ok(Person {
                 id: row.get(0)?,
                 name: row.get(1)?,
-                is_owner: row.get(2)?,
-                is_admin: row.get(3)?,
-                invited_by: row.get(4)?,
-                account: row.get(5)?,
-                is_here: row.get(6)?,
+                account: row.get(2)?,
+                is_here: row.get(3)?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?)
@@ -533,7 +532,9 @@ impl Desk {
                 .iter()
                 .map(|s| {
                     json!({
-                        "seasonNumber":s.number,"episodesReady":s.done,"episodesTotal":s.out
+                        "seasonNumber":s.number,"episodesReady":s.done,"episodesTotal":s.out,
+                        "readyEpisodes":s.done,"airedEpisodes":s.out,
+                        "status": if s.done>0 && s.done<s.out {"partial"} else if s.done>=s.out && s.done>0 {"ready"} else {"pending"}
                     })
                 })
                 .collect();
@@ -575,7 +576,12 @@ impl Desk {
             }
             let person =
                 (self.people.iter()).find(|person| person.account.as_ref() == Some(account));
-            if let Some(person) = person {
+            if let Some(person) = person
+                && !self
+                    .withdrawn
+                    .get(&(person.id.clone(), title))
+                    .is_some_and(|when| when >= at)
+            {
                 asked.push((*at, person));
             }
         }
@@ -615,22 +621,22 @@ impl Desk {
         wish.is_some_and(Option::is_none)
     }
 
-    /// The owner may cancel anything. An admin may for the friends they
-    /// invited, and everybody else only what nobody else wants too.
+    fn shared_by(&self, session: &Session, title: Title) -> bool {
+        if session.me.is_owner {
+            return false;
+        }
+        let askers = self.askers(title);
+        askers.iter().any(|p| p.id == session.user_id)
+            && askers.iter().any(|p| p.is_here && p.id != session.user_id)
+    }
+
+    /// Only the owner can stop a transfer that someone else still wants.
     fn may_cancel(&self, session: &Session, title: Title) -> bool {
         if session.me.is_owner {
             return true;
         }
-        let mut askers = self.askers(title);
-        askers.retain(|person| person.is_here);
-        let theirs = |person: &&Person| {
-            let invited = session.me.is_admin
-                && person.invited_by.as_ref() == Some(&session.user_id)
-                && !person.is_owner
-                && !person.is_admin;
-            person.id == session.user_id || invited
-        };
-        !askers.is_empty() && askers.iter().all(theirs)
+        let mut active = self.askers(title).into_iter().filter(|p| p.is_here);
+        active.next().is_some_and(|p| p.id == session.user_id) && active.next().is_none()
     }
 
     /// The seasons that count for a show: those asked for, or else those that
@@ -812,6 +818,8 @@ impl Desk {
                     "name": season.name,
                     "episodeCount": season.episodes,
                     "availableCount": counts.map_or(here, |counts| counts.done),
+                    "readyEpisodes": counts.map_or(here, |c| c.done),
+                    "airedEpisodes": counts.map(|c| c.out),
                     "airDate": season.air_date,
                     "released": season.air_date.as_ref().is_some_and(|date| *date <= day)
                         || counts.is_some_and(|counts| counts.out > 0),
@@ -992,7 +1000,8 @@ impl App {
             } else if !started.contains(title) {
                 count += 1;
                 playable += usize::from(shelf.is_watchable(*title));
-                cancellable |= can_cancel(desk, session, *title, &standing, shelf);
+                cancellable |= can_withdraw(desk, session, *title, &standing, shelf)
+                    || can_cancel(desk, session, *title, &standing, shelf);
             }
         }
         let full = |title| at_limit(&title, limit, &mine, &started, &upcoming);
@@ -1020,7 +1029,7 @@ impl App {
         let more = desk
             .seasons(detail)
             .iter()
-            .any(|season| season["status"] == "none");
+            .any(|season| matches!(season["status"].as_str(), Some("none" | "partial")));
         let can_request = match phase {
             None if title.is_movie() => !shelf.is_watchable(title),
             None => more || !shelf.is_watchable(title),
@@ -1039,6 +1048,7 @@ impl App {
             "done": standing.as_ref().map(|standing| standing.done),
             "total": standing.as_ref().map(|standing| standing.total),
             "canRetry": member && standing.as_ref().is_some_and(can_retry),
+            "canWithdraw": member && standing.as_ref().is_some_and(|s| can_withdraw(desk,session,title,s,shelf)),
             "canCancel": member && standing.as_ref()
                 .is_some_and(|standing| can_cancel(desk, session, title, standing, shelf)),
             "canRequest": member && can_request && enabled,
@@ -1064,6 +1074,21 @@ pub(crate) fn can_retry(standing: &Standing) -> bool {
         progress.phase,
         Phase::Waiting | Phase::Stuck | Phase::Failed
     ) || missing
+}
+
+fn can_withdraw(
+    desk: &Desk,
+    session: &Session,
+    title: Title,
+    standing: &Standing,
+    shelf: &Shelf,
+) -> bool {
+    desk.shared_by(session, title)
+        && shelf.complete
+        && desk.complete(title)
+        && standing.done == 0
+        && standing.progress.phase != Phase::Ready
+        && !shelf.is_watchable(title)
 }
 
 fn can_cancel(
@@ -1133,6 +1158,7 @@ pub async fn activity(State(app): State<Arc<App>>, headers: HeaderMap) -> Result
                 "mine": desk.is_theirs(&session.user_id, title),
                 "wished": desk.is_wished(&session.user_id, title),
                 "canRetry": member && can_retry(&standing),
+                "canWithdraw": member && can_withdraw(&desk,&session,title,&standing,&shelf),
                 "canCancel": member && can_cancel(&desk, &session, title, &standing, &shelf),
             });
             if desk.board.native {
@@ -1304,6 +1330,10 @@ impl Placement {
     fn record(&self, db: &Connection, external: bool) -> Result<bool> {
         let kind = self.title.media_type.as_str();
         let id = self.title.tmdb_id;
+        db.execute(
+            "DELETE FROM request_withdrawals WHERE user_id=?1 AND media_type=?2 AND tmdb_id=?3",
+            params![self.user_id, kind, id],
+        )?;
         if external {
             let inserted = db.execute(
                 "INSERT INTO pending_requests
@@ -1675,6 +1705,19 @@ pub async fn cancel(
         if desk.order(title).is_none() && !desk.asks.contains_key(&title) {
             return Err(NOT_ASKED);
         }
+        if desk.standing(title, &shelf, None).is_some_and(|s| can_withdraw(&desk,&session,title,&s,&shelf)) {
+            app.db.write(move |db| {
+                let row = params![session.user_id, title.media_type.as_str(), title.tmdb_id];
+                for table in ["wishes","external_requesters"] {
+                    db.execute(&format!("DELETE FROM {table} WHERE user_id=?1 AND media_type=?2 AND tmdb_id=?3"),row)?;
+                }
+                db.execute("INSERT OR REPLACE INTO request_withdrawals VALUES(?1,?2,?3,?4)",
+                    params![session.user_id,title.media_type.as_str(),title.tmdb_id,now()])?;
+                Ok(())
+            }).await?;
+            app.forget_board();
+            return Ok(Json(json!({"ok":true,"withdrawn":true})));
+        }
         if !desk.may_cancel(&session, title) {
             return Err(NOT_YOURS);
         }
@@ -1714,7 +1757,7 @@ impl App {
             .write(move |db| {
                 let row = params![title.media_type.as_str(), title.tmdb_id];
                 let mut rows = 0;
-                for table in ["external_requesters", "wishes"] {
+                for table in ["external_requesters", "wishes", "request_withdrawals"] {
                     rows += db.execute(
                         &format!("DELETE FROM {table} WHERE media_type = ?1 AND tmdb_id = ?2"),
                         row,
@@ -1841,6 +1884,7 @@ pub async fn tell_arrivals(app: &Arc<App>) -> Result<usize> {
             people: vec![],
             asks: HashMap::new(),
             wishes: HashMap::new(),
+            withdrawn: HashMap::new(),
             looked_for: app.looked_for(),
             pending: HashSet::new(),
         };

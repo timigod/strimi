@@ -276,6 +276,11 @@ async fn stand_in(
     if status == StatusCode::NO_CONTENT {
         return status.into_response();
     }
+    if let Some(text) = body.as_str()
+        && (uri.path().ends_with(".m3u8") || uri.path().ends_with(".vtt"))
+    {
+        return (status, text.to_owned()).into_response();
+    }
     let mut response = (status, axum::Json(body)).into_response();
     if stand
         .bridge_header
@@ -464,6 +469,12 @@ impl World {
             )
             .unwrap();
         self.app.forget_board();
+    }
+
+    /// Simulate elapsed viewing in tests that jump directly to the credits.
+    pub fn elapsed(&self, lease: &str, minutes: i64) {
+        self.db().execute("UPDATE watch_leases SET sampled_at_ms=coalesce(sampled_at_ms,created_at*1000)-?2 WHERE lease_id=?1",
+            params![lease,minutes*60_000]).unwrap();
     }
 
     /// Something somebody is watching here right now. Returns the lease.

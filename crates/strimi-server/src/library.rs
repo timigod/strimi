@@ -121,9 +121,9 @@ pub fn place_in(
         .cloned()
         .filter(|_| session.upstream_user_id.is_some())
         .unwrap_or_default();
-    let ours: Option<(i64, i64)> = db
+    let ours: Option<(i64, i64, Option<bool>)> = db
         .prepare_cached(
-            "SELECT position_ms, duration_ms FROM watch_progress
+            "SELECT position_ms, duration_ms, finished FROM watch_progress
              WHERE user_id = ?1 AND item_id = ?2 AND (
                ?3 IS NULL
                OR unixepoch(?3) IS NULL
@@ -152,16 +152,20 @@ pub fn place_in(
                 session.upstream_user_id,
                 theirs.playback_position_ticks
             ],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
-    let (position_ms, duration_ms) = ours.unwrap_or((
+    let (position_ms, duration_ms, finished) = ours.unwrap_or((
         theirs.playback_position_ticks / TICKS_PER_MS,
         run_time_ticks.unwrap_or(0) / TICKS_PER_MS,
+        None,
     ));
-    let over = is_watched(position_ms, duration_ms);
+    let over = finished.unwrap_or_else(|| is_watched(position_ms, duration_ms));
+    // Do not reopen on the final frame. This affects only the start point,
+    // never the saved position or whether the viewing counts as watched.
+    let last_frame = duration_ms > 0 && duration_ms.saturating_sub(position_ms) < 1_000;
     Ok(Place {
-        resume_ms: if over { 0 } else { position_ms },
+        resume_ms: if over || last_frame { 0 } else { position_ms },
         played: over || theirs.played,
     })
 }
@@ -399,14 +403,56 @@ pub fn save_progress_at(
     at_ms: i64,
 ) -> Result<()> {
     renew(db, user_id, &body.lease_id, body.generation, at)?;
+    // A late heartbeat from a disowned sitting cannot recreate its place.
+    if db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM suppressed_sessions s JOIN watch_leases l
+         ON s.user_id=l.user_id AND s.upstream_item_id=l.item_id AND s.play_session_id=l.lease_id
+         WHERE l.lease_id=?1)",
+        [&body.lease_id],
+        |row| row.get::<_, bool>(0),
+    )? {
+        return Ok(());
+    }
     let position_ms = body.position_ms.min(body.duration_ms);
-    let watched = is_watched(position_ms, body.duration_ms);
-    let (was_paused, prev_position_ms, was_watched, has_progress): (bool, i64, bool, bool) = db
-        .query_row(
-            "SELECT paused, position_ms, watched, has_progress FROM watch_leases WHERE lease_id = ?1",
-            [&body.lease_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        )?;
+    let (
+        was_paused,
+        prev_position_ms,
+        was_watched,
+        has_progress,
+        played,
+        sampled,
+        runtime,
+        episode,
+    ) = db.query_row(
+        "SELECT paused, position_ms, watched, has_progress, played_ms,
+               coalesce(sampled_at_ms, created_at*1000), runtime_ms, item_kind IS 'Episode'
+             FROM watch_leases WHERE lease_id=?1",
+        [&body.lease_id],
+        |row| {
+            Ok((
+                row.get::<_, bool>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, bool>(2)?,
+                row.get::<_, bool>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, Option<i64>>(6)?,
+                row.get::<_, bool>(7)?,
+            ))
+        },
+    )?;
+    // A seek saves its destination, but earns at most the time actually spent
+    // playing. A paused interval, a rewind or an unchanged position earns none.
+    let elapsed = at_ms.saturating_sub(sampled).max(0);
+    let advanced = position_ms.saturating_sub(prev_position_ms).max(0);
+    let played = played.saturating_add(if was_paused { 0 } else { advanced.min(elapsed) });
+    let runtime = runtime.filter(|n| *n > 0).unwrap_or(body.duration_ms);
+    let watched = is_watched(position_ms, runtime)
+        && (episode || was_watched || i128::from(played) * 5 >= i128::from(runtime) * 3);
+    db.execute(
+        "UPDATE watch_leases SET sampled_at_ms=?2,played_ms=?3 WHERE lease_id=?1",
+        params![body.lease_id, at_ms, played],
+    )?;
     // A tab that resumed at a place and never moved must not re-write it over another app's place.
     if !has_progress && position_ms > 0 && position_ms == prev_position_ms {
         return Ok(());
@@ -421,18 +467,19 @@ pub fn save_progress_at(
         return Ok(());
     }
     db.execute(
-        "INSERT INTO watch_progress (user_id, item_id, title, position_ms, duration_ms, updated_at, updated_at_ms)
-         SELECT user_id, item_id, ?2, ?3, ?4, ?5, ?6 FROM watch_leases WHERE lease_id = ?1
+        "INSERT INTO watch_progress (user_id, item_id, title, position_ms, duration_ms, updated_at, updated_at_ms, played_ms, finished, lease_id)
+         SELECT user_id, item_id, ?2, ?3, ?4, ?5, ?6, played_ms, ?7, lease_id FROM watch_leases WHERE lease_id = ?1
          ON CONFLICT (user_id, item_id) DO UPDATE SET title = excluded.title,
            position_ms = excluded.position_ms, duration_ms = excluded.duration_ms,
-           updated_at = excluded.updated_at, updated_at_ms = excluded.updated_at_ms",
+           updated_at = excluded.updated_at, updated_at_ms = excluded.updated_at_ms, played_ms=excluded.played_ms,
+           finished=excluded.finished, lease_id=excluded.lease_id",
         params![
             body.lease_id,
             body.title,
             position_ms,
             body.duration_ms,
             at,
-            at_ms
+            at_ms, watched
         ],
     )?;
     if watched && !was_watched {
@@ -442,7 +489,8 @@ pub fn save_progress_at(
         db,
         &body.lease_id,
         position_ms,
-        body.duration_ms,
+        watched,
+        body.duration_ms > 0,
         body.paused,
         at,
         at_ms,

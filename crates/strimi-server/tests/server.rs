@@ -425,6 +425,14 @@ impl Server {
         }
     }
 
+    async fn watched_until_credits(&self, lease: &Value) {
+        let id = lease["leaseId"].as_str().unwrap().to_owned();
+        self.app.db.write(move|db|{
+            db.execute("UPDATE watch_leases SET played_ms=position_ms, sampled_at_ms=sampled_at_ms-22000 WHERE lease_id=?",[id])?;
+            Ok(())
+        }).await.unwrap();
+    }
+
     async fn sign_in(&self, name: &'static str) -> Person {
         self.sign_in_as(name, None).await
     }
@@ -1554,6 +1562,7 @@ async fn the_media_server_hears_what_a_player_does() {
         (session(""), playing("play-2", 85_000_000, false))
     );
     seen += 2;
+    server.watched_until_credits(&second).await;
     alice.at(&second, 22_000, false).await;
     let told = media.told(seen + 2).await;
     let expected = progress("play-2", 220_000_000, false, "timeupdate");
@@ -1683,6 +1692,7 @@ async fn watching_again_keeps_the_newer_place_and_that_it_was_watched() {
     let alice = server.sign_in_as("Alice", ALICE).await;
     let first = alice.lease(json!({})).await;
     media.failing_places.store(1, Ordering::Relaxed);
+    server.watched_until_credits(&first).await;
     alice.at(&first, 22_000, false).await;
     let told = media.told(3).await;
     let (_, lost) = told
@@ -1719,6 +1729,7 @@ async fn going_back_from_the_credits_still_says_it_was_watched() {
     let alice = server.sign_in_as("Alice", ALICE).await;
     let lease = alice.lease(json!({})).await;
     media.failing_places.store(1, Ordering::Relaxed);
+    server.watched_until_credits(&lease).await;
     alice.at(&lease, 22_000, false).await;
     media.told(3).await;
     alice.at(&lease, 8_500, false).await;
@@ -2015,6 +2026,7 @@ async fn failed_watched_retry_keeps_a_newer_place_from_another_app() {
     let alice = server.sign_in_as("Alice", ALICE).await;
     let lease = alice.lease(json!({})).await;
     media.failing_places.store(1, Ordering::Relaxed);
+    server.watched_until_credits(&lease).await;
     alice.at(&lease, 22_000, false).await;
     let told = media.told(3).await;
     let (_, lost) = told
@@ -2147,6 +2159,7 @@ async fn paused_close_during_watched_retry_keeps_newer_place_and_marks_played() 
     let alice = server.sign_in_as("Alice", ALICE).await;
     let lease = alice.lease(json!({})).await;
     media.failing_places.store(1, Ordering::Relaxed);
+    server.watched_until_credits(&lease).await;
     alice.at(&lease, 22_000, true).await;
     media.told(3).await;
     let newer = "2099-01-01T00:00:01Z";
