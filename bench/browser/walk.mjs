@@ -46,12 +46,16 @@ async function seed(run) {
 }
 
 /** Everything on screen that can be tapped and is too low to hit, or too narrow. */
-export const tooLow = (page, inside) => page.evaluate((selector) => [...document.querySelectorAll(selector)]
-  .flatMap((part) => [...part.querySelectorAll('a, button, input, select, textarea, [role=button]')])
-  .filter((element) => element.checkVisibility({ visibilityProperty: true }))
-  .map((element) => ({ element, box: element.getBoundingClientRect() }))
-  .filter(({ element, box }) => box.height < 44 || (box.width < 44 && element.matches('a, button')))
-  .map(({ element, box }) => `${element.getAttribute('aria-label') || element.name || element.textContent}: ${box.width} x ${box.height}`), inside)
+export const tooLow = (page, inside) => page.evaluate(async (selector) => {
+  const parts = [...document.querySelectorAll(selector)]
+  // One that still slides in has a height that is off by a rounding error.
+  await Promise.allSettled(parts.flatMap((part) => part.getAnimations()).map((moving) => moving.finished))
+  return parts.flatMap((part) => [...part.querySelectorAll('a, button, input, select, textarea, [role=button]')])
+    .filter((element) => element.checkVisibility({ visibilityProperty: true }))
+    .map((element) => ({ element, box: element.getBoundingClientRect() }))
+    .filter(({ element, box }) => box.height < 44 || (box.width < 44 && element.matches('a, button')))
+    .map(({ element, box }) => `${element.getAttribute('aria-label') || element.name || element.textContent}: ${box.width} x ${box.height}`)
+}, inside)
 
 /** Every button on screen that says nothing to somebody who cannot see it. */
 const unnamed = (page) => page.evaluate(() => [...document.querySelectorAll('.app-shell :is(a, button)')]
