@@ -540,9 +540,10 @@ pub async fn sync_connect(
         let answer = app
             .ask_diary(Method::POST, "connect", &session.user_id, sign_in)
             .await?;
-        let is_on = answer.body["connected"] == true && answer.body["autoLog"] != false;
-        if answer.status.is_success() && is_on {
-            app.send_failed_entries(session.user_id).await?;
+        let connected = answer.body["connected"] == true;
+        let auto_on = answer.body["autoLog"] != false;
+        if answer.status.is_success() && connected {
+            app.send_failed_entries(session.user_id, auto_on).await?;
         }
         Ok(relay(answer))
     })
@@ -617,7 +618,8 @@ impl App {
                     // Its copy is still there, so this is no time to say it is done.
                     return Synced::Failed(NOT_CONNECTED.into());
                 }
-                if !connected && wanted {
+                let signed_out = matches!(status["status"].as_str(), Some("expired" | "reconnect"));
+                if !connected && (wanted || (signed_out && auto)) {
                     return Synced::Failed(NOT_SENT.into());
                 }
                 if !connected || !auto {

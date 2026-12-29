@@ -635,7 +635,7 @@ async fn films_that_failed_are_sent_once_somebody_connects_again() {
             entry["remoteError"],
             "Reconnect Letterboxd to keep syncing."
         );
-        // One they took out, one that is there already and one of somebody else.
+        // One they took out, one already-synced film with a failed edit, and one of somebody else.
         world.run(
             "INSERT INTO diary_entries (id, user_id, tmdb_id, title, watched_date, remote_status,
                remote_error, remote_entry_id, undone_at, created_at, updated_at)
@@ -649,11 +649,23 @@ async fn films_that_failed_are_sent_once_somebody_connects_again() {
         let wrong = json!({ "ok": false, "message": "Wrong password." });
         world.stand.answer(CONNECT, 400, wrong);
         assert_eq!(ada.post(path, sign_in.clone()).await.0, 400);
-        // Connected, but they send films by hand.
+        // Connected, but they send new films by hand: only the failed edit to an already-synced film goes.
+        let sent_edit = json!({ "ok": true, "remoteEntryId": "far-9" });
+        world.stand.answer(SYNC, 200, sent_edit);
         let by_hand = json!({ "ok": true, "connected": true, "autoLog": false });
         world.stand.answer(CONNECT, 200, by_hand);
         assert_eq!(ada.post(path, sign_in.clone()).await.0, 200);
-        assert_eq!(world.one::<i64>(WAITING), 0);
+        until(
+            &world,
+            "SELECT remote_status = 'synced' FROM diary_entries WHERE id = 'there'",
+        )
+        .await;
+        // The brand-new failed film still waited because autoLog is false.
+        assert_eq!(
+            world
+                .one::<i64>("SELECT remote_status = 'failed' FROM diary_entries WHERE tmdb_id = 1"),
+            1
+        );
 
         let sent = json!({ "ok": true, "remoteEntryId": "far-1" });
         world.stand.answer(SYNC, 200, sent);
@@ -666,15 +678,113 @@ async fn films_that_failed_are_sent_once_somebody_connects_again() {
             "SELECT remote_status = 'synced' FROM diary_entries WHERE tmdb_id = 1",
         )
         .await;
-        let entry = ada.ok("/api/diary").await["entries"][0].clone();
+        let entry = ada.ok("/api/diary").await["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["tmdbId"] == 1)
+            .unwrap()
+            .clone();
         assert_eq!(
             (&entry["remoteStatus"], &entry["remoteError"]),
             (&json!("synced"), &json!(null))
         );
         assert_eq!(world.stand.calls_to(SYNC).len(), calls + 1);
         let others = "SELECT COUNT(*) FROM diary_entries
-            WHERE tmdb_id = 2 AND remote_status = 'failed' AND remote_error = 'No.'";
-        assert_eq!(world.one::<i64>(others), 3);
+            WHERE id IN ('undone', 'bens') AND remote_status = 'failed' AND remote_error = 'No.'";
+        assert_eq!(world.one::<i64>(others), 2);
+    }
+}
+
+#[tokio::test]
+async fn films_logged_or_edited_while_letterboxd_is_expired_stay_failed_and_send_on_reconnect() {
+    for expired_status in ["expired", "reconnect"] {
+        let world = synced().await;
+        let [_, ada, _] = world.people().await;
+        // First, sync one existing film so it has a remote_entry_id.
+        world.stand.answer(
+            STATUS,
+            200,
+            json!({ "connected": true, "status": "connected", "autoLog": true }),
+        );
+        world.stand.answer(
+            SYNC,
+            200,
+            json!({ "ok": true, "remoteEntryId": "far-existing" }),
+        );
+        world.work();
+        let (_, created) = ada
+            .post("/api/diary", json!({ "tmdbId": 10, "title": "First Film" }))
+            .await;
+        let existing_id = created["entry"]["id"].as_str().unwrap().to_owned();
+        until(
+            &world,
+            "SELECT remote_status = 'synced' FROM diary_entries WHERE tmdb_id = 10",
+        )
+        .await;
+
+        // Now Letterboxd involuntarily expires the connection (status = expired | reconnect, connected = false, autoLog = true).
+        world.stand.answer(
+            STATUS,
+            200,
+            json!({ "connected": false, "status": expired_status, "autoLog": true }),
+        );
+        // 1. Editing the already-synced film while expired must fail cleanly (never silently drop to local).
+        let (patch_status, _) = ada
+            .patch(
+                &format!("/api/diary/{existing_id}"),
+                json!({ "rating": 4.5 }),
+            )
+            .await;
+        assert_eq!(patch_status, 200);
+        until(
+            &world,
+            "SELECT remote_status = 'failed' FROM diary_entries WHERE tmdb_id = 10",
+        )
+        .await;
+
+        // 2. Logging a second film while expired must also fail cleanly (never silently drop to local).
+        let (post_status, _) = ada
+            .post(
+                "/api/diary",
+                json!({ "tmdbId": 11, "title": "Second Film" }),
+            )
+            .await;
+        assert_eq!(post_status, 201);
+        until(
+            &world,
+            "SELECT remote_status = 'failed' FROM diary_entries WHERE tmdb_id = 11",
+        )
+        .await;
+
+        // Reconnect: BOTH the failed edit (tmdb_id = 10) and the failed new entry (tmdb_id = 11) must sync!
+        world.stand.answer(
+            STATUS,
+            200,
+            json!({ "connected": true, "status": "connected", "autoLog": true }),
+        );
+        world.stand.answer(
+            SYNC,
+            200,
+            json!({ "ok": true, "remoteEntryId": "far-reconnected" }),
+        );
+        world.stand.answer(
+            CONNECT,
+            200,
+            json!({ "ok": true, "connected": true, "status": "connected", "autoLog": true }),
+        );
+        let (conn_status, _) = ada
+            .post(
+                "/api/letterboxd/connect",
+                json!({ "username": "ada", "password": "secret" }),
+            )
+            .await;
+        assert_eq!(conn_status, 200);
+        until(
+            &world,
+            "SELECT COUNT(*) = 2 FROM diary_entries WHERE tmdb_id IN (10, 11) AND remote_status = 'synced' AND remote_error IS NULL",
+        )
+        .await;
     }
 }
 

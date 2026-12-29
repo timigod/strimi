@@ -231,15 +231,19 @@ impl App {
     /// Has everything sent that failed before, now that somebody has connected
     /// their other diary again. The bridge remembers what it never got an
     /// answer to, so nothing is written down twice over there.
-    pub async fn send_failed_entries(&self, user_id: String) -> Result<()> {
+    pub async fn send_failed_entries(&self, user_id: String, auto_on: bool) -> Result<()> {
         self.db
             .write(move |db| {
-                const FAILED: &str = "user_id = ?1 AND undone_at IS NULL
-                  AND remote_status = 'failed' AND remote_entry_id IS NULL";
+                let filter = if auto_on {
+                    "user_id = ?1 AND undone_at IS NULL AND remote_status = 'failed'"
+                } else {
+                    "user_id = ?1 AND undone_at IS NULL AND remote_status = 'failed'
+                     AND remote_entry_id IS NOT NULL"
+                };
                 db.execute(
                     &format!(
                         "INSERT INTO diary_syncs (entry_id, next_attempt_at)
-                         SELECT id, ?2 FROM diary_entries WHERE {FAILED}
+                         SELECT id, ?2 FROM diary_entries WHERE {filter}
                          ON CONFLICT (entry_id) DO UPDATE SET revision = revision + 1,
                            attempts = 0, next_attempt_at = excluded.next_attempt_at"
                     ),
@@ -248,7 +252,7 @@ impl App {
                 db.execute(
                     &format!(
                         "UPDATE diary_entries SET remote_status = 'pending', remote_error = NULL
-                         WHERE {FAILED}"
+                         WHERE {filter}"
                     ),
                     [user_id],
                 )?;
