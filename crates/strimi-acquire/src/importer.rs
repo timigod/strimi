@@ -195,6 +195,8 @@ impl Contents {
 #[derive(Default, Serialize, Deserialize)]
 pub(crate) struct Manifest {
     pub result: ImportResult,
+    #[serde(default)]
+    title_id: Option<i64>,
     pub sources: Vec<Source>,
     pub installed: Vec<Source>,
     #[serde(default)]
@@ -258,6 +260,36 @@ impl Manifest {
         self.discard_staging()
     }
 }
+// A held episode can resume after another job installed the show NFO.
+// Check both the legacy spelling and the uniqueid that this importer writes.
+fn reuse_shared(dest: &Path, m: &fs::Metadata, expected: Option<i64>) -> Result<bool> {
+    if !matches!(
+        dest.file_name().and_then(|n| n.to_str()),
+        Some("tvshow.nfo" | "movie.nfo")
+    ) {
+        return Ok(false);
+    }
+    let conflict = || Error::refused("library", "conflicting shared metadata");
+    if !m.is_file() || m.len() > 4 * MIB {
+        return Err(conflict());
+    }
+    let text = fs::read_to_string(dest)?;
+    let doc = roxmltree::Document::parse(&text).map_err(|_| conflict())?;
+    for node in doc.root_element().children().filter(|n| {
+        n.has_tag_name("tmdbid")
+            || n.has_tag_name("uniqueid") && n.attribute("type") == Some("tmdb")
+    }) {
+        if let (Some(id), Some(found)) = (
+            expected,
+            node.text().and_then(|s| s.trim().parse::<i64>().ok()),
+        ) && found != id
+        {
+            return Err(conflict());
+        }
+    }
+    Ok(true)
+}
+
 pub(crate) struct Batch {
     pub manifest: Manifest,
     staged: Vec<(tempfile::TempDir, PathBuf)>,
@@ -278,7 +310,10 @@ impl Batch {
                 return Err(invalid());
             }
             match fs::symlink_metadata(&dest) {
-                Ok(m) if data.matches(&dest, &m)? => {
+                Ok(m)
+                    if reuse_shared(&dest, &m, manifest.title_id)?
+                        || data.matches(&dest, &m)? =>
+                {
                     manifest.installed.push(Source::inspect(&dest)?)
                 }
                 Ok(_) => return Err(invalid()),
@@ -329,7 +364,41 @@ pub(crate) fn is_video(path: &Path) -> bool {
         .and_then(|s| s.to_str())
         .is_some_and(|s| VIDEO_EXTENSIONS.contains(&s.to_ascii_lowercase().as_str()))
 }
-fn scan(path: &Path, files: &mut Vec<(PathBuf, u64)>) -> Result<()> {
+pub(crate) fn check_companion(path: &Path) -> Result<()> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let ext = name
+        .trim_end_matches([' ', '.'])
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase());
+    if matches!(
+        ext.as_deref(),
+        Some(
+            "exe"
+                | "lnk"
+                | "scr"
+                | "bat"
+                | "cmd"
+                | "com"
+                | "msi"
+                | "ps1"
+                | "vbs"
+                | "js"
+                | "hta"
+                | "jar"
+                | "apk"
+                | "rar"
+                | "r00"
+                | "zip"
+                | "7z"
+                | "iso"
+        )
+    ) {
+        return Err(Error::NotImportable("suspect companion file".into()));
+    }
+    Ok(())
+}
+
+fn scan(path: &Path, files: &mut Vec<(PathBuf, u64)>, sample: bool) -> Result<()> {
     let meta = fs::symlink_metadata(path)?;
     if meta.is_symlink() {
         return Err(Error::UnsafePath(path.display().to_string()));
@@ -338,15 +407,16 @@ fn scan(path: &Path, files: &mut Vec<(PathBuf, u64)>) -> Result<()> {
         .file_name()
         .and_then(|s| s.to_str())
         .ok_or_else(invalid)?;
-    if parser::is_sample(name) {
-        return Ok(());
-    }
+    let sample = sample || parser::is_sample(name);
     if meta.is_dir() {
         for child in fs::read_dir(path)? {
-            scan(&child?.path(), files)?
+            scan(&child?.path(), files, sample)?
         }
-    } else if meta.is_file() && meta.len() > 0 && is_video(path) {
-        files.push((path.to_owned(), meta.len()))
+    } else {
+        check_companion(path)?;
+        if !sample && meta.is_file() && meta.len() > 0 && is_video(path) {
+            files.push((path.to_owned(), meta.len()))
+        }
     }
     Ok(())
 }
@@ -409,7 +479,7 @@ pub(crate) fn prepare(
     }
     let folder = root.join(&title);
     let mut files = vec![];
-    scan(job, &mut files)?;
+    scan(job, &mut files, false)?;
     if let Some(limit) = budget
         && files
             .iter()
@@ -432,7 +502,6 @@ pub(crate) fn prepare(
             .file_name()
             .and_then(|s| s.to_str())
             .ok_or_else(invalid)?;
-        crate::media::validate(&path)?;
         let parsed = parser::parse(name);
         let mut check = target.clone();
         if let Wanted::Season { season, episodes } = &target.wanted {
@@ -459,6 +528,7 @@ pub(crate) fn prepare(
         let keys = matches_target(&parsed, &ProviderIds::default(), &check)
             .map_err(|_| invalid())?
             .episodes;
+        crate::media::validate(&path, target, keys.len().max(1))?;
         if keys.iter().any(|k| !seen.insert(*k)) {
             return Err(invalid());
         }
@@ -538,7 +608,10 @@ pub(crate) fn prepare(
     }
     directory(root)?;
     directory(&folder)?;
-    let mut manifest = Manifest::default();
+    let mut manifest = Manifest {
+        title_id: target.ids.tmdb,
+        ..Default::default()
+    };
     let mut outputs = Vec::new();
     for (src, file, episode_xml) in work {
         directory(file.path.parent().ok_or_else(invalid)?)?;

@@ -197,11 +197,39 @@ pub fn plan_retention(
     plan.bytes_to_free = usage
         .used_bytes
         .saturating_sub((usage.total_bytes as f64 * cfg.low_pct) as u64);
+    // A finished early season is an entry point for the next viewer.
+    // Preserve it if a later season must stay. Otherwise retire finished
+    // seasons from the end, even if the first one was watched years ago.
+    let mut protected = BTreeMap::<i64, u32>::new();
+    for i in items.iter().filter(|i| i.media_type == MediaType::Tv) {
+        if rank(i, now, cfg).is_none()
+            || (!i.files.is_empty() && i.files.iter().any(|f| f.reclaimable() == 0))
+        {
+            let highest = protected.entry(i.tmdb_id).or_default();
+            *highest = (*highest).max(i.season_number);
+        }
+    }
     let mut ranked: Vec<_> = items
         .iter()
+        .filter(|i| {
+            i.media_type != MediaType::Tv
+                || protected
+                    .get(&i.tmdb_id)
+                    .is_none_or(|sn| *sn <= i.season_number)
+        })
         .filter_map(|i| Some((rank(i, now, cfg)?, i)))
         .collect();
-    ranked.sort_by_key(|(r, i)| (*r, i.media_type, i.tmdb_id, i.season_number));
+    ranked.sort_by_key(|(r, i)| {
+        let later_first = if r.tier == 1 { i.season_number } else { 0 };
+        (
+            r.tier,
+            std::cmp::Reverse(later_first),
+            *r,
+            i.media_type,
+            i.tmdb_id,
+            i.season_number,
+        )
+    });
     let mut inodes = BTreeSet::new();
     for (r, i) in ranked {
         // Abstract estimates (no paths) are not executable, see preflight.

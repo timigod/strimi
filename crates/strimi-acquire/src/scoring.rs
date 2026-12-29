@@ -64,6 +64,9 @@ pub fn quality_profile(seasons: &[SeasonSize]) -> QualityProfile {
 /// that is not in the map could be any episode, so it is refused.
 #[derive(Debug, Clone, Default)]
 pub struct EpisodeMap {
+    // Catalogue hints travel with the mapping when a search narrows the target.
+    pub(crate) runtime_seconds: Option<u32>,
+    pub(crate) silent: bool,
     native: BTreeSet<EpisodeKey>,
     absolute: BTreeMap<u32, EpisodeKey>,
     /// Seasons as another catalogue splits them, such as TVDB or an episode group.
@@ -256,6 +259,20 @@ pub struct Target {
     pub profile: QualityProfile,
     pub wanted: Wanted,
     pub episode_map: EpisodeMap,
+}
+
+impl Target {
+    /// Expected duration of a film or one episode. Zero means unknown.
+    pub fn with_runtime_seconds(mut self, seconds: u32) -> Self {
+        self.episode_map.runtime_seconds = (seconds > 0).then_some(seconds);
+        self
+    }
+
+    /// Only the catalogue can opt a known silent work out of audio checks.
+    pub fn with_silent(mut self, silent: bool) -> Self {
+        self.episode_map.silent = silent;
+        self
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]

@@ -1,0 +1,824 @@
+//! Real scheduler, SQLite journals and filesystem with a fake clock and a
+//! loopback downloader. The short container fixtures need no external tools.
+use axum::{Router, http::Uri};
+use rusqlite::{Connection, params};
+use serde_json::json;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering::SeqCst},
+    },
+};
+use strimi_acquire::{
+    AcquireConfig, AcquireEngine, Error, Result,
+    config::{MediaRoots, RetentionConfig},
+    engine::{CatalogueTitle, Library, Metadata},
+    importer::{ImportedFile, Sidecars, import_completed},
+    retention::{DiskUsage, RetentionItem, plan_retention},
+    scoring::{EpisodeMap, Target, Wanted},
+    types::{BoxFuture, DAY, MediaType, ProviderIds},
+};
+use tempfile::{TempDir, tempdir};
+
+const VIDEO: &[u8] = include_bytes!("data/video.mkv");
+const MP4: &[u8] = include_bytes!("data/video.mp4");
+const NOW: i64 = 100 * DAY;
+
+fn target(wanted: Wanted) -> Target {
+    Target {
+        ids: ProviderIds::tmdb(10),
+        title: "River".into(),
+        aliases: vec![],
+        year: Some(2020),
+        country: None,
+        original_language: Some("en".into()),
+        is_anime: false,
+        profile: Default::default(),
+        wanted,
+        episode_map: EpisodeMap::new([(1, 1), (1, 2), (1, 3), (2, 1)]),
+    }
+}
+
+struct Catalog;
+impl Metadata for Catalog {
+    fn lookup(&self, _: MediaType, _: i64) -> BoxFuture<'_, Result<CatalogueTitle>> {
+        Box::pin(async {
+            Ok(CatalogueTitle {
+                target: target(Wanted::Movie),
+                details: Sidecars::default(),
+                air_times: [((1, 1), 1), ((1, 2), 2), ((1, 3), 3), ((2, 1), 4)].into(),
+                anime_ids: Default::default(),
+            })
+        })
+    }
+}
+
+#[derive(Default)]
+struct State {
+    indexed: AtomicBool,
+    complete: AtomicBool,
+    percent: AtomicUsize,
+    scans: AtomicUsize,
+    deletes: AtomicUsize,
+    unavailable: AtomicBool,
+    refuse_cleanup: AtomicBool,
+    first_downloads: AtomicUsize,
+    retry_file: AtomicBool,
+}
+struct Shelf(Arc<State>);
+impl Library for Shelf {
+    fn streaming(&self) -> BoxFuture<'_, Result<bool>> {
+        Box::pin(async move {
+            if self.0.unavailable.load(SeqCst) {
+                return Err(Error::Internal("offline".into()));
+            }
+            Ok(false)
+        })
+    }
+    fn refresh(&self, _: MediaType, _: i64) -> BoxFuture<'_, Result<()>> {
+        self.0.scans.fetch_add(1, SeqCst);
+        Box::pin(async { Ok(()) })
+    }
+    fn indexed<'a>(
+        &'a self,
+        _: MediaType,
+        _: i64,
+        _: u32,
+        files: &'a [ImportedFile],
+    ) -> BoxFuture<'a, Result<bool>> {
+        Box::pin(async move {
+            Ok(self.0.indexed.load(SeqCst) && files.iter().all(|f| f.path.is_file()))
+        })
+    }
+}
+
+struct Rig {
+    dir: TempDir,
+    state: Arc<State>,
+    now: Arc<AtomicI64>,
+    cfg: AcquireConfig,
+}
+type Engine = AcquireEngine<Catalog, Shelf>;
+
+impl Rig {
+    async fn new() -> Self {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let job = root.join("done/job");
+        fs::create_dir_all(&job).unwrap();
+        let state = Arc::new(State::default());
+        let service = state.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let url = base.clone();
+        let app = Router::new().route("/file", axum::routing::get(|| async { VIDEO })).fallback(move |uri: Uri| {
+            let state = service.clone();
+            let job = job.clone();
+            let url = url.clone();
+            async move {
+                let q = url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
+                    .into_owned().collect::<std::collections::BTreeMap<_,_>>();
+                if uri.path() == "/torrents/mylist" {
+                    return json!({"success":true,"data":[{"id":7,"download_finished":true,"files":[
+                        {"id":1,"name":"River.S01E01.mkv","size":VIDEO.len()},
+                        {"id":2,"name":"River.S01E02.mkv","size":VIDEO.len()}
+                    ]}]}).to_string();
+                }
+                if uri.path() == "/torrents/requestdl" {
+                    if q["file_id"] == "1" {
+                        state.first_downloads.fetch_add(1,SeqCst);
+                    } else if state.retry_file.load(SeqCst) {
+                        return json!({"success":false,"error":"busy"}).to_string();
+                    }
+                    return json!({"success":true,"data":format!("{url}/file")}).to_string();
+                }
+                if uri.path() == "/torrents/controltorrent" {
+                    return json!({"success":true,"data":null}).to_string();
+                }
+                if uri.path() == "/feed" {
+                    let ep = q.get("ep");
+                    let title = ep.map_or_else(|| "River.2020".to_owned(), |e| format!("River.S01E{e:0>2}"));
+                    return format!("<rss><channel><item><title>{title}.1080p.WEB-DL.x264</title><guid>{title}</guid><enclosure url='{url}/nzb' length='1073741824'/></item></channel></rss>");
+                }
+                if q.get("name").is_some_and(|s| s == "delete") {
+                    if q["mode"] == "history" && q["value"] == "pack" && q["del_files"] == "1" {
+                        if state.refuse_cleanup.load(SeqCst) {
+                            return json!({"status":false,"error":"busy"}).to_string();
+                        }
+                        fs::remove_dir_all(&job).unwrap();
+                        state.deletes.fetch_add(1, SeqCst);
+                    }
+                    return json!({"status":true}).to_string();
+                }
+                let done = state.complete.load(SeqCst);
+                match q["mode"].as_str() {
+                    "queue" => json!({"queue":{"slots":[{"nzo_id":"pack","status":"Downloading","percentage":state.percent.load(SeqCst)},{"nzo_id":"fresh","status":"Downloading"}]}}),
+                    "history" if done => json!({"history":{"slots":[{"nzo_id":"pack","status":"Completed","storage":job}]}}),
+                    "history" => json!({"history":{"slots":[]}}),
+                    "addurl" => json!({"status":true,"nzo_ids":["fresh"]}),
+                    _ => json!({"status":true}),
+                }.to_string()
+            }
+        });
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let cfg = AcquireConfig::from_json(&json!({
+            "roots":{"movies_dir":root.join("movies"),"tv_dir":root.join("tv"),"staging_dir":root.join("stage")},
+            "feeds":[{"id":"a","name":"A","protocol":"newznab","url":format!("{base}/feed")}],
+            "sabnzbd":{"url":base,"api_key":"test","complete_dir":root.join("done"),"min_free_gib":0},
+            "debrid":{"provider":"torbox","url":base,"api_key":"test","download_dir":root.join("cloud")}
+        }).to_string()).unwrap();
+        Self {
+            dir,
+            state,
+            now: Arc::new(AtomicI64::new(NOW)),
+            cfg,
+        }
+    }
+    fn open(&self) -> Engine {
+        let clock = self.now.clone();
+        AcquireEngine::with_clock(
+            Connection::open(self.dir.path().join("db")).unwrap(),
+            self.cfg.clone(),
+            Catalog,
+            Shelf(self.state.clone()),
+            Arc::new(move || clock.load(SeqCst)),
+        )
+        .unwrap()
+    }
+    fn job(&self) -> PathBuf {
+        self.dir.path().join("done/job")
+    }
+    async fn pack(&self) -> Engine {
+        let mut engine = self.open();
+        engine.request_tv(10, &[1], "viewer").await.unwrap();
+        engine.connection().execute("INSERT INTO acquire_transfers(media_type,tmdb_id,season_number,release_guid,release_title,feed_id,backend,remote_id,status,created_at,updated_at,episodes,budget)
+            VALUES('tv',10,1,'pack-guid','River.S01.1080p.WEB-DL','a','sabnzbd','pack','queued',?1,?1,'[1,2,3]',1048576)",[NOW]).unwrap();
+        drop(engine);
+        self.open()
+    }
+}
+fn scalar<T: rusqlite::types::FromSql>(engine: &Engine, sql: &str) -> T {
+    engine
+        .connection()
+        .query_row(sql, [], |r| r.get(0))
+        .unwrap()
+}
+fn status(engine: &Engine) -> String {
+    scalar(
+        engine,
+        "SELECT status FROM acquire_transfers WHERE remote_id='pack'",
+    )
+}
+
+#[tokio::test]
+async fn v03_one_broken_pack_does_not_starve_healthy_movie() {
+    let r = Rig::new().await;
+    let mut engine = r.pack().await;
+    r.state.percent.store(46, SeqCst);
+    engine.tick().await.unwrap();
+    engine.request_movie(10, "friend").await.unwrap();
+    for elapsed in [300, 600, 840, 899] {
+        r.now.store(NOW + elapsed, SeqCst);
+        assert_eq!(engine.tick().await.unwrap().submitted, 0);
+        assert_eq!(status(&engine), "downloading");
+    }
+    assert_eq!(
+        scalar::<i64>(&engine, "SELECT last_progress_at FROM acquire_transfers"),
+        NOW
+    );
+    drop(engine);
+    let mut engine = r.open();
+    r.now.store(NOW + 901, SeqCst);
+    assert_eq!(engine.tick().await.unwrap().submitted, 1);
+    assert_eq!(status(&engine), "stalled");
+    assert_eq!(
+        scalar::<i64>(
+            &engine,
+            "SELECT count(*) FROM acquire_reservations WHERE job=1 AND bytes>0"
+        ),
+        1
+    );
+    r.state.percent.store(50, SeqCst);
+    engine.tick().await.unwrap();
+    assert_eq!(status(&engine), "stalled");
+    r.now.fetch_add(31, SeqCst);
+    engine.tick().await.unwrap();
+    assert_eq!(status(&engine), "downloading");
+    assert_eq!(
+        scalar::<f64>(
+            &engine,
+            "SELECT last_fraction FROM acquire_transfers WHERE id=1"
+        ),
+        0.5
+    );
+}
+
+#[tokio::test]
+async fn v04_verifying_index_mismatch_parks_and_keeps_queue_moving() {
+    let r = Rig::new().await;
+    let mut engine = r.pack().await;
+    let src = r.job().join("River.S01E01.mkv");
+    fs::write(&src, VIDEO).unwrap();
+    r.state.complete.store(true, SeqCst);
+    engine.tick().await.unwrap();
+    assert_eq!(status(&engine), "verifying");
+    for elapsed in [1, 10, 30, 31, 45, 90] {
+        r.now.store(NOW + elapsed, SeqCst);
+        engine.tick().await.unwrap();
+    }
+    assert_eq!(r.state.scans.load(SeqCst), 3);
+    engine.request_movie(10, "friend").await.unwrap();
+    r.now.store(NOW + 901, SeqCst);
+    assert_eq!(engine.tick().await.unwrap().submitted, 1);
+    assert_eq!(status(&engine), "mismatch");
+    assert!(src.exists());
+    assert_eq!(
+        scalar::<i64>(
+            &engine,
+            "SELECT count(*) FROM acquire_imports JOIN acquire_reservations USING(job)"
+        ),
+        1
+    );
+    drop(engine);
+    let mut engine = r.open();
+    r.state.indexed.store(true, SeqCst);
+    assert_eq!(engine.tick().await.unwrap().imported, 0);
+    r.now.fetch_add(301, SeqCst);
+    assert_eq!(engine.tick().await.unwrap().imported, 1);
+    assert!(!src.exists());
+    assert_eq!(status(&engine), "completed");
+    assert_eq!(r.state.deletes.load(SeqCst), 0);
+}
+
+fn roots(root: &Path) -> MediaRoots {
+    MediaRoots {
+        movies_dir: root.join("movies"),
+        tv_dir: root.join("tv"),
+        staging_dir: root.join("stage"),
+    }
+}
+fn movie(bytes: &[u8], ext: &str, target: Target) -> Result<()> {
+    let d = tempdir().unwrap();
+    let path = d.path().join(format!("River.2020.{ext}"));
+    fs::write(&path, bytes).unwrap();
+    import_completed(
+        &roots(d.path()),
+        d.path(),
+        &path,
+        &target,
+        &Sidecars::default(),
+    )
+    .map(|_| ())
+}
+fn replace_tag(bytes: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
+    let mut data = bytes.to_vec();
+    let pos = data.windows(from.len()).position(|s| s == from).unwrap();
+    data[pos..pos + from.len()].copy_from_slice(to);
+    data
+}
+
+#[test]
+fn v05_silent_video_only_and_truncated_media_rejected() {
+    let silent = include_bytes!("data/silent.mkv");
+    let film = target(Wanted::Movie);
+    assert!(
+        matches!(movie(silent,"mkv",film.clone()),Err(Error::NotImportable(s)) if s=="missing audio")
+    );
+    movie(silent, "mkv", film.clone().with_silent(true)).unwrap();
+    for (data, ext) in [(VIDEO, "mkv"), (MP4, "mp4")] {
+        movie(data, ext, film.clone()).unwrap();
+        assert!(movie(&data[..data.len() / 2], ext, film.clone()).is_err());
+        assert!(
+            matches!(movie(data,ext,film.clone().with_runtime_seconds(3120)),Err(Error::NotImportable(s)) if s=="unexpected runtime")
+        );
+    }
+    let unknown_size = replace_tag(
+        VIDEO,
+        &VIDEO[40..52],
+        b"\x18\x53\x80\x67\x01\xff\xff\xff\xff\xff\xff\xff",
+    );
+    assert!(movie(&unknown_size[..1500], "mkv", film.clone()).is_err());
+    let no_duration = replace_tag(VIDEO, b"\x44\x89\x88", b"\x44\x88\x88");
+    movie(&no_duration, "mkv", film.clone()).unwrap();
+    assert!(movie(&no_duration, "mkv", film.with_runtime_seconds(600)).is_err());
+}
+
+#[test]
+fn v06_unlabelled_foreign_only_audio_rejected_while_dual_audio_and_english_pass() {
+    let film = target(Wanted::Movie);
+    let pol = replace_tag(VIDEO, b"eng", b"pol");
+    let rus = replace_tag(VIDEO, b"eng", b"rus");
+    let ietf = replace_tag(&pol, b"\x22\xb5\x9c\x83pol", b"\x22\xb5\x9d\x83pol");
+    let packed = |s: &[u8; 3]| {
+        s.iter()
+            .fold(0u16, |n, c| (n << 5) + u16::from(c - 96))
+            .to_be_bytes()
+    };
+    let mp4 = replace_tag(MP4, &packed(b"eng"), &packed(b"pol"));
+    for (data, ext) in [(&pol, "mkv"), (&rus, "mkv"), (&ietf, "mkv"), (&mp4, "mp4")] {
+        assert!(
+            matches!(movie(data,ext,film.clone()),Err(Error::NotImportable(s)) if s=="missing target language")
+        );
+    }
+    let und = replace_tag(VIDEO, b"eng", b"und");
+    for data in [
+        VIDEO,
+        &und,
+        include_bytes!("data/dual.mkv"),
+        include_bytes!("data/subtitled.mkv"),
+    ] {
+        movie(data, "mkv", film.clone()).unwrap();
+    }
+    let mut foreign = film;
+    foreign.original_language = Some("pl".into());
+    movie(&pol, "mkv", foreign).unwrap();
+}
+
+#[tokio::test]
+async fn v07_changed_series_synopsis_never_blocks_subsequent_episodes() {
+    let r = Rig::new().await;
+    let mut engine = r.pack().await;
+    let root = r.dir.path().join("done");
+    let first = root.join("River.S01E01.mkv");
+    fs::write(&first, VIDEO).unwrap();
+    let mut meta = Sidecars::default();
+    meta.title.overview = "Original".into();
+    let series = import_completed(
+        &r.cfg.roots,
+        &root,
+        &first,
+        &target(Wanted::Episode((1, 1))),
+        &meta,
+    )
+    .unwrap();
+    let nfo = series.sidecars.last().unwrap();
+    let original = fs::read(nfo).unwrap();
+    meta.title.overview = "New synopsis".into();
+    let second = root.join("River.S01E02.mkv");
+    fs::write(&second, VIDEO).unwrap();
+    import_completed(
+        &r.cfg.roots,
+        &root,
+        &second,
+        &target(Wanted::Episode((1, 2))),
+        &meta,
+    )
+    .unwrap();
+    assert_eq!(fs::read(nfo).unwrap(), original);
+    let local = "<tvshow><tmdbid>10</tmdbid><plot>Local text</plot></tvshow>";
+    fs::write(nfo, local).unwrap();
+    fs::write(r.job().join("River.S01E03.mkv"), VIDEO).unwrap();
+    fs::write(nfo, local.replace(">10<", ">11<")).unwrap();
+    r.state.complete.store(true, SeqCst);
+    r.state.indexed.store(true, SeqCst);
+    let report = engine.tick().await.unwrap();
+    assert!(
+        matches!(
+            report.errors.as_slice(),
+            [Error::Refused {
+                service: "library",
+                ..
+            }]
+        ),
+        "{report:?}"
+    );
+    assert_eq!(
+        scalar::<i64>(&engine, "SELECT count(*) FROM acquire_blocklist"),
+        0
+    );
+    assert_eq!(r.state.deletes.load(SeqCst), 0);
+    fs::write(nfo, local).unwrap();
+    assert_eq!(engine.tick().await.unwrap().imported, 1);
+    assert_eq!(fs::read_to_string(nfo).unwrap(), local);
+
+    let src = root.join("River.2020.mkv");
+    fs::write(&src, VIDEO).unwrap();
+    let run = |meta| import_completed(&r.cfg.roots, &root, &src, &target(Wanted::Movie), meta);
+    let result = run(&meta).unwrap();
+    let file = &result.sidecars[0];
+    let before = fs::read(file).unwrap();
+    run(&Sidecars::default()).unwrap();
+    assert_eq!(fs::read(file).unwrap(), before);
+}
+
+#[tokio::test]
+async fn v10_replace_one_bad_episode_blocklists_guid_and_preserves_other_episodes() {
+    let r = Rig::new().await;
+    let mut engine = r.pack().await;
+    for n in 1..=3 {
+        fs::write(r.job().join(format!("River.S01E{n:02}.mkv")), VIDEO).unwrap();
+    }
+    r.state.complete.store(true, SeqCst);
+    r.state.indexed.store(true, SeqCst);
+    assert_eq!(engine.tick().await.unwrap().imported, 1);
+    let path: String = scalar(
+        &engine,
+        "SELECT path FROM acquire_files WHERE episode_number=2",
+    );
+    let paths = engine
+        .replace_media(MediaType::Tv, 10, Some(1), Some(2), "bad sync")
+        .unwrap();
+    assert_eq!(paths, [PathBuf::from(path)]);
+    assert!(paths[0].exists());
+    assert_eq!(
+        scalar::<String>(
+            &engine,
+            "SELECT reason FROM acquire_blocklist WHERE release_guid='pack-guid'"
+        ),
+        "bad sync"
+    );
+    assert_eq!(
+        scalar::<i64>(
+            &engine,
+            "SELECT count(*) FROM acquire_files WHERE episode_number IN (1,3)"
+        ),
+        2
+    );
+    assert_eq!(
+        scalar::<i64>(
+            &engine,
+            "SELECT next_search FROM acquire_seasons WHERE status='pending' AND ready_episodes=2"
+        ),
+        NOW
+    );
+    assert_eq!(
+        scalar::<i64>(
+            &engine,
+            "SELECT next_search FROM acquire_titles WHERE status='pending'"
+        ),
+        NOW
+    );
+    assert_eq!(engine.tick().await.unwrap().submitted, 1);
+    assert_eq!(
+        scalar::<i64>(
+            &engine,
+            "SELECT episode_number FROM acquire_transfers WHERE status='queued' AND release_guid!='pack-guid'"
+        ),
+        2
+    );
+}
+
+#[tokio::test]
+async fn replacement_scopes_movie_season_and_combined_files() {
+    let r = Rig::new().await;
+    let mut engine = r.open();
+    engine.request_movie(10, "friend").await.unwrap();
+    engine.request_tv(10, &[1, 2], "viewer").await.unwrap();
+    engine.connection().execute_batch("INSERT INTO acquire_files VALUES
+        ('movie',10,0,0,'film',1),('tv',10,1,1,'double',1),('tv',10,1,2,'double',1),('tv',10,2,1,'later',1);
+        INSERT INTO acquire_transfers(media_type,tmdb_id,season_number,release_guid,release_title,feed_id,backend,remote_id,status,created_at,updated_at,episodes) VALUES
+        ('movie',10,0,'film-guid','Film','a','sabnzbd','film','completed',1,1,'[]'),
+        ('tv',10,1,'both','Both','a','sabnzbd','both','completed',1,1,'[1,2]'),
+        ('tv',10,2,'other','Later','a','sabnzbd','other','completed',1,1,'[1]')").unwrap();
+    assert!(
+        engine
+            .replace_media(MediaType::Tv, 10, None, Some(1), "bad")
+            .is_err()
+    );
+    assert!(
+        engine
+            .replace_media(MediaType::Tv, 10, Some(1), Some(1), "bad")
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        engine
+            .replace_media(MediaType::Movie, 10, None, None, "bad")
+            .unwrap(),
+        [PathBuf::from("film")]
+    );
+    assert_eq!(
+        engine
+            .replace_media(MediaType::Tv, 10, Some(1), None, "bad")
+            .unwrap(),
+        [PathBuf::from("double")]
+    );
+    assert_eq!(
+        scalar::<String>(&engine, "SELECT path FROM acquire_files"),
+        "later"
+    );
+    assert_eq!(
+        scalar::<i64>(
+            &engine,
+            "SELECT count(*) FROM acquire_blocklist WHERE release_guid IN ('both','film-guid')"
+        ),
+        2
+    );
+    assert_eq!(
+        scalar::<i64>(
+            &engine,
+            "SELECT count(*) FROM acquire_blocklist WHERE release_guid='other'"
+        ),
+        0
+    );
+}
+
+#[tokio::test]
+async fn v13_partial_eviction_can_be_rerequested_without_auto_refill_loop() {
+    let r = Rig::new().await;
+    let mut engine = r.open();
+    engine.request_tv(10, &[1], "viewer").await.unwrap();
+    engine.connection().execute_batch("INSERT INTO acquire_files VALUES('tv',10,1,1,'one',1),('tv',10,1,2,'two',1),('tv',10,1,3,'three',1);
+        UPDATE acquire_titles SET status='ready';
+        UPDATE acquire_seasons SET status='ready',ready_episodes=3;
+        INSERT INTO acquire_evictions VALUES('tv',10,1,'two',0)").unwrap();
+    engine
+        .connection()
+        .execute(
+            "INSERT INTO acquire_meta VALUES ('retention_pending',?,1)",
+            params![json!(["tv", 10, 1, "two"]).to_string()],
+        )
+        .unwrap();
+    assert_eq!(engine.tick().await.unwrap().submitted, 0);
+    drop(engine);
+    let mut engine = r.open();
+    r.now.fetch_add(DAY, SeqCst);
+    assert_eq!(engine.tick().await.unwrap().submitted, 0);
+    assert_eq!(
+        scalar::<String>(&engine, "SELECT status FROM acquire_seasons"),
+        "partial"
+    );
+    engine.request_missing_season(10, 1).unwrap();
+    assert_eq!(engine.tick().await.unwrap().submitted, 1);
+    assert_eq!(
+        scalar::<String>(&engine, "SELECT episodes FROM acquire_transfers"),
+        "[2]"
+    );
+    assert_eq!(
+        scalar::<i64>(&engine, "SELECT count(*) FROM acquire_evictions"),
+        0
+    );
+}
+
+#[tokio::test]
+async fn v19_poisoned_bundle_with_exe_lnk_ps1_or_rar_quarantined_and_cleaned() {
+    for ext in [
+        "EXE", "lnk", "ps1", "rar", "scr", "bat", "cmd", "com", "msi", "vbs", "js", "hta", "jar",
+        "apk", "r00", "zip", "7z", "iso",
+    ] {
+        let r = Rig::new().await;
+        let mut engine = r.pack().await;
+        fs::write(r.job().join("River.S01E01.mkv"), VIDEO).unwrap();
+        let nested = r.job().join("Sample/extras");
+        fs::create_dir_all(&nested).unwrap();
+        for name in [
+            "poster.jpg",
+            "cover.png",
+            "info.nfo",
+            "sub.srt",
+            "words.ass",
+            "film.vtt",
+            "readme.txt",
+        ] {
+            fs::write(nested.join(name), b"").unwrap();
+        }
+        fs::write(nested.join(format!("install.{ext}")), b"").unwrap();
+        r.state.complete.store(true, SeqCst);
+        let report = engine.tick().await.unwrap();
+        assert_eq!(report.failed, 1, "{ext}: {report:?}");
+        assert_eq!(
+            scalar::<String>(
+                &engine,
+                "SELECT reason FROM acquire_blocklist WHERE release_guid='pack-guid'"
+            ),
+            "suspect companion file"
+        );
+        assert_eq!(r.state.deletes.load(SeqCst), 1);
+        assert!(!r.job().exists() && !r.cfg.roots.tv_dir.exists());
+        assert_eq!(
+            scalar::<i64>(
+                &engine,
+                "SELECT count(*) FROM acquire_reservations WHERE job=1"
+            ),
+            0
+        );
+        assert_eq!(report.submitted, 1);
+    }
+}
+
+#[test]
+fn v26_retention_avoids_decapitating_season_one_while_later_seasons_remain() {
+    let item = |id, sn| RetentionItem {
+        media_type: MediaType::Tv,
+        tmdb_id: id,
+        season_number: sn,
+        media_root: "/tv".into(),
+        files: vec![],
+        size_bytes: 100,
+        added_at: 1,
+        last_played_at: i64::from(sn) * DAY,
+        started: true,
+        finished: true,
+        first_season: Some(sn == 1),
+        series_started: true,
+        active_seasons: vec![],
+        favorite: false,
+        keep_pinned: false,
+        playing: false,
+        active_intent: false,
+    };
+    let mut items = [item(10, 1), item(10, 2), item(10, 3), item(11, 1)];
+    let plan = |items: &[RetentionItem]| {
+        plan_retention(
+            items,
+            DiskUsage::new(2000, 10).unwrap(),
+            NOW,
+            &RetentionConfig::default(),
+        )
+        .unwrap()
+        .evictions()
+        .iter()
+        .map(|(_, i)| (i.tmdb_id, i.season_number))
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(plan(&items)[..2], [(10, 3), (10, 2)]);
+    items[2].playing = true;
+    assert_eq!(plan(&items), [(11, 1)]);
+}
+
+#[tokio::test]
+async fn tick_health_tracks_reported_and_fatal_errors_and_recovers() {
+    let r = Rig::new().await;
+    let mut engine = r.open();
+    engine.tick().await.unwrap();
+    r.now.fetch_add(1, SeqCst);
+    r.state.unavailable.store(true, SeqCst);
+    assert_eq!(engine.tick().await.unwrap().errors.len(), 1);
+    engine
+        .connection()
+        .execute(
+            "INSERT INTO acquire_meta VALUES ('retention_pending','bad',1)",
+            [],
+        )
+        .unwrap();
+    assert!(engine.tick().await.is_err());
+    let count = "SELECT cast(value AS INTEGER) FROM acquire_meta WHERE key='consecutive_errors'";
+    let success = "SELECT cast(value AS INTEGER) FROM acquire_meta WHERE key='last_success_at'";
+    assert_eq!(scalar::<i64>(&engine, count), 2);
+    assert_eq!(scalar::<i64>(&engine, success), NOW);
+    r.state.unavailable.store(false, SeqCst);
+    engine
+        .connection()
+        .execute("DELETE FROM acquire_meta WHERE key='retention_pending'", [])
+        .unwrap();
+    engine.tick().await.unwrap();
+    assert_eq!(scalar::<i64>(&engine, count), 0);
+    assert_eq!(scalar::<i64>(&engine, success), NOW + 1);
+}
+
+#[tokio::test]
+async fn rejected_sab_cleanup_retries_after_restart_without_following_links() {
+    let r = Rig::new().await;
+    let mut engine = r.pack().await;
+    let outside = r.dir.path().join("outside");
+    fs::write(&outside, b"untouched").unwrap();
+    std::os::unix::fs::symlink(&outside, r.job().join("link")).unwrap();
+    r.state.complete.store(true, SeqCst);
+    r.state.refuse_cleanup.store(true, SeqCst);
+    let report = engine.tick().await.unwrap();
+    assert_eq!(report.failed, 1);
+    assert_eq!(
+        scalar::<i64>(
+            &engine,
+            "SELECT count(*) FROM acquire_transfers JOIN acquire_reservations ON id=job WHERE id=1 AND cleanup=1"
+        ),
+        1
+    );
+    drop(engine);
+    let mut engine = r.open();
+    r.state.refuse_cleanup.store(false, SeqCst);
+    engine.tick().await.unwrap();
+    assert_eq!(r.state.deletes.load(SeqCst), 1);
+    assert_eq!(fs::read(outside).unwrap(), b"untouched");
+    assert_eq!(
+        scalar::<i64>(
+            &engine,
+            "SELECT count(*) FROM acquire_reservations WHERE job=1"
+        ),
+        0
+    );
+}
+
+#[tokio::test]
+async fn repeated_temporary_import_errors_park_without_losing_the_source() {
+    let r = Rig::new().await;
+    let mut engine = r.pack().await;
+    r.state.complete.store(true, SeqCst);
+    let src = r.job().join("River.S01E01.mkv");
+    fs::write(&src, VIDEO).unwrap();
+    for name in [
+        "art.jpg",
+        "poster.png",
+        "file.nfo",
+        "word.srt",
+        "word.ass",
+        "word.vtt",
+        "notes.txt",
+    ] {
+        fs::write(r.job().join(name), b"ok").unwrap();
+    }
+    // A temporarily unavailable completion volume is not a bad release.
+    let offline = r.dir.path().join("offline");
+    fs::rename(r.job(), &offline).unwrap();
+    for elapsed in [0, 450, 901] {
+        r.now.store(NOW + elapsed, SeqCst);
+        assert!(matches!(
+            engine.tick().await.unwrap().errors.as_slice(),
+            [Error::Io(_)]
+        ));
+    }
+    assert_eq!(status(&engine), "stalled");
+    assert_eq!(
+        scalar::<i64>(&engine, "SELECT count(*) FROM acquire_blocklist"),
+        0
+    );
+    fs::rename(&offline, r.job()).unwrap();
+    r.state.indexed.store(true, SeqCst);
+    r.now.fetch_add(31, SeqCst);
+    assert_eq!(engine.tick().await.unwrap().imported, 1);
+    assert_eq!(status(&engine), "completed");
+    assert!(!src.exists());
+}
+
+#[tokio::test]
+async fn stalled_cloud_pack_resumes_from_verified_receipts_after_restart() {
+    let r = Rig::new().await;
+    let engine = r.pack().await;
+    engine
+        .connection()
+        .execute(
+            "UPDATE acquire_transfers SET backend='torbox', remote_id='7'",
+            [],
+        )
+        .unwrap();
+    let key: String = scalar(&engine, "SELECT correlation FROM acquire_transfers");
+    let folder = r.dir.path().join("cloud").join(key);
+    drop(engine);
+    let mut engine = r.open();
+    r.state.retry_file.store(true, SeqCst);
+    let first = engine.tick().await.unwrap();
+    assert!(!first.errors.is_empty(), "{first:?}");
+    assert!(folder.join("1/.sha256").exists());
+    r.now.fetch_add(901, SeqCst);
+    engine.request_movie(10, "friend").await.unwrap();
+    assert_eq!(engine.tick().await.unwrap().submitted, 1);
+    assert_eq!(
+        scalar::<String>(&engine, "SELECT status FROM acquire_transfers WHERE id=1"),
+        "stalled"
+    );
+    drop(engine);
+    let mut engine = r.open();
+    r.state.retry_file.store(false, SeqCst);
+    r.state.indexed.store(true, SeqCst);
+    r.now.fetch_add(31, SeqCst);
+    let report = engine.tick().await.unwrap();
+    assert_eq!(report.imported, 1, "{report:?}");
+    assert_eq!(r.state.first_downloads.load(SeqCst), 1);
+    assert_eq!(
+        scalar::<i64>(&engine, "SELECT count(*) FROM acquire_files"),
+        2
+    );
+    assert!(!folder.exists());
+}

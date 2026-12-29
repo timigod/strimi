@@ -62,6 +62,18 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
             "INTEGER NOT NULL DEFAULT 0",
         ),
         ("acquire_transfers", "hold_started_at", "INTEGER"),
+        ("acquire_transfers", "last_progress_at", "INTEGER"),
+        ("acquire_transfers", "last_fraction", "REAL"),
+        (
+            "acquire_transfers",
+            "retry_at",
+            "INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "acquire_transfers",
+            "retry_delay",
+            "INTEGER NOT NULL DEFAULT 0",
+        ),
         ("acquire_transfers", "bulk", "INTEGER NOT NULL DEFAULT 1"),
         ("acquire_transfers", "cleanup", "INTEGER NOT NULL DEFAULT 0"),
         ("acquire_transfers", "budget", "INTEGER NOT NULL DEFAULT 0"),
@@ -89,6 +101,8 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
             kind TEXT NOT NULL, title INTEGER NOT NULL, season INTEGER NOT NULL, path TEXT NOT NULL,
             removed INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(kind,title,season,path));
         CREATE INDEX IF NOT EXISTS acquire_cleanup ON acquire_transfers(cleanup) WHERE cleanup=1;
+        UPDATE acquire_transfers SET last_progress_at=updated_at
+            WHERE last_progress_at IS NULL AND status IN ('queued','downloading','extracting','verifying','submitting','reconciling');
         UPDATE acquire_transfers SET budget=coalesce(nullif(size_bytes,0),107374182400)
             WHERE budget=0 AND status IN ('queued','downloading','extracting','stopping');
         UPDATE acquire_transfers SET correlation='strimi-'||lower(hex(randomblob(16)))
