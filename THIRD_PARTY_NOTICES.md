@@ -27,9 +27,3 @@ app serves as `/archivo-LICENSE.txt`.
 Titles, artwork and reviews come from TMDB when Strimi is set up to use it:
 
 > This product uses the TMDB API but is not endorsed or certified by TMDB.
-
-## TRaSH Guides
-
-Not used yet. When quality profiles based on the
-[TRaSH Guides](https://github.com/TRaSH-Guides/Guides) are included, their MIT
-licence and copyright notice will be reproduced here.

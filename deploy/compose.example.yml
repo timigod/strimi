@@ -1,0 +1,62 @@
+# Save as compose.yaml beside caddy/Caddyfile. Put the four required values
+# in a private .env file in the same folder. Only Caddy publishes ports.
+services:
+  strimi:
+    image: ghcr.io/timigod/strimi:latest
+    restart: unless-stopped
+    # The image runs as 65532:65532 and owns a fresh /data volume.
+    # To use your own UID:GID, also replace strimi-data with a private
+    # ./data folder owned by that user (mode 700).
+    # user: "1000:1000"
+    environment:
+      STRIMI_PUBLIC_URL: ${STRIMI_PUBLIC_URL:?Set the public HTTPS origin}
+      STRIMI_MEDIA_UPSTREAM_URL: ${STRIMI_MEDIA_UPSTREAM_URL:?Set the media server origin without a path}
+      STRIMI_MEDIA_UPSTREAM_TOKEN: ${STRIMI_MEDIA_UPSTREAM_TOKEN:?Set a media server API key}
+      STRIMI_GATE_SECRET: ${STRIMI_GATE_SECRET:?Generate a shared secret with openssl rand -hex 32}
+      STRIMI_REQUIRE_VIEWER_BINDING: "1"
+      STRIMI_TV_HOST: ${STRIMI_TV_HOST:-}
+      STRIMI_TMDB_API_KEY: ${STRIMI_TMDB_API_KEY:-}
+      # Native requests only. Set a catalog key above and enable both mounts below.
+      # STRIMI_ACQUIRE_CONFIG: /run/secrets/acquire.json
+    volumes:
+      - strimi-data:/data
+      # Playback needs no media mount. Native imports need write access.
+      # Keep the config readable by the Strimi user and the media on one disk.
+      # - ./acquire.json:/run/secrets/acquire.json:ro
+      # - ./media:/media:rw
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    depends_on: [strimi]
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      STRIMI_SITE: ${STRIMI_PUBLIC_URL}
+      STRIMI_APP: strimi:8640
+      STRIMI_MEDIA: ${STRIMI_MEDIA_UPSTREAM_URL}
+      STRIMI_GATE_SECRET: ${STRIMI_GATE_SECRET}
+    volumes:
+      - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+
+  # Optional. Set STRIMI_MEDIA_UPSTREAM_URL=http://media:8096 and enable
+  # the jellyfin profile. Set up the library privately before starting Strimi.
+  media:
+    profiles: [jellyfin]
+    image: jellyfin/jellyfin:latest
+    restart: unless-stopped
+    volumes:
+      - jellyfin-config:/config
+      - jellyfin-cache:/cache
+      # Jellyfin only reads the files. Add /media/movies and /media/tv as libraries.
+      - ./media:/media:ro
+
+volumes:
+  strimi-data:
+  caddy-data:
+  caddy-config:
+  jellyfin-config:
+  jellyfin-cache:

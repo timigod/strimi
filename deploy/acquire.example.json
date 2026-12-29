@@ -1,0 +1,37 @@
+{
+  "roots": {
+    "movies_dir": "/media/movies",
+    "tv_dir": "/media/tv",
+    "staging_dir": "/media/staging"
+  },
+  "feeds": [
+    {
+      "id": "films-and-shows",
+      "name": "Films and shows",
+      "protocol": "newznab",
+      "url": "https://feed.example/api",
+      "api_key": "REPLACE_ME"
+    }
+  ],
+  "sabnzbd": {
+    "url": "https://downloads.example",
+    "api_key": "REPLACE_ME",
+    "complete_dir": "/media/complete"
+  },
+  "debrid": {
+    "provider": "torbox",
+    "url": "https://cloud.example/v1/api",
+    "api_key": "REPLACE_ME",
+    "download_dir": "/media/staging/cloud"
+  },
+  "subtitles": {
+    "opensubtitles_url": "https://subtitles.example/api/v1",
+    "opensubtitles_api_key": "REPLACE_ME",
+    "languages": ["en"]
+  },
+  "retention": {
+    "high_pct": 0.8,
+    "low_pct": 0.7,
+    "execute": false
+  }
+}
