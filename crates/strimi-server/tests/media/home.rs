@@ -261,6 +261,42 @@ async fn a_show_has_seasons_and_episodes() {
 }
 
 #[tokio::test]
+async fn a_show_goes_on_with_the_episode_that_was_begun() {
+    let world = World::start().await;
+    world.stand.add(show("road", "Long Road", 4, 2, 4));
+    world.stand.add(show("other", "Other Road", 5, 1, 2));
+    let [_, ada, ben] = world.people().await;
+    let next = "/api/library/shows/road/next";
+    assert_eq!(ada.ok(next).await["itemId"], "road-e1");
+
+    let begun = |at| Place {
+        ticks: HOUR / 4,
+        at: Some(at),
+        ..Place::default()
+    };
+    world
+        .stand
+        .place(ADA, "road-e2", begun("2026-12-09T10:00:00Z"));
+    world
+        .stand
+        .place(ADA, "road-e3", begun("2026-12-10T10:00:00Z"));
+    world
+        .stand
+        .place(ADA, "other-e2", begun("2026-12-11T10:00:00Z"));
+    assert_eq!(ada.ok(next).await["itemId"], "road-e3", "the last begun");
+    assert_eq!(ben.ok(next).await["itemId"], "road-e1", "not anybody's");
+
+    // One that was seen before and opened again is not where they are.
+    let again = Place {
+        played: true,
+        ..begun("2026-12-12T10:00:00Z")
+    };
+    world.stand.place(ADA, "road-e3", again);
+    assert_eq!(ada.ok(next).await["itemId"], "road-e2");
+    assert_eq!(ada.get("/api/library/shows/..%2Fx/next").await.0, 400);
+}
+
+#[tokio::test]
 async fn only_the_owner_removes_a_title_everywhere() {
     let world = World::full().await;
     let stand = &world.stand;

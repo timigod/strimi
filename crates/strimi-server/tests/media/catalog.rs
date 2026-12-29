@@ -1,7 +1,7 @@
 use reqwest::Method;
 use serde_json::{Value, json};
 
-use crate::world::{ADA, KEY, Place, SECRET, World, each, film, show};
+use crate::world::{ADA, BEN, HOUR, KEY, Place, SECRET, World, each, film, show};
 
 fn found(kind: &str, id: i64, name: &str) -> Value {
     json!({ "id": id, "mediaType": kind, "title": name, "releaseDate": "2024-05-01",
@@ -148,7 +148,7 @@ async fn a_title_has_a_page_with_everything_about_it() {
         ..Place::default()
     };
     stand.place(ADA, "road-e1", watched);
-    let [timi, ada, _] = world.people().await;
+    let [timi, ada, ben] = world.people().await;
     world.asked("Ada", "tv", 4, 30);
     world.asked("Ben", "tv", 4, 20);
 
@@ -183,6 +183,15 @@ async fn a_title_has_a_page_with_everything_about_it() {
         library["playableItemId"], "road-e2",
         "the first one is over"
     );
+    // Ben jumped into the second one, and finished none.
+    let begun = Place {
+        ticks: HOUR / 4,
+        at: Some("2026-12-10T10:00:00Z"),
+        ..Place::default()
+    };
+    stand.place(BEN, "road-e2", begun);
+    let hub = ben.ok("/api/catalog/tv/4").await;
+    assert_eq!(hub["library"]["playableItemId"], "road-e2");
     assert_eq!(each(&library["seasons"], "status"), ["partial", "none"]);
     assert_eq!(each(&library["seasons"], "released"), [true, false]);
     let request = &hub["request"];

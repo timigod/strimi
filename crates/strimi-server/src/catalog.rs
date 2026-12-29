@@ -761,7 +761,7 @@ pub async fn title(
     let (ratings, diary, playable) = tokio::join!(
         app.ratings(vec![ask], Duration::from_secs(2)),
         app.diary_summary(&session, title),
-        app.playable_item(&viewer, title, &shelf)
+        app.playable_item(&session, &viewer, title, &shelf)
     );
     let standing = desk.standing(title, &shelf, Some(&detail.brief));
     let seasons = desk.seasons(&detail);

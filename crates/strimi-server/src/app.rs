@@ -180,6 +180,7 @@ fn media_routes() -> Router<Arc<App>> {
         .route("/home", get(home::home))
         .route("/library/items", get(home::library))
         .route("/library/shows/{series_id}/seasons", get(home::seasons))
+        .route("/library/shows/{series_id}/next", get(home::next_episode))
         .route(
             "/library/shows/{series_id}/seasons/{season_number}",
             get(home::episodes),

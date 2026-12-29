@@ -68,6 +68,7 @@ impl App {
     /// What to press play on for a title: the film, or the next episode.
     pub async fn playable_item(
         &self,
+        session: &Session,
         viewer: &Viewer,
         title: Title,
         shelf: &Shelf,
@@ -77,8 +78,25 @@ impl App {
             return Some(item.id.clone());
         }
         // The page is still of use without it.
-        let next = self.upstream.as_ref()?.next_episode(viewer, &item.id).await;
+        let next = self.playable_episode(session, viewer, &item.id).await;
         next.unwrap_or_default()
+    }
+
+    /// Where somebody goes on in a show: in the middle of an episode, or else
+    /// with the next one.
+    async fn playable_episode(
+        &self,
+        session: &Session,
+        viewer: &Viewer,
+        series_id: &str,
+    ) -> Result<Option<String>> {
+        match self.begun_episode(session, viewer, series_id).await {
+            Ok(Some(begun)) => return Ok(Some(begun)),
+            Ok(None) => {}
+            Err(error) => eprintln!("an episode in progress was not found: {error}"),
+        }
+        let upstream = self.require_upstream()?;
+        upstream.next_episode(viewer, series_id).await
     }
 }
 
@@ -298,6 +316,19 @@ pub async fn seasons(
         })
         .collect();
     Ok(Json(json!({ "seriesId": series_id, "seasons": seasons })))
+}
+
+/// The same for a page that no catalog told about it.
+pub async fn next_episode(
+    State(app): State<Arc<App>>,
+    Path(series_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<Value>> {
+    let session = app.require_session(&headers).await?;
+    let viewer = app.viewer(&session)?;
+    require_item_id(&series_id)?;
+    let next = app.playable_episode(&session, &viewer, &series_id).await?;
+    Ok(Json(json!({ "itemId": next })))
 }
 
 pub async fn episodes(

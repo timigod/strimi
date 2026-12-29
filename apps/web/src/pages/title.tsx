@@ -38,14 +38,14 @@ const NO_REQUEST: Hub['request'] = {
 }
 
 /** A page about something in the library that no catalog tells more about. */
-function fromLibrary(card: Card, about: Playable | undefined): Hub {
+function fromLibrary(card: Card, about: Playable | undefined, playableItemId: string | null): Hub {
   const itemId = card.itemId ?? null
   return {
     mediaType: card.mediaType ?? 'movie', tmdbId: card.tmdbId ?? 0, title: card.title, year: card.year ? String(card.year) : null, released: null,
     runtime: about?.runtimeMs ? about.runtimeMs / 60_000 : null, genres: [], overview: about?.overview ?? null, tagline: null,
     backdropUrl: itemId && `/api/library/image/${itemId}?kind=Backdrop&w=1280`, posterUrl: card.posterUrl ?? null, trailerKey: null, cast: [], ratings: card.ratings ?? null,
     ...(card.addedBy && { addedBy: card.addedBy }),
-    library: { available: true, itemId, playableItemId: card.mediaType === 'tv' ? null : itemId, partial: card.partial ?? false, readyEpisodes: card.readyEpisodes ?? null, totalEpisodes: card.totalEpisodes ?? null, seasons: [] },
+    library: { available: true, itemId, playableItemId, partial: card.partial ?? false, readyEpisodes: card.readyEpisodes ?? null, totalEpisodes: card.totalEpisodes ?? null, seasons: [] },
     request: NO_REQUEST, diarySummary: null,
   }
 }
@@ -57,13 +57,14 @@ export default function TitlePage(): JSX.Element {
   // The library knows less, and answers when the catalog cannot.
   const library = useApi<{ items: Card[] }>(() => (!inCatalog || hub.error ? '/library/items' : undefined))
   const card = () => library.value?.items.find((one) => (at.kind === 'item' ? one.itemId === at.id : one.mediaType === at.kind && String(one.tmdbId) === at.id))
-  const playableId = () => hub.value?.library.playableItemId ?? (card()?.mediaType === 'tv' ? undefined : card()?.itemId)
+  const next = useApi<{ itemId: string | null }>(() => (card()?.mediaType === 'tv' ? `/library/shows/${card()?.itemId}/next` : undefined))
+  const playableId = () => (hub.value ? hub.value.library.playableItemId : card()?.mediaType === 'tv' ? next.value?.itemId : card()?.itemId)
   const place = useApi<Playable>(() => (playableId() ? `/titles/${playableId()}` : undefined))
   const title = createMemo((): Hub | undefined => {
     const found = card()
-    return hub.value ?? (found && fromLibrary(found, place.value))
+    return hub.value ?? (found && fromLibrary(found, place.value, playableId() ?? null))
   })
-  const refresh = () => Promise.all([hub.refresh(), place.refresh()])
+  const refresh = () => Promise.all([hub.refresh(), next.refresh(), place.refresh()])
   afterWatching(refresh)
   every(8_000, hub.refresh, () => ['searching', 'downloading', 'stuck'].includes(hub.value?.request.phase ?? ''))
   const isGone = () => !title() && (hub.error ?? library.error ?? (library.value && 'This title is not here any more.'))

@@ -188,6 +188,31 @@ impl App {
             .collect())
     }
 
+    /// The episode of a show this person is in the middle of, the last one if
+    /// there are several.
+    pub async fn begun_episode(
+        &self,
+        session: &Session,
+        viewer: &Viewer,
+        series_id: &str,
+    ) -> Result<Option<String>> {
+        let mut all = self.unfinished(session, viewer).await?;
+        all.retain(|unfinished| unfinished.item.series_id.as_deref() == Some(series_id));
+        let session = session.clone();
+        self.db
+            .read(move |db| {
+                for Unfinished { item, .. } in all {
+                    let seen = item.user_data.as_ref();
+                    let place = place_in(db, &session, &item.id, item.run_time_ticks, seen)?;
+                    if place.resume_ms > 0 && !place.played {
+                        return Ok(Some(item.id));
+                    }
+                }
+                Ok(None)
+            })
+            .await
+    }
+
     /// What this person is watching at this moment, here and in other apps.
     async fn playing_now(&self, session: &Session) -> Result<HashSet<String>> {
         let user_id = session.user_id.clone();
