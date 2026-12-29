@@ -489,11 +489,11 @@ export async function runningIt(run) {
     const { mode } = (await client(strimi.origin, cookie)('GET', '/api/capabilities')).body
     await openPage(own, 'You')
     const friends = page.getByRole('link', { name: 'Friends', exact: true })
-    check('an owner who is alone here can get to Friends', mode === 'solo' && await friends.isVisible(), mode)
+    check('an owner who is alone here can get to Friends', mode === 'solo' && await until(() => friends.isVisible()), mode)
     await shot('dark-you-alone')
     await friends.click()
     await heading(page, 'Friends').waitFor()
-    check('and invite the first one', await button(page, 'Invite a friend').isVisible())
+    check('and invite the first one', await until(() => button(page, 'Invite a friend').isVisible()))
     await strimi.signIn('Ada', 'jf-ada')
     await page.reload()
     await page.locator('.person', { hasText: 'Ada' }).waitFor()
