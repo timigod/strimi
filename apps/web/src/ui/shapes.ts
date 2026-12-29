@@ -166,8 +166,6 @@ export interface Entry {
   containsSpoilers: boolean
   publishReview: boolean
   automatic: boolean
-  /** Whether there is a copy of it in the other diary. */
-  inOtherDiary: boolean
   remoteStatus: string | null
   remoteError: string | null
 }

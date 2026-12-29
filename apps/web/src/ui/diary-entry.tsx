@@ -67,8 +67,9 @@ export interface TakenOut {
 /** Takes an entry out, and says so when its copy in the other diary would not go. */
 export async function takeOut(entry: Entry, refresh: () => unknown): Promise<void> {
   // The entry may be another one as soon as the diary is fetched again.
-  const { id, inOtherDiary } = entry
-  const both = inOtherDiary && capabilities()?.diary.providers.includes('letterboxd')
+  const { id } = entry
+  // Only the server knows whether there is a copy by now. Without one it answers at once.
+  const both = capabilities()?.diary.providers.includes('letterboxd')
   const answer = await attempt(() => (both ? call<TakenOut>('POST', '/letterboxd/undo', { entryId: id }) : call<TakenOut>('POST', `/diary/${id}/undo`, {})))
   if (!answer) return
   await refresh()
