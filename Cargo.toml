@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/strimi-server"]
+members = ["crates/strimi-acquire", "crates/strimi-server"]
 
 [workspace.package]
 version = "0.1.0"

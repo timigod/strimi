@@ -1,0 +1,1318 @@
+//! Reads the name of a release.
+//!
+//! A name is cut into words. The title ends at the first word that is clearly
+//! not part of it: a season or episode, the year, or the start of the technical
+//! part. Only what comes after the title says anything about language or
+//! quality, so `The.French.Dispatch` is not a French release.
+
+use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
+
+use crate::types::ProviderIds;
+
+pub const VIDEO_EXTENSIONS: &[&str] = &["mkv", "mp4", "m4v", "mov", "avi", "ts"];
+const OTHER_EXTENSIONS: &[&str] = &["wmv", "webm", "nzb", "torrent", "srt", "ass"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum Resolution {
+    #[default]
+    Unknown,
+    Sd480,
+    Hd720,
+    Hd1080,
+    Uhd2160,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Source {
+    Remux,
+    Bluray,
+    WebDl,
+    WebRip,
+    Hdtv,
+    /// Filmed in a cinema, or taken from a copy that was never meant to leave one.
+    Cam,
+    #[default]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Codec {
+    Hevc,
+    Avc,
+    Av1,
+    #[default]
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Hdr {
+    DolbyVision,
+    Hdr10,
+    #[default]
+    None,
+}
+
+/// Which part of a title a release says it holds.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum EpisodeSpec {
+    /// No season and no episode anywhere in the name.
+    #[default]
+    Movie,
+    SingleEpisode {
+        season: u32,
+        episode: u32,
+    },
+    MultiEpisode {
+        season: u32,
+        episodes: Vec<u32>,
+    },
+    SeasonPack {
+        season: u32,
+    },
+    /// Several seasons at once. Nothing ever asks for this.
+    MultiSeason {
+        first: u32,
+        last: u32,
+    },
+    /// A number counted from the start of the show.
+    AbsoluteEpisode(u32),
+    AbsolutePack(u32, u32),
+    Daily {
+        year: u16,
+        month: u8,
+        day: u8,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ParsedRelease {
+    pub title_tokens: Vec<String>,
+    pub year: Option<u16>,
+    /// The year stands behind the episode, so it is about the season.
+    pub year_follows_episode: bool,
+    pub resolution: Resolution,
+    pub source: Source,
+    pub codec: Codec,
+    pub hdr: Hdr,
+    /// Two letter codes in the order they were named.
+    pub languages: Vec<&'static str>,
+    pub is_dual_audio: bool,
+    /// The first language named is neither English nor Japanese. `GERMAN.DL` is
+    /// one of these, and so is `SWEDISH` alone.
+    pub foreign_first_dl: bool,
+    pub release_group: Option<String>,
+    pub is_sample: bool,
+    /// Straight from a broadcast, without subtitles anybody here can read.
+    pub is_unsubbed_raw: bool,
+    pub episode_spec: EpisodeSpec,
+    /// Ids that are written in the name itself.
+    pub ids: ProviderIds,
+    pub conflicting_ids: bool,
+    /// Everything before the year or the technical part. A film called
+    /// `Open Season 3` is only recognised by this.
+    pub(crate) words_before_year: Vec<String>,
+}
+
+#[derive(Debug)]
+struct Word {
+    text: String,
+    /// What stood between this word and the one before.
+    gap: String,
+}
+
+impl Word {
+    fn number(&self) -> Option<u32> {
+        digits(&self.text)
+    }
+
+    /// The separator joins this word to the one before, like `01-12`.
+    fn is_joined(&self) -> bool {
+        self.gap.contains(['-', '~', '&', '+'])
+    }
+
+    fn is_spaced_dash(&self) -> bool {
+        self.gap.len() > 1 && self.gap.contains('-') && self.gap.contains([' ', '_'])
+    }
+
+    fn is_range(&self) -> bool {
+        self.gap.contains(['-', '~'])
+    }
+}
+
+fn digits(text: &str) -> Option<u32> {
+    (text.len() <= 4 && text.bytes().all(|byte| byte.is_ascii_digit()))
+        .then(|| text.parse().ok())
+        .flatten()
+}
+
+/// `05` and `05v2`.
+fn versioned(text: &str) -> Option<u32> {
+    let number = match text.split_once('v') {
+        Some((number, version)) if version.len() == 1 && digits(version).is_some() => number,
+        _ => text,
+    };
+    digits(number)
+}
+
+/// Lower case and without accents. Apostrophes vanish instead of splitting a
+/// word, because `Bob's` is written `Bobs` in most names.
+fn fold(text: &str) -> String {
+    let mut folded = String::with_capacity(text.len());
+    for letter in text.nfkd().filter(|letter| !is_combining_mark(*letter)) {
+        match letter {
+            '\'' | '\u{2018}' | '\u{2019}' | '\u{2bc}' | '`' => {}
+            'ß' => folded.push_str("ss"),
+            'æ' | 'Æ' => folded.push_str("ae"),
+            'œ' | 'Œ' => folded.push_str("oe"),
+            'ø' | 'Ø' => folded.push('o'),
+            'ł' | 'Ł' => folded.push('l'),
+            'đ' | 'Đ' | 'ð' | 'Ð' => folded.push('d'),
+            'þ' | 'Þ' => folded.push_str("th"),
+            // Some names use the long dashes. They mean the same here.
+            '\u{2010}'..='\u{2015}' | '\u{2212}' => folded.push('-'),
+            other => folded.extend(other.to_lowercase()),
+        }
+    }
+    folded
+}
+
+fn words(folded: &str) -> Vec<Word> {
+    let mut found = Vec::new();
+    let (mut text, mut gap) = (String::new(), String::new());
+    for letter in folded.chars() {
+        if letter.is_alphanumeric() {
+            text.push(letter);
+            continue;
+        }
+        if !text.is_empty() {
+            found.push(Word {
+                text: std::mem::take(&mut text),
+                gap: std::mem::take(&mut gap),
+            });
+        }
+        gap.push(letter);
+    }
+    if !text.is_empty() {
+        found.push(Word { text, gap });
+    }
+    found
+}
+
+/// The words of a title, ready to compare.
+pub fn title_words(title: &str) -> Vec<String> {
+    words(&fold(title))
+        .into_iter()
+        .map(|word| word.text)
+        .collect()
+}
+
+/// Two titles are the same when these are equal. Joining the words makes
+/// `S.W.A.T.` and `SWAT` one title, and `and` counts as little as `&`.
+pub(crate) fn title_key<S: AsRef<str>>(words: &[S]) -> String {
+    let key: String = words
+        .iter()
+        .map(AsRef::as_ref)
+        .filter(|word| *word != "and")
+        .collect();
+    if key.is_empty() {
+        words.iter().map(AsRef::as_ref).collect()
+    } else {
+        key
+    }
+}
+
+fn without_extension(name: &str) -> &str {
+    match name.rsplit_once('.') {
+        Some((stem, extension))
+            if VIDEO_EXTENSIONS
+                .iter()
+                .chain(OTHER_EXTENSIONS)
+                .any(|known| extension.eq_ignore_ascii_case(known)) =>
+        {
+            stem
+        }
+        _ => name,
+    }
+}
+
+fn is_resolution_number(number: u32) -> bool {
+    matches!(number, 360 | 480 | 576 | 720 | 1080 | 2160)
+}
+
+fn is_year(number: u32) -> bool {
+    (1888..=2099).contains(&number)
+}
+
+fn resolution(word: &str) -> Option<Resolution> {
+    Some(match word {
+        "2160p" | "4k" | "uhd" => Resolution::Uhd2160,
+        "1080p" | "1080i" => Resolution::Hd1080,
+        "720p" => Resolution::Hd720,
+        "480p" | "480i" | "576p" | "576i" | "360p" => Resolution::Sd480,
+        _ => return None,
+    })
+}
+
+fn language(word: &str) -> Option<&'static str> {
+    Some(match word {
+        "english" | "eng" => "en",
+        "japanese" | "jpn" | "jap" => "ja",
+        "german" | "ger" | "deutsch" => "de",
+        "french" | "truefrench" | "vff" | "vfq" | "vostfr" | "subfrench" => "fr",
+        "italian" | "ita" => "it",
+        "spanish" | "castellano" | "latino" | "esp" => "es",
+        "swedish" | "swe" => "sv",
+        "danish" => "da",
+        "norwegian" => "no",
+        "finnish" => "fi",
+        "dutch" | "flemish" => "nl",
+        "polish" => "pl",
+        "czech" => "cs",
+        "hungarian" => "hu",
+        "turkish" => "tr",
+        "russian" | "rus" => "ru",
+        "ukrainian" => "uk",
+        "portuguese" | "brazilian" | "dublado" => "pt",
+        "korean" | "kor" => "ko",
+        "chinese" | "mandarin" | "cantonese" => "zh",
+        "hindi" => "hi",
+        "tamil" => "ta",
+        "telugu" => "te",
+        "arabic" => "ar",
+        "hebrew" => "he",
+        "greek" => "el",
+        "romanian" => "ro",
+        "thai" => "th",
+        "vietnamese" => "vi",
+        _ => return None,
+    })
+}
+
+/// Words that are never part of a title.
+fn is_technical(word: &str) -> bool {
+    resolution(word).is_some()
+        || matches!(
+            word,
+            "x264"
+                | "x265"
+                | "h264"
+                | "h265"
+                | "hevc"
+                | "avc"
+                | "av1"
+                | "xvid"
+                | "divx"
+                | "vc1"
+                | "10bit"
+                | "8bit"
+                | "bluray"
+                | "bdrip"
+                | "brrip"
+                | "bdremux"
+                | "bdmv"
+                | "webdl"
+                | "webrip"
+                | "hdtv"
+                | "pdtv"
+                | "sdtv"
+                | "dvdrip"
+                | "dvd"
+                | "dvdscr"
+                | "remux"
+                | "hdr"
+                | "hdr10"
+                | "hdr10plus"
+                | "hlg"
+                | "dovi"
+                | "aac"
+                | "ac3"
+                | "eac3"
+                | "ddp"
+                | "ddp5"
+                | "dd5"
+                | "aac2"
+                | "aac5"
+                | "flac"
+                | "opus"
+                | "dts"
+                | "dtshd"
+                | "truehd"
+                | "atmos"
+                | "repack"
+                | "proper"
+                | "hdcam"
+                | "camrip"
+                | "telesync"
+                | "hdts"
+                | "multisub"
+                | "multisubs"
+        )
+}
+
+/// Words that are technical only next to other technical words. `Cam`, `Web` and
+/// `German` all appear in titles.
+fn is_technical_in_company(word: &str) -> bool {
+    language(word).is_some()
+        || matches!(
+            word,
+            "web"
+                | "dl"
+                | "rip"
+                | "bd"
+                | "blu"
+                | "ray"
+                | "cam"
+                | "ts"
+                | "tc"
+                | "telecine"
+                | "scr"
+                | "screener"
+                | "r5"
+                | "dv"
+                | "dolby"
+                | "vision"
+                | "dual"
+                | "multi"
+                | "audio"
+                | "dubbed"
+                | "dub"
+                | "subbed"
+                | "sub"
+                | "subs"
+                | "nordic"
+                | "internal"
+                | "complete"
+                | "batch"
+                | "h"
+                | "x"
+                | "hdr10p"
+                | "imax"
+                | "extended"
+                | "uncut"
+                | "unrated"
+                | "remastered"
+                | "theatrical"
+                | "nf"
+                | "amzn"
+                | "dsnp"
+                | "hmax"
+                | "max"
+                | "hulu"
+                | "atvp"
+                | "pcok"
+                | "pmtp"
+                | "cr"
+                | "sdr"
+                | "raw"
+                | "raws"
+        )
+}
+
+/// Marks every technical word. A doubtful one counts when what follows it does,
+/// or when nothing follows it.
+fn technical(words: &[Word], end: usize) -> Vec<bool> {
+    let mut marks = vec![false; words.len()];
+    for index in (0..words.len()).rev() {
+        let word = words[index].text.as_str();
+        let next = words.get(index + 1);
+        // `H.264` and `WEB-DL` are one word each.
+        let pair = next.is_some_and(|next| {
+            matches!(
+                (word, next.text.as_str()),
+                ("h" | "x", "264" | "265") | ("web", "dl" | "rip") | ("blu", "ray")
+            )
+        });
+        let company = index + 1 >= end || marks.get(index + 1).copied().unwrap_or(false);
+        marks[index] = is_technical(word)
+            || provider_id(words, index).is_some()
+            || pair
+            || (is_technical_in_company(word) && company);
+    }
+    marks
+}
+
+enum Known {
+    Tmdb(i64),
+    Tvdb(i64),
+    Imdb(String),
+}
+
+/// `tt0133093`, `tmdb-603`, `tmdbid=603` and `tvdb 81189`.
+fn provider_id(words: &[Word], index: usize) -> Option<Known> {
+    let word = words[index].text.as_str();
+    if let Some(number) = word.strip_prefix("tt")
+        && (7..=10).contains(&number.len())
+        && number.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return Some(Known::Imdb(word.to_owned()));
+    }
+    let number = || {
+        words
+            .get(index + 1)?
+            .text
+            .parse::<i64>()
+            .ok()
+            .filter(|id| *id > 0)
+    };
+    match word {
+        "tmdb" | "tmdbid" => number().map(Known::Tmdb),
+        "tvdb" | "tvdbid" => number().map(Known::Tvdb),
+        "imdb" | "imdbid" => number().map(|n| Known::Imdb(n.to_string())),
+        _ => None,
+    }
+}
+
+/// Where the season or episode stands, and what it says.
+struct Marker {
+    start: usize,
+    end: usize,
+    spec: EpisodeSpec,
+}
+
+fn is_season_number(number: u32) -> bool {
+    number <= 99 || (1900..=2099).contains(&number)
+}
+
+/// `s01e02`, `s01e02e03`, `s01e02v2` and `t01e02`.
+fn season_and_episodes(word: &str) -> Option<(u32, Vec<u32>)> {
+    let rest = word.strip_prefix(['s', 't'])?;
+    let mut parts = rest.split('e');
+    let season = digits(parts.next()?).filter(|number| is_season_number(*number))?;
+    let episodes: Vec<_> = parts.map(versioned).collect::<Option<_>>()?;
+    (!episodes.is_empty()).then_some((season, episodes))
+}
+
+/// `1x02`. The second number needs two digits, so `16x9` is left alone.
+fn season_by_episode(word: &str) -> Option<(u32, Vec<u32>)> {
+    let (season, episode) = word.split_once('x')?;
+    if !(2..=3).contains(&episode.len()) || season.len() == 3 {
+        return None;
+    }
+    let season = digits(season).filter(|number| is_season_number(*number))?;
+    Some((season, vec![digits(episode)?]))
+}
+
+fn after_letter(word: &str, letter: &str) -> Option<u32> {
+    word.strip_prefix(letter).and_then(versioned)
+}
+
+fn season_word(word: &str) -> Option<u32> {
+    after_letter(word, "s").filter(|number| is_season_number(*number))
+}
+
+fn is_season_name(word: &str) -> bool {
+    matches!(
+        word,
+        "season" | "seasons" | "temporada" | "temporadas" | "saison" | "staffel" | "series"
+    )
+}
+
+fn is_episode_name(word: &str) -> bool {
+    matches!(
+        word,
+        "ep" | "eps" | "episode" | "episodes" | "cap" | "capitulo" | "episodio" | "chapter"
+    )
+}
+
+fn spec_of(season: u32, mut episodes: Vec<u32>) -> EpisodeSpec {
+    episodes.sort_unstable();
+    episodes.dedup();
+    match episodes.as_slice() {
+        [episode] => EpisodeSpec::SingleEpisode {
+            season,
+            episode: *episode,
+        },
+        _ => EpisodeSpec::MultiEpisode { season, episodes },
+    }
+}
+
+fn find_marker(words: &[Word], technical: &[bool]) -> Option<Marker> {
+    find_episode(words, technical)
+        .or_else(|| find_date(words))
+        .or_else(|| find_season(words))
+        .or_else(|| find_tagged(words))
+        .or_else(|| find_bare(words, technical))
+}
+
+fn find_episode(words: &[Word], technical: &[bool]) -> Option<Marker> {
+    for (start, word) in words.iter().enumerate() {
+        let text = word.text.as_str();
+        let next = |step: usize| words.get(start + step).map(|word| word.text.as_str());
+        let (season, episodes, end) = if let Some((season, episodes)) =
+            season_and_episodes(text).or_else(|| season_by_episode(text))
+        {
+            (season, episodes, start + 1)
+        } else if let Some(season) = season_word(text)
+            && let Some(episode) = next(1).and_then(|next| after_letter(next, "e"))
+        {
+            (season, vec![episode], start + 2)
+        } else if is_season_name(text)
+            && let Some(season) = next(1).and_then(digits)
+            && let Some(name) = next(2)
+        {
+            if is_episode_name(name) && next(3).and_then(versioned).is_some() {
+                (season, vec![versioned(next(3)?)?], start + 4)
+            } else if let Some(episode) = after_letter(name, "e") {
+                (season, vec![episode], start + 3)
+            } else {
+                continue;
+            }
+        } else {
+            continue;
+        };
+        let (episodes, end) = more_episodes(words, technical, season, episodes, end);
+        return Some(Marker {
+            start,
+            end,
+            spec: spec_of(season, episodes),
+        });
+    }
+    None
+}
+
+/// Follows `S01E01-E03`, `S01E01-03`, `S01E01.E02` and `S01E01 - 03 [1080p]`.
+fn more_episodes(
+    words: &[Word],
+    technical: &[bool],
+    season: u32,
+    mut episodes: Vec<u32>,
+    mut end: usize,
+) -> (Vec<u32>, usize) {
+    while let Some(word) = words.get(end) {
+        let last = episodes.last().copied().unwrap_or_default();
+        let ends_here = end + 1 >= words.len() || technical[end + 1];
+        let next = if let Some((other, more)) = season_and_episodes(&word.text) {
+            (other == season).then(|| more.last().copied()).flatten()
+        } else if let Some(episode) = after_letter(&word.text, "e") {
+            Some(episode)
+        } else {
+            // A bare number after a spaced dash can start the name of the episode.
+            word.number().filter(|number| {
+                word.text.len() <= 3
+                    && word.is_joined()
+                    && !is_resolution_number(*number)
+                    && (word.gap.len() == 1 || ends_here)
+            })
+        };
+        let Some(next) = next.filter(|next| *next > last && next - last <= 100) else {
+            break;
+        };
+        if word.is_range() {
+            episodes.extend(last + 1..=next);
+        } else {
+            episodes.push(next);
+        }
+        end += 1;
+    }
+    (episodes, end)
+}
+
+fn find_date(words: &[Word]) -> Option<Marker> {
+    words.windows(3).enumerate().find_map(|(start, window)| {
+        let [year, month, day] = window else {
+            return None;
+        };
+        if start == 0 || year.text.len() != 4 || month.text.len() != 2 || day.text.len() != 2 {
+            return None;
+        }
+        let (year, month, day) = (year.number()?, month.number()?, day.number()?);
+        let valid = jiff::civil::Date::new(
+            i16::try_from(year).ok()?,
+            i8::try_from(month).ok()?,
+            i8::try_from(day).ok()?,
+        );
+        if !(1950..=2099).contains(&year) || valid.is_err() {
+            return None;
+        }
+        Some(Marker {
+            start,
+            end: start + 3,
+            spec: EpisodeSpec::Daily {
+                year: u16::try_from(year).ok()?,
+                month: u8::try_from(month).ok()?,
+                day: u8::try_from(day).ok()?,
+            },
+        })
+    })
+}
+
+fn find_season(words: &[Word]) -> Option<Marker> {
+    words.iter().enumerate().find_map(|(start, word)| {
+        let (season, mut end, named) = if let Some(season) = season_word(&word.text) {
+            (season, start + 1, false)
+        } else if is_season_name(&word.text) {
+            let season = digits(&words.get(start + 1)?.text)?;
+            (season, start + 2, true)
+        } else {
+            return None;
+        };
+        if !is_season_number(season) {
+            return None;
+        }
+        let mut last = season;
+        while let Some(next) = words.get(end) {
+            // `Show S2 - 05` is an episode, `S01-S03` and `Seasons 1-3` are seasons.
+            if let Some(number) = versioned(&next.text).filter(|_| next.text.len() <= 5) {
+                if is_year(number) || is_resolution_number(number) {
+                    break;
+                }
+                let follower = words.get(end + 1).filter(|word| word.is_range());
+                if let Some(until) = follower.and_then(Word::number).filter(|n| *n > number) {
+                    return Some(Marker {
+                        start,
+                        end: end + 2,
+                        spec: spec_of(season, (number..=until.min(number + 200)).collect()),
+                    });
+                }
+                if next.is_spaced_dash() {
+                    return Some(Marker {
+                        start,
+                        end: end + 1,
+                        spec: spec_of(season, vec![number]),
+                    });
+                }
+                if !next.is_joined() || number <= last || !(named || next.text.len() <= 2) {
+                    break;
+                }
+                last = number;
+            } else if let Some(number) = season_word(&next.text) {
+                last = last.max(number);
+            } else if !(matches!(next.text.as_str(), "to" | "and" | "al" | "thru")
+                || is_season_name(&next.text))
+            {
+                break;
+            }
+            end += 1;
+        }
+        let spec = if last > season {
+            EpisodeSpec::MultiSeason {
+                first: season,
+                last,
+            }
+        } else {
+            EpisodeSpec::SeasonPack { season }
+        };
+        Some(Marker { start, end, spec })
+    })
+}
+
+fn absolute(words: &[Word], start: usize, at: usize) -> Option<Marker> {
+    let number_at = |index: usize| {
+        let text = words.get(index)?.text.as_str();
+        versioned(text).or_else(|| after_letter(text, "e"))
+    };
+    let first = number_at(at)?;
+    let last = words
+        .get(at + 1)
+        .filter(|word| word.is_range())
+        .and_then(|_| number_at(at + 1))
+        .filter(|last| *last > first && !is_resolution_number(*last) && !is_year(*last));
+    Some(match last {
+        Some(last) => Marker {
+            start,
+            end: at + 2,
+            spec: EpisodeSpec::AbsolutePack(first, last),
+        },
+        None => Marker {
+            start,
+            end: at + 1,
+            spec: EpisodeSpec::AbsoluteEpisode(first),
+        },
+    })
+}
+
+/// `Ep 05`, `Cap.085`, `E05` and `Episode 01-12`.
+fn find_tagged(words: &[Word]) -> Option<Marker> {
+    words.iter().enumerate().find_map(|(start, word)| {
+        if is_episode_name(&word.text) {
+            return absolute(words, start, start + 1);
+        }
+        let number = ["ep", "cap", "e"]
+            .iter()
+            .find_map(|tag| word.text.strip_prefix(tag))
+            .filter(|number| number.len() >= 2)
+            .and_then(versioned)?;
+        let mut marker = absolute(words, start, start).unwrap_or(Marker {
+            start,
+            end: start + 1,
+            spec: EpisodeSpec::AbsoluteEpisode(number),
+        });
+        marker.start = start;
+        Some(marker)
+    })
+}
+
+/// A number on its own is an episode when it is the last thing before the
+/// technical part, or when a spaced dash stands on both sides.
+fn find_bare(words: &[Word], technical: &[bool]) -> Option<Marker> {
+    let end = (1..words.len())
+        .find(|index| technical[*index])
+        .unwrap_or(words.len());
+    let plain = |index: usize| {
+        versioned(&words[index].text)
+            .filter(|number| !is_resolution_number(*number) && !is_year(*number))
+    };
+    if let Some(at) = end.checked_sub(1)
+        && plain(at).is_some()
+    {
+        if at > 0 && words[at].is_range() && !words[at].is_spaced_dash() && plain(at - 1).is_some()
+        {
+            return absolute(words, at - 1, at - 1);
+        }
+        // `01 ~ 12` and `01 - 12` with spaces.
+        if at > 1 && words[at].is_range() && plain(at - 1) == Some(1) {
+            return absolute(words, at - 1, at - 1);
+        }
+        return absolute(words, at, at);
+    }
+    (0..end.saturating_sub(1))
+        .find(|index| {
+            plain(*index).is_some()
+                && (*index == 0 || words[*index].is_spaced_dash())
+                && words[index + 1].is_spaced_dash()
+        })
+        .and_then(|index| absolute(words, index, index))
+}
+
+fn find_year(words: &[Word], from: usize, to: usize) -> Option<usize> {
+    (from..to.min(words.len()))
+        .rev()
+        .find(|index| words[*index].text.len() == 4 && words[*index].number().is_some_and(is_year))
+}
+
+/// The group stands last behind a dash, or first in brackets.
+fn release_group(name: &str, leading: Option<&str>) -> Option<String> {
+    let trailing = name.rsplit_once('-').and_then(|(before, group)| {
+        let group = group.split(['[', '(', ' ']).next().unwrap_or_default();
+        let plausible = (2..=20).contains(&group.len())
+            && group.bytes().all(|byte| byte.is_ascii_alphanumeric())
+            && !group.bytes().all(|byte| byte.is_ascii_digit())
+            && !before.is_empty()
+            && !before.ends_with(' ');
+        let word = group.to_ascii_lowercase();
+        let taken = is_technical(&word)
+            || matches!(word.as_str(), "dl" | "rip" | "ray")
+            || season_and_episodes(&word).is_some()
+            || season_word(&word).is_some()
+            || after_letter(&word, "e").is_some();
+        (plausible && !taken).then(|| group.to_owned())
+    });
+    trailing.or_else(|| leading.map(ToOwned::to_owned))
+}
+
+/// Splits `[Group] Title` into both parts.
+fn leading_group(name: &str) -> (Option<&str>, &str) {
+    let trimmed = name.trim_start();
+    if let Some(rest) = trimmed.strip_prefix('[')
+        && let Some((group, title)) = rest.split_once(']')
+        && !group.is_empty()
+        && title.chars().any(char::is_alphanumeric)
+    {
+        return (Some(group.trim()), title);
+    }
+    (None, name)
+}
+
+pub fn parse(name: &str) -> ParsedRelease {
+    let name = without_extension(name.trim());
+    let (group, rest) = leading_group(name);
+    let mut parsed = parse_words(name, group, rest);
+    // `[REC].2007` has its title in the brackets, and only a year after them.
+    let only_a_year = match parsed.title_tokens.as_slice() {
+        [word] => parsed.year.is_none() && digits(word).is_some_and(is_year),
+        _ => false,
+    };
+    if group.is_some() && only_a_year && parsed.episode_spec == EpisodeSpec::Movie {
+        parsed = parse_words(name, None, name);
+    }
+    parsed.is_sample = is_sample(name);
+    parsed
+}
+
+fn parse_words(name: &str, leading: Option<&str>, rest: &str) -> ParsedRelease {
+    let words = words(&fold(rest));
+    let release_group = release_group(name, leading);
+    let group_words = usize::from(words.last().is_some_and(|word| {
+        word.gap.ends_with('-')
+            && release_group
+                .as_ref()
+                .is_some_and(|group| group.eq_ignore_ascii_case(&word.text))
+    }));
+    let technical = technical(&words, words.len() - group_words);
+    let marker = find_marker(&words, &technical);
+    let first_technical = (1..words.len())
+        .find(|index| is_technical(&words[*index].text) || provider_id(&words, *index).is_some())
+        .unwrap_or(words.len());
+
+    // The last year before the technical part. `Blade.Runner.2049.2017` has two.
+    let limit = marker
+        .as_ref()
+        .map_or(first_technical, |marker| marker.start.min(first_technical));
+    let is_daily = matches!(
+        marker.as_ref().map(|marker| &marker.spec),
+        Some(EpisodeSpec::Daily { .. })
+    );
+    let before = find_year(&words, 1, limit);
+    let after = marker
+        .as_ref()
+        .filter(|_| before.is_none() && !is_daily)
+        .and_then(|marker| find_year(&words, marker.end, words.len()))
+        .or_else(|| {
+            (before.is_none() && marker.is_none())
+                .then(|| find_year(&words, first_technical, words.len()))
+                .flatten()
+        });
+    let year_at = before.or(after);
+
+    let soft_technical = (1..words.len())
+        .find(|index| technical[*index])
+        .unwrap_or(words.len());
+    let first_id = (1..words.len()).find(|index| provider_id(&words, *index).is_some());
+    let title_end = match (before, &marker) {
+        (Some(year), _) => year,
+        (None, Some(marker)) => marker.start,
+        (None, None) => soft_technical,
+    }
+    .min(first_id.unwrap_or(words.len()));
+    let before_year = before.unwrap_or_else(|| {
+        let year = after.unwrap_or(words.len());
+        year.min(first_technical).min(soft_technical).max(title_end)
+    });
+    let tail_start = marker
+        .as_ref()
+        .map_or(title_end, |marker| marker.end.max(title_end));
+    let take = |end: usize| words[..end].iter().map(|word| word.text.clone()).collect();
+
+    let mut parsed = ParsedRelease {
+        title_tokens: take(title_end),
+        words_before_year: take(before_year),
+        year: year_at
+            .and_then(|index| words[index].number())
+            .and_then(|year| u16::try_from(year).ok()),
+        year_follows_episode: before.is_none() && after.is_some() && marker.is_some(),
+        release_group,
+        episode_spec: marker.map(|marker| marker.spec).unwrap_or_default(),
+        ..ParsedRelease::default()
+    };
+    read_technical(&mut parsed, &words, &technical, tail_start);
+    let raw_group = parsed
+        .release_group
+        .iter()
+        .map(String::as_str)
+        .chain(leading)
+        .map(fold)
+        .any(|group| group.contains("raws") && !group.contains("erai"));
+    let readable = parsed.is_dual_audio
+        || parsed.languages.contains(&"en")
+        || words.iter().any(|word| word.text.starts_with("multisub"))
+        || words
+            .windows(2)
+            .any(|pair| pair[0].text == "multi" && pair[1].text.starts_with("sub"));
+    parsed.is_unsubbed_raw = raw_group && !readable;
+    parsed
+}
+
+fn read_technical(parsed: &mut ParsedRelease, words: &[Word], technical: &[bool], from: usize) {
+    let mut wide = false;
+    let mut joined = false;
+    for index in 0..words.len() {
+        match provider_id(words, index) {
+            Some(Known::Tmdb(id)) => {
+                parsed.conflicting_ids |= parsed.ids.tmdb.replace(id).is_some_and(|old| old != id)
+            }
+            Some(Known::Tvdb(id)) => {
+                parsed.conflicting_ids |= parsed.ids.tvdb.replace(id).is_some_and(|old| old != id)
+            }
+            Some(Known::Imdb(id)) => {
+                let old = parsed.ids.imdb_number();
+                parsed.ids.imdb = Some(id);
+                parsed.conflicting_ids |= old.is_some() && old != parsed.ids.imdb_number();
+            }
+            None => {}
+        }
+    }
+    for index in from..words.len() {
+        if !technical[index] {
+            continue;
+        }
+        let word = words[index].text.as_str();
+        let next = words.get(index + 1).map(|word| word.text.as_str());
+        if matches!(word, "uhd" | "4k") {
+            wide = true;
+        } else if let Some(found) = resolution(word)
+            && parsed.resolution == Resolution::Unknown
+        {
+            parsed.resolution = found;
+        }
+        if let Some(source) = source(word, next) {
+            parsed.source = better_known(parsed.source, source);
+        }
+        match (word, next) {
+            ("x265" | "h265" | "hevc", _) | ("h" | "x", Some("265"))
+                if parsed.codec != Codec::Av1 =>
+            {
+                parsed.codec = Codec::Hevc
+            }
+            ("x264" | "h264" | "avc", _) | ("h" | "x", Some("264"))
+                if parsed.codec != Codec::Av1 =>
+            {
+                parsed.codec = Codec::Avc
+            }
+            ("av1", _) => parsed.codec = Codec::Av1,
+            ("dv" | "dovi", _) | ("dolby", Some("vision")) => parsed.hdr = Hdr::DolbyVision,
+            ("hdr" | "hdr10" | "hdr10plus" | "hdr10p", _) if parsed.hdr == Hdr::None => {
+                parsed.hdr = Hdr::Hdr10;
+            }
+            _ => {}
+        }
+        if let Some(language) = language(word)
+            && !parsed.languages.contains(&language)
+        {
+            parsed.languages.push(language);
+        }
+        // `DL` means two languages, except in `WEB-DL`. `Multi Subs` is not audio.
+        let after_web = index > 0 && words[index - 1].text == "web";
+        joined |= match word {
+            "dual" => true,
+            "dl" => !after_web,
+            "multi" => !next.is_some_and(|next| next.starts_with("sub")),
+            _ => false,
+        };
+    }
+    if wide && parsed.resolution == Resolution::Unknown {
+        parsed.resolution = Resolution::Uhd2160;
+    }
+    parsed.is_dual_audio = joined || parsed.languages.len() > 1;
+    parsed.foreign_first_dl = parsed
+        .languages
+        .first()
+        .is_some_and(|language| !matches!(*language, "en" | "ja"));
+}
+
+fn source(word: &str, next: Option<&str>) -> Option<Source> {
+    Some(match (word, next) {
+        ("remux" | "bdremux", _) => Source::Remux,
+        ("cam" | "camrip" | "hdcam" | "ts" | "telesync" | "hdts" | "tc" | "telecine", _)
+        | ("scr" | "screener" | "dvdscr" | "r5", _) => Source::Cam,
+        ("bluray" | "bdrip" | "brrip" | "bdmv" | "bd", _) | ("blu", Some("ray")) => Source::Bluray,
+        ("webrip", _) | ("web", Some("rip")) => Source::WebRip,
+        ("webdl" | "web", _) => Source::WebDl,
+        ("hdtv" | "pdtv" | "sdtv", _) => Source::Hdtv,
+        _ => return None,
+    })
+}
+
+/// `BluRay.REMUX` is a remux, and a camera wins over anything it claims to be.
+fn better_known(known: Source, found: Source) -> Source {
+    match (known, found) {
+        (Source::Unknown, found) => found,
+        (_, Source::Cam) => Source::Cam,
+        (Source::Bluray, Source::Remux) => Source::Remux,
+        (known, _) => known,
+    }
+}
+
+/// Clips that travel with the real thing: samples, trailers, extras, and videos
+/// that only name a web site.
+pub fn is_sample(name: &str) -> bool {
+    let name = without_extension(name.rsplit(['/', '\\']).next().unwrap_or(name).trim());
+    let folded = fold(name);
+    let words = words(&folded);
+    if words.iter().any(|word| {
+        word.text
+            .trim_matches(|letter: char| letter.is_ascii_digit())
+            == "sample"
+    }) {
+        return true;
+    }
+    let is_site = !folded.contains(' ')
+        && (words.len() == 2 || (words.len() == 3 && words[0].text == "www"))
+        && words
+            .last()
+            .is_some_and(|word| matches!(word.text.as_str(), "com" | "net" | "org" | "info"));
+    if is_site {
+        return true;
+    }
+    let technical = technical(&words, words.len());
+    if let Some(marker) = find_episode(&words, &technical) {
+        return words.get(marker.end).is_some_and(|w| {
+            matches!(
+                w.text.as_str(),
+                "trailer" | "trailers" | "extras" | "featurette" | "featurettes"
+            )
+        });
+    }
+    let title_end = find_year(&words, 1, words.len())
+        .into_iter()
+        .chain(find_season(&words).map(|marker| marker.start))
+        .min();
+    words.iter().enumerate().any(|(index, word)| {
+        let clip = matches!(
+            word.text.as_str(),
+            "trailer" | "trailers" | "featurette" | "featurettes" | "extras"
+        );
+        // Without a year or season, only the last word can be trusted.
+        clip && title_end.map_or(index + 1 == words.len(), |end| index >= end)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn title(name: &str) -> String {
+        parse(name).title_tokens.join(" ")
+    }
+
+    fn spec(name: &str) -> EpisodeSpec {
+        parse(name).episode_spec
+    }
+
+    fn single(season: u32, episode: u32) -> EpisodeSpec {
+        EpisodeSpec::SingleEpisode { season, episode }
+    }
+
+    fn multi(season: u32, episodes: &[u32]) -> EpisodeSpec {
+        EpisodeSpec::MultiEpisode {
+            season,
+            episodes: episodes.to_vec(),
+        }
+    }
+
+    #[test]
+    fn a_film_in_full() {
+        let parsed =
+            parse("The.Long.Road.2019.2160p.UHD.BluRay.REMUX.DV.HDR.HEVC.TrueHD.7.1-GRP.mkv");
+        assert_eq!(parsed.title_tokens, ["the", "long", "road"]);
+        assert_eq!(parsed.year, Some(2019));
+        assert_eq!(parsed.resolution, Resolution::Uhd2160);
+        assert_eq!(parsed.source, Source::Remux);
+        assert_eq!(parsed.codec, Codec::Hevc);
+        assert_eq!(parsed.hdr, Hdr::DolbyVision);
+        assert_eq!(parsed.release_group.as_deref(), Some("GRP"));
+        assert_eq!(parsed.episode_spec, EpisodeSpec::Movie);
+        assert!(!parsed.is_sample && !parsed.foreign_first_dl && !parsed.is_dual_audio);
+    }
+
+    #[test]
+    fn years_inside_titles() {
+        for (name, expected, year) in [
+            (
+                "Blade.Runner.2049.2017.2160p.BluRay",
+                "blade runner 2049",
+                2017,
+            ),
+            (
+                "2001.A.Space.Odyssey.1968.1080p",
+                "2001 a space odyssey",
+                1968,
+            ),
+            ("1917.2019.1080p.BluRay.x264-GRP", "1917", 2019),
+            ("2012.2009.720p", "2012", 2009),
+            (
+                "Wonder.Woman.1984.2020.IMAX.2160p",
+                "wonder woman 1984",
+                2020,
+            ),
+            ("Cam.2018.1080p.NF.WEB-DL", "cam", 2018),
+            ("Charlottes.Web.2006.1080p.BluRay", "charlottes web", 2006),
+            ("[REC].2007.1080p.BluRay", "rec", 2007),
+            ("Movie Name (2010) [1080p]", "movie name", 2010),
+        ] {
+            assert_eq!(title(name), expected, "{name}");
+            assert_eq!(parse(name).year, Some(year), "{name}");
+            assert_eq!(spec(name), EpisodeSpec::Movie, "{name}");
+        }
+        assert_eq!(title("1923.S01E01.1080p.WEB.H264-GRP"), "1923");
+        assert_eq!(parse("1923.S01E01.1080p").year, None);
+        assert_ne!(parse("Cam.2018.1080p.WEB-DL").source, Source::Cam);
+    }
+
+    #[test]
+    fn episodes_in_every_spelling() {
+        for (name, expected) in [
+            ("Show.S01E05.1080p.WEB.H264-GRP", single(1, 5)),
+            ("Show S01 E05 720p", single(1, 5)),
+            ("Show.1x05.HDTV", single(1, 5)),
+            ("Show Season 1 Episode 5 1080p", single(1, 5)),
+            ("Show.S2017E05.1080p", single(2017, 5)),
+            ("[Group] Show S2 - 05 [1080p]", single(2, 5)),
+            ("Show.S01E05v2.1080p", single(1, 5)),
+            ("Show.S01E02 - 24 Hours.1080p", single(1, 2)),
+            ("Show.S01E01-E03.1080p", multi(1, &[1, 2, 3])),
+            ("Show.S01E01-03.1080p", multi(1, &[1, 2, 3])),
+            ("Show.S01E01E02.1080p", multi(1, &[1, 2])),
+            ("Show.S01E01.E02.1080p", multi(1, &[1, 2])),
+            ("Show S01E01 - 03 [1080p]", multi(1, &[1, 2, 3])),
+            ("Show S02 01-03 1080p", multi(2, &[1, 2, 3])),
+            (
+                "Show.S03.1080p.BluRay.x265-GRP",
+                EpisodeSpec::SeasonPack { season: 3 },
+            ),
+            (
+                "Show Season 3 Complete 1080p",
+                EpisodeSpec::SeasonPack { season: 3 },
+            ),
+            (
+                "Show.S01-S05.1080p",
+                EpisodeSpec::MultiSeason { first: 1, last: 5 },
+            ),
+            (
+                "Show Seasons 1-5 1080p",
+                EpisodeSpec::MultiSeason { first: 1, last: 5 },
+            ),
+            (
+                "Show.S01.S02.S03.1080p",
+                EpisodeSpec::MultiSeason { first: 1, last: 3 },
+            ),
+            ("[Group] Show - 05 [1080p]", EpisodeSpec::AbsoluteEpisode(5)),
+            (
+                "[Group] Show - 05v2 (1080p) [ABCD1234]",
+                EpisodeSpec::AbsoluteEpisode(5),
+            ),
+            (
+                "Show - 1071 [1080p][HEVC]",
+                EpisodeSpec::AbsoluteEpisode(1071),
+            ),
+            ("Show.E05.1080p", EpisodeSpec::AbsoluteEpisode(5)),
+            ("Show Cap.085 720p", EpisodeSpec::AbsoluteEpisode(85)),
+            (
+                "[Group] Show - 01-12 [1080p]",
+                EpisodeSpec::AbsolutePack(1, 12),
+            ),
+            (
+                "[Group] Show 01 ~ 24 [BD 1080p]",
+                EpisodeSpec::AbsolutePack(1, 24),
+            ),
+            ("Show Episode 01-12 1080p", EpisodeSpec::AbsolutePack(1, 12)),
+            (
+                "Show.2024.03.09.1080p.WEB",
+                EpisodeSpec::Daily {
+                    year: 2024,
+                    month: 3,
+                    day: 9,
+                },
+            ),
+        ] {
+            assert_eq!(spec(name), expected, "{name}");
+            assert_eq!(title(name), "show", "{name}");
+        }
+        assert_eq!(spec("Movie.2019.1920x1080.x264"), EpisodeSpec::Movie);
+        assert_eq!(spec("S01E05.mkv"), single(1, 5));
+        assert_eq!(spec("05.mkv"), EpisodeSpec::AbsoluteEpisode(5));
+        assert_eq!(spec("05 - The Pilot.mkv"), EpisodeSpec::AbsoluteEpisode(5));
+        assert_eq!(
+            title("House.of.the.Dragon.S01E01.1080p"),
+            "house of the dragon"
+        );
+    }
+
+    #[test]
+    fn languages_only_count_after_the_title() {
+        let german = parse("Movie.2019.German.DL.1080p.BluRay.x264-GRP");
+        assert_eq!(german.languages, ["de"]);
+        assert!(german.is_dual_audio && german.foreign_first_dl);
+        for name in [
+            "FRENCH.DL",
+            "ITALIAN.DL",
+            "SPANISH.DL",
+            "SWEDISH",
+            "TRUEFRENCH",
+        ] {
+            assert!(
+                parse(&format!("Movie.2019.{name}.1080p.WEB")).foreign_first_dl,
+                "{name}"
+            );
+        }
+        let title = parse("The.French.Dispatch.2021.1080p.WEB-DL.H.264-GRP");
+        assert!(title.languages.is_empty() && !title.is_dual_audio);
+        assert_eq!((title.source, title.codec), (Source::WebDl, Codec::Avc));
+        assert!(
+            parse("Show.S01E05.The.German.Lesson.1080p.WEB")
+                .languages
+                .is_empty()
+        );
+        let anime = parse("[Group] Show - 05 [Dual Audio][1080p][HEVC]");
+        assert!(anime.is_dual_audio && !anime.foreign_first_dl);
+        let both = parse("Show.S01E01.JAPANESE.ENGLISH.1080p.BluRay");
+        assert!(both.is_dual_audio && !both.foreign_first_dl);
+        assert!(!parse("Show.S01E01.MULTi.SUBS.1080p.WEB").is_dual_audio);
+    }
+
+    #[test]
+    fn samples_and_clips() {
+        for name in [
+            "Movie.2019.1080p-GRP.sample.mkv",
+            "[Sample] Movie 2019 1080p",
+            "movie-sample1.mkv",
+            "sample.mkv",
+            "Movie.2019.Trailer.1080p.mkv",
+            "movie-trailer.mp4",
+            "Movie.2019.Featurette.mkv",
+            "Show.S01.Extras.1080p",
+            "rarbg.com.mp4",
+            "/downloads/Movie/Sample.mkv",
+        ] {
+            assert!(is_sample(name), "{name}");
+        }
+        for name in [
+            "Trailer.Park.Boys.S01E01.1080p.mkv",
+            "Extras.S01E01.720p.mkv",
+            "Show.S01E05.The.Trailer.1080p.mkv",
+            "Free.Samples.2012.1080p.mkv",
+            "Examples.2012.mkv",
+            "Movie.2019.1080p.WEB.H264-GRP.mkv",
+        ] {
+            assert!(!is_sample(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn quality_words() {
+        let parsed = |name: &str| parse(&format!("Movie.2019.{name}"));
+        assert_eq!(parsed("1080p.WEB.AV1").codec, Codec::Av1);
+        assert_eq!(parsed("HDCAM.x264").source, Source::Cam);
+        assert_eq!(parsed("1080p.TS.x264").source, Source::Cam);
+        assert_eq!(parsed("1080p.WEBRip.x264").source, Source::WebRip);
+        assert_eq!(parsed("1080p.WEB-Rip.x264").source, Source::WebRip);
+        assert_eq!(parsed("UHD.BluRay.1080p").resolution, Resolution::Hd1080);
+        assert_eq!(parsed("4K.WEB.HDR10").resolution, Resolution::Uhd2160);
+        assert_eq!(parsed("576p.DVDRip").resolution, Resolution::Sd480);
+        assert_eq!(parsed("2160p.WEB.HDR10.HEVC").hdr, Hdr::Hdr10);
+        assert_eq!(parse("Movie.2019.1080p.WEB-DL").release_group, None);
+        assert_eq!(
+            parse("[Subs] Show - 01 [1080p]").release_group.as_deref(),
+            Some("Subs")
+        );
+    }
+
+    #[test]
+    fn raws_need_subtitles_somebody_can_read() {
+        assert!(parse("[Ohys-Raws] Show - 05 (AT-X 1280x720 x264 AAC)").is_unsubbed_raw);
+        assert!(!parse("[Erai-raws] Show - 05 [1080p][Multiple Subtitle]").is_unsubbed_raw);
+        assert!(!parse("[Some-Raws] Show - 05 [1080p][Dual Audio]").is_unsubbed_raw);
+    }
+
+    #[test]
+    fn ids_in_the_name() {
+        let parsed = parse("Movie (2019) {tmdb-603} [tt0133093]");
+        assert_eq!(parsed.ids.tmdb, Some(603));
+        assert_eq!(parsed.ids.imdb_number(), Some(133_093));
+        assert_eq!(parse("Show [tvdbid=81189] S01E01").ids.tvdb, Some(81_189));
+        assert_eq!(title("Show [tvdbid=81189] S01E01"), "show");
+    }
+
+    #[test]
+    fn titles_compare_by_letters() {
+        let key = |title: &str| title_key(&title_words(title));
+        assert_eq!(
+            key("Marvel's Agents of S.H.I.E.L.D."),
+            key("Marvels Agents of SHIELD")
+        );
+        assert_eq!(key("Law & Order"), key("Law.and.Order"));
+        assert_eq!(key("Amélie"), key("AMELIE"));
+        assert_eq!(key("Spider-Man"), key("Spiderman"));
+        assert_ne!(key("House"), key("House of the Dragon"));
+        assert_ne!(key("進撃の巨人"), key("東京"));
+    }
+}

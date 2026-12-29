@@ -1,0 +1,413 @@
+//! Transfer adapters. Only the cloud service handles torrent traffic.
+//! Keys are confined to API requests. File requests use a separate client.
+use crate::{
+    Error, Result,
+    config::{DebridConfig, SabnzbdConfig},
+    http,
+    types::{GIB, Link, ServiceUrl},
+};
+use reqwest::{
+    Client, RequestBuilder,
+    multipart::{Form, Part},
+};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+};
+use tokio::io::AsyncWriteExt;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Priority {
+    High = 1,
+    Normal = 0,
+    Low = -1,
+}
+pub fn choose_priority(is_lead_episode: bool, size_bytes: u64) -> Priority {
+    if is_lead_episode || size_bytes <= 4 * GIB {
+        Priority::High
+    } else if size_bytes > 15 * GIB {
+        Priority::Low
+    } else {
+        Priority::Normal
+    }
+}
+pub fn bulk_pack_allowed(free_bytes: u64, min_free_gib: u64) -> bool {
+    free_bytes >= min_free_gib.saturating_mul(GIB)
+}
+/// Once paused, require another 25 GiB before resuming.
+pub fn disk_paused(free: u64, min: u64, paused: bool) -> bool {
+    if paused {
+        free <= min.saturating_add(25).saturating_mul(GIB)
+    } else {
+        !bulk_pack_allowed(free, min)
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransferStatus {
+    Queued,
+    Downloading,
+    Extracting,
+    Completed {
+        path: PathBuf,
+    },
+    Failed {
+        reason: String,
+        encrypted: bool,
+        incomplete: bool,
+    },
+}
+#[derive(Debug, Clone)]
+pub struct Transfer {
+    pub id: String,
+    pub status: TransferStatus,
+    /// Remote files for a completed cloud job. Its path is the staging destination.
+    pub files: Vec<CloudFile>,
+}
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct CloudFile {
+    pub id: u64,
+    pub name: String,
+    pub size: u64,
+}
+
+const SAB: &str = "SABnzbd";
+const CLOUD: &str = "TorBox";
+pub struct SabnzbdClient {
+    cfg: SabnzbdConfig,
+    http: Client,
+}
+impl SabnzbdClient {
+    pub fn new(cfg: SabnzbdConfig) -> Result<Self> {
+        Ok(Self {
+            cfg,
+            http: http::client()?,
+        })
+    }
+    async fn request(&self, mode: &str, args: &[(&str, &str)]) -> Result<Value> {
+        let mut url = self.cfg.url.url().clone();
+        if !url.path().trim_end_matches('/').ends_with("/api") {
+            url = self.cfg.url.join(&["api"])
+        }
+        let req = self
+            .http
+            .get(url)
+            .query(&[
+                ("mode", mode),
+                ("output", "json"),
+                ("apikey", self.cfg.api_key.expose()),
+            ])
+            .query(args);
+        let v: Value = http::json(SAB, req).await?;
+        if v["status"] == false || !v["error"].is_null() {
+            return Err(Error::refused(SAB, "command failed"));
+        }
+        Ok(v)
+    }
+    pub async fn add_url(
+        &self,
+        url: &str,
+        name: &str,
+        category: &str,
+        priority: Priority,
+    ) -> Result<String> {
+        let v = self
+            .request(
+                "addurl",
+                &[
+                    ("name", url),
+                    ("nzbname", name),
+                    ("cat", category),
+                    ("priority", &(priority as i8).to_string()),
+                ],
+            )
+            .await?;
+        v["nzo_ids"][0]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| Error::unexpected(SAB, "missing job id"))
+    }
+    async fn slots(&self, mode: &str) -> Result<Vec<Transfer>> {
+        let v = self.request(mode, &[("limit", "0")]).await?;
+        v[mode]["slots"]
+            .as_array()
+            .ok_or_else(|| Error::unexpected(SAB, "missing slots"))?
+            .iter()
+            .map(sab_slot)
+            .collect()
+    }
+    pub async fn queue(&self) -> Result<Vec<Transfer>> {
+        self.slots("queue").await
+    }
+    pub async fn history(&self) -> Result<Vec<Transfer>> {
+        self.slots("history").await
+    }
+    pub async fn delete_job(&self, id: &str, delete_files: bool) -> Result<()> {
+        self.delete_from("queue", id, delete_files).await
+    }
+    pub async fn delete_history(&self, id: &str, delete_files: bool) -> Result<()> {
+        self.delete_from("history", id, delete_files).await
+    }
+    async fn delete_from(&self, mode: &str, id: &str, files: bool) -> Result<()> {
+        if id.is_empty() || id.contains(',') || id.eq_ignore_ascii_case("all") {
+            return Err(Error::unexpected(SAB, "invalid job id"));
+        }
+        self.request(
+            mode,
+            &[
+                ("name", "delete"),
+                ("value", id),
+                ("del_files", if files { "1" } else { "0" }),
+            ],
+        )
+        .await?;
+        Ok(())
+    }
+    pub async fn set_speed_limit_mbps(&self, mbps: u32) -> Result<()> {
+        self.request(
+            "config",
+            &[("name", "speedlimit"), ("value", &format!("{mbps}M"))],
+        )
+        .await?;
+        Ok(())
+    }
+}
+fn sab_slot(v: &Value) -> Result<Transfer> {
+    let id = v["nzo_id"]
+        .as_str()
+        .ok_or_else(|| Error::unexpected(SAB, "missing id"))?
+        .to_owned();
+    let state = v["status"]
+        .as_str()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let msg = format!("{state} {} {}", v["fail_message"], v["labels"]).to_ascii_lowercase();
+    let encrypted = msg.contains("encrypt") || msg.contains("password");
+    let incomplete = msg.contains("not-complete")
+        || msg.contains("cannot be completed")
+        || msg.contains("incomplete");
+    let status = if encrypted || incomplete || state == "failed" {
+        let reason = if encrypted {
+            "encrypted"
+        } else if incomplete {
+            "incomplete"
+        } else {
+            "failed"
+        };
+        TransferStatus::Failed {
+            reason: reason.into(),
+            encrypted,
+            incomplete,
+        }
+    } else {
+        match state.as_str() {
+            "downloading" | "fetching" => TransferStatus::Downloading,
+            "extracting" | "unpacking" | "verifying" | "repairing" | "moving" | "running" => {
+                TransferStatus::Extracting
+            }
+            "completed" => TransferStatus::Completed {
+                path: v["storage"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| Error::unexpected(SAB, "missing storage"))?
+                    .into(),
+            },
+            _ => TransferStatus::Queued,
+        }
+    };
+    Ok(Transfer {
+        id,
+        status,
+        files: vec![],
+    })
+}
+
+pub enum Torrent<'a> {
+    Magnet(&'a str),
+    Bytes(&'a [u8]),
+}
+pub struct TorBoxClient {
+    cfg: DebridConfig,
+    http: Client,
+    files: Client,
+}
+impl TorBoxClient {
+    pub fn new(cfg: DebridConfig) -> Result<Self> {
+        if !cfg.url.is_private() {
+            return Err(Error::Config("cloud service requires HTTPS".into()));
+        }
+        Ok(Self {
+            cfg,
+            http: http::client()?,
+            files: http::download_client()?,
+        })
+    }
+    fn endpoint(&self, action: &str) -> url::Url {
+        self.cfg.url.join(&["torrents", action])
+    }
+    async fn data(&self, req: RequestBuilder) -> Result<Value> {
+        let mut v: Value = http::json(CLOUD, req.bearer_auth(self.cfg.api_key.expose())).await?;
+        if v["success"] != true {
+            return Err(Error::refused(CLOUD, "command failed"));
+        }
+        Ok(v["data"].take())
+    }
+    pub async fn check_cached(&self, hashes: &[String]) -> Result<BTreeSet<String>> {
+        let mut cached = BTreeSet::new();
+        for chunk in hashes.chunks(100) {
+            let data = self
+                .data(
+                    self.http
+                        .get(self.endpoint("checkcached"))
+                        .query(&[("hash", chunk.join(",").as_str()), ("format", "object")]),
+                )
+                .await?;
+            if let Some(map) = data.as_object() {
+                cached.extend(map.keys().map(|s| s.to_ascii_lowercase()))
+            } else if let Some(rows) = data.as_array() {
+                cached.extend(
+                    rows.iter()
+                        .filter_map(|v| v["hash"].as_str())
+                        .map(str::to_ascii_lowercase),
+                )
+            } else {
+                return Err(Error::unexpected(CLOUD, "missing cache entries"));
+            }
+        }
+        Ok(cached)
+    }
+    pub async fn add_magnet_or_torrent(&self, input: Torrent<'_>, name: &str) -> Result<u64> {
+        let form = Form::new().text("name", name.to_owned());
+        let form = match input {
+            Torrent::Magnet(m) if m.starts_with("magnet:") => form.text("magnet", m.to_owned()),
+            Torrent::Bytes(bytes) if !bytes.is_empty() => form.part(
+                "file",
+                Part::bytes(bytes.to_vec()).file_name("release.torrent"),
+            ),
+            _ => return Err(Error::refused(CLOUD, "invalid torrent")),
+        };
+        let data = self
+            .data(
+                self.http
+                    .post(self.endpoint("createtorrent"))
+                    .multipart(form),
+            )
+            .await?;
+        data["torrent_id"]
+            .as_u64()
+            .ok_or_else(|| Error::unexpected(CLOUD, "missing transfer id"))
+    }
+    pub async fn list_transfers(&self) -> Result<Vec<Transfer>> {
+        let data = self
+            .data(
+                self.http
+                    .get(self.endpoint("mylist"))
+                    .query(&[("bypass_cache", "true")]),
+            )
+            .await?;
+        data.as_array()
+            .ok_or_else(|| Error::unexpected(CLOUD, "missing list"))?
+            .iter()
+            .map(|v| {
+                let id = v["id"]
+                    .as_u64()
+                    .ok_or_else(|| Error::unexpected(CLOUD, "missing id"))?
+                    .to_string();
+                let state = v["download_state"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                let mut files = vec![];
+                let status = if matches!(
+                    state.as_str(),
+                    "error" | "failed" | "dead" | "stalled (no seeds)" | "missingfiles"
+                ) {
+                    TransferStatus::Failed {
+                        reason: "transfer failed".into(),
+                        encrypted: false,
+                        incomplete: true,
+                    }
+                } else if v["download_finished"] == true && v["download_present"] != false {
+                    files = serde_json::from_value(v["files"].clone())
+                        .map_err(|_| Error::unexpected(CLOUD, "missing files"))?;
+                    TransferStatus::Completed {
+                        path: self.cfg.download_dir.join(&id),
+                    }
+                } else if state == "downloading" {
+                    TransferStatus::Downloading
+                } else {
+                    TransferStatus::Queued
+                };
+                Ok(Transfer { id, status, files })
+            })
+            .collect()
+    }
+    pub async fn request_download_link(&self, torrent_id: u64, file_id: u64) -> Result<Link> {
+        let data = self
+            .data(self.http.get(self.endpoint("requestdl")).query(&[
+                ("token", self.cfg.api_key.expose()),
+                ("torrent_id", &torrent_id.to_string()),
+                ("file_id", &file_id.to_string()),
+            ]))
+            .await?;
+        let s = data
+            .as_str()
+            .ok_or_else(|| Error::unexpected(CLOUD, "missing link"))?;
+        self.check_url(s)?;
+        Ok(Link::new(s))
+    }
+    fn check_url(&self, s: &str) -> Result<()> {
+        let url: ServiceUrl = s.parse()?;
+        if url.url().scheme() == "https"
+            || (self.cfg.url.url().scheme() == "http"
+                && self.cfg.url.url().origin() == url.url().origin())
+        {
+            Ok(())
+        } else {
+            Err(Error::refused(CLOUD, "download requires HTTPS"))
+        }
+    }
+    /// Write to a private file on the same volume. Dropping it on cancellation
+    /// removes incomplete bytes. Do not forward API headers to the file host.
+    pub async fn download_file_to(&self, url: &Link, dest: &Path) -> Result<u64> {
+        self.check_url(url.expose())?;
+        let mut response = http::send(CLOUD, self.files.get(url.expose())).await?;
+        let parent = dest
+            .parent()
+            .ok_or_else(|| Error::UnsafePath("no parent".into()))?;
+        if !parent.starts_with(&self.cfg.download_dir)
+            || parent.canonicalize()? != parent
+            || self.cfg.download_dir.canonicalize()? != self.cfg.download_dir
+        {
+            return Err(Error::UnsafePath("outside download directory".into()));
+        }
+        let (file, tmp) = tempfile::NamedTempFile::new_in(parent)?.into_parts();
+        let mut file = tokio::fs::File::from_std(file);
+        let mut count = 0;
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|e| Error::unreachable(CLOUD, e))?
+        {
+            file.write_all(&chunk).await?;
+            count += chunk.len() as u64;
+        }
+        if count == 0 {
+            return Err(Error::unexpected(CLOUD, "empty download"));
+        }
+        file.flush().await?;
+        file.sync_all().await?;
+        tmp.persist(dest).map_err(|e| e.error)?;
+        Ok(count)
+    }
+    pub async fn delete_transfer(&self, id: u64) -> Result<()> {
+        self.data(
+            self.http
+                .post(self.endpoint("controltorrent"))
+                .json(&json!({"torrent_id":id,"operation":"delete"})),
+        )
+        .await?;
+        Ok(())
+    }
+}

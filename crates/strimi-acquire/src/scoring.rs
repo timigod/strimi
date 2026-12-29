@@ -1,0 +1,1171 @@
+//! Decides whether a release is the title that was asked for, and how good it is.
+//!
+//! The first question is a fence. It is better to find nothing than to file the
+//! wrong show under the right name.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::{
+    config::FeedProtocol,
+    feeds::Release,
+    parser::{
+        Codec, EpisodeSpec, Hdr, ParsedRelease, Resolution, Source, parse, title_key, title_words,
+    },
+    types::{EpisodeKey, GIB, MIB, ProviderIds},
+};
+
+/// The points of a release that is never taken.
+pub const REJECTED: i32 = -10_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum QualityProfile {
+    /// For a show so long that 4K would fill the disk.
+    Tv1080p,
+    #[default]
+    Uhd4kOr1080p,
+}
+
+impl QualityProfile {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Tv1080p => "1080p-tv",
+            Self::Uhd4kOr1080p => "4k-or-1080p",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SeasonSize {
+    pub number: u32,
+    pub episodes: u32,
+}
+
+/// Five regular seasons or sixty regular episodes. Specials do not count.
+pub fn is_long_tv_series(seasons: &[SeasonSize]) -> bool {
+    let regular = || seasons.iter().filter(|season| season.number > 0);
+    regular().count() >= 5
+        || regular()
+            .map(|season| u64::from(season.episodes))
+            .sum::<u64>()
+            >= 60
+}
+
+pub fn quality_profile(seasons: &[SeasonSize]) -> QualityProfile {
+    if is_long_tv_series(seasons) {
+        QualityProfile::Tv1080p
+    } else {
+        QualityProfile::Uhd4kOr1080p
+    }
+}
+
+/// Translates other ways of numbering a show into the catalogue's own.
+///
+/// Only numbers that are written down here are ever translated. A bare number
+/// that is not in the map could be any episode, so it is refused.
+#[derive(Debug, Clone, Default)]
+pub struct EpisodeMap {
+    native: BTreeSet<EpisodeKey>,
+    absolute: BTreeMap<u32, EpisodeKey>,
+    /// Seasons as another catalogue splits them, such as TVDB or an episode group.
+    alternate: BTreeMap<EpisodeKey, EpisodeKey>,
+    dates: BTreeMap<(u16, u8, u8), Option<EpisodeKey>>,
+}
+
+impl EpisodeMap {
+    /// Every regular episode. When no number is missing they can also be
+    /// counted from the start of the show.
+    pub fn new(episodes: impl IntoIterator<Item = EpisodeKey>) -> Self {
+        let native: BTreeSet<_> = episodes
+            .into_iter()
+            .filter(|(season, episode)| *season > 0 && *episode > 0)
+            .collect();
+        let mut before = (0, 0);
+        let without_gaps = native.iter().all(|&(season, episode)| {
+            let follows = (season == before.0 && episode == before.1 + 1)
+                || (season == before.0 + 1 && episode == 1);
+            before = (season, episode);
+            follows
+        });
+        let absolute = if without_gaps {
+            (1..).zip(native.iter().copied()).collect()
+        } else {
+            BTreeMap::new()
+        };
+        Self {
+            native,
+            absolute,
+            ..Self::default()
+        }
+    }
+
+    /// Numbers that a catalogue gives itself. They replace the counted ones.
+    pub fn with_absolute(mut self, numbers: impl IntoIterator<Item = (u32, EpisodeKey)>) -> Self {
+        let mut mapped = BTreeMap::new();
+        let mut seen = BTreeSet::new();
+        for (n, key) in numbers {
+            if n == 0
+                || key.0 == 0
+                || key.1 == 0
+                || !seen.insert(key)
+                || (!self.native.is_empty() && !self.native.contains(&key))
+                || mapped.insert(n, key).is_some()
+            {
+                self.absolute.clear();
+                return self;
+            }
+        }
+        if !mapped.is_empty() {
+            self.absolute = mapped;
+        }
+        self
+    }
+
+    /// Pairs of the other numbering and the catalogue's own.
+    pub fn with_alternate(
+        mut self,
+        pairs: impl IntoIterator<Item = (EpisodeKey, EpisodeKey)>,
+    ) -> Self {
+        let mut alternate = BTreeMap::new();
+        for (key, native) in pairs {
+            if key.0 == 0
+                || key.1 == 0
+                || (!self.native.is_empty() && !self.native.contains(&native))
+                || alternate.insert(key, native).is_some_and(|v| v != native)
+            {
+                self.alternate.clear();
+                return self;
+            }
+        }
+        self.alternate = alternate;
+        self
+    }
+
+    /// Two episodes on one day cannot be told apart by that day.
+    pub fn with_dates(
+        mut self,
+        dates: impl IntoIterator<Item = ((u16, u8, u8), EpisodeKey)>,
+    ) -> Self {
+        for (date, episode) in dates {
+            self.dates
+                .entry(date)
+                .and_modify(|known| *known = None)
+                .or_insert(Some(episode));
+        }
+        self
+    }
+
+    pub fn absolute(&self, number: u32) -> Option<EpisodeKey> {
+        self.absolute.get(&number).copied()
+    }
+
+    pub fn absolute_number(&self, episode: EpisodeKey) -> Option<u32> {
+        self.absolute
+            .iter()
+            .find(|(_, known)| **known == episode)
+            .map(|(number, _)| *number)
+    }
+
+    /// `None` when the two numberings give one number to different episodes.
+    pub fn numbered(&self, episode: EpisodeKey) -> Option<EpisodeKey> {
+        let other = self.alternate.get(&episode).copied();
+        if self.native.is_empty() {
+            return other.or(Some(episode));
+        }
+        match (self.native.contains(&episode), other) {
+            (true, Some(other)) if other != episode => None,
+            (true, _) => Some(episode),
+            (false, other) => other,
+        }
+    }
+
+    fn season(&self, season: u32) -> Option<Vec<EpisodeKey>> {
+        let within = |key: &&EpisodeKey| key.0 == season;
+        let native: Vec<_> = self.native.iter().filter(within).copied().collect();
+        let other: Vec<_> = self
+            .alternate
+            .iter()
+            .filter(|(key, _)| key.0 == season)
+            .map(|(_, episode)| *episode)
+            .collect();
+        match (native.is_empty(), other.is_empty()) {
+            (true, true) => None,
+            (true, false) => Some(other),
+            (false, true) => Some(native),
+            // Both know this season. They have to agree about what is in it.
+            (false, false) => (other == native).then_some(native),
+        }
+    }
+
+    /// Which episodes a release holds, or why that cannot be known.
+    pub fn resolve(&self, spec: &EpisodeSpec) -> Result<Vec<EpisodeKey>, RejectReason> {
+        let unmapped = RejectReason::UnmappedEpisode;
+        match spec {
+            EpisodeSpec::Movie => Err(RejectReason::NotAnEpisode),
+            EpisodeSpec::MultiSeason { .. } => Err(RejectReason::SeveralSeasons),
+            EpisodeSpec::SingleEpisode { season, episode } => self
+                .numbered((*season, *episode))
+                .map(|key| vec![key])
+                .ok_or(unmapped),
+            EpisodeSpec::MultiEpisode { season, episodes } => episodes
+                .iter()
+                .map(|episode| self.numbered((*season, *episode)))
+                .collect::<Option<_>>()
+                .ok_or(unmapped),
+            EpisodeSpec::SeasonPack { season } => self.season(*season).ok_or(unmapped),
+            EpisodeSpec::AbsoluteEpisode(number) => {
+                self.absolute(*number).map(|key| vec![key]).ok_or(unmapped)
+            }
+            EpisodeSpec::AbsolutePack(first, last) => (*first..=*last)
+                .map(|number| self.absolute(number))
+                .collect::<Option<_>>()
+                .ok_or(unmapped),
+            EpisodeSpec::Daily { year, month, day } => self
+                .dates
+                .get(&(*year, *month, *day))
+                .copied()
+                .flatten()
+                .map(|key| vec![key])
+                .ok_or(unmapped),
+        }
+    }
+}
+
+/// What to look for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Wanted {
+    Movie,
+    Episode(EpisodeKey),
+    /// The episodes of this season that are still missing.
+    Season {
+        season: u32,
+        episodes: Vec<u32>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct Target {
+    pub ids: ProviderIds,
+    pub title: String,
+    pub aliases: Vec<String>,
+    /// Of the film, or of the first season.
+    pub year: Option<u16>,
+    /// Two letters, such as `US`. It settles `The.Office.US`.
+    pub country: Option<String>,
+    pub original_language: Option<String>,
+    pub is_anime: bool,
+    pub profile: QualityProfile,
+    pub wanted: Wanted,
+    pub episode_map: EpisodeMap,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
+pub enum RejectReason {
+    #[error("it carries the id of another title")]
+    ConflictingId,
+    #[error("it has another title")]
+    WrongTitle,
+    #[error("it is from another year")]
+    WrongYear,
+    #[error("it does not say which year")]
+    MissingYear,
+    #[error("it holds other episodes")]
+    WrongEpisode,
+    #[error("its number is not known to be one of the episodes")]
+    UnmappedEpisode,
+    #[error("it names no episode")]
+    NotAnEpisode,
+    #[error("it names an episode, and a film was wanted")]
+    NotAMovie,
+    #[error("it holds several seasons")]
+    SeveralSeasons,
+    #[error("it is a sample")]
+    Sample,
+    #[error("it is AV1, which many players cannot show")]
+    UnsupportedCodec,
+    #[error("it was filmed in a cinema")]
+    LowQuality,
+    #[error("it is larger than the profile allows")]
+    AboveProfile,
+    #[error("nobody shares it")]
+    NoSeeders,
+    #[error("it has no subtitles anybody here can read")]
+    UnsubbedRaw,
+    #[error("it is not a video")]
+    NotVideo,
+    #[error("it is too small to be real")]
+    TooSmall,
+    #[error("it is too large")]
+    TooLarge,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdentityMatch {
+    /// Empty for a film.
+    pub episodes: Vec<EpisodeKey>,
+    /// An id agreed, not only the title.
+    pub by_id: bool,
+}
+
+#[derive(Debug, PartialEq)]
+enum TitleMatch {
+    Same,
+    /// The same with a country after it.
+    Country(String),
+    /// One title starts with the other. These are almost always two works.
+    Longer,
+    Different,
+}
+
+const COUNTRIES: &[&str] = &["us", "uk", "au", "nz", "ca", "ie"];
+const EDITIONS: &[&str] = &[
+    "extended",
+    "unrated",
+    "uncut",
+    "remastered",
+    "theatrical",
+    "imax",
+    "proper",
+    "repack",
+];
+
+fn compare_titles(parsed: &ParsedRelease, target: &Target, is_movie: bool) -> TitleMatch {
+    let mut found = parsed.title_tokens.as_slice();
+    while let [rest @ .., last] = found
+        && !rest.is_empty()
+        && EDITIONS.contains(&last.as_str())
+    {
+        found = rest;
+    }
+    let found_key = title_key(found);
+    // `Space.1999.S01E01` and `Open.Season.3.2010` both hide part of the title.
+    let with_year = parsed
+        .year
+        .filter(|_| !parsed.year_follows_episode)
+        .map(|year| format!("{found_key}{year}"));
+    let whole = is_movie.then(|| title_key(&parsed.words_before_year));
+    let known: Vec<_> = std::iter::once(&target.title)
+        .chain(&target.aliases)
+        .map(|title| title_words(title))
+        .filter(|words| !words.is_empty())
+        .collect();
+    let same = |words: &Vec<String>| {
+        let key = title_key(words);
+        key == found_key || Some(&key) == with_year.as_ref() || Some(&key) == whole.as_ref()
+    };
+    if known.iter().any(same) {
+        return TitleMatch::Same;
+    }
+    if let [rest @ .., country] = found
+        && COUNTRIES.contains(&country.as_str())
+        && known
+            .iter()
+            .any(|words| title_key(words) == title_key(rest))
+    {
+        return TitleMatch::Country(country.clone());
+    }
+    let overlaps = |words: &Vec<String>| {
+        let shorter = words.len().min(found.len());
+        shorter > 0 && words[..shorter] == found[..shorter]
+    };
+    if known.iter().any(overlaps) {
+        return TitleMatch::Longer;
+    }
+    TitleMatch::Different
+}
+
+/// The fence. `ids` are the ones the feed gave.
+pub fn matches_target(
+    parsed: &ParsedRelease,
+    ids: &ProviderIds,
+    target: &Target,
+) -> Result<IdentityMatch, RejectReason> {
+    if parsed.conflicting_ids
+        || ids.conflicts_with(&parsed.ids)
+        || target.ids.conflicts_with(ids)
+        || target.ids.conflicts_with(&parsed.ids)
+    {
+        return Err(RejectReason::ConflictingId);
+    }
+    let by_id = target.ids.agrees_with(ids) || target.ids.agrees_with(&parsed.ids);
+    let is_movie = target.wanted == Wanted::Movie;
+    let accepted = match compare_titles(parsed, target, is_movie) {
+        TitleMatch::Same => true,
+        TitleMatch::Country(country) => {
+            by_id
+                || target.country.as_deref().is_some_and(|known| {
+                    let known = known.to_ascii_lowercase();
+                    known == country || (known == "gb" && country == "uk")
+                })
+        }
+        // Some feeds echo the id from the query even for unrelated results.
+        TitleMatch::Longer | TitleMatch::Different => false,
+    };
+    if !accepted {
+        return Err(RejectReason::WrongTitle);
+    }
+    if is_movie {
+        movie_matches(parsed, target, by_id)?;
+        return Ok(IdentityMatch {
+            episodes: Vec::new(),
+            by_id,
+        });
+    }
+    if show_year_contradicts(parsed, target) && !by_id {
+        return Err(RejectReason::WrongYear);
+    }
+    let episodes = target.episode_map.resolve(&parsed.episode_spec)?;
+    let fits = match &target.wanted {
+        Wanted::Movie => false,
+        Wanted::Episode(wanted) => {
+            let is_pack = matches!(
+                parsed.episode_spec,
+                EpisodeSpec::SeasonPack { .. } | EpisodeSpec::AbsolutePack(..)
+            );
+            !is_pack && episodes.contains(wanted) && episodes.len() <= 4
+        }
+        Wanted::Season {
+            season,
+            episodes: wanted,
+        } => {
+            episodes.iter().all(|key| key.0 == *season)
+                && wanted
+                    .iter()
+                    .all(|number| episodes.contains(&(*season, *number)))
+        }
+    };
+    if !fits {
+        return Err(RejectReason::WrongEpisode);
+    }
+    Ok(IdentityMatch { episodes, by_id })
+}
+
+fn movie_matches(parsed: &ParsedRelease, target: &Target, by_id: bool) -> Result<(), RejectReason> {
+    // A number at the end of a film's name looks like an episode.
+    let whole = title_key(&parsed.words_before_year);
+    let is_whole_title = std::iter::once(&target.title)
+        .chain(&target.aliases)
+        .any(|title| title_key(&title_words(title)) == whole);
+    if parsed.episode_spec != EpisodeSpec::Movie && !is_whole_title {
+        return Err(RejectReason::NotAMovie);
+    }
+    let Some(known) = target.year.filter(|_| !by_id) else {
+        return Ok(());
+    };
+    // `Blade.Runner.2049` has a number that is no year of release.
+    let is_in_title = parsed.year.is_some_and(|year| {
+        title_words(&target.title).contains(&year.to_string())
+            && !parsed.title_tokens.contains(&year.to_string())
+            && year.abs_diff(known) > 1
+    });
+    match parsed.year.filter(|_| !is_in_title) {
+        None => Err(RejectReason::MissingYear),
+        Some(year) if year.abs_diff(known) > 1 => Err(RejectReason::WrongYear),
+        Some(_) => Ok(()),
+    }
+}
+
+/// In front of the episode the year tells two shows of one name apart. Behind
+/// it, it can be the year of a later season.
+fn show_year_contradicts(parsed: &ParsedRelease, target: &Target) -> bool {
+    let (Some(year), Some(first)) = (parsed.year, target.year) else {
+        return false;
+    };
+    if title_words(&target.title).contains(&year.to_string()) {
+        return false;
+    }
+    let is_first_season = matches!(
+        parsed.episode_spec,
+        EpisodeSpec::SingleEpisode { season: 1, .. }
+            | EpisodeSpec::MultiEpisode { season: 1, .. }
+            | EpisodeSpec::SeasonPack { season: 1 }
+    );
+    let too_late =
+        year > first.saturating_add(1) && (is_first_season || !parsed.year_follows_episode);
+    year.saturating_add(1) < first || too_late
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Score {
+    pub points: i32,
+    pub rejected: Option<RejectReason>,
+}
+
+impl Score {
+    fn reject(reason: RejectReason) -> Self {
+        Self {
+            points: REJECTED,
+            rejected: Some(reason),
+        }
+    }
+
+    /// A release only in the wrong language ends up below zero.
+    pub fn is_acceptable(&self) -> bool {
+        self.rejected.is_none() && self.points > 0
+    }
+}
+
+/// How good a release is, once it is known to be the right one.
+pub fn score_release(
+    release: &Release,
+    parsed: &ParsedRelease,
+    target: &Target,
+    episodes: usize,
+) -> Score {
+    if let Some(reason) = refuse(release, parsed, target, episodes) {
+        return Score::reject(reason);
+    }
+    let resolution = match parsed.resolution {
+        Resolution::Uhd2160 => 400,
+        Resolution::Hd1080 => 300,
+        Resolution::Hd720 => 100,
+        Resolution::Unknown => 20,
+        Resolution::Sd480 => 0,
+    };
+    let source = match parsed.source {
+        Source::Bluray => 100,
+        Source::WebDl => 90,
+        Source::WebRip => 60,
+        Source::Remux => 40,
+        Source::Hdtv => 20,
+        Source::Unknown | Source::Cam => 0,
+    };
+    let codec = match parsed.codec {
+        Codec::Hevc | Codec::Avc => 20,
+        Codec::Av1 | Codec::Other => 0,
+    };
+    let hdr = match parsed.hdr {
+        Hdr::Hdr10 => 20,
+        Hdr::DolbyVision => 10,
+        Hdr::None => 0,
+    };
+    let protocol = match release.protocol {
+        FeedProtocol::Newznab => 150,
+        FeedProtocol::Torznab => 0,
+    };
+    let seeders = release.seeders.unwrap_or_default().min(20).cast_signed();
+    let priority = release.feed_priority.min(50).cast_signed();
+    let points = resolution + source + codec + hdr + protocol + seeders - priority
+        + language_points(parsed, target);
+    Score {
+        points,
+        rejected: None,
+    }
+}
+
+fn language_points(parsed: &ParsedRelease, target: &Target) -> i32 {
+    let original = target.original_language.as_deref();
+    let first = parsed.languages.first().copied();
+    // Both voices, which is what most people want of anime.
+    let is_anime_dual = parsed.is_dual_audio
+        && (target.is_anime || original == Some("ja"))
+        && first.is_none_or(|first| matches!(first, "en" | "ja"));
+    if is_anime_dual {
+        return 150;
+    }
+    match first {
+        // Nothing is said, so it is most likely the original.
+        None if original == Some("en") => 200,
+        None => 100,
+        Some("en") => 200,
+        Some(first) if Some(first) == original => 200,
+        Some(_) if parsed.is_dual_audio => -500,
+        Some(_) => -1000,
+    }
+}
+
+fn refuse(
+    release: &Release,
+    parsed: &ParsedRelease,
+    target: &Target,
+    episodes: usize,
+) -> Option<RejectReason> {
+    if parsed.is_sample {
+        return Some(RejectReason::Sample);
+    }
+    if is_other_media(release) {
+        return Some(RejectReason::NotVideo);
+    }
+    if parsed.codec == Codec::Av1 {
+        return Some(RejectReason::UnsupportedCodec);
+    }
+    if parsed.source == Source::Cam {
+        return Some(RejectReason::LowQuality);
+    }
+    if parsed.is_unsubbed_raw {
+        return Some(RejectReason::UnsubbedRaw);
+    }
+    if release.protocol == FeedProtocol::Torznab && release.seeders == Some(0) {
+        return Some(RejectReason::NoSeeders);
+    }
+    let is_huge = parsed.resolution == Resolution::Uhd2160 || parsed.source == Source::Remux;
+    if target.profile == QualityProfile::Tv1080p && is_huge {
+        return Some(RejectReason::AboveProfile);
+    }
+    let size = release.size_bytes?;
+    let (smallest, largest) = size_bounds(target, parsed.resolution, episodes);
+    if size < smallest {
+        return Some(RejectReason::TooSmall);
+    }
+    (size > largest).then_some(RejectReason::TooLarge)
+}
+
+fn size_bounds(target: &Target, resolution: Resolution, episodes: usize) -> (u64, u64) {
+    let is_uhd = resolution == Resolution::Uhd2160;
+    if target.wanted == Wanted::Movie {
+        return (250 * MIB, if is_uhd { 100 * GIB } else { 45 * GIB });
+    }
+    let each = match (target.profile, is_uhd) {
+        (QualityProfile::Tv1080p, _) => 6 * GIB,
+        (QualityProfile::Uhd4kOr1080p, true) => 25 * GIB,
+        (QualityProfile::Uhd4kOr1080p, false) => 12 * GIB,
+    };
+    let episodes = episodes.max(1) as u64;
+    (50 * MIB * episodes, each * episodes)
+}
+
+/// Standard categories are below 10000. Films are 2000 and shows are 5000.
+fn is_other_media(release: &Release) -> bool {
+    const OTHER: &[&str] = &[
+        ".epub", ".mobi", ".azw3", ".pdf", ".mp3", ".flac", ".aac", ".ogg", ".wav", ".cbr", ".cbz",
+        ".exe", ".iso", ".zip", ".rar",
+    ];
+    let title = release.title.trim().to_ascii_lowercase();
+    let standard = || release.categories.iter().filter(|number| **number < 10_000);
+    let is_video = |number: &u32| matches!(number / 1000, 2 | 5);
+    OTHER.iter().any(|extension| title.ends_with(extension))
+        || (standard().next().is_some() && !standard().any(is_video))
+}
+
+/// A release that passed the fence, with its score.
+#[derive(Debug, Clone)]
+pub struct Candidate {
+    pub release: Release,
+    pub episodes: Vec<EpisodeKey>,
+    pub points: i32,
+}
+
+/// The fence and the score together.
+pub fn evaluate(release: &Release, target: &Target) -> Result<Candidate, RejectReason> {
+    let parsed = parse(&release.title);
+    let identity = matches_target(&parsed, &release.ids, target)?;
+    let score = score_release(release, &parsed, target, identity.episodes.len());
+    if let Some(reason) = score.rejected {
+        return Err(reason);
+    }
+    Ok(Candidate {
+        release: release.clone(),
+        episodes: identity.episodes,
+        points: score.points,
+    })
+}
+
+/// Everything worth taking, best first.
+pub fn rank_releases(releases: &[Release], target: &Target) -> Vec<Candidate> {
+    let mut candidates: Vec<_> = releases
+        .iter()
+        .filter_map(|release| evaluate(release, target).ok())
+        .filter(|candidate| candidate.points > 0)
+        .collect();
+    candidates.sort_by_key(|candidate| std::cmp::Reverse(candidate.points));
+    candidates
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::Link;
+
+    fn show(title: &str, wanted: Wanted) -> Target {
+        Target {
+            ids: ProviderIds {
+                tmdb: Some(10),
+                tvdb: Some(20),
+                imdb: Some("tt0000030".into()),
+            },
+            title: title.into(),
+            aliases: Vec::new(),
+            year: Some(2015),
+            country: None,
+            original_language: Some("en".into()),
+            is_anime: false,
+            profile: QualityProfile::Uhd4kOr1080p,
+            wanted,
+            episode_map: EpisodeMap::new((1..=2).flat_map(|s| (1..=10).map(move |e| (s, e)))),
+        }
+    }
+
+    fn film(title: &str, year: u16) -> Target {
+        Target {
+            year: Some(year),
+            episode_map: EpisodeMap::default(),
+            ..show(title, Wanted::Movie)
+        }
+    }
+
+    fn release(title: &str) -> Release {
+        Release {
+            feed_id: "one".into(),
+            feed_priority: 25,
+            protocol: FeedProtocol::Newznab,
+            title: title.into(),
+            guid: Link::new(title),
+            link: Some(Link::new("https://feed.example/get")),
+            magnet: None,
+            infohash: None,
+            size_bytes: Some(3 * GIB),
+            published_at: None,
+            ids: ProviderIds::default(),
+            seeders: None,
+            peers: None,
+            grabs: None,
+            categories: Vec::new(),
+        }
+    }
+
+    fn check(name: &str, target: &Target) -> Result<Vec<EpisodeKey>, RejectReason> {
+        matches_target(&parse(name), &ProviderIds::default(), target).map(|found| found.episodes)
+    }
+
+    fn check_by_id(name: &str, target: &Target) -> Result<Vec<EpisodeKey>, RejectReason> {
+        matches_target(&parse(name), &ProviderIds::tmdb(10), target).map(|found| found.episodes)
+    }
+
+    fn points(name: &str, target: &Target) -> i32 {
+        let release = release(name);
+        score_release(&release, &parse(name), target, 1).points
+    }
+
+    fn rejected(name: &str, target: &Target) -> Option<RejectReason> {
+        score_release(&release(name), &parse(name), target, 1).rejected
+    }
+
+    #[test]
+    fn a_longer_title_is_another_show_whatever_its_id_says() {
+        let house = show("House", Wanted::Episode((1, 1)));
+        let dragon = "House.of.the.Dragon.S01E01.1080p.WEB.H264-GRP";
+        assert_eq!(check(dragon, &house), Err(RejectReason::WrongTitle));
+        assert_eq!(check_by_id(dragon, &house), Err(RejectReason::WrongTitle));
+        assert_eq!(check("House.S01E01.1080p.WEB", &house), Ok(vec![(1, 1)]));
+        let dragon = show("House of the Dragon", Wanted::Episode((1, 1)));
+        assert_eq!(
+            check_by_id("House.S01E01.1080p", &dragon),
+            Err(RejectReason::WrongTitle)
+        );
+    }
+
+    #[test]
+    fn a_conflicting_id_beats_a_perfect_title() {
+        let target = show("Show", Wanted::Episode((1, 1)));
+        let parsed = parse("Show.S01E01.1080p.WEB");
+        for ids in [
+            ProviderIds::tmdb(11),
+            ProviderIds {
+                tvdb: Some(21),
+                ..ProviderIds::default()
+            },
+            ProviderIds {
+                imdb: Some("tt0000031".into()),
+                ..ProviderIds::default()
+            },
+            ProviderIds {
+                tvdb: Some(21),
+                ..ProviderIds::tmdb(10)
+            },
+        ] {
+            assert_eq!(
+                matches_target(&parsed, &ids, &target),
+                Err(RejectReason::ConflictingId)
+            );
+        }
+        assert_eq!(
+            check("Show {tmdb-11} S01E01 1080p", &target),
+            Err(RejectReason::ConflictingId)
+        );
+        assert_eq!(
+            check_by_id("Different.S01E01.1080p", &target),
+            Err(RejectReason::WrongTitle)
+        );
+        assert_eq!(
+            check("Show.S01E01.[tmdb-11].[tmdb-10]", &target),
+            Err(RejectReason::ConflictingId)
+        );
+        assert_eq!(
+            check("Show.S01E01.[imdb-0000031]", &target),
+            Err(RejectReason::ConflictingId)
+        );
+        let agreed = matches_target(&parsed, &ProviderIds::tmdb(10), &target).unwrap();
+        assert!(agreed.by_id);
+    }
+
+    #[test]
+    fn a_country_needs_a_reason() {
+        let mut office = show("The Office", Wanted::Episode((1, 1)));
+        let american = "The.Office.US.S01E01.720p.BluRay";
+        assert_eq!(check(american, &office), Err(RejectReason::WrongTitle));
+        assert!(check_by_id(american, &office).is_ok());
+        office.country = Some("US".into());
+        assert!(check(american, &office).is_ok());
+        assert!(check("The.Office.UK.S01E01.720p", &office).is_err());
+        office.country = Some("GB".into());
+        assert!(check("The.Office.UK.S01E01.720p", &office).is_ok());
+        office.aliases = vec!["The Office US".into()];
+        assert!(check(american, &office).is_ok());
+    }
+
+    #[test]
+    fn the_year_of_a_film() {
+        let film = film("Halloween", 2018);
+        assert!(check("Halloween.2018.1080p.BluRay", &film).is_ok());
+        assert!(check("Halloween.2019.1080p.BluRay", &film).is_ok());
+        assert_eq!(
+            check("Halloween.1978.1080p", &film),
+            Err(RejectReason::WrongYear)
+        );
+        assert_eq!(
+            check("Halloween.1080p.BluRay", &film),
+            Err(RejectReason::MissingYear)
+        );
+        assert!(check_by_id("Halloween.1978.1080p", &film).is_ok());
+        assert_eq!(
+            check("Halloween.Kills.2018.1080p", &film),
+            Err(RejectReason::WrongTitle)
+        );
+        assert!(check_by_id("Halloween.Extended.Night.2018.1080p", &film).is_err());
+        assert!(check_by_id("Halloween.Kills.2021.1080p", &film).is_err());
+        assert_eq!(
+            check("Halloween.S01E01.2018.1080p", &film),
+            Err(RejectReason::NotAMovie)
+        );
+    }
+
+    #[test]
+    fn numbers_in_the_names_of_films() {
+        let accepts = |title: &str, year: u16, name: &str| check(name, &film(title, year)).is_ok();
+        assert!(accepts(
+            "Blade Runner 2049",
+            2017,
+            "Blade.Runner.2049.2017.2160p.BluRay"
+        ));
+        assert!(!accepts(
+            "Blade Runner 2049",
+            2017,
+            "Blade.Runner.2049.2160p.BluRay"
+        ));
+        assert!(!accepts(
+            "Blade Runner",
+            1982,
+            "Blade.Runner.2049.2017.2160p"
+        ));
+        assert!(accepts(
+            "Open Season 3",
+            2010,
+            "Open.Season.3.2010.1080p.BluRay"
+        ));
+        assert!(accepts(
+            "Toy Story 3",
+            2010,
+            "Toy.Story.3.2010.1080p.BluRay"
+        ));
+        assert!(!accepts("Toy Story", 1995, "Toy.Story.3.2010.1080p.BluRay"));
+        assert!(!accepts("Toy Story", 1995, "Toy.Story.3.1080p.BluRay"));
+        assert!(accepts("Movie", 2019, "Movie.EXTENDED.2019.1080p.BluRay"));
+        let wonder = film("Wonder Woman 1984", 2020);
+        assert!(check("Wonder.Woman.1984.2020.2160p", &wonder).is_ok());
+        assert!(check("Wonder.Woman.1984.1080p", &film("Wonder Woman", 2017)).is_err());
+    }
+
+    #[test]
+    fn the_year_of_a_show() {
+        let target = show("Show", Wanted::Episode((2, 1)));
+        assert!(check("Show.2015.S02E01.1080p", &target).is_ok());
+        assert!(
+            check("Show.S02E01.2019.1080p", &target).is_ok(),
+            "a later season"
+        );
+        assert_eq!(
+            check("Show.2019.S02E01.1080p", &target),
+            Err(RejectReason::WrongYear)
+        );
+        assert_eq!(
+            check("Show.S02E01.1999.1080p", &target),
+            Err(RejectReason::WrongYear)
+        );
+        let first = show("Show", Wanted::Episode((1, 1)));
+        assert_eq!(
+            check("Show.S01E01.2019.1080p", &first),
+            Err(RejectReason::WrongYear)
+        );
+        let space = show("Space 1999", Wanted::Episode((1, 1)));
+        assert!(check("Space.1999.S01E01.1080p", &space).is_ok());
+    }
+
+    #[test]
+    fn only_the_wanted_episodes() {
+        let one = show("Show", Wanted::Episode((1, 2)));
+        assert_eq!(check("Show.S01E02.1080p", &one), Ok(vec![(1, 2)]));
+        assert_eq!(
+            check("Show.S01E01-E03.1080p", &one),
+            Ok(vec![(1, 1), (1, 2), (1, 3)])
+        );
+        assert_eq!(
+            check("Show.S01E03.1080p", &one),
+            Err(RejectReason::WrongEpisode)
+        );
+        assert_eq!(
+            check("Show.S01.1080p", &one),
+            Err(RejectReason::WrongEpisode)
+        );
+        assert_eq!(
+            check("Show.2015.1080p", &one),
+            Err(RejectReason::NotAnEpisode)
+        );
+        assert_eq!(
+            check("Show.S01E11.1080p", &one),
+            Err(RejectReason::UnmappedEpisode)
+        );
+
+        let wanted = Wanted::Season {
+            season: 2,
+            episodes: (3..=10).collect(),
+        };
+        let season = show("Show", wanted);
+        assert_eq!(check("Show.S02.1080p", &season).unwrap().len(), 10);
+        assert_eq!(
+            check("Show.S01.1080p", &season),
+            Err(RejectReason::WrongEpisode)
+        );
+        assert_eq!(
+            check("Show.S02E03.1080p", &season),
+            Err(RejectReason::WrongEpisode)
+        );
+        assert_eq!(
+            check("Show.S01-S02.1080p", &season),
+            Err(RejectReason::SeveralSeasons)
+        );
+    }
+
+    #[test]
+    fn a_bare_number_needs_a_map() {
+        let name = "[Group] Show - 12 [1080p]";
+        let mut target = show("Show", Wanted::Episode((2, 2)));
+        assert_eq!(
+            check(name, &target),
+            Ok(vec![(2, 2)]),
+            "ten in the first season"
+        );
+        let pack = "[Group] Show - 11-20 [1080p]";
+        let episodes = (1..=10).collect();
+        let season = Wanted::Season {
+            season: 2,
+            episodes,
+        };
+        assert_eq!(
+            check(pack, &show("Show", season.clone())).unwrap().len(),
+            10
+        );
+
+        // An episode is missing from the catalogue, so counting would be a guess.
+        target.episode_map = EpisodeMap::new([(1, 1), (1, 3), (2, 1), (2, 2)]);
+        assert_eq!(check(name, &target), Err(RejectReason::UnmappedEpisode));
+        let mut unknown = show("Show", season);
+        unknown.episode_map = EpisodeMap::default();
+        assert_eq!(check(pack, &unknown), Err(RejectReason::UnmappedEpisode));
+
+        target.episode_map = target.episode_map.with_absolute([(12, (2, 2))]);
+        assert_eq!(check(name, &target), Ok(vec![(2, 2)]));
+        assert_eq!(target.episode_map.absolute_number((2, 2)), Some(12));
+    }
+
+    #[test]
+    fn seasons_as_another_catalogue_splits_them() {
+        // One season of 24 here is two of 12 there.
+        let split = (1..=24).map(|n| (((n - 1) / 12 + 1, (n - 1) % 12 + 1), (1, n)));
+        let map = EpisodeMap::new((1..=24).map(|n| (1, n))).with_alternate(split);
+        let mut target = show("Show", Wanted::Episode((1, 13)));
+        target.episode_map = map;
+        assert_eq!(check("Show.S02E01.1080p", &target), Ok(vec![(1, 13)]));
+        assert_eq!(check("Show.S01E13.1080p", &target), Ok(vec![(1, 13)]));
+        let wanted = Wanted::Season {
+            season: 1,
+            episodes: (13..=24).collect(),
+        };
+        let second_half = Target {
+            wanted,
+            ..target.clone()
+        };
+        assert_eq!(check("Show.S02.1080p", &second_half).unwrap().len(), 12);
+
+        // Both have an S02E01, and they are not the same episode.
+        target.episode_map =
+            EpisodeMap::new([(1, 1), (1, 2), (2, 1)]).with_alternate([((2, 1), (1, 2))]);
+        target.wanted = Wanted::Episode((2, 1));
+        assert_eq!(
+            check("Show.S02E01.1080p", &target),
+            Err(RejectReason::UnmappedEpisode)
+        );
+    }
+
+    #[test]
+    fn a_show_that_airs_daily() {
+        let mut target = show("Show", Wanted::Episode((1, 2)));
+        target.episode_map = target.episode_map.with_dates([
+            ((2024, 3, 9), (1, 2)),
+            ((2024, 3, 10), (1, 3)),
+            ((2024, 3, 10), (1, 4)),
+        ]);
+        assert_eq!(
+            check("Show.2024.03.09.1080p.WEB", &target),
+            Ok(vec![(1, 2)])
+        );
+        assert_eq!(
+            check("Show.2024.03.10.1080p.WEB", &target),
+            Err(RejectReason::UnmappedEpisode)
+        );
+    }
+
+    #[test]
+    fn long_shows_stay_at_1080p() {
+        let seasons = |sizes: &[u32]| -> Vec<_> {
+            (0..)
+                .zip(sizes)
+                .map(|(number, &episodes)| SeasonSize { number, episodes })
+                .collect()
+        };
+        assert!(is_long_tv_series(&seasons(&[0, 1, 1, 1, 1, 1])));
+        assert!(
+            !is_long_tv_series(&seasons(&[90, 1, 1, 1, 1])),
+            "specials do not count"
+        );
+        assert!(is_long_tv_series(&seasons(&[0, 60])));
+        assert!(!is_long_tv_series(&seasons(&[0, 59])));
+
+        let mut target = show("Show", Wanted::Episode((1, 1)));
+        assert_eq!(rejected("Show.S01E01.2160p.WEB.HEVC", &target), None);
+        target.profile = quality_profile(&seasons(&[0, 60]));
+        for name in [
+            "Show.S01E01.2160p.WEB.HEVC",
+            "Show.S01E01.1080p.BluRay.REMUX",
+        ] {
+            assert_eq!(
+                rejected(name, &target),
+                Some(RejectReason::AboveProfile),
+                "{name}"
+            );
+        }
+        assert_eq!(rejected("Show.S01E01.1080p.WEB.H264", &target), None);
+    }
+
+    #[test]
+    fn what_is_never_taken() {
+        let target = film("Movie", 2019);
+        for (name, reason) in [
+            (
+                "Movie.2019.2160p.WEB-DL.AV1-GRP",
+                RejectReason::UnsupportedCodec,
+            ),
+            ("[Sample] Movie 2019 1080p", RejectReason::Sample),
+            ("Movie.2019.1080p.HDCAM.x264", RejectReason::LowQuality),
+            ("Movie.2019.TS.x264", RejectReason::LowQuality),
+            ("Movie 2019.epub", RejectReason::NotVideo),
+            ("[Some-Raws] Movie 2019 1080p", RejectReason::UnsubbedRaw),
+        ] {
+            assert_eq!(rejected(name, &target), Some(reason), "{name}");
+            assert_eq!(points(name, &target), REJECTED);
+        }
+        let name = "Movie.2019.1080p.WEB.H264-GRP";
+        let with = |change: &dyn Fn(&mut Release)| {
+            let mut release = release(name);
+            change(&mut release);
+            score_release(&release, &parse(name), &target, 1).rejected
+        };
+        assert_eq!(
+            with(&|release| release.seeders = Some(0)),
+            None,
+            "Usenet has no seeders"
+        );
+        let torrent = |seeders| {
+            with(&move |release| {
+                release.protocol = FeedProtocol::Torznab;
+                release.seeders = seeders;
+            })
+        };
+        assert_eq!(torrent(Some(0)), Some(RejectReason::NoSeeders));
+        assert_eq!(torrent(None), None);
+        assert_eq!(
+            with(&|r| r.categories = vec![7000, 7020]),
+            Some(RejectReason::NotVideo)
+        );
+        assert_eq!(with(&|r| r.categories = vec![2040, 100_001]), None);
+        assert_eq!(
+            with(&|r| r.size_bytes = Some(MIB)),
+            Some(RejectReason::TooSmall)
+        );
+        assert_eq!(
+            with(&|r| r.size_bytes = Some(60 * GIB)),
+            Some(RejectReason::TooLarge)
+        );
+        assert_eq!(with(&|r| r.size_bytes = None), None);
+    }
+
+    #[test]
+    fn languages_move_a_release_up_or_down() {
+        let target = film("Movie", 2019);
+        let plain = points("Movie.2019.1080p.BluRay.x264-GRP", &target);
+        let both = points("Movie.2019.GERMAN.DL.1080p.BluRay.x264-GRP", &target);
+        let only = points("Movie.2019.GERMAN.1080p.BluRay.x264-GRP", &target);
+        assert_eq!(plain - both, 700);
+        assert_eq!(plain - only, 1200);
+        assert!(
+            both > 0 && only < 0,
+            "the first is a last resort, the second is not"
+        );
+
+        let mut swedish = target.clone();
+        swedish.original_language = Some("sv".into());
+        assert_eq!(
+            points("Movie.2019.SWEDISH.1080p.BluRay.x264-GRP", &swedish),
+            plain
+        );
+
+        let mut anime = show("Show", Wanted::Episode((1, 1)));
+        anime.is_anime = true;
+        anime.original_language = Some("ja".into());
+        let dual = points("Show.S01E01.JAPANESE.ENGLISH.1080p.BluRay.x264-GRP", &anime);
+        let untagged = points("Show.S01E01.1080p.BluRay.x264-GRP", &anime);
+        assert_eq!(dual - untagged, 50);
+        assert_eq!(
+            points(
+                "[Group] Show - 01 [Dual Audio][1080p][BluRay][x264]",
+                &anime
+            ),
+            dual
+        );
+        assert!(points("Show.S01E01.GERMAN.DL.1080p.BluRay.x264-GRP", &anime) < untagged);
+    }
+
+    #[test]
+    fn usenet_wins_and_the_feed_decides_the_rest() {
+        let target = film("Movie", 2019);
+        let usenet = release("Movie.2019.1080p.WEB.H264-GRP");
+        let mut torrent = usenet.clone();
+        torrent.protocol = FeedProtocol::Torznab;
+        torrent.seeders = Some(500);
+        let mut preferred = usenet.clone();
+        preferred.feed_priority = 1;
+        let mut wrong = usenet.clone();
+        wrong.title = "Another.Movie.2019.1080p.WEB".into();
+        let ranked = rank_releases(&[torrent, wrong, usenet, preferred], &target);
+        let order: Vec<_> = ranked
+            .iter()
+            .map(|c| (c.release.protocol, c.release.feed_priority))
+            .collect();
+        assert_eq!(
+            order,
+            [
+                (FeedProtocol::Newznab, 1),
+                (FeedProtocol::Newznab, 25),
+                (FeedProtocol::Torznab, 25)
+            ]
+        );
+    }
+}
