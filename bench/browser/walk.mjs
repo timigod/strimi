@@ -96,6 +96,31 @@ const tabBarGap = (page) => page.evaluate(() => {
   return { gap: innerHeight - bar.bottom, height: bar.height }
 })
 
+/** The page runs under the glass to the edge of the screen, and nothing on it ends up stuck there. */
+async function bottomEdge({ page, check }, name) {
+  const found = await page.evaluate(() => {
+    const scroller = document.querySelector('.app-scroll')
+    const bar = document.querySelector('.app-tabbar')
+    const top = bar.getBoundingClientRect().top
+    const low = (element) => element.getBoundingClientRect().bottom
+    const parts = [...scroller.querySelectorAll('a, button, input, p, h2, img')]
+      .filter((element) => element.checkVisibility({ visibilityProperty: true }) && !element.closest('dialog, .visually-hidden'))
+    scroller.scrollTop = 0
+    const hidden = parts.find((element) => element.matches('a, button') && low(element) > top)
+    hidden?.scrollIntoView({ block: 'nearest' })
+    const focused = hidden ? low(hidden) - top : 0
+    scroller.scrollTop = scroller.scrollHeight
+    return {
+      page: innerHeight - low(scroller), bar: innerHeight - low(bar), focused, last: Math.max(...parts.map(low)) - top,
+      words: innerHeight - Math.max(...[...bar.querySelectorAll('span')].map(low)),
+      inset: parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--safe-bottom')) || 0,
+    }
+  })
+  check(`${name}: the page and the tab bar both reach the bottom of the screen`, found.page === 0 && found.bar === 0, found)
+  check(`${name}: nothing stays behind the tab bar`, found.focused <= 0.5 && found.last <= 0, found)
+  check(`${name}: the words of the tabs are clear of the line iOS draws`, found.inset === 0 || found.words >= 16, found)
+}
+
 /** Opens the page of a title that is on screen, and plays it from there. */
 export async function openTitle(page, title) {
   await page.locator('.title-card', { hasText: title }).first().click()
@@ -571,7 +596,9 @@ async function comingBack(run) {
 
 /** A picture of every page, top and bottom, for somebody to look at. */
 async function bothThemes(run) {
-  const { page, check } = run
+  const { page, check, size } = run
+  // A phone is shown as it is from the Home Screen, where iOS draws a line over the bottom.
+  if (size === 'phone') await page.evaluate(() => document.documentElement.style.setProperty('--safe-bottom', '34px'))
   for (const theme of ['Dark', 'Light']) {
     await openSettings(run)
     await page.getByRole('radio', { name: theme, exact: true }).check({ force: true })
@@ -586,6 +613,7 @@ async function bothThemes(run) {
         return scroller.scrollTop > 40
       })
       if (more) await run.shot(`${theme.toLowerCase()}-${name}-bottom`)
+      if (size !== 'desktop') await bottomEdge(run, `${theme.toLowerCase()} ${name}`)
       await page.evaluate(() => (document.querySelector('.app-scroll').scrollTop = 0))
     }
     if (theme === 'Light') {

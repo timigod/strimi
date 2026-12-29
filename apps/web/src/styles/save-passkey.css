@@ -2,7 +2,7 @@
   .passkey-prompt {
     position: absolute;
     z-index: 2;
-    inset: auto 12px calc(78px + var(--safe-bottom));
+    inset: auto 12px calc(var(--tabs, 62px) + 16px);
     display: flex;
     flex-wrap: wrap;
     justify-content: center;

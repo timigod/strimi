@@ -46,6 +46,8 @@
     --side-right: calc(var(--gutter) + var(--safe-right));
   }
   @media (min-width: 900px) { :root { --gutter: 44px; --bar: 68px; } }
+  /* The tab bar, down to the bottom edge of the screen. Its words stay just above the line that iOS draws there. */
+  @media (max-width: 899px) { :root { --tabs: calc(56px + max(0px, var(--safe-bottom) - 16px)); } }
 
   :root[data-theme='light'] {
     color-scheme: light;
