@@ -71,7 +71,7 @@
   .quote .short { display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 6; }
   .quote figcaption { display: flex; flex-wrap: wrap; align-items: center; gap: 0 12px; color: var(--text-dim); font-size: 0.875rem; }
   .quote figcaption b { color: var(--text); }
-  .quote figcaption a { display: inline-flex; align-items: center; min-height: var(--tap); text-decoration: underline; text-decoration-color: var(--line); text-underline-offset: 3px; }
+  .quote figcaption a { display: inline-flex; align-items: center; min-width: var(--tap); min-height: var(--tap); text-decoration: underline; text-decoration-color: var(--line); text-underline-offset: 3px; }
   .spoiler { min-height: var(--tap); padding: 8px 14px; border-radius: 10px; background: var(--surface-2); font-weight: 600; text-align: left; }
 
   @media (min-width: 600px) { .title-head { grid-template-columns: 150px minmax(0, 1fr); gap: 26px; } .title-do .main { justify-self: start; min-width: 260px; } .so-far, .coming { max-width: 420px; } .episode { grid-template-columns: 220px minmax(0, 1fr); gap: 2px 22px; } }

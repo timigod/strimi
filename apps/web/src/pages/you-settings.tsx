@@ -5,7 +5,7 @@ import { call } from '../api.ts'
 import type { User } from '../api.ts'
 import { land } from '../router.ts'
 import { capabilities, changePreferences, forget, messageOf, preferences, setUser, user } from '../store.ts'
-import { alertsAreOn, canGetAlerts, needsHomeScreen, turnOffAlerts, turnOnAlerts } from '../ui/alerts.ts'
+import { alertsAreBlocked, alertsAreOn, canGetAlerts, needsHomeScreen, turnOffAlerts, turnOnAlerts } from '../ui/alerts.ts'
 import { attempt } from '../ui/data.ts'
 import { Dialog } from '../ui/dialog.tsx'
 import type { DialogHandle } from '../ui/dialog.tsx'
@@ -70,6 +70,7 @@ export default function Settings(): JSX.Element {
 function Alerts(): JSX.Element {
   const [here, setHere] = createSignal(false)
   const [busy, setBusy] = createSignal(false)
+  const [blocked, setBlocked] = createSignal(false)
   onMount(() => void alertsAreOn().then(setHere, () => undefined))
   const mode = () => user()?.alertMode ?? 'mine'
   const choose = async (next: User['alertMode']): Promise<void> => {
@@ -84,7 +85,8 @@ function Alerts(): JSX.Element {
     try {
       await (box.checked ? turnOnAlerts() : turnOffAlerts())
     } catch (error) {
-      toast(messageOf(error))
+      setBlocked(alertsAreBlocked())
+      if (!blocked()) toast(messageOf(error))
     }
     setHere(await alertsAreOn())
     box.checked = here()
@@ -101,6 +103,7 @@ function Alerts(): JSX.Element {
       <Show when={mode() !== 'off'}>
         <Show when={canGetAlerts() && !needsHomeScreen()} fallback={<p class="small dim">{needsHomeScreen() ? 'To get alerts on this device, add Strimi to your Home Screen and open it from there.' : 'This browser cannot show alerts.'}</p>}>
           <label class="switch"><span>Alerts on this device</span><input type="checkbox" checked={here()} disabled={busy()} onChange={(event) => void flip(event.currentTarget)} /></label>
+          <Show when={blocked() && !here()}><p class="small dim" role="status">Alerts are blocked in your browser settings.</p></Show>
           <Show when={here()}><div class="buttons"><button class="button" type="button" onClick={test}>Send a test alert</button></div></Show>
         </Show>
       </Show>

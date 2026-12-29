@@ -116,9 +116,9 @@ export function Rail(props: { name: string; wide?: boolean; extra?: JSX.Element;
         <h2>{props.name}</h2>
         {props.extra}
         <Show when={!ends().start || !ends().end}>
-          <div class="arrows" aria-hidden="true">
-            <button class="round back" type="button" tabindex="-1" disabled={ends().start} onClick={move(-1)}><Next /></button>
-            <button class="round" type="button" tabindex="-1" disabled={ends().end} onClick={move(1)}><Next /></button>
+          <div class="arrows">
+            <button class="round back" type="button" tabindex="-1" aria-label={`Scroll ${props.name} left`} disabled={ends().start} onClick={move(-1)}><Next /></button>
+            <button class="round" type="button" tabindex="-1" aria-label={`Scroll ${props.name} right`} disabled={ends().end} onClick={move(1)}><Next /></button>
           </div>
         </Show>
       </header>

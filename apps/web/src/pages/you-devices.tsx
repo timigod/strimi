@@ -95,7 +95,9 @@ function Another(): JSX.Element {
 
 function Passkeys(): JSX.Element {
   const answer = useApi<{ passkeys: Passkey[] }>(() => '/devices/passkeys')
+  let sure!: DialogHandle
   const [busy, setBusy] = createSignal(false)
+  const [leaving, setLeaving] = createSignal<Passkey>()
   const add = async (): Promise<void> => {
     setBusy(true)
     if (await attempt(() => makePasskey('/devices/passkeys', {}))) toast('Passkey added')
@@ -103,6 +105,7 @@ function Passkeys(): JSX.Element {
     setBusy(false)
   }
   const remove = async (passkey: Passkey): Promise<void> => {
+    sure.close()
     if (await attempt(() => call('DELETE', `/devices/passkeys/${encodeURIComponent(passkey.id)}`))) toast('Passkey removed')
     await answer.refresh()
   }
@@ -117,12 +120,19 @@ function Passkeys(): JSX.Element {
                 <div class="line with-glyph">
                   <span class="line-glyph"><Key /></span>
                   <span class="what"><b>{passkey.label ?? 'Passkey'}</b><span>{passkey.lastUsedAt ? `Used ${agoWords(passkey.lastUsedAt, seconds()).toLowerCase()}` : `Added ${agoWords(passkey.createdAt, seconds()).toLowerCase()}`}</span></span>
-                  <Show when={value().passkeys.length > 1}><button class="button" type="button" aria-label={`Remove ${passkey.label ?? 'passkey'}`} onClick={() => void remove(passkey)}>Remove</button></Show>
+                  <Show when={value().passkeys.length > 1}><button class="button" type="button" aria-label={`Remove ${passkey.label ?? 'passkey'}`} onClick={() => (setLeaving({ ...passkey }), sure.open())}>Remove</button></Show>
                 </div>
               )}
             </For>
           </div>
           <Show when={canUsePasskeys()}><div class="buttons"><button class="button" type="button" disabled={busy()} onClick={add}>Add a passkey on this device</button></div></Show>
+          <Dialog label={`Remove ${leaving()?.label ?? 'this passkey'}?`} ref={(handle) => (sure = handle)}>
+            <p>It can no longer be used to sign in to Strimi.</p>
+            <div class="buttons">
+              <button class="button danger" type="button" onClick={() => void remove(leaving() as Passkey)}>Remove passkey</button>
+              <button class="button" type="button" onClick={() => sure.close()}>Keep it</button>
+            </div>
+          </Dialog>
         </section>
       )}
     </Show>

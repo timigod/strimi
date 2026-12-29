@@ -6,14 +6,16 @@ export const canGetAlerts = (): boolean => 'serviceWorker' in navigator && 'Push
 /** iPhones only give alerts to an app on the Home Screen. */
 export const needsHomeScreen = (): boolean => /iPhone|iPad/.test(navigator.userAgent) && !matchMedia('(display-mode: standalone)').matches
 
+/** Somebody said no before, so the browser does not ask them again. */
+export const alertsAreBlocked = (): boolean => Notification.permission === 'denied'
+
 const kept = async (): Promise<PushSubscription | null> => (await (await navigator.serviceWorker.getRegistration())?.pushManager.getSubscription()) ?? null
 
 export const alertsAreOn = async (): Promise<boolean> => canGetAlerts() && Notification.permission === 'granted' && (await kept()) !== null
 
 export async function turnOnAlerts(): Promise<void> {
-  if ((await Notification.requestPermission()) !== 'granted') {
-    throw new ApiError(0, 'not_allowed', 'Alerts are blocked. Allow them for Strimi in your browser or phone settings.')
-  }
+  if (alertsAreBlocked()) throw new ApiError(0, 'blocked', 'Alerts are blocked in your browser settings.')
+  if ((await Notification.requestPermission()) !== 'granted') throw new ApiError(0, 'not_allowed', 'Allow alerts when your browser asks.')
   const [{ publicKey }] = await Promise.all([call<{ publicKey: string }>('GET', '/push/public-key'), navigator.serviceWorker.register('/sw.js')])
   const { pushManager } = await navigator.serviceWorker.ready
   const options = { userVisibleOnly: true, applicationServerKey: publicKey }
