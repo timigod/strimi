@@ -95,7 +95,8 @@ export function watch(itemId: string, name?: string): void {
 }
 
 /** Continue on the same player history entry, keeping its original way back. */
-export function showWatching(itemId: string): void {
+export function replaceWatching(itemId: string, name?: string): void {
+  if (name) nameTitle(itemId, name)
   history.replaceState(history.state, '', `/app/watch/${itemId}${location.search}`)
   follow()
 }

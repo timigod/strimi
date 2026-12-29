@@ -17,7 +17,7 @@ function shellGraph(): Plugin {
       const graph = Object.fromEntries(Object.values(bundle).flatMap((chunk) => {
         if (chunk.type !== 'chunk') return []
         const player = Object.entries(chunk.modules).some(([id, module]) =>
-          module.renderedLength > 0 && /\/(?:theatre\/(?!theatre-host\.tsx)|node_modules\/hls\.js\/|core\/src\/(?:abr|ass|font-names)\.ts)/.test(id))
+          module.renderedLength > 0 && /\/(?:theatre\/(?!theatre-host\.tsx)|node_modules\/hls\.js\/|core\/src\/(?:abr|ass|font-names|up-next)\.ts)/.test(id))
         return [[chunk.fileName, { imports: chunk.imports, player }]]
       }))
       this.emitFile({ type: 'asset', fileName: 'bundle-modules.json', source: JSON.stringify(graph) })

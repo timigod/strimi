@@ -1,5 +1,10 @@
 {
   "modules": {
+    "up-next": {
+      "source": "packages/core/src/up-next.ts",
+      "tests": ["packages/core/test/up-next.test.ts"],
+      "runner": "vitest"
+    },
     "abr": {
       "source": "packages/core/src/abr.ts",
       "tests": ["packages/core/test/abr.test.ts"],

@@ -99,7 +99,7 @@ export async function nativePlayback({ page, origin, check, problems }) {
   })
   check('offers replay as well as the next episode', await page.getByRole('button', { name: 'Play again' }).isVisible())
   const firstRefresh = page.waitForRequest('**/api/home')
-  await page.getByRole('button', { name: 'Next episode' }).click()
+  await page.getByRole('button', { name: 'Play next' }).click()
   await loaded(4)
   await firstRefresh
   check('keeps the player in full screen for the next episode', leases[3].itemId === next && await page.evaluate(() =>

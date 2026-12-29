@@ -41,6 +41,7 @@
 
   .season-state { color: var(--text-dim); font-weight: 600; }
   .episodes { display: grid; gap: 4px; }
+  .episode-gap { align-self: center; padding: 18px 16px; border-radius: var(--radius); background: var(--surface); color: var(--text-dim); }
   .episode { display: grid; grid-template-columns: 136px minmax(0, 1fr); gap: 2px 14px; width: 100%; padding: 10px 0; text-align: left; }
   .episode .wide { align-self: start; }
   .episode-words { display: grid; align-content: start; gap: 3px; min-width: 0; }

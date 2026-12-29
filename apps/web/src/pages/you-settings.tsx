@@ -39,6 +39,13 @@ export default function Settings(): JSX.Element {
   return (
     <>
       <Segments legend="Appearance" name="theme" options={THEMES} value={preferences().theme} onChange={(theme) => changePreferences((draft) => ({ ...draft, theme }))} />
+      <label class="switch">
+        <span>Play next episode automatically<small>Start the next episode when credits roll.</small></span>
+        <input type="checkbox" checked={preferences().autoPlayNext} onChange={(event) => {
+          const autoPlayNext = event.currentTarget.checked
+          changePreferences((draft) => ({ ...draft, autoPlayNext }))
+        }} />
+      </label>
       <Show when={capabilities()?.push.available}><Alerts /></Show>
       <section class="section" aria-label="Subtitles">
         <h2>Subtitles</h2>

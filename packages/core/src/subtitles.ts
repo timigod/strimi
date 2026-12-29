@@ -15,11 +15,13 @@ export interface SubtitleStyle {
 
 /** The same shape as `Preferences` in the server's `preferences.rs`. */
 export interface Preferences {
+  autoPlayNext: boolean
   theme: Theme
   subtitles: SubtitleStyle
 }
 
 export const DEFAULT_PREFERENCES: Preferences = {
+  autoPlayNext: true,
   theme: 'system',
   subtitles: { size: 'M', weight: 'regular', backdrop: 'shadow', lift: 4 },
 }

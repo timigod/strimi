@@ -198,8 +198,8 @@ export interface Marker {
 const SKIPPABLE: Record<string, string> = { intro: 'Skip intro', recap: 'Skip recap', outro: 'Skip credits' }
 
 /** The skip button to show now. It leaves a second early, when it is no use. */
-export function skipAt(markers: readonly Marker[], ms: number): { label: string; toMs: number } | undefined {
-  const marker = markers.find((one) => Object.hasOwn(SKIPPABLE, one.kind) && ms >= one.startMs && ms < one.endMs - 1_000)
+export function skipAt(markers: readonly Marker[], ms: number, reserved?: Marker): { label: string; toMs: number } | undefined {
+  const marker = markers.find((one) => one !== reserved && Object.hasOwn(SKIPPABLE, one.kind) && ms >= one.startMs && ms < one.endMs - 1_000)
   return marker && { label: SKIPPABLE[marker.kind] as string, toMs: marker.endMs }
 }
 

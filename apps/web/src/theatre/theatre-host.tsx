@@ -1,4 +1,4 @@
-import { createEffect, createResource, createSignal, on, onCleanup, Show, untrack } from 'solid-js'
+import { createEffect, createResource, createSignal, on, Show, untrack } from 'solid-js'
 import type { Component, JSX } from 'solid-js'
 import { leaveWatching, showPage, watching, wayOut } from '../router.ts'
 import { user } from '../store.ts'
@@ -56,9 +56,11 @@ export function TheatreHost(): JSX.Element {
     if (player.error) return
     const id = itemId()
     const playback = player()?.playback
-    if (!playback || !id) return
-    untrack(() => void playback.open(id))
-    onCleanup(() => void playback.close(Boolean(itemId())))
+    if (!playback) return
+    untrack(() => {
+      if (id) void playback.open(id)
+      else void playback.close()
+    })
   })
 
   return (

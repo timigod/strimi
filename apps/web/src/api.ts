@@ -1,6 +1,6 @@
 import type { Preferences } from '@strimi/core'
 import type { Lease, LeaseRef } from './ui/shapes.ts'
-export type { Lease, LeaseRef } from './ui/shapes.ts'
+export type { Lease, LeaseRef, NextEpisode, NextEpisodeGap, Finale } from './ui/shapes.ts'
 
 /** What the server can do. Controls appear only for what is here. */
 export interface Capabilities {

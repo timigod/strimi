@@ -127,6 +127,9 @@ describe('previews and markers', () => {
     expect(skipAt(markers, 1999)).toBeUndefined()
     expect(skipAt(markers, 2000)).toEqual({ label: 'Skip intro', toMs: 7000 })
     expect(skipAt(markers, 6000)).toBeUndefined()
+    const credits = { kind: 'outro', startMs: 0, endMs: 9000 }
+    expect(skipAt([credits], 0, credits)).toBeUndefined()
+    expect(skipAt([credits, ...markers], 2000, credits)).toEqual({ label: 'Skip intro', toMs: 7000 })
     expect(skipAt([], 0)).toBeUndefined()
     const label = (kind: string) => skipAt([{ kind, startMs: 0, endMs: 9000 }], 0)?.label
     expect(['recap', 'outro', 'toString'].map(label)).toEqual(['Skip recap', 'Skip credits', undefined])
