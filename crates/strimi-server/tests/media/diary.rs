@@ -603,3 +603,142 @@ async fn without_a_bridge_the_diary_stays_here() {
         (201, &json!("local"))
     );
 }
+
+const SYNC: &str = "POST /bridge/internal/letterboxd/sync";
+const CONNECT: &str = "POST /bridge/internal/letterboxd/connect";
+
+/// Ada, and one film the other diary did not take.
+async fn not_sent(world: &World, status: u16, refusal: Value) -> (crate::world::Browser, String) {
+    let [_, ada, _] = world.people().await;
+    let on = json!({ "connected": true, "autoLog": true });
+    world.stand.answer(STATUS, 200, on);
+    world.stand.answer(SYNC, status, refusal);
+    world.work();
+    let new = json!({ "tmdbId": 1, "title": "Harbour Lights" });
+    let (_, answer) = ada.post("/api/diary", new).await;
+    (ada, answer["entry"]["id"].as_str().unwrap().to_owned())
+}
+
+fn lost() -> Value {
+    json!({ "ok": false, "retryable": false, "authLost": true,
+        "message": "Reconnect Letterboxd to keep syncing." })
+}
+
+#[tokio::test]
+async fn films_that_failed_are_sent_once_somebody_connects_again() {
+    for path in ["/api/diary/sync/connect", "/api/letterboxd/connect"] {
+        let world = synced().await;
+        let (ada, _) = not_sent(&world, 409, lost()).await;
+        until(&world, "SELECT remote_status = 'failed' FROM diary_entries").await;
+        let entry = ada.ok("/api/diary").await["entries"][0].clone();
+        assert_eq!(
+            entry["remoteError"],
+            "Reconnect Letterboxd to keep syncing."
+        );
+        // One they took out, one that is there already and one of somebody else.
+        world.run(
+            "INSERT INTO diary_entries (id, user_id, tmdb_id, title, watched_date, remote_status,
+               remote_error, remote_entry_id, undone_at, created_at, updated_at)
+             SELECT v.id, u.id, 2, 'Slow River', '2026-12-01', 'failed', 'No.', v.copy, v.undone, 1, 1
+             FROM users u JOIN (SELECT 'undone' AS id, 'Ada' AS name, NULL AS copy, 5 AS undone
+               UNION ALL SELECT 'there', 'Ada', 'far-9', NULL
+               UNION ALL SELECT 'bens', 'Ben', NULL, NULL) v ON v.name = u.name",
+        );
+
+        let sign_in = json!({ "username": "ada", "password": "b" });
+        let wrong = json!({ "ok": false, "message": "Wrong password." });
+        world.stand.answer(CONNECT, 400, wrong);
+        assert_eq!(ada.post(path, sign_in.clone()).await.0, 400);
+        // Connected, but they send films by hand.
+        let by_hand = json!({ "ok": true, "connected": true, "autoLog": false });
+        world.stand.answer(CONNECT, 200, by_hand);
+        assert_eq!(ada.post(path, sign_in.clone()).await.0, 200);
+        assert_eq!(world.one::<i64>(WAITING), 0);
+
+        let sent = json!({ "ok": true, "remoteEntryId": "far-1" });
+        world.stand.answer(SYNC, 200, sent);
+        let connected = json!({ "ok": true, "connected": true });
+        world.stand.answer(CONNECT, 200, connected);
+        let calls = world.stand.calls_to(SYNC).len();
+        assert_eq!(ada.post(path, sign_in).await.0, 200);
+        until(
+            &world,
+            "SELECT remote_status = 'synced' FROM diary_entries WHERE tmdb_id = 1",
+        )
+        .await;
+        let entry = ada.ok("/api/diary").await["entries"][0].clone();
+        assert_eq!(
+            (&entry["remoteStatus"], &entry["remoteError"]),
+            (&json!("synced"), &json!(null))
+        );
+        assert_eq!(world.stand.calls_to(SYNC).len(), calls + 1);
+        let others = "SELECT COUNT(*) FROM diary_entries
+            WHERE tmdb_id = 2 AND remote_status = 'failed' AND remote_error = 'No.'";
+        assert_eq!(world.one::<i64>(others), 3);
+    }
+}
+
+#[tokio::test]
+async fn a_film_that_waited_out_an_outage_can_be_sent_by_hand() {
+    let away = json!({ "ok": false, "retryable": true, "message": "Unavailable." });
+    let world = synced().await;
+    let (ada, id) = not_sent(&world, 502, away).await;
+    until(
+        &world,
+        "SELECT EXISTS (SELECT 1 FROM diary_syncs WHERE attempts = 1)",
+    )
+    .await;
+    // The other tries, without the hours between them.
+    world.run("UPDATE diary_syncs SET attempts = 7, next_attempt_at = 0");
+    world.app.finishes.notify_one();
+    until(&world, "SELECT remote_status = 'failed' FROM diary_entries").await;
+    assert_eq!(world.one::<i64>(WAITING), 0);
+    let entry = ada.ok("/api/diary").await["entries"][0].clone();
+    assert_eq!(entry["remoteError"], "Letterboxd could not be reached.");
+
+    let which = json!({ "entryId": id });
+    let sent = json!({ "ok": true, "remoteEntryId": "far-1" });
+    world.stand.answer(SYNC, 200, sent);
+    let (status, answer) = ada.post("/api/diary/sync/sync", which).await;
+    assert_eq!((status, &answer["ok"]), (200, &json!(true)), "{answer}");
+    assert_eq!(
+        (
+            &answer["entry"]["remoteStatus"],
+            &answer["entry"]["remoteError"]
+        ),
+        (&json!("synced"), &json!(null))
+    );
+    assert_eq!(world.one::<String>(COPIES), "far-1/synced/");
+}
+
+#[tokio::test]
+async fn asking_while_signed_out_does_not_forget_the_film() {
+    let world = synced().await;
+    let (ada, id) = not_sent(&world, 409, lost()).await;
+    until(&world, "SELECT remote_status = 'failed' FROM diary_entries").await;
+    let out = json!({ "connected": false, "status": "expired", "autoLog": true });
+    world.stand.answer(STATUS, 200, out);
+    let (status, answer) = ada
+        .post("/api/diary/sync/sync", json!({ "entryId": id }))
+        .await;
+    assert_eq!((status, &answer["ok"]), (200, &json!(false)));
+    assert_eq!(
+        (
+            &answer["entry"]["remoteStatus"],
+            &answer["entry"]["remoteError"]
+        ),
+        (
+            &json!("failed"),
+            &json!("Connect Letterboxd again to send this film.")
+        )
+    );
+
+    let on = json!({ "connected": true, "autoLog": true });
+    world.stand.answer(STATUS, 200, on.clone());
+    world.stand.answer(CONNECT, 200, on);
+    let sent = json!({ "ok": true, "remoteEntryId": "far-1" });
+    world.stand.answer(SYNC, 200, sent);
+    let sign_in = json!({ "username": "ada", "password": "b" });
+    assert_eq!(ada.post("/api/letterboxd/connect", sign_in).await.0, 200);
+    until(&world, "SELECT remote_status = 'synced' FROM diary_entries").await;
+}

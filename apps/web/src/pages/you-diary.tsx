@@ -7,7 +7,7 @@ import { Art, Empty, Failed, Waiting } from '../ui/cards.tsx'
 import { afterWatching, attempt, today, useApi } from '../ui/data.ts'
 import { Dialog } from '../ui/dialog.tsx'
 import type { DialogHandle } from '../ui/dialog.tsx'
-import { EntryEditor, Rated } from '../ui/diary-entry.tsx'
+import { EntryEditor, NotSent, Rated } from '../ui/diary-entry.tsx'
 import type { EditorHandle, TakenOut } from '../ui/diary-entry.tsx'
 import { Again, Heart } from '../ui/icons.tsx'
 import type { Diary, Entry } from '../ui/shapes.ts'
@@ -40,7 +40,7 @@ export default function DiaryView(): JSX.Element {
               <section class="diary-month" aria-label={monthName(month)}>
                 <h2>{monthName(month)}</h2>
                 <ol>
-                  <For each={inMonth}>{(entry) => <li><Line entry={entry} open={() => editor.open(entry)} /></li>}</For>
+                  <For each={inMonth}>{(entry) => <li><Line entry={entry} open={() => editor.open(entry)} /><NotSent entry={entry} onAnswer={diary.refresh} /></li>}</For>
                 </ol>
               </section>
             )}
@@ -71,7 +71,6 @@ function Line(props: { entry: Entry; open: () => void }): JSX.Element {
           <Show when={props.entry.rewatch}><span role="img" aria-label="Seen before"><Again /></span></Show>
         </span>
         <Show when={props.entry.reviewText}>{(text) => <span class="said">{text()}</span>}</Show>
-        <Show when={props.entry.remoteError}>{(text) => <span class="error">{text()}</span>}</Show>
       </span>
     </button>
   )

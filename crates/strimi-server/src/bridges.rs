@@ -536,8 +536,17 @@ pub async fn sync_connect(
         ));
     }
     let sign_in = json!({ "username": body.username.trim(), "password": body.password });
-    let answer = app.ask_diary(Method::POST, "connect", &session.user_id, sign_in);
-    Ok(relay(answer.await?))
+    App::to_the_end(async move {
+        let answer = app
+            .ask_diary(Method::POST, "connect", &session.user_id, sign_in)
+            .await?;
+        let is_on = answer.body["connected"] == true && answer.body["autoLog"] != false;
+        if answer.status.is_success() && is_on {
+            app.send_failed_entries(session.user_id).await?;
+        }
+        Ok(relay(answer))
+    })
+    .await
 }
 
 pub async fn sync_disconnect(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Response> {
@@ -578,6 +587,7 @@ pub enum Synced {
 const UNCONFIRMED: &str =
     "Strimi could not confirm whether this was saved to Letterboxd. Check your diary there.";
 const NOT_TAKEN_OUT: &str = "Letterboxd did not take this film out. Check your diary there.";
+const NOT_SENT: &str = "Connect Letterboxd again to send this film.";
 const NOT_CONNECTED: &str = "Connect Letterboxd again to take this film out there too.";
 
 impl App {
@@ -606,6 +616,9 @@ impl App {
                 if leaving && !connected {
                     // Its copy is still there, so this is no time to say it is done.
                     return Synced::Failed(NOT_CONNECTED.into());
+                }
+                if !connected && wanted {
+                    return Synced::Failed(NOT_SENT.into());
                 }
                 if !connected || !auto {
                     return Synced::NotWanted;

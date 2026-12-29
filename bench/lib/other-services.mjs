@@ -14,6 +14,8 @@ const MINUTE = 60_000
 const iso = (minutesAgo) => new Date(Date.now() - minutesAgo * MINUTE).toISOString()
 /** The film the other diary does not let go of at the first try. */
 export const HELD_ON_TO = 'Salt and Signal'
+/** The films the other diary does not take at the first try, because it signed them out. */
+export const REFUSED = ['Paper Satellites', 'The Long Orchard', 'Nine Quiet Rooms']
 const OLD = { missing: 3 * 24 * 60, downloading: 95, searching: 0 }
 
 export async function startOtherServices() {
@@ -26,6 +28,7 @@ export async function startOtherServices() {
   /** Everybody's other diary, and the copies in all of them. */
   const diaries = new Map()
   const copies = new Map()
+  const refused = new Set()
 
   const orderOf = (title) => orders.find((order) => order.title === title)
   /** 5 is here, 4 is partly here, 3 is on its way. */
@@ -122,6 +125,11 @@ export async function startOtherServices() {
         }[rest[2]] ?? known
         diaries.set(said.userId, now)
         if (rest[2] === 'sync') {
+          const once = `${said.userId} ${said.entry.tmdbId}`
+          if (REFUSED.includes(find(said.entry.tmdbId)?.name) && !refused.has(once)) {
+            refused.add(once)
+            return json({ ok: false, retryable: false, authLost: true, message: 'Reconnect Letterboxd to keep syncing.' }, 409)
+          }
           const remoteEntryId = said.entry.remoteEntryId ?? `copy-${copies.size + 1}`
           copies.set(remoteEntryId, { held: find(said.entry.tmdbId)?.name === HELD_ON_TO })
           return json({ ok: true, remoteEntryId })

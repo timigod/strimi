@@ -227,6 +227,39 @@ fn queue_sync(db: &Connection, app: &App, entry_id: &str) -> Result<()> {
     Ok(())
 }
 
+impl App {
+    /// Has everything sent that failed before, now that somebody has connected
+    /// their other diary again. The bridge remembers what it never got an
+    /// answer to, so nothing is written down twice over there.
+    pub async fn send_failed_entries(&self, user_id: String) -> Result<()> {
+        self.db
+            .write(move |db| {
+                const FAILED: &str = "user_id = ?1 AND undone_at IS NULL
+                  AND remote_status = 'failed' AND remote_entry_id IS NULL";
+                db.execute(
+                    &format!(
+                        "INSERT INTO diary_syncs (entry_id, next_attempt_at)
+                         SELECT id, ?2 FROM diary_entries WHERE {FAILED}
+                         ON CONFLICT (entry_id) DO UPDATE SET revision = revision + 1,
+                           attempts = 0, next_attempt_at = excluded.next_attempt_at"
+                    ),
+                    params![user_id, now()],
+                )?;
+                db.execute(
+                    &format!(
+                        "UPDATE diary_entries SET remote_status = 'pending', remote_error = NULL
+                         WHERE {FAILED}"
+                    ),
+                    [user_id],
+                )?;
+                Ok(())
+            })
+            .await?;
+        self.finishes.notify_one();
+        Ok(())
+    }
+}
+
 pub async fn list(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Json<Value>> {
     let session = app.require_session(&headers).await?;
     let (entries, left_behind) = app

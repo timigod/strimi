@@ -76,6 +76,31 @@ export async function takeOut(entry: Entry, refresh: () => unknown): Promise<voi
   toast(answer.ok ? 'Taken out of your diary' : `Taken out here. ${answer.message}`, { label: 'Undo', run: () => void attempt(() => call('POST', `/diary/${id}/restore`, {})).then(refresh) })
 }
 
+/** Why a film is not in the other diary, and a way to send it once more. */
+export function NotSent(props: { entry: Entry; onAnswer: (entry: Entry) => unknown }): JSX.Element {
+  const [busy, setBusy] = createSignal(false)
+  const again = async (): Promise<void> => {
+    const { id, title } = props.entry
+    setBusy(true)
+    const answer = await attempt(() => call<{ entry: Entry }>('POST', '/diary/sync/sync', { entryId: id }))
+    if (answer) await props.onAnswer(answer.entry)
+    setBusy(false)
+    if (!answer) return
+    const { remoteStatus, remoteError } = answer.entry
+    toast(remoteStatus === 'synced' ? `${title} is on Letterboxd` : remoteError ?? 'Letterboxd could not be reached. Strimi will try again.')
+  }
+  return (
+    <Show when={props.entry.remoteStatus === 'failed'}>
+      <div class="not-sent">
+        <span class="error">{props.entry.remoteError ?? 'This film is not on Letterboxd.'}</span>
+        <Show when={capabilities()?.diary.providers.includes('letterboxd')}>
+          <button class="button" type="button" disabled={busy()} aria-label={`Try again to send ${props.entry.title} to Letterboxd`} onClick={() => void again()}>Try again</button>
+        </Show>
+      </div>
+    </Show>
+  )
+}
+
 const isEntry = (what: Entry | NewEntry): what is Entry => 'id' in what
 
 export function EntryEditor(props: { ref: (handle: EditorHandle) => void; onSaved: () => void }): JSX.Element {
@@ -86,14 +111,15 @@ export function EntryEditor(props: { ref: (handle: EditorHandle) => void; onSave
   return (
     <Dialog label={what()?.title ?? 'Diary'} ref={(handle) => (dialog = handle)} onClose={() => setWhat(undefined)}>
       <Show when={what()} keyed>
-        {(chosen) => <Form what={chosen} done={() => (dialog.close(), props.onSaved())} />}
+        {(chosen) => <Form what={chosen} changed={props.onSaved} done={() => (dialog.close(), props.onSaved())} />}
       </Show>
     </Dialog>
   )
 }
 
-function Form(props: { what: Entry | NewEntry; done: () => void }): JSX.Element {
+function Form(props: { what: Entry | NewEntry; changed: () => void; done: () => void }): JSX.Element {
   const entry = isEntry(props.what) ? props.what : undefined
+  const [sent, setSent] = createSignal(entry)
   const [rating, setRating] = createSignal(entry?.rating ?? null)
   const [liked, setLiked] = createSignal(entry?.liked ?? false)
   const [text, setText] = createSignal(entry?.reviewText ?? '')
@@ -151,6 +177,7 @@ function Form(props: { what: Entry | NewEntry; done: () => void }): JSX.Element 
           <label class="switch"><span>It gives the story away</span><input type="checkbox" ref={spoilers} checked={entry?.containsSpoilers ?? false} /></label>
         </div>
       </Show>
+      <Show when={sent()}>{(now) => <NotSent entry={now()} onAnswer={(next) => (setSent(next), props.changed())} />}</Show>
       <div class="buttons">
         <button class="button primary" type="submit" disabled={busy()}>Save</button>
         <Show when={entry}>{(gone) => <button class="button" type="button" disabled={busy()} onClick={() => void leave(gone())}>{gone().automatic ? 'Not me' : 'Take it out'}</button>}</Show>

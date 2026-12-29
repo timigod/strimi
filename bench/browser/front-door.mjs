@@ -1,7 +1,8 @@
 /** What people do before and after they watch: find, ask, set up a TV, look back, let friends in. */
 import { startMediaServer } from '../lib/media-server.mjs'
-import { HELD_ON_TO, startOtherServices } from '../lib/other-services.mjs'
+import { HELD_ON_TO, REFUSED, startOtherServices } from '../lib/other-services.mjs'
 import { client, freePort, startStrimi } from '../lib/strimi.mjs'
+import { FILMS } from '../lib/world.mjs'
 import { choose, until } from './one-thing.mjs'
 import { noOverflow, openPage, openSettings, openTitle, tooLow, videoIs } from './walk.mjs'
 
@@ -108,10 +109,10 @@ export async function wholeTitle(run) {
   await button(page, 'Season 1').click()
   await page.locator('.source h3', { hasText: 'Rotten Tomatoes' }).waitFor()
   check('critics are there to read', await page.locator('.source .quote').count() > 2)
-  const spoiler = page.locator('.spoiler').first()
   const captions = await page.locator('.source .quote figcaption').allTextContents()
   check('a day that came in words stays as it was written', ['Yesterday', 'Dec 3, 2026', '2 October'].every((day) => captions.some((text) => text.endsWith(day)))
     && !captions.some((text) => /undefined|NaN/.test(text)), captions)
+  const spoiler = page.locator('.spoiler').first()
   await spoiler.scrollIntoViewIfNeeded()
   await spoiler.click()
   check('a review that gives the story away waits for a tap', await until(async () => await page.locator('.spoiler').count() === 0))
@@ -266,6 +267,7 @@ export async function whatWasWatched(run) {
   await page.getByLabel('Password').fill('made-up')
   await button(dialog(page), 'Connect').click()
   await page.getByText('Connected as harbourfan').waitFor()
+  await otherDiaryRefused(run)
   await otherDiaryHoldsOn(run)
   await button(page, 'Disconnect').click()
   check('the other diary connects and disconnects', await until(async () => await page.getByText('Connected as').count() === 0))
@@ -306,6 +308,46 @@ export async function whatWasWatched(run) {
   check('the theme can match the device', await until(() => page.evaluate(() => document.documentElement.dataset.theme === 'light')))
   await sound(run, 'the settings')
   await shot('light-settings-by-device')
+}
+
+/** Films the other diary did not take, sent once more by hand and by connecting again. */
+async function otherDiaryRefused(run) {
+  const { page, check, api, shot } = run
+  const entries = async () => (await api('GET', '/api/diary')).body.entries
+  const all = async (wanted) => {
+    const known = await entries()
+    return REFUSED.map((title) => known.find((one) => one.title === title)?.remoteStatus).join() === wanted
+  }
+  for (const title of REFUSED) await api('POST', '/api/diary', { tmdbId: FILMS.find((film) => film.name === title).id, title })
+  check('three films did not get to the other diary', await until(() => all('failed,failed,failed')), await entries())
+  await openPage(run, 'Browse')
+  await openPage(run, 'You')
+  const [byLine, byPage, byItself] = REFUSED
+  const row = (title) => page.locator('.diary-month li', { hasText: title })
+  await row(byLine).getByText('Reconnect Letterboxd to keep syncing.').waitFor()
+  check('each says why, with a way to try again', await page.locator('.diary-month .not-sent').getByText('Try again').count() === 3)
+  await sound(run, 'the diary with films that were not sent')
+  await shot('dark-diary-not-sent')
+
+  await button(row(byLine), `Try again to send ${byLine} to Letterboxd`).click()
+  await said(page, `${byLine} is on Letterboxd`)
+  check('one more try sends it', await until(async () => await row(byLine).locator('.not-sent').count() === 0) && await all('synced,failed,failed'))
+  await row(byPage).locator('.diary-line').click()
+  await dialog(page).getByText('Reconnect Letterboxd to keep syncing.').waitFor()
+  await sound(run, 'the page of a film that was not sent')
+  await shot('dark-diary-entry-not-sent')
+  await button(dialog(page), `Try again to send ${byPage} to Letterboxd`).click()
+  check('and so does one from the page of the film', await until(async () => await dialog(page).locator('.not-sent').count() === 0) && await all('synced,synced,failed'))
+  await button(dialog(page), 'Close').click()
+
+  await button(page, 'Disconnect').click()
+  await button(page, 'Connect').click()
+  await page.getByLabel('Letterboxd username').fill('harbourfan')
+  await page.getByLabel('Password').fill('made-up')
+  await button(dialog(page), 'Connect').click()
+  await page.getByText('Connected as harbourfan').waitFor()
+  check('connecting again sends the rest by itself', await until(() => all('synced,synced,synced')), await entries())
+  check('and nothing is left to complain about', await until(async () => await row(byItself).locator('.not-sent').count() === 0))
 }
 
 /** A film that is taken out here, while its copy in the other diary stays. */
