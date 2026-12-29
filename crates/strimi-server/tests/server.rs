@@ -1208,7 +1208,7 @@ async fn preferences_are_checked_and_kept() {
     let server = Server::start().await;
     let ada = server.sign_in("Ada").await;
     let path = "/api/preferences";
-    let mut wanted = json!({ "theme": "light", "subtitles":
+    let mut wanted = json!({ "theme": "light", "autoPlayNext": true, "subtitles":
         { "size": "XL", "weight": "bold", "backdrop": "pill", "lift": 12 } });
     assert_eq!(ada.status(Method::PUT, path, wanted.clone()).await, 200);
     let saved = ada.send(Method::GET, path).send().await.unwrap();
@@ -1445,10 +1445,10 @@ async fn a_title_past_the_end_of_the_list_opens_by_its_id() {
     let lease = alice.lease(json!({ "itemId": UNLISTED })).await;
     assert_eq!(lease["title"], title["title"]);
     assert_eq!(lease["resumeMs"], 9_123);
-    assert_eq!(
-        lease["nextEpisode"],
-        json!({"itemId":"near","title":"High tide","seasonNumber":9,"episodeNumber":16})
-    );
+    assert!(lease["nextEpisode"].is_null());
+    assert!(lease["finale"].is_null());
+    assert_eq!(lease["nextEpisodeGap"]["seasonNumber"], 9);
+    assert_eq!(lease["nextEpisodeGap"]["episodeNumber"], 15);
     assert_eq!(lease["trickplay"]["count"], 4000);
     assert_eq!(lease["trickplay"]["urls"].as_array().unwrap().len(), 1000);
     for (path, status) in [

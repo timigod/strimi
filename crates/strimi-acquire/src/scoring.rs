@@ -663,6 +663,25 @@ pub fn evaluate(release: &Release, target: &Target) -> Result<Candidate, RejectR
     })
 }
 
+/// Adjust only candidates which passed identity, quality and health checks.
+pub(crate) fn prefer_alternatives(candidates: &mut [Candidate], cached: &BTreeSet<String>) {
+    for c in candidates.iter_mut() {
+        match c.release.protocol {
+            FeedProtocol::Newznab => c.points -= 250,
+            FeedProtocol::Torznab
+                if c.release
+                    .infohash
+                    .as_ref()
+                    .is_some_and(|h| cached.contains(h)) =>
+            {
+                c.points += 200
+            }
+            _ => {}
+        }
+    }
+    candidates.sort_by_key(|c| std::cmp::Reverse(c.points));
+}
+
 /// Everything worth taking, best first.
 pub fn rank_releases(releases: &[Release], target: &Target) -> Vec<Candidate> {
     let mut candidates: Vec<_> = releases

@@ -82,7 +82,7 @@ fn allowed(cfg: &AcquireConfig, execute: bool) -> Result<()> {
     Ok(())
 }
 fn report(r: &TickReport) -> Value {
-    json!({"submitted":r.submitted,"failed":r.failed,"imported":r.imported,"prefetched":r.prefetched,"freedBytes":r.freed_bytes,"errors":r.errors.len()})
+    json!({"wake":r.wake,"submitted":r.submitted,"failed":r.failed,"imported":r.imported,"prefetched":r.prefetched,"freedBytes":r.freed_bytes,"errors":r.errors.len()})
 }
 fn plan(r: &TickReport) -> Value {
     r.retention
@@ -199,7 +199,11 @@ impl Worker {
                 answer = Err(error);
             }
             if tick {
-                due = self.deadline();
+                due = if answer.is_ok() && self.last_tick["wake"] == true {
+                    tokio::time::Instant::now()
+                } else {
+                    self.deadline()
+                };
             } else if wake && answer.is_ok() {
                 due = tokio::time::Instant::now();
             }
@@ -234,8 +238,19 @@ impl Worker {
         }
     }
     fn deadline(&self) -> tokio::time::Instant {
-        tokio::time::Instant::now()
-            + Duration::from_secs(if self.snapshots.borrow().busy { 15 } else { 60 })
+        let interval = if self.snapshots.borrow().busy { 15 } else { 60 };
+        let release = self
+            .engine
+            .connection()
+            .query_row(
+                "SELECT min(hold_started_at) FROM acquire_transfers WHERE status='holding'",
+                [],
+                |r| r.get::<_, Option<i64>>(0),
+            )
+            .ok()
+            .flatten();
+        let delay = release.map_or(interval, |at| (at + 900 - now()).clamp(1, interval));
+        tokio::time::Instant::now() + Duration::from_secs(delay as u64)
     }
     async fn apply(&mut self, cmd: Command) -> Result<Value> {
         match cmd {

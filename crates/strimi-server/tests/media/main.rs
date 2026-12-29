@@ -6,6 +6,7 @@ mod catalog;
 mod connect;
 mod diary;
 mod home;
+mod next_episode;
 mod players;
 mod requests;
 mod standalone;

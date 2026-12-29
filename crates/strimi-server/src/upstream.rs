@@ -370,19 +370,6 @@ impl Upstream {
         self.library_at(viewer, "Shows/NextUp", &query).await
     }
 
-    /// Where somebody goes on in one show: the next episode, or the first.
-    pub async fn next_episode(&self, viewer: &Viewer, series_id: &str) -> Result<Option<String>> {
-        let query = [("seriesId", series_id), ("limit", "1")];
-        let next = self.library_at(viewer, "Shows/NextUp", &query).await?;
-        if let Some(next) = next.into_iter().next() {
-            return Ok(Some(next.id));
-        }
-        let mut all = self.episodes(viewer, series_id, None).await?;
-        // Specials come before the first season, and are not where a show starts.
-        all.sort_by_key(|episode| (episode.season == Some(0), episode.season, episode.number));
-        Ok(all.into_iter().next().map(|episode| episode.id))
-    }
-
     pub async fn seasons(&self, viewer: &Viewer, series_id: &str) -> Result<Vec<LibraryItem>> {
         let path = format!("Shows/{series_id}/Seasons");
         let query = [("fields", "RecursiveItemCount,ChildCount")];
@@ -590,6 +577,7 @@ impl Upstream {
             return Err(NO_ACCOUNT);
         }
         if let Some(Value::Object(mut configuration)) = made.configuration {
+            configuration.insert("EnableNextEpisodeAutoPlay".into(), json!(true));
             configuration.insert("AudioLanguagePreference".into(), json!("eng"));
             configuration.insert("SubtitleLanguagePreference".into(), json!("eng"));
             configuration.insert("PlayDefaultAudioTrack".into(), json!(false));
@@ -599,6 +587,23 @@ impl Upstream {
             let _ = request.send().await;
         }
         Ok(id)
+    }
+
+    pub async fn set_auto_play_next(&self, user: &str, enabled: bool) -> Result<()> {
+        let id = upstream_id(user).ok_or(NO_ACCOUNT)?;
+        let get = self.manage(Method::GET, &format!("Users/{id}"), &[])?;
+        let mut account: Value = Self::send(get).await?.json().await?;
+        if account
+            .get("Id")
+            .is_some_and(|v| v.as_str().and_then(upstream_id).as_ref() != Some(&id))
+        {
+            return Err(NO_ACCOUNT);
+        }
+        let config = account["Configuration"].as_object_mut().ok_or(NO_ACCOUNT)?;
+        config.insert("EnableNextEpisodeAutoPlay".into(), json!(enabled));
+        let post = self.manage(Method::POST, "Users/Configuration", &[("userId", &id)])?;
+        Self::send(post.json(config)).await?;
+        Ok(())
     }
 
     /// Deletes an account and signs it out everywhere. One that is already
@@ -877,6 +882,8 @@ pub struct Item {
     pub season: Option<i32>,
     #[serde(rename = "IndexNumber")]
     pub episode: Option<i32>,
+    #[serde(rename = "IndexNumberEnd")]
+    pub episode_end: Option<i32>,
     pub production_year: Option<i32>,
     pub overview: Option<String>,
     pub run_time_ticks: Option<i64>,
@@ -921,6 +928,8 @@ pub struct LibraryItem {
     pub season: Option<i64>,
     #[serde(rename = "IndexNumber")]
     pub number: Option<i64>,
+    #[serde(rename = "IndexNumberEnd")]
+    pub number_end: Option<i64>,
     pub is_missing: Option<bool>,
     pub is_virtual_item: Option<bool>,
     pub location_type: Option<String>,
@@ -940,6 +949,25 @@ pub struct LibraryItem {
 }
 
 impl LibraryItem {
+    pub fn end_number(&self) -> Option<i64> {
+        let number = self.number?;
+        Some(
+            self.number_end
+                .filter(|&end| end >= number)
+                .unwrap_or(number),
+        )
+    }
+
+    pub fn playable_in(&self, series: &str) -> bool {
+        self.is_episode()
+            && crate::util::is_url_safe(&self.id, 64)
+            && self.series_id.as_deref().is_none_or(|id| id == series)
+            && self.is_missing != Some(true)
+            && self.is_virtual_item != Some(true)
+            && self.location_type.as_deref() != Some("Virtual")
+            && self.run_time_ticks.is_none_or(|ticks| ticks > 0)
+    }
+
     pub fn is_episode(&self) -> bool {
         self.kind == "Episode"
     }

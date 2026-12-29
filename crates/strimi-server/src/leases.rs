@@ -18,10 +18,11 @@ use crate::{
     error::{Error, Result},
     gate::Kind,
     library::{Progress, find_place, require_item_id, save_progress_at},
+    next_episode::{Next, Series},
     reports::{self, Step},
     signing::{SigningKey, active_key},
     tracks::{self, SubtitleKind},
-    upstream::{Item, LibraryItem, MediaAttachment, MediaSource, Trickplay, Upstream},
+    upstream::{MediaAttachment, MediaSource, Trickplay, Upstream},
     util::{is_url_safe, now, now_ms, random_id},
 };
 
@@ -77,47 +78,8 @@ pub struct Lease {
     fonts: Vec<Font>,
     trickplay: Option<Tiles>,
     segments: Vec<Marker>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    next_episode: Option<NextEpisode>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct NextEpisode {
-    item_id: String,
-    title: String,
-    season_number: i64,
-    episode_number: i64,
-}
-
-fn following(current: &Item, episodes: Vec<LibraryItem>) -> Option<NextEpisode> {
-    let here = (i64::from(current.season?), i64::from(current.episode?));
-    episodes
-        .into_iter()
-        .filter_map(|item| {
-            let at = (item.season?, item.number?);
-            if !item.is_episode()
-                || at <= here
-                || at.0 <= 0
-                || at.1 <= 0
-                || item.id == current.id
-                || !is_url_safe(&item.id, 64)
-                || item.is_missing == Some(true)
-                || item.is_virtual_item == Some(true)
-                || item.location_type.as_deref() == Some("Virtual")
-                || item.series_id.is_some() && item.series_id != current.series_id
-                || item.run_time_ticks.is_some_and(|ticks| ticks <= 0)
-            {
-                return None;
-            }
-            Some(NextEpisode {
-                item_id: item.id,
-                title: item.name.unwrap_or_else(|| format!("Episode {}", at.1)),
-                season_number: at.0,
-                episode_number: at.1,
-            })
-        })
-        .min_by_key(|next| (next.season_number, next.episode_number))
+    #[serde(flatten)]
+    next_episode: Option<Next>,
 }
 
 #[derive(Serialize)]
@@ -500,14 +462,22 @@ pub async fn create(
         && let Some(series) = item.series_id.as_deref().filter(|id| is_url_safe(id, 64))
     {
         // An optional suggestion must never hold playback for a full remote timeout.
-        tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            upstream.episodes(&viewer, series, None),
-        )
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            let (shelf, desk) = tokio::try_join!(app.shelf(&viewer, false), app.desk(false))?;
+            Series {
+                app: &app,
+                session: &session,
+                viewer: &viewer,
+                shelf: &shelf,
+                desk: &desk,
+            }
+            .next(series, Some(&item))
+            .await
+        })
         .await
         .ok()
         .and_then(Result::ok)
-        .and_then(|items| following(&item, items))
+        .and_then(Next::known)
     } else {
         None
     };

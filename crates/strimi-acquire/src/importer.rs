@@ -199,16 +199,35 @@ pub(crate) struct Manifest {
     pub installed: Vec<Source>,
     #[serde(default)]
     private: Vec<(Source, PathBuf)>,
+    #[serde(default)]
+    pub earlier: Vec<u32>,
+    #[serde(default)]
+    held_parts: Vec<Source>,
 }
 impl Manifest {
     pub fn discard_staging(&self) -> Result<()> {
-        for (part, _) in &self.private {
+        for part in self.private.iter().map(|(p, _)| p).chain(&self.held_parts) {
             if part.same(&part.path) {
                 part.retire()?;
                 let _ = fs::remove_dir(part.path.parent().ok_or_else(invalid)?);
             }
         }
         Ok(())
+    }
+    // Recheck destinations after a hold. An earlier episode may have installed
+    // the same show metadata, and staging can be on a different filesystem.
+    pub fn resume(mut self) -> Result<Batch> {
+        let mut outputs = vec![];
+        for (part, dest) in std::mem::take(&mut self.private) {
+            directory(dest.parent().ok_or_else(invalid)?)?;
+            if !part.same(&part.path) {
+                return Err(invalid());
+            }
+            outputs.push((dest, Contents::Video(part.path.clone())));
+            self.held_parts.push(part);
+        }
+        self.earlier.clear();
+        Batch::prepare(self, outputs)
     }
     pub fn recover_publication(&self) -> Result<()> {
         // A process can die between two no-clobber links. Finish only the
@@ -244,7 +263,14 @@ pub(crate) struct Batch {
     staged: Vec<(tempfile::TempDir, PathBuf)>,
 }
 impl Batch {
-    fn prepare(mut manifest: Manifest, outputs: Vec<(PathBuf, Contents)>) -> Result<Self> {
+    fn prepare(manifest: Manifest, outputs: Vec<(PathBuf, Contents)>) -> Result<Self> {
+        Self::prepare_in(manifest, outputs, None)
+    }
+    fn prepare_in(
+        mut manifest: Manifest,
+        outputs: Vec<(PathBuf, Contents)>,
+        staging: Option<&Path>,
+    ) -> Result<Self> {
         let mut pending = Vec::new();
         let mut names = BTreeSet::new();
         for (dest, data) in outputs {
@@ -264,18 +290,25 @@ impl Batch {
         for (dest, data) in pending {
             let dir = tempfile::Builder::new()
                 .prefix(".import-")
-                .tempdir_in(dest.parent().ok_or_else(invalid)?)?;
+                .tempdir_in(staging.or_else(|| dest.parent()).ok_or_else(invalid)?)?;
             let path = dir.path().join("part");
             data.stage(&path)?;
             manifest
                 .private
                 .push((Source::inspect(&path)?, dest.clone()));
-            let mut expected = Source::inspect(&path)?;
-            expected.path = dest.clone();
-            manifest.installed.push(expected);
+            if staging.is_none() {
+                let mut expected = Source::inspect(&path)?;
+                expected.path = dest.clone();
+                manifest.installed.push(expected);
+            }
             staged.push((dir, dest));
         }
         Ok(Self { manifest, staged })
+    }
+    pub fn keep(self) {
+        for (dir, _) in self.staged {
+            let _ = dir.keep();
+        }
     }
     pub fn publish(self) -> Result<Manifest> {
         for (index, (dir, dest)) in self.staged.iter().enumerate() {
@@ -336,9 +369,11 @@ pub fn import_completed(
     target: &Target,
     metadata: &Sidecars,
 ) -> Result<ImportResult> {
-    Ok(prepare(roots, source_root, job, target, metadata, None)?
-        .publish()?
-        .result)
+    Ok(
+        prepare(roots, source_root, job, target, metadata, None, vec![])?
+            .publish()?
+            .result,
+    )
 }
 pub(crate) fn prepare(
     roots: &MediaRoots,
@@ -347,6 +382,7 @@ pub(crate) fn prepare(
     target: &Target,
     metadata: &Sidecars,
     budget: Option<u64>,
+    earlier: Vec<u32>,
 ) -> Result<Batch> {
     roots.validate()?;
     if !source_root.is_absolute()
@@ -522,7 +558,9 @@ pub(crate) fn prepare(
         Contents::Xml(nfo(tag, &target.title, &target.ids, &metadata.title, None)),
     ));
     manifest.result.sidecars.push(sidecar);
-    Batch::prepare(manifest, outputs)
+    let staging = (!earlier.is_empty()).then_some(roots.staging_dir.as_path());
+    manifest.earlier = earlier;
+    Batch::prepare_in(manifest, outputs, staging)
 }
 
 #[cfg(test)]

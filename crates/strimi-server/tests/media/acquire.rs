@@ -325,15 +325,11 @@ async fn encrypted_transfer_falls_back_imports_and_alerts_early() {
     assert_eq!(ada.post(ASK, tv.clone()).await.0, 201);
     let r = tick(&owner).await;
     assert_eq!(r["failed"], 1, "{r}");
-    // E02 is published via hardlink and awaits media server indexing before source retirement.
+    // The fast second episode stays private throughout the fallback.
     assert_eq!(r["imported"], 0, "{r}");
-    assert_eq!(
-        video(2).metadata().unwrap().ino(),
-        root.join("done/job/River.S01E02.mkv")
-            .metadata()
-            .unwrap()
-            .ino()
-    );
+    assert!(!video(2).exists());
+    let source = root.join("done/job/River.S01E02.mkv");
+    let inode = source.metadata().unwrap().ino();
     let db = Connection::open(world.app.config.data_dir.join("acquire.db")).unwrap();
     assert_eq!(
         db.query_row("SELECT reason FROM acquire_blocklist", [], |r| r
@@ -341,17 +337,18 @@ async fn encrypted_transfer_falls_back_imports_and_alerts_early() {
             .unwrap(),
         "encrypted"
     );
-    assert_eq!(ada.post("/api/requests/cancel", tv.clone()).await.0, 409);
     world.stand.sessions.lock().unwrap().clear();
-    index_river(&[2]);
-    // Tick confirms E02 is indexed (retiring its staging link) and stages E01 via cloud fallback.
-    let r2 = tick(&owner).await;
-    assert_eq!(r2["imported"], 1, "{r2}");
-    assert!(!root.join("done/job/River.S01E02.mkv").exists());
-    // Next tick confirms E01 is indexed in the library and runs subtitle fetch.
+    // The worker wakes immediately and publishes E01 for indexing.
+    assert_eq!(tick(&owner).await["imported"], 0);
+    assert!(video(1).exists() && !video(2).exists());
+    assert_eq!(ada.post("/api/requests/cancel", tv.clone()).await.0, 409);
+    index_river(&[1]);
+    assert_eq!(tick(&owner).await["imported"], 1);
+    assert_eq!(video(2).metadata().unwrap().ino(), inode);
+    assert!(source.exists());
     index_river(&[1, 2]);
-    let r3 = tick(&owner).await;
-    assert_eq!(r3["imported"], 1, "{r3}");
+    assert_eq!(tick(&owner).await["imported"], 1);
+    assert!(!source.exists());
     tick(&owner).await;
     assert_eq!(fs::read(video(1)).unwrap(), VIDEO);
     assert!(
@@ -372,6 +369,13 @@ async fn encrypted_transfer_falls_back_imports_and_alerts_early() {
     assert_eq!(hub["request"]["phase"], "ready");
     assert_eq!(hub["request"]["episodesReady"], 2);
     assert_eq!(hub["request"]["seasons"][1]["episodesTotal"], 1);
+    let season = ada.ok("/api/library/shows/river/seasons/1").await;
+    assert_eq!(
+        season["missingEpisodes"],
+        json!([{
+            "episodeNumber":3,"name":"Part 3","phase":"acquiring","airDate":"2020-01-03"
+        }])
+    );
     for (path, key) in [
         ("/api/home", "recentlyAdded"),
         ("/api/library/items", "items"),
@@ -392,6 +396,7 @@ async fn encrypted_transfer_falls_back_imports_and_alerts_early() {
     for part in [
         "value=15M",
         "value=35M",
+        "/torrents/checkcached",
         "/torrents/createtorrent",
         "name=delete",
     ] {

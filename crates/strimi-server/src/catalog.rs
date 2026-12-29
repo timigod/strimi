@@ -1078,7 +1078,25 @@ pub async fn title(
     let (ratings, diary, playable, here) = tokio::join!(
         app.ratings(vec![ask], Duration::from_secs(2)),
         app.diary_summary(&session, title),
-        app.playable_item(&session, &viewer, title, &shelf),
+        async {
+            if let Some(item) = shelf
+                .find(title)
+                .filter(|_| !title.is_movie() && shelf.is_watchable(title))
+            {
+                crate::next_episode::Series {
+                    app: &app,
+                    session: &session,
+                    viewer: &viewer,
+                    shelf: &shelf,
+                    desk: &desk,
+                }
+                .play(&item.id, Some(&detail))
+                .await
+                .unwrap_or_default()
+            } else {
+                Default::default()
+            }
+        },
         app.seasons_here(&viewer, title, &shelf, &desk)
     );
     detail.here = here;
@@ -1113,7 +1131,8 @@ pub async fn title(
         "library": {
             "available": shelf.is_watchable(title),
             "itemId": item.map(|item| &item.id),
-            "playableItemId": playable,
+            "playableItemId": if title.is_movie() {item.map(|i|i.id.as_str())} else {playable.id()},
+            "nextGap":playable.gap(),
             "partial": !title.is_movie() && ready > 0 && ready < total,
             "readyEpisodes": ready,
             "totalEpisodes": if title.is_movie() { 0 } else { total.max(ready) },
