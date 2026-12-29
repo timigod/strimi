@@ -51,7 +51,7 @@ export default function Devices(): JSX.Element {
           </section>
           <Show when={capabilities()?.passkeys.available}><Passkeys /></Show>
           <Dialog label={`Sign out ${leaving()?.name ?? ''}?`} ref={(handle) => (sure = handle)}>
-            <p>{leaving()?.shared ? 'Every TV and app that uses the same app sign-in is signed out with it.' : 'Anything playing on it stops at once.'}</p>
+            <p>Anything playing on it stops at once.</p>
             <div class="buttons">
               <button class="button danger" type="button" onClick={() => void remove(leaving() as Device)}>Sign out</button>
               <button class="button" type="button" onClick={() => sure.close()}>Keep it</button>

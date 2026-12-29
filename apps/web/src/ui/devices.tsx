@@ -11,7 +11,7 @@ export interface Device {
   name: string
   seenAt: number | null
   current: boolean
-  /** An app sign-in that more than one TV may be using. */
+  /** Other people use it as well, so it cannot be signed out from here. */
   shared?: boolean
 }
 
@@ -25,8 +25,9 @@ export function DeviceLine(props: { device: Device; children?: JSX.Element }): J
       <span class="what">
         <b>{props.device.name}</b>
         <span><Show when={!props.device.current} fallback="This device">{props.device.seenAt ? agoWords(props.device.seenAt, seconds()) : ''}</Show></span>
+        <Show when={props.device.shared}><span>Other people use it too. Sign out on the device itself.</span></Show>
       </span>
-      {props.children}
+      <Show when={!props.device.shared}>{props.children}</Show>
     </div>
   )
 }

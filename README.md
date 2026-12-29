@@ -79,7 +79,7 @@ devices and passkeys are under **Devices**.
 | | |
 | --- | --- |
 | **Invites** | Work once, for 1 to 30 days. Strimi makes an account on the media server for whoever uses one, and removes it if signing up fails |
-| **Devices** | Friends can be on five at once, browsers and TVs together. A sixth has to replace one of them. The owner has no limit, and can lift it for others |
+| **Devices** | Friends can be on five at once, browsers and TVs together. A sixth has to replace one of them. A TV that other people use too can only be signed out on the TV. The owner has no limit, and can lift it for others |
 | **Another device** | A code from a device that is signed in brings in one more, for 15 minutes, and gives it a passkey of its own |
 | **Owner** | Manages everybody, and can make somebody an admin |
 | **Admins** | Invite friends, and manage only the ones they invited. They see everybody in the list, and the sign-ins of themselves and the ones they manage |
