@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use crate::{
     app::App,
     error::{Error, Result},
+    media::MediaType,
     util::{is_url_safe, line, now, random_id, sha256},
 };
 
@@ -48,22 +49,6 @@ pub fn safe_next(next: &str) -> Option<&str> {
     (plain && next.len() <= 512).then_some(next)
 }
 
-#[derive(Clone, Copy, Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum MediaType {
-    Movie,
-    Tv,
-}
-
-impl MediaType {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Movie => "movie",
-            Self::Tv => "tv",
-        }
-    }
-}
-
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Sharing {
@@ -76,11 +61,11 @@ pub struct Sharing {
 }
 
 /// `/name.jpg` and nothing longer, because it becomes part of an address.
-fn is_poster(path: &str) -> bool {
+pub fn is_poster(path: &str) -> bool {
     path.strip_prefix('/')
         .and_then(|name| name.rsplit_once('.'))
         .is_some_and(|(stem, extension)| {
-            is_url_safe(stem, 100) && matches!(extension, "jpg" | "png" | "webp")
+            is_url_safe(stem, 100) && matches!(extension, "jpg" | "jpeg" | "png" | "webp")
         })
 }
 

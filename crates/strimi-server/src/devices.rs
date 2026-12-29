@@ -5,7 +5,7 @@ use std::{convert::Infallible, net::IpAddr, net::SocketAddr, sync::Arc};
 use axum::{
     Json,
     extract::{ConnectInfo, FromRequestParts, Path, State},
-    http::{HeaderMap, StatusCode, header, request::Parts},
+    http::{Extensions, HeaderMap, StatusCode, header, request::Parts},
     response::{IntoResponse, Response},
 };
 use rusqlite::{Connection, OptionalExtension, params};
@@ -24,6 +24,7 @@ use crate::{
 /// How long somebody has to pick the device that makes room for a new one.
 const REPLACE_SECONDS: i64 = 60 * 5;
 pub const MAX_LABEL: usize = 60;
+const MAX_PLACE: usize = 100;
 
 const NO_DEVICE: Error = Error::new(
     StatusCode::NOT_FOUND,
@@ -41,11 +42,39 @@ pub const NOT_ACCEPTED: Error = Error::new(
     "That did not work. Try again.",
 );
 
+/// Roughly where somebody is, when the proxy in front says so. Strimi never
+/// looks this up itself.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Place {
+    country: Option<String>,
+    region: Option<String>,
+    city: Option<String>,
+    isp: Option<String>,
+}
+
+impl Place {
+    fn from(headers: &HeaderMap) -> Self {
+        let text = |name: &str| {
+            let value = std::str::from_utf8(headers.get(name)?.as_bytes()).ok()?;
+            line(value, MAX_PLACE)
+        };
+        // These two stand for an address nobody can place.
+        let country = text("cf-ipcountry").filter(|code| !matches!(code.as_str(), "XX" | "T1"));
+        Self {
+            country: country.or_else(|| text("x-geo-country")),
+            region: text("x-geo-region"),
+            city: text("x-geo-city"),
+            isp: text("x-geo-isp"),
+        }
+    }
+}
+
 /// The browser behind a request: where it is, what to call it, and the
 /// session it already has.
 #[derive(Clone, Debug, Default)]
 pub struct Caller {
     pub ip: Option<String>,
+    pub place: Place,
     pub label: String,
     session_hash: Option<Vec<u8>>,
 }
@@ -65,6 +94,7 @@ impl<S: Sync> FromRequestParts<S> for Caller {
 
     async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Infallible> {
         let peer = parts.extensions.get::<ConnectInfo<SocketAddr>>();
+        let near = peer.is_some_and(|ConnectInfo(peer)| is_near(peer.ip()));
         let text = |name| {
             parts
                 .headers
@@ -72,10 +102,28 @@ impl<S: Sync> FromRequestParts<S> for Caller {
                 .and_then(|value| value.to_str().ok())
         };
         Ok(Self {
-            ip: peer.map(|ConnectInfo(peer)| address(peer.ip(), &parts.headers).to_string()),
+            ip: address_of(&parts.extensions, &parts.headers).map(|ip| ip.to_string()),
+            place: if near {
+                Place::from(&parts.headers)
+            } else {
+                Place::default()
+            },
             label: browser_name(text(header::USER_AGENT).unwrap_or_default()),
             session_hash: session_token(&parts.headers).map(|token| sha256(&token)),
         })
+    }
+}
+
+/// The address a request came from, when the server knows its connection.
+pub fn address_of(extensions: &Extensions, headers: &HeaderMap) -> Option<IpAddr> {
+    let ConnectInfo(peer) = extensions.get::<ConnectInfo<SocketAddr>>()?;
+    Some(address(peer.ip(), headers))
+}
+
+fn is_near(peer: IpAddr) -> bool {
+    match peer.to_canonical() {
+        IpAddr::V4(ip) => ip.is_loopback() || ip.is_private(),
+        IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local(),
     }
 }
 
@@ -83,16 +131,16 @@ impl<S: Sync> FromRequestParts<S> for Caller {
 /// believed, and only the last name counts: that is the one the proxy wrote.
 fn address(peer: IpAddr, headers: &HeaderMap) -> IpAddr {
     let peer = peer.to_canonical();
-    let near = match peer {
-        IpAddr::V4(ip) => ip.is_loopback() || ip.is_private(),
-        IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local(),
-    };
     let named = || {
         let last = headers.get_all("x-forwarded-for").iter().next_back()?;
         let last = last.to_str().ok()?.rsplit(',').next()?.trim();
         Some(last.parse::<IpAddr>().ok()?.to_canonical())
     };
-    if near { named().unwrap_or(peer) } else { peer }
+    if is_near(peer) {
+        named().unwrap_or(peer)
+    } else {
+        peer
+    }
 }
 
 fn browser_name(agent: &str) -> String {
@@ -174,11 +222,23 @@ fn browsers(db: &Connection, user_id: &str, current: Option<&str>) -> Result<Vec
         .collect::<rusqlite::Result<_>>()?)
 }
 
-pub fn record(db: &Connection, user_id: &str, event: &str, ip: Option<&str>) -> Result<()> {
+/// Notes what happened, and where from when they did it themselves.
+pub fn record(db: &Connection, user_id: &str, event: &str, from: Option<&Caller>) -> Result<()> {
+    let ip = from.and_then(|caller| caller.ip.as_deref());
+    let place = from.map(|caller| caller.place.clone()).unwrap_or_default();
     db.execute(
-        "INSERT INTO access_events (user_id, user_name, at, event, ip)
-         SELECT id, name, ?2, ?3, ?4 FROM users WHERE id = ?1",
-        params![user_id, now(), event, ip],
+        "INSERT INTO access_events (user_id, user_name, at, event, ip, country, region, city, isp)
+         SELECT id, name, ?2, ?3, ?4, ?5, ?6, ?7, ?8 FROM users WHERE id = ?1",
+        params![
+            user_id,
+            now(),
+            event,
+            ip,
+            place.country,
+            place.region,
+            place.city,
+            place.isp
+        ],
     )?;
     Ok(())
 }
@@ -228,7 +288,7 @@ pub fn enter(
         auth::end_session(db, id)?;
     }
     let token = auth::open_session(db, user_id, &caller.label)?.ok_or(NOT_ACCEPTED)?;
-    record(db, user_id, event, caller.ip.as_deref())?;
+    record(db, user_id, event, Some(caller))?;
     Ok(Entry::Open { token, me })
 }
 
@@ -291,14 +351,14 @@ impl App {
             .await
     }
 
-    /// Signs one device of one person out. `ip` is where they did it from
-    /// themselves, or none when somebody else did it for them.
+    /// Signs one device of one person out. `from` is the browser they did it
+    /// on, or none when somebody else did it for them.
     pub async fn remove_device(
         &self,
         user_id: &str,
         kind: &str,
         device_id: String,
-        ip: Option<String>,
+        from: Option<Caller>,
     ) -> Result<()> {
         let id = user_id.to_owned();
         match kind {
@@ -310,7 +370,7 @@ impl App {
                             return Err(NO_DEVICE);
                         }
                         auth::end_session(db, &device_id)?;
-                        record(db, &id, "device_removed", ip.as_deref())
+                        record(db, &id, "device_removed", from.as_ref())
                     })
                     .await?;
                 self.streams_ended();
@@ -326,7 +386,7 @@ impl App {
                 let upstream = self.upstream.as_ref().ok_or(NO_DEVICE)?;
                 upstream.delete_device(&tv.id).await?;
                 self.db
-                    .write(move |db| record(db, &id, "device_removed", ip.as_deref()))
+                    .write(move |db| record(db, &id, "device_removed", from.as_ref()))
                     .await
             }
             _ => Err(NO_DEVICE),
@@ -348,7 +408,7 @@ pub async fn remove(
 ) -> Result<Response> {
     let session = app.require_session(&headers).await?;
     let signed_out = kind == "web" && device_id == session.id;
-    app.remove_device(&session.user_id, &kind, device_id, caller.ip)
+    app.remove_device(&session.user_id, &kind, device_id, Some(caller))
         .await?;
     let mut response = Json(json!({ "ok": true, "signedOut": signed_out })).into_response();
     if signed_out {
@@ -377,7 +437,7 @@ pub async fn replace(
     let mut tvs = app.counted_tvs(&user_id).await?;
     if tvs.iter().any(|tv| tv_id(tv) == device_id) {
         let id = device_id.clone();
-        app.remove_device(&user_id, "tv", id, caller.ip.clone())
+        app.remove_device(&user_id, "tv", id, Some(caller.clone()))
             .await?;
         tvs.retain(|tv| tv_id(tv) != device_id);
     } else {
@@ -389,7 +449,7 @@ pub async fn replace(
                 .any(|device| device.id == id))
         });
         if known.await? {
-            app.remove_device(&user_id, "web", device_id, caller.ip.clone())
+            app.remove_device(&user_id, "web", device_id, Some(caller.clone()))
                 .await?;
         } else {
             return Err(NO_DEVICE);
@@ -424,6 +484,21 @@ mod tests {
         }
         let nobody = address("127.0.0.1".parse().unwrap(), &HeaderMap::new());
         assert_eq!(nobody.to_string(), "127.0.0.1");
+    }
+
+    #[test]
+    fn a_place_is_what_the_proxy_says() {
+        let mut headers = HeaderMap::new();
+        headers.insert("cf-ipcountry", "XX".parse().unwrap());
+        assert_eq!(Place::from(&headers), Place::default());
+        headers.insert("x-geo-country", "NG".parse().unwrap());
+        let city = axum::http::HeaderValue::from_bytes("São Paulo".as_bytes()).unwrap();
+        headers.insert("x-geo-city", city);
+        headers.insert("x-geo-isp", "x".repeat(200).parse().unwrap());
+        let place = Place::from(&headers);
+        assert_eq!(place.country.as_deref(), Some("NG"));
+        assert_eq!(place.city.as_deref(), Some("São Paulo"));
+        assert_eq!((place.region, place.isp), (None, None));
     }
 
     #[test]

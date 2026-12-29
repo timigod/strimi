@@ -14,6 +14,7 @@ use crate::{
     config::VapidConfig,
     db::Db,
     error::{Error, Result},
+    migrate_v1_media::{Media, ReviewKey},
     preferences::{Preferences, Size},
     push::{self, Vapid},
     util::{now, random_id, unhex, upstream_id},
@@ -30,6 +31,12 @@ pub struct Summary {
     pub migrated_invites: usize,
     pub migrated_push_subscriptions: usize,
     pub migrated_subtitle_prefs: usize,
+    pub migrated_diary_entries: usize,
+    /// Reviews that stayed behind because the key to them was not given.
+    pub reviews_left_out: usize,
+    pub migrated_wishes: usize,
+    pub migrated_requesters: usize,
+    pub migrated_continue_dismissals: usize,
 }
 
 struct Friend {
@@ -72,14 +79,22 @@ struct Source {
     subscriptions: Vec<Subscription>,
     sizes: Vec<(String, String)>,
     vapid: Option<VapidConfig>,
+    media: Media,
 }
 
 fn failed(message: impl Into<String>) -> Error {
     Error::Internal(message.into())
 }
 
-pub async fn run(source: &Path, data_dir: &Path, dry_run: bool) -> Result<Summary> {
-    let old = Source::read(&mut open_source(source)?, now())?;
+/// `review_key` opens the reviews in the old diaries. Without it everything
+/// else in them still comes over.
+pub async fn run(
+    source: &Path,
+    data_dir: &Path,
+    dry_run: bool,
+    review_key: Option<ReviewKey>,
+) -> Result<Summary> {
+    let old = Source::read(&mut open_source(source)?, now(), review_key.as_ref())?;
     if dry_run {
         let mut copy = rehearsal(data_dir)?;
         let transaction = copy.transaction()?;
@@ -128,7 +143,7 @@ fn rehearsal(data_dir: &Path) -> Result<Connection> {
 }
 
 impl Source {
-    fn read(db: &mut Connection, at: i64) -> Result<Self> {
+    fn read(db: &mut Connection, at: i64, review_key: Option<&ReviewKey>) -> Result<Self> {
         // One snapshot, even while the old server goes on writing.
         let db = db.transaction()?;
         let friends = db
@@ -214,6 +229,7 @@ impl Source {
             subscriptions,
             sizes,
             vapid: read_vapid(&db)?,
+            media: Media::read(&db, review_key)?,
         })
     }
 
@@ -264,6 +280,7 @@ impl Source {
                 summary.migrated_subtitle_prefs += 1;
             }
         }
+        self.media.write(db, &people, &mut summary)?;
         Ok(summary)
     }
 
@@ -427,6 +444,11 @@ const USER_COLUMNS: &[(&str, &str)] = &[
     ("share_links", "created_by"),
     ("invites", "created_by"),
     ("users", "invited_by"),
+    ("continue_dismissals", "user_id"),
+    ("diary_entries", "user_id"),
+    ("diary_finishes", "user_id"),
+    ("wishes", "user_id"),
+    ("external_requesters", "user_id"),
 ];
 
 fn rename_user(db: &Connection, from: &str, to: &str) -> Result<()> {

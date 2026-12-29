@@ -1,6 +1,10 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use base64::{
+    Engine,
+    engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD},
+};
+use jiff::{Timestamp, ToSpan, civil::Date, tz::TimeZone};
 use sha2::{Digest, Sha256};
 
 pub fn now() -> i64 {
@@ -58,6 +62,54 @@ pub fn unhex(text: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
+/// A 32 byte key in hex, or in either kind of base64.
+pub fn decode_key(text: &str) -> Option<[u8; 32]> {
+    let plain = text.trim_end_matches('=');
+    unhex(text)
+        .filter(|bytes| bytes.len() == 32)
+        .or_else(|| decode(plain))
+        .or_else(|| STANDARD_NO_PAD.decode(plain).ok())?
+        .try_into()
+        .ok()
+}
+
+/// How a time zone is properly written, or none if there is no such zone.
+pub fn time_zone(name: &str) -> Option<String> {
+    let zone = TimeZone::get(name.trim()).ok()?;
+    Some(zone.iana_name()?.to_owned())
+}
+
+/// The day it is somewhere. Until four in the morning it is still last night.
+pub fn evening(at: i64, zone: &str) -> String {
+    let local = Timestamp::from_second(at)
+        .unwrap_or(Timestamp::UNIX_EPOCH)
+        .to_zoned_datetime(TimeZone::get(zone).unwrap_or(TimeZone::UTC));
+    let day = local.date();
+    let day = if local.hour() < 4 {
+        day.checked_sub(1.day()).unwrap_or(day)
+    } else {
+        day
+    };
+    day.to_string()
+}
+
+/// The date it is somewhere, by the clock.
+pub fn today(at: i64, zone: &str) -> String {
+    Timestamp::from_second(at)
+        .unwrap_or(Timestamp::UNIX_EPOCH)
+        .to_zoned_datetime(TimeZone::get(zone).unwrap_or(TimeZone::UTC))
+        .date()
+        .to_string()
+}
+
+/// A day that really exists, written as `2026-12-29`.
+pub fn is_day(text: &str) -> bool {
+    text.len() == 10
+        && text
+            .parse::<Date>()
+            .is_ok_and(|day| day.to_string() == text)
+}
+
 /// Trims what somebody typed, or none if that leaves nothing or too much.
 pub fn line(text: &str, max: usize) -> Option<String> {
     let text = text.trim();
@@ -83,6 +135,17 @@ pub fn unix_time(date: &str) -> Option<i64> {
     let days = year * 365 + year / 4 - year / 100 + year / 400 + (month * 153 + 2) / 5 + day - 1;
     let time = number(11, 13)? * 3600 + number(14, 16)? * 60 + number(17, 19)?;
     Some((days - 719_468) * 86_400 + time)
+}
+
+/// The same in milliseconds, for telling two moments in one second apart.
+pub fn unix_time_ms(date: &str) -> Option<i64> {
+    let fraction = date.get(19..).and_then(|rest| rest.strip_prefix('.'));
+    let digits = fraction.map(|rest| rest.bytes().take_while(u8::is_ascii_digit).take(3));
+    let ms = digits.into_iter().flatten().zip([100, 10, 1]);
+    let ms: i64 = ms
+        .map(|(digit, worth)| i64::from(digit - b'0') * worth)
+        .sum();
+    Some(unix_time(date)? * 1000 + ms)
 }
 
 /// The only characters Strimi puts in its own identifiers and URL parts.
@@ -119,6 +182,56 @@ mod tests {
         ] {
             assert_eq!(unix_time(date), expected, "{date}");
         }
+    }
+
+    #[test]
+    fn dates_keep_their_milliseconds() {
+        for (date, expected) in [
+            ("1970-01-01T00:00:01.2345678Z", Some(1_234)),
+            ("1970-01-01T00:00:01.5Z", Some(1_500)),
+            ("1970-01-01T00:00:01Z", Some(1_000)),
+            ("never", None),
+        ] {
+            assert_eq!(unix_time_ms(date), expected, "{date}");
+        }
+    }
+
+    #[test]
+    fn a_late_film_belongs_to_the_evening_before() {
+        // 02:30 in London, and 21:30 the day before in New York.
+        let at = unix_time("2026-01-10T02:30:00Z").unwrap();
+        assert_eq!(evening(at, "Europe/London"), "2026-01-09");
+        assert_eq!(evening(at, "America/New_York"), "2026-01-09");
+        assert_eq!(evening(at, "Asia/Tokyo"), "2026-01-10");
+        assert_eq!(evening(at, "Nowhere/Else"), "2026-01-09");
+        assert_eq!(today(at, "Europe/London"), "2026-01-10");
+        assert_eq!(today(at, "America/New_York"), "2026-01-09");
+    }
+
+    #[test]
+    fn zones_and_days_have_to_exist() {
+        assert_eq!(time_zone("africa/lagos").as_deref(), Some("Africa/Lagos"));
+        assert_eq!(time_zone("UTC").as_deref(), Some("UTC"));
+        for name in ["", "Mars/Base", "+01:00", "../etc/passwd"] {
+            assert_eq!(time_zone(name), None, "{name}");
+        }
+        assert!(is_day("2024-02-29"));
+        for day in ["2026-02-29", "2026-2-1", "20260201", "2026-02-01T10:00"] {
+            assert!(!is_day(day), "{day}");
+        }
+    }
+
+    #[test]
+    fn keys_can_be_written_three_ways() {
+        let key = [251; 32];
+        for text in [
+            hex(&key),
+            encode(&key),
+            base64::engine::general_purpose::STANDARD.encode(key),
+        ] {
+            assert_eq!(decode_key(&text), Some(key), "{text}");
+        }
+        assert_eq!(decode_key("too short"), None);
     }
 
     #[test]

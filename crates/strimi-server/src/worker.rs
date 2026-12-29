@@ -7,9 +7,10 @@ use rusqlite::{Connection, params};
 use crate::{
     accounts,
     app::App,
+    diary,
     error::Result,
     leases::{self, LEASE_SECONDS},
-    reports,
+    reports, requests,
     upstream::Viewer,
     util::now,
 };
@@ -19,12 +20,14 @@ const CLEANUP_SECONDS: i64 = 60 * 60;
 /// About a quarter of an hour. By then the media server ended it by itself.
 const MAX_ATTEMPTS: i64 = 8;
 
-/// Reports and accounts have loops of their own, so a slow one never keeps an
+/// Everything else has a loop of its own, so a slow one never keeps an
 /// encoding going.
 pub async fn run(app: Arc<App>) {
     tokio::join!(
         reports::run(Arc::clone(&app)),
         accounts::run(Arc::clone(&app)),
+        diary::run(Arc::clone(&app)),
+        requests::run(Arc::clone(&app)),
         end_streams(app)
     );
 }

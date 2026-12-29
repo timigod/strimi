@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use strimi_server::{
     app::{App, router},
     auth::create_sign_in_code,
-    config::{Config, UpstreamConfig},
+    config::{Config, Services, UpstreamConfig},
     util::{now, random_id},
 };
 use tempfile::TempDir;
@@ -121,6 +121,7 @@ pub fn config(dir: &TempDir) -> Config {
         vapid: None,
         vapid_subject: None,
         push_relay: None,
+        services: Services::default(),
     }
 }
 

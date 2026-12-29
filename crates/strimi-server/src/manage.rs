@@ -349,6 +349,7 @@ fn revoke(db: &Connection, id: &str) -> Result<(Option<String>, bool)> {
     let at = now();
     end_everywhere(db, id)?;
     record(db, id, "revoked", None)?;
+    db.execute("DELETE FROM app_logins WHERE user_id = ?1", [id])?;
     db.execute(
         "UPDATE sign_in_codes SET used_at = ?2 WHERE user_id = ?1 AND used_at IS NULL",
         params![id, at],

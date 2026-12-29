@@ -836,6 +836,7 @@ pub async fn stop(
         .await?;
     app.stops.notify_one();
     app.reports.notify_one();
+    app.finishes.notify_one();
     Ok(StatusCode::NO_CONTENT)
 }
 

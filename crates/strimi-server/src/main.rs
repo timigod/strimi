@@ -9,12 +9,12 @@ use std::{
 use strimi_server::{
     app::{App, router},
     auth::create_sign_in_code,
-    config::Config,
+    config::{self, Config},
     db::Db,
     migrate_v1,
     signing::rotate_key,
     upstream::Upstream,
-    util::upstream_id,
+    util::{decode_key, upstream_id},
     worker,
 };
 use tokio::{
@@ -49,7 +49,25 @@ Environment only, each also as NAME_FILE:
   STRIMI_MEDIA_UPSTREAM_TOKEN, STRIMI_GATE_SECRET
   STRIMI_ADMIN_SECRET              for a private admin page, never a browser
   STRIMI_VAPID_PUBLIC_KEY, STRIMI_VAPID_PRIVATE_KEY, STRIMI_VAPID_SUBJECT
-                                   for alerts, made and kept when left out";
+                                   for alerts, made and kept when left out
+  STRIMI_CREDENTIAL_KEY            32 bytes that seal app sign-ins, made and
+                                   kept when left out
+  STRIMI_V1_CREDENTIAL_KEY         opens the old reviews for migrate-v1
+
+More than the library, all optional:
+  STRIMI_TV_HOST                   the name TVs connect to, if it is another one
+  STRIMI_REQUESTS_URL, STRIMI_REQUESTS_API_KEY
+                                   takes requests and knows other titles
+  STRIMI_RADARR_URL, STRIMI_RADARR_API_KEY, STRIMI_SONARR_URL,
+  STRIMI_SONARR_API_KEY            say how far a download is
+  STRIMI_TMDB_API_KEY              other titles and reviews, without requests
+  STRIMI_MDBLIST_API_KEY           scores
+  STRIMI_RATINGS_BRIDGE_URL, STRIMI_REVIEWS_BRIDGE_URL,
+  STRIMI_DIARY_SYNC_BRIDGE_URL, STRIMI_BRIDGE_SECRET
+                                   services of your own for the same
+  STRIMI_UNWATCHED_REQUEST_LIMIT   titles somebody may have waiting, 5
+  STRIMI_RATE_LIMIT                writes a minute from one address, 240 or
+                                   0 for no limit";
 
 type Failure = Box<dyn std::error::Error>;
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(4);
@@ -112,7 +130,10 @@ async fn run() -> Result<(), Failure> {
             args.retain(|arg| arg != "--dry-run");
             let dry_run = args.len() != count;
             let data_dir = Config::load(&args)?.data_dir;
-            let summary = migrate_v1::run(source.as_ref(), &data_dir, dry_run).await?;
+            let review_key = config::secret("STRIMI_V1_CREDENTIAL_KEY")?
+                .map(|key| decode_key(&key).ok_or("STRIMI_V1_CREDENTIAL_KEY is not a key"))
+                .transpose()?;
+            let summary = migrate_v1::run(source.as_ref(), &data_dir, dry_run, review_key).await?;
             println!("{}", serde_json::to_string_pretty(&summary)?);
             Ok(())
         }

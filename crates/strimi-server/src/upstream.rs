@@ -10,10 +10,12 @@ use tokio::sync::OnceCell;
 use url::{Url, form_urlencoded};
 
 use crate::{
+    attribution::Seen,
     config::UpstreamConfig,
     error::{Error, Result},
+    media::{MediaType, Title},
     reports::{Report, Step},
-    util::{hex, random_bytes, unix_time, upstream_id},
+    util::{hex, random_bytes, unix_time, unix_time_ms, upstream_id},
 };
 
 const TOKEN_PARAMETERS: &[&str] = &[
@@ -266,6 +268,182 @@ impl Upstream {
                 "AutoOpenLiveStream": false,
             }));
         Ok(Self::send(request).await?.json().await?)
+    }
+
+    /// Titles in the library, in the order that was asked for.
+    pub async fn library(
+        &self,
+        viewer: &Viewer,
+        query: &[(&str, &str)],
+    ) -> Result<Vec<LibraryItem>> {
+        self.library_at(viewer, "Items", query).await
+    }
+
+    async fn library_at(
+        &self,
+        viewer: &Viewer,
+        path: &str,
+        query: &[(&str, &str)],
+    ) -> Result<Vec<LibraryItem>> {
+        let request = self.request(viewer, Method::GET, path, query)?;
+        let page: Page<LibraryItem> = Self::send(request).await?.json().await?;
+        Ok(page.items)
+    }
+
+    /// Everything this person is part way through, last watched first.
+    pub async fn resumable(&self, viewer: &Viewer) -> Result<Vec<LibraryItem>> {
+        const PAGE: usize = 100;
+        let mut all: Vec<LibraryItem> = Vec::new();
+        loop {
+            let start = all.len().to_string();
+            let limit = PAGE.to_string();
+            let query = [
+                ("mediaTypes", "Video"),
+                ("includeItemTypes", "Movie,Episode"),
+                ("fields", "ProviderIds"),
+                ("startIndex", start.as_str()),
+                ("limit", limit.as_str()),
+            ];
+            let page = self.library_at(viewer, "UserItems/Resume", &query).await?;
+            let last = page.len() < PAGE;
+            all.extend(page);
+            if last || all.len() >= 20 * PAGE {
+                return Ok(all);
+            }
+        }
+    }
+
+    /// The next episode of each show this person has started.
+    pub async fn next_up(&self, viewer: &Viewer) -> Result<Vec<LibraryItem>> {
+        let query = [
+            ("limit", "24"),
+            ("fields", "ProviderIds"),
+            ("enableResumable", "false"),
+        ];
+        self.library_at(viewer, "Shows/NextUp", &query).await
+    }
+
+    /// Where somebody goes on in one show: the next episode, or the first.
+    pub async fn next_episode(&self, viewer: &Viewer, series_id: &str) -> Result<Option<String>> {
+        let query = [("seriesId", series_id), ("limit", "1")];
+        let next = self.library_at(viewer, "Shows/NextUp", &query).await?;
+        if let Some(next) = next.into_iter().next() {
+            return Ok(Some(next.id));
+        }
+        let mut all = self.episodes(viewer, series_id, None).await?;
+        // Specials come before the first season, and are not where a show starts.
+        all.sort_by_key(|episode| (episode.season == Some(0), episode.season, episode.number));
+        Ok(all.into_iter().next().map(|episode| episode.id))
+    }
+
+    pub async fn seasons(&self, viewer: &Viewer, series_id: &str) -> Result<Vec<LibraryItem>> {
+        let path = format!("Shows/{series_id}/Seasons");
+        let query = [("fields", "RecursiveItemCount,ChildCount")];
+        self.library_at(viewer, &path, &query).await
+    }
+
+    /// The episodes that are here. Ones the media server only knows of are left out.
+    pub async fn episodes(
+        &self,
+        viewer: &Viewer,
+        series_id: &str,
+        season: Option<&str>,
+    ) -> Result<Vec<LibraryItem>> {
+        let path = format!("Shows/{series_id}/Episodes");
+        let mut query = vec![("fields", "Overview"), ("isMissing", "false")];
+        if let Some(season) = season {
+            query.push(("season", season));
+        }
+        self.library_at(viewer, &path, &query).await
+    }
+
+    /// What one person is watching right now, in any app: items and their shows.
+    pub async fn now_playing(&self, user_id: &str) -> Result<Vec<String>> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "PascalCase")]
+        struct Open {
+            user_id: Option<String>,
+            now_playing_item: Option<Playing>,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "PascalCase")]
+        struct Playing {
+            id: Option<String>,
+            series_id: Option<String>,
+        }
+        let request = self.manage(Method::GET, "Sessions", &[])?;
+        let open: Vec<Open> = Self::send(request).await?.json().await?;
+        let own = upstream_id(user_id);
+        Ok(open
+            .into_iter()
+            .filter(|open| open.user_id.as_deref().and_then(upstream_id) == own)
+            .filter_map(|open| open.now_playing_item)
+            .flat_map(|item| [item.id, item.series_id])
+            .flatten()
+            .collect())
+    }
+
+    /// Moves somebody to another place in a title, and leaves the rest of what
+    /// is known about it alone.
+    pub async fn set_position(&self, viewer: &Viewer, item_id: &str, ticks: i64) -> Result<()> {
+        if viewer.user_id.is_none() {
+            return Err(Error::Internal("a place has to be somebody's".into()));
+        }
+        let body = json!({ "PlaybackPositionTicks": ticks });
+        self.post(viewer, &format!("UserItems/{item_id}/UserData"), &body)
+            .await
+    }
+
+    /// Deletes a title and its files. One already gone is no error.
+    pub async fn delete_item(&self, item_id: &str) -> Result<()> {
+        let request = self.manage(Method::DELETE, &format!("Items/{item_id}"), &[])?;
+        let response = request.send().await?;
+        if response.status() != StatusCode::NOT_FOUND {
+            response.error_for_status()?;
+        }
+        Ok(())
+    }
+
+    /// Has the media server look at its folders again.
+    pub async fn refresh_library(&self) -> Result<()> {
+        let request = self.manage(Method::POST, "Library/Refresh", &[])?;
+        Self::send(request).await.map(drop)
+    }
+
+    pub async fn user_name(&self, user_id: &str) -> Result<String> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "PascalCase")]
+        struct User {
+            name: String,
+        }
+        let request = self.manage(Method::GET, &format!("Users/{user_id}"), &[])?;
+        Ok(Self::send(request).await?.json::<User>().await?.name)
+    }
+
+    /// Gives an account another password. The old one stops at once, and so do
+    /// the apps that signed in with it.
+    pub async fn set_password(&self, user_id: &str, password: &str) -> Result<()> {
+        let path = format!("Users/{user_id}/Password");
+        // One step, because a reset first would leave the account open to anybody
+        // when the second step failed.
+        let body = json!({ "NewPw": password });
+        Self::send(self.manage(Method::POST, &path, &[])?.json(&body)).await?;
+        Ok(())
+    }
+
+    /// Lets the TV that shows this code in as one person. False when no TV does.
+    pub async fn authorize_code(&self, code: &str, user_id: &str) -> Result<bool> {
+        let person = Viewer {
+            user_id: Some(user_id.to_owned()),
+            device_id: "strimi".into(),
+        };
+        let query = [("code", code)];
+        let request = self.request(&person, Method::POST, "QuickConnect/Authorize", &query)?;
+        match Self::send(request).await {
+            Ok(response) => Ok(response.json().await.unwrap_or(false)),
+            Err(Error::Refused { .. }) => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     pub async fn media_segments(&self, viewer: &Viewer, id: &str) -> Result<Vec<MediaSegment>> {
@@ -636,6 +814,105 @@ pub struct UserData {
     #[serde(default)]
     pub played: bool,
     pub last_played_date: Option<String>,
+    pub played_percentage: Option<f64>,
+    /// Only on shows and seasons.
+    pub unplayed_item_count: Option<i64>,
+}
+
+/// A film, show, season or episode as the library lists it.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct LibraryItem {
+    pub id: String,
+    pub name: Option<String>,
+    #[serde(rename = "Type")]
+    pub kind: String,
+    pub series_id: Option<String>,
+    pub series_name: Option<String>,
+    #[serde(rename = "ParentIndexNumber")]
+    pub season: Option<i64>,
+    #[serde(rename = "IndexNumber")]
+    pub number: Option<i64>,
+    pub production_year: Option<i64>,
+    pub overview: Option<String>,
+    pub run_time_ticks: Option<i64>,
+    pub premiere_date: Option<String>,
+    pub date_created: Option<String>,
+    pub date_last_media_added: Option<String>,
+    pub provider_ids: Option<std::collections::HashMap<String, Option<String>>>,
+    pub recursive_item_count: Option<i64>,
+    pub child_count: Option<i64>,
+    pub image_tags: Option<std::collections::HashMap<String, String>>,
+    pub backdrop_image_tags: Option<Vec<String>>,
+    pub parent_backdrop_item_id: Option<String>,
+    pub user_data: Option<UserData>,
+}
+
+impl LibraryItem {
+    pub fn is_episode(&self) -> bool {
+        self.kind == "Episode"
+    }
+
+    pub fn has_image(&self, kind: &str) -> bool {
+        let tags = self.image_tags.as_ref();
+        tags.is_some_and(|tags| tags.contains_key(kind))
+    }
+
+    pub fn has_backdrop(&self) -> bool {
+        self.backdrop_image_tags
+            .as_ref()
+            .is_some_and(|tags| !tags.is_empty())
+    }
+
+    /// The number the catalog knows it by. For an episode this is not its show's.
+    pub fn tmdb_id(&self) -> Option<i64> {
+        let ids = self.provider_ids.as_ref()?;
+        let named = |(name, id): (&String, &Option<String>)| {
+            name.eq_ignore_ascii_case("tmdb").then(|| id.clone())?
+        };
+        ids.iter().find_map(named)?.parse().ok()
+    }
+
+    pub fn title(&self) -> Option<Title> {
+        let media_type = match self.kind.as_str() {
+            "Movie" => MediaType::Movie,
+            "Series" => MediaType::Tv,
+            _ => return None,
+        };
+        Title::new(media_type, self.tmdb_id()?).ok()
+    }
+
+    pub fn position_ticks(&self) -> i64 {
+        let data = self.user_data.as_ref();
+        data.map_or(0, |data| data.playback_position_ticks)
+    }
+
+    /// When it was last played, in milliseconds, or zero for never.
+    pub fn played_at_ms(&self) -> i64 {
+        let data = self.user_data.as_ref();
+        let date = data.and_then(|data| data.last_played_date.as_deref());
+        date.and_then(unix_time_ms).unwrap_or(0)
+    }
+
+    /// When it came, or for a show when its newest episode did.
+    pub fn added_at(&self) -> i64 {
+        [&self.date_last_media_added, &self.date_created]
+            .into_iter()
+            .filter_map(|date| unix_time(date.as_deref()?))
+            .max()
+            .unwrap_or(0)
+    }
+
+    pub fn seen(&self) -> Seen {
+        let data = self.user_data.clone().unwrap_or_default();
+        Seen {
+            played: data.played,
+            position_ticks: data.playback_position_ticks,
+            percent: data.played_percentage.unwrap_or(0.0),
+            episodes: self.recursive_item_count.unwrap_or(0),
+            unplayed: data.unplayed_item_count,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]

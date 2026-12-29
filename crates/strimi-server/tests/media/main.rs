@@ -1,0 +1,10 @@
+//! The library beyond playing it: the first page, the catalog, requests, the
+//! diary and TVs, with stand-ins for every program Strimi talks to.
+
+mod catalog;
+mod connect;
+mod diary;
+mod home;
+mod requests;
+mod watching;
+mod world;

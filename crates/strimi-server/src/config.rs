@@ -2,7 +2,7 @@ use std::{collections::HashMap, env, fs, net::SocketAddr, path::PathBuf};
 
 use url::Url;
 
-use crate::util::upstream_id;
+use crate::util::{decode_key, upstream_id};
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -29,6 +29,115 @@ pub struct Config {
     pub vapid_subject: Option<String>,
     /// Sends every alert to this server in place of its push service. For tests.
     pub push_relay: Option<Url>,
+    pub services: Services,
+}
+
+/// Something that must not be shown, even when all of the settings are.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Secret<T = String>(pub T);
+
+impl<T> std::fmt::Debug for Secret<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("(secret)")
+    }
+}
+
+/// Another program Strimi may ask, and the key it wants.
+#[derive(Clone, Debug)]
+pub struct ServiceConfig {
+    pub base: Url,
+    pub key: Secret,
+}
+
+/// Everything beyond the media server. Strimi works without any of it, and only
+/// offers what is set up.
+#[derive(Clone, Debug)]
+pub struct Services {
+    /// The host name TVs connect to, when it is not the public one.
+    pub tv_host: Option<String>,
+    pub tmdb_key: Option<Secret>,
+    /// Takes requests, and knows the catalog.
+    pub requests: Option<ServiceConfig>,
+    /// Fetches films.
+    pub movies: Option<ServiceConfig>,
+    /// Fetches shows.
+    pub shows: Option<ServiceConfig>,
+    pub ratings_bridge: Option<Url>,
+    pub reviews_bridge: Option<Url>,
+    pub diary_bridge: Option<Url>,
+    /// Sent to all three bridges, and to nobody else.
+    pub bridge_secret: Option<Secret>,
+    pub mdblist_key: Option<Secret>,
+    /// Seals the app passwords. Left out, Strimi makes one and keeps it.
+    pub credential_key: Option<Secret<[u8; 32]>>,
+    /// How many titles somebody can ask for before they start watching one.
+    pub unwatched_limit: u32,
+    /// Writes per minute from one address to each group of routes. Zero is no limit.
+    pub rate_limit: u32,
+    /// Where the catalog, its pictures and the scores are. Only tests change these.
+    pub tmdb_url: Url,
+    pub pictures_url: Url,
+    pub mdblist_url: Url,
+}
+
+impl Default for Services {
+    fn default() -> Self {
+        let known = |url: &str| Url::parse(url).expect("a fixed address is a good one");
+        Self {
+            tv_host: None,
+            tmdb_key: None,
+            requests: None,
+            movies: None,
+            shows: None,
+            ratings_bridge: None,
+            reviews_bridge: None,
+            diary_bridge: None,
+            bridge_secret: None,
+            mdblist_key: None,
+            credential_key: None,
+            unwatched_limit: 5,
+            rate_limit: 240,
+            tmdb_url: known("https://api.themoviedb.org/3/"),
+            pictures_url: known("https://image.tmdb.org/t/p/"),
+            mdblist_url: known("https://api.mdblist.com/"),
+        }
+    }
+}
+
+impl Services {
+    fn load() -> Result<Self, String> {
+        let services = Self {
+            tv_host: plain("STRIMI_TV_HOST").map(host).transpose()?,
+            tmdb_key: secret("STRIMI_TMDB_API_KEY")?.map(Secret),
+            requests: service("STRIMI_REQUESTS")?,
+            movies: service("STRIMI_RADARR")?,
+            shows: service("STRIMI_SONARR")?,
+            ratings_bridge: address("STRIMI_RATINGS_BRIDGE_URL")?,
+            reviews_bridge: address("STRIMI_REVIEWS_BRIDGE_URL")?,
+            diary_bridge: address("STRIMI_DIARY_SYNC_BRIDGE_URL")?,
+            bridge_secret: secret("STRIMI_BRIDGE_SECRET")?.map(Secret),
+            mdblist_key: secret("STRIMI_MDBLIST_API_KEY")?.map(Secret),
+            credential_key: secret("STRIMI_CREDENTIAL_KEY")?
+                .map(|key| {
+                    let key = decode_key(&key)
+                        .ok_or("STRIMI_CREDENTIAL_KEY must be 32 bytes in hex or base64")?;
+                    Ok::<_, String>(Secret(key))
+                })
+                .transpose()?,
+            unwatched_limit: number("STRIMI_UNWATCHED_REQUEST_LIMIT", 1..=1000)?.unwrap_or(5),
+            rate_limit: number("STRIMI_RATE_LIMIT", 0..=1_000_000)?.unwrap_or(240),
+            ..Self::default()
+        };
+        let bridges = [
+            &services.ratings_bridge,
+            &services.reviews_bridge,
+            &services.diary_bridge,
+        ];
+        if services.bridge_secret.is_none() && bridges.iter().any(|bridge| bridge.is_some()) {
+            return Err("STRIMI_BRIDGE_SECRET is not set, and a bridge needs it".into());
+        }
+        Ok(services)
+    }
 }
 
 /// A P-256 key pair in base64url: the open point, and the secret number.
@@ -163,7 +272,62 @@ impl Config {
                 })
                 .transpose()?,
             push_relay: None,
+            services: Services::load()?,
         })
+    }
+}
+
+fn plain(name: &str) -> Option<String> {
+    let value = env::var(name).ok()?.trim().to_owned();
+    (!value.is_empty()).then_some(value)
+}
+
+/// `tv.example.com`, with a port if it needs one. People type this on a remote,
+/// so it is never a whole address.
+fn host(name: String) -> Result<String, String> {
+    let whole = Url::parse(&format!("https://{name}/"));
+    whole
+        .ok()
+        .filter(|url| url.path() == "/" && url.username().is_empty() && url.query().is_none())
+        .filter(|_| !name.contains(['/', '?', '#', '@']))
+        .map(|_| name.to_ascii_lowercase())
+        .ok_or_else(|| "STRIMI_TV_HOST must be a host name such as tv.example.com".into())
+}
+
+fn number(name: &str, fits: std::ops::RangeInclusive<u32>) -> Result<Option<u32>, String> {
+    plain(name)
+        .map(|value| {
+            let number = value.parse().ok().filter(|number| fits.contains(number));
+            number.ok_or_else(|| format!("{name} must be {} to {}", fits.start(), fits.end()))
+        })
+        .transpose()
+}
+
+/// An address that more paths can be joined to.
+fn address(name: &str) -> Result<Option<Url>, String> {
+    plain(name)
+        .map(|value| {
+            let mut url = parse_url("url", &value)
+                .map_err(|_| format!("{name} must be an http or https address"))?;
+            if !url.path().ends_with('/') {
+                url.set_path(&format!("{}/", url.path()));
+            }
+            url.set_query(None);
+            url.set_fragment(None);
+            Ok(url)
+        })
+        .transpose()
+}
+
+fn service(name: &str) -> Result<Option<ServiceConfig>, String> {
+    let (url, key) = (format!("{name}_URL"), format!("{name}_API_KEY"));
+    match (address(&url)?, secret(&key)?) {
+        (Some(base), Some(key)) => Ok(Some(ServiceConfig {
+            base,
+            key: Secret(key),
+        })),
+        (None, None) => Ok(None),
+        _ => Err(format!("set both {url} and {key} or neither")),
     }
 }
 
@@ -175,7 +339,7 @@ fn parse_url(flag: &str, value: &str) -> Result<Url, String> {
 }
 
 /// Reads `NAME`, or the file named by `NAME_FILE` for container secrets.
-fn secret(name: &str) -> Result<Option<String>, String> {
+pub fn secret(name: &str) -> Result<Option<String>, String> {
     let value = match env::var(format!("{name}_FILE")) {
         Ok(path) if !path.is_empty() => {
             fs::read_to_string(&path).map_err(|error| format!("{name}_FILE: {error}"))?
@@ -187,4 +351,41 @@ fn secret(name: &str) -> Result<Option<String>, String> {
         return Err(format!("{name} has characters that a header cannot carry"));
     }
     Ok((!value.is_empty()).then(|| value.to_owned()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tv_host_is_only_a_name() {
+        for (text, expected) in [
+            ("S7.example.com", Some("s7.example.com")),
+            ("tv.example.com:8443", Some("tv.example.com:8443")),
+            ("https://tv.example.com", None),
+            ("tv.example.com/path", None),
+            ("user@tv.example.com", None),
+            ("two words", None),
+        ] {
+            assert_eq!(host(text.into()).ok().as_deref(), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn settings_can_be_printed_without_their_secrets() {
+        let services = Services {
+            bridge_secret: Some(Secret("hush".into())),
+            credential_key: Some(Secret([7; 32])),
+            movies: Some(ServiceConfig {
+                base: Url::parse("http://films/").unwrap(),
+                key: Secret("hush".into()),
+            }),
+            ..Services::default()
+        };
+        let shown = format!("{services:?}");
+        assert!(
+            !shown.contains("hush") && !shown.contains("7, 7"),
+            "{shown}"
+        );
+    }
 }

@@ -16,7 +16,7 @@ use crate::{
     error::{Error, Result},
     leases,
     upstream::Viewer,
-    util::{decode, encode, now, random_bytes, random_id, sha256, upstream_id},
+    util::{decode, encode, now, random_bytes, random_id, sha256, time_zone, upstream_id},
 };
 
 const COOKIE: &str = "strimi_session";
@@ -540,11 +540,40 @@ pub async fn sign_in(
                 .optional()?;
             let user_id = user_id.ok_or(CODE_REFUSED)?;
             let token = open_session(db, &user_id, &caller.label)?.ok_or(CODE_REFUSED)?;
-            devices::record(db, &user_id, "sign_in", caller.ip.as_deref())?;
+            devices::record(db, &user_id, "sign_in", Some(&caller))?;
             Ok(token)
         })
         .await?;
     signed_in(&app, &token)
+}
+
+#[derive(Deserialize)]
+pub struct Zone {
+    timezone: String,
+}
+
+/// Where somebody lives, which decides the day a film goes into their diary.
+pub async fn change_timezone(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Json(body): Json<Zone>,
+) -> Result<Json<serde_json::Value>> {
+    let session = app.require_session(&headers).await?;
+    let zone = time_zone(&body.timezone).ok_or(Error::bad_request(
+        "bad_timezone",
+        "Choose a time zone such as Europe/London.",
+    ))?;
+    let answer = json!({ "timezone": zone });
+    app.db
+        .write(move |db| {
+            db.execute(
+                "UPDATE users SET timezone = ?2 WHERE id = ?1",
+                [&session.user_id, &zone],
+            )?;
+            Ok(())
+        })
+        .await?;
+    Ok(Json(answer))
 }
 
 pub async fn start_demo(State(app): State<Arc<App>>) -> Result<Response> {

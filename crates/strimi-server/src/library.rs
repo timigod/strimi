@@ -15,10 +15,11 @@ use url::form_urlencoded;
 use crate::{
     app::App,
     auth::Session,
+    diary::queue_finish,
     error::{Error, Result},
     leases::{LIVE_SECONDS, renew},
     reports::{is_watched, queue_place},
-    upstream::{Item, Upstream},
+    upstream::{Item, Upstream, UserData},
     util::{is_url_safe, now, now_ms},
 };
 
@@ -104,9 +105,20 @@ pub struct Place {
 /// one counts, and on a tie theirs, where it may have been changed since. The
 /// shared user's place is nobody's, so it is never offered to anybody.
 pub fn find_place(db: &Connection, session: &Session, item: &Item) -> Result<Place> {
-    let theirs = item
-        .user_data
-        .clone()
+    let seen = item.user_data.as_ref();
+    place_in(db, session, &item.id, item.run_time_ticks, seen)
+}
+
+/// The same for anything the library lists, from the few things it takes.
+pub fn place_in(
+    db: &Connection,
+    session: &Session,
+    item_id: &str,
+    run_time_ticks: Option<i64>,
+    seen: Option<&UserData>,
+) -> Result<Place> {
+    let theirs = seen
+        .cloned()
         .filter(|_| session.upstream_user_id.is_some())
         .unwrap_or_default();
     let ours: Option<(i64, i64)> = db
@@ -135,7 +147,7 @@ pub fn find_place(db: &Connection, session: &Session, item: &Item) -> Result<Pla
         .query_row(
             params![
                 session.user_id,
-                item.id,
+                item_id,
                 theirs.last_played_date,
                 session.upstream_user_id,
                 theirs.playback_position_ticks
@@ -145,7 +157,7 @@ pub fn find_place(db: &Connection, session: &Session, item: &Item) -> Result<Pla
         .optional()?;
     let (position_ms, duration_ms) = ours.unwrap_or((
         theirs.playback_position_ticks / TICKS_PER_MS,
-        item.run_time_ticks.unwrap_or(0) / TICKS_PER_MS,
+        run_time_ticks.unwrap_or(0) / TICKS_PER_MS,
     ));
     let over = is_watched(position_ms, duration_ms);
     Ok(Place {
@@ -224,14 +236,25 @@ pub async fn image(
             .find(|(key, _)| key == name)
             .map(|(_, value)| value.into_owned())
     };
-    let image = match asked("kind").as_deref() {
-        Some("primary") => "Primary",
-        Some("backdrop") => "Backdrop/0",
+    let (image, plain) = match asked("kind").as_deref() {
+        Some("primary") => ("Primary", false),
+        Some("backdrop") => ("Backdrop/0", false),
+        Some("Primary") => ("Primary", true),
+        None if asked("w").is_some() => ("Primary", true),
+        Some("Backdrop") => ("Backdrop/0", true),
+        Some("Thumb") => ("Thumb", true),
         _ => return Err(BAD_IMAGE),
     };
-    let max_width = asked("maxWidth")
-        .filter(|width| matches!(width.as_str(), "320" | "640" | "1280"))
-        .ok_or(BAD_IMAGE)?;
+    let max_width = match asked("w") {
+        Some(width) if plain => {
+            let width: u32 = width.parse().map_err(|_| BAD_IMAGE)?;
+            width.clamp(120, 1920).to_string()
+        }
+        None if plain => "640".into(),
+        _ => asked("maxWidth")
+            .filter(|width| matches!(width.as_str(), "320" | "640" | "1280"))
+            .ok_or(BAD_IMAGE)?,
+    };
     let upstream = app.require_upstream()?;
     let answer = upstream
         .image(&viewer, &item_id, image, &max_width)
@@ -240,6 +263,11 @@ pub async fn image(
             Error::Refused { .. } => NO_IMAGE,
             error => error,
         })?;
+    pass_on(answer, "private, max-age=3600")
+}
+
+/// Sends a picture from another program on to the browser, if it is one.
+pub fn pass_on(answer: reqwest::Response, keep: &'static str) -> Result<Response> {
     let named = answer.headers().get(header::CONTENT_TYPE);
     let content_type = IMAGE_TYPES
         .iter()
@@ -248,7 +276,7 @@ pub async fn image(
     let mut response = Response::new(Body::from_stream(answer.bytes_stream()));
     for (name, value) in [
         (header::CONTENT_TYPE, *content_type),
-        (header::CACHE_CONTROL, "private, max-age=3600"),
+        (header::CACHE_CONTROL, keep),
         (
             header::CONTENT_SECURITY_POLICY,
             "default-src 'none'; sandbox",
@@ -261,8 +289,8 @@ pub async fn image(
     Ok(response)
 }
 
-const BAD_IMAGE: Error = Error::bad_request("bad_image", "There is no picture of that kind.");
-const NO_IMAGE: Error = Error::new(
+pub const BAD_IMAGE: Error = Error::bad_request("bad_image", "There is no picture of that kind.");
+pub const NO_IMAGE: Error = Error::new(
     StatusCode::NOT_FOUND,
     "no_image",
     "This title has no such picture.",
@@ -353,6 +381,7 @@ pub async fn progress(
         })
         .await?;
     app.reports.notify_one();
+    app.finishes.notify_one();
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -370,6 +399,7 @@ pub fn save_progress_at(
 ) -> Result<()> {
     renew(db, user_id, &body.lease_id, body.generation, at)?;
     let position_ms = body.position_ms.min(body.duration_ms);
+    let watched = is_watched(position_ms, body.duration_ms);
     let (was_paused, prev_position_ms, was_watched, has_progress): (bool, i64, bool, bool) = db
         .query_row(
             "SELECT paused, position_ms, watched, has_progress FROM watch_leases WHERE lease_id = ?1",
@@ -385,7 +415,7 @@ pub fn save_progress_at(
         && was_paused
         && body.paused
         && position_ms == prev_position_ms
-        && is_watched(position_ms, body.duration_ms) == was_watched
+        && watched == was_watched
     {
         return Ok(());
     }
@@ -404,6 +434,9 @@ pub fn save_progress_at(
             at_ms
         ],
     )?;
+    if watched && !was_watched {
+        queue_finish(db, &body.lease_id, at)?;
+    }
     queue_place(
         db,
         &body.lease_id,

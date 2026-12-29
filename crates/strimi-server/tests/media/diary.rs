@@ -1,0 +1,387 @@
+use reqwest::{Method, header};
+use serde_json::{Value, json};
+use std::time::Duration;
+use strimi_server::diary::write_down;
+
+use crate::world::{SECRET, World, code, each, film};
+
+async fn progress(browser: &crate::world::Browser, lease: &str, minutes: i64) -> (u16, Value) {
+    let place = json!({ "leaseId": lease, "generation": 1, "title": "Harbour Lights",
+        "positionMs": minutes * 60_000, "durationMs": 120 * 60_000 });
+    browser.post("/api/watch/progress", place).await
+}
+
+#[tokio::test]
+async fn a_finished_film_is_written_down_once() {
+    let world = World::start().await;
+    world.stand.add([film("one", "Harbour Lights", 1, 1)]);
+    world
+        .stand
+        .add(crate::world::show("road", "Long Road", 4, 2, 1));
+    let [_, ada, ben] = world.people().await;
+    let lease = world.watching("Ada", "one");
+    assert_eq!(progress(&ada, &lease, 60).await.0, 204);
+    write_down(&world.app).await.unwrap();
+    assert_eq!(ada.ok("/api/diary").await["entries"], json!([]));
+
+    // The media server is away for a moment. That loses nothing.
+    world.stand.answer("GET /jf/Items", 500, json!({}));
+    assert_eq!(progress(&ada, &lease, 110).await.0, 204);
+    write_down(&world.app).await.unwrap();
+    world.stand.answer_as_usual("GET /jf/Items");
+    world.run("UPDATE diary_finishes SET next_attempt_at = 0");
+    write_down(&world.app).await.unwrap();
+    // Back a little and on to the end is still the same viewing.
+    assert_eq!(progress(&ada, &lease, 90).await.0, 204);
+    assert_eq!(progress(&ada, &lease, 119).await.0, 204);
+    write_down(&world.app).await.unwrap();
+    let diary = ada.ok("/api/diary").await;
+    assert_eq!(each(&diary["entries"], "tmdbId"), [1]);
+    let entry = &diary["entries"][0];
+    assert_eq!(
+        (&entry["title"], &entry["year"]),
+        (&json!("Harbour Lights"), &json!("2024"))
+    );
+    assert_eq!(
+        (&entry["automatic"], &entry["rewatch"]),
+        (&json!(true), &json!(false))
+    );
+    assert_eq!(diary["pendingPrompt"]["id"], entry["id"]);
+    assert_eq!(ben.ok("/api/diary").await["entries"], json!([]));
+
+    // Taken out, it stays out, even when the last minutes are opened again.
+    let id = entry["id"].as_str().unwrap();
+    assert_eq!(
+        ada.post(&format!("/api/diary/{id}/undo"), json!({}))
+            .await
+            .0,
+        200
+    );
+    let again = world.watching("Ada", "one");
+    assert_eq!(progress(&ada, &again, 10).await.0, 204);
+    assert_eq!(progress(&ada, &again, 119).await.0, 204);
+    write_down(&world.app).await.unwrap();
+    let diary = ada.ok("/api/diary").await;
+    assert_eq!(diary, json!({ "entries": [], "pendingPrompt": null }));
+
+    // Episodes are not films.
+    let lease = world.watching("Ada", "road-e1");
+    assert_eq!(progress(&ada, &lease, 119).await.0, 204);
+    write_down(&world.app).await.unwrap();
+    assert_eq!(world.one::<i64>("SELECT COUNT(*) FROM diary_entries"), 1);
+    assert_eq!(world.one::<i64>("SELECT COUNT(*) FROM diary_finishes"), 0);
+}
+
+#[tokio::test]
+async fn an_entry_is_changed_taken_out_and_brought_back() {
+    let world = World::start().await;
+    let [_, ada, ben] = world.people().await;
+    let new = json!({ "tmdbId": 1, "title": " Harbour Lights ", "year": "2024",
+        "poster": "https://image.tmdb.org/t/p/w342/abc.jpg", "watchedDate": "2026-12-01",
+        "rating": 4.5, "liked": true });
+    let (status, answer) = ada.post("/api/diary", new).await;
+    assert_eq!(status, 201, "{answer}");
+    let entry = &answer["entry"];
+    assert_eq!(
+        (&entry["title"], &entry["rating"]),
+        (&json!("Harbour Lights"), &json!(4.5))
+    );
+    assert_eq!(entry["poster"], "/api/catalog/image/w342/abc.jpg");
+    let path = format!("/api/diary/{}", entry["id"].as_str().unwrap());
+    let undo = format!("{path}/undo");
+
+    let change = json!({ "rating": 0.5, "reviewText": "Hm.", "publishReview": true });
+    let (_, answer) = ada.patch(&path, change).await;
+    assert_eq!(
+        (&answer["entry"]["rating"], &answer["entry"]["liked"]),
+        (&json!(0.5), &json!(true))
+    );
+    for bad in [
+        json!({ "rating": 0.7 }),
+        json!({ "rating": 6 }),
+        json!({ "watchedDate": "2026-02-30" }),
+        json!({ "watchedDate": "2999-01-01" }),
+    ] {
+        assert_eq!(ada.patch(&path, bad.clone()).await.0, 400, "{bad}");
+    }
+    // Somebody else's diary is not there at all.
+    assert_eq!(ben.patch(&path, json!({ "liked": false })).await.0, 404);
+    assert_eq!(ben.post(&undo, json!({})).await.0, 404);
+
+    let second = json!({ "tmdbId": 1, "title": "Harbour Lights", "watchedDate": "2026-12-20" });
+    let (_, answer) = ada.post("/api/diary", second).await;
+    assert_eq!(answer["entry"]["rewatch"], true, "it is in there already");
+    assert_eq!(ada.post(&undo, json!({})).await.0, 200);
+    let of_title = ada.ok("/api/diary/title/1").await;
+    assert_eq!(each(&of_title["entries"], "watchedDate"), ["2026-12-20"]);
+    assert_eq!(ada.patch(&path, json!({ "liked": false })).await.0, 404);
+    let reviews = "/api/catalog/movie/1/reviews";
+    assert_eq!(ben.ok(reviews).await["friends"], json!([]));
+    assert_eq!(ada.post(&format!("{path}/restore"), json!({})).await.0, 200);
+    let diary = ada.ok("/api/diary").await;
+    assert_eq!(
+        each(&diary["entries"], "watchedDate"),
+        ["2026-12-20", "2026-12-01"]
+    );
+    assert_eq!(ben.ok(reviews).await["friends"][0]["reviewText"], "Hm.");
+}
+
+#[tokio::test]
+async fn a_diary_leaves_and_comes_back_as_a_table() {
+    let world = World::start().await;
+    world.stand.add([film("one", "Slow River", 2, 1)]);
+    let [_, ada, ben] = world.people().await;
+    let risky = json!({ "tmdbId": 1, "title": "=HYPERLINK(\"http://x\")", "year": "2024",
+        "watchedDate": "2026-12-01", "rating": 3.5, "reviewText": "Said \"no\",\nthen +1" });
+    assert_eq!(ada.post("/api/diary", risky).await.0, 201);
+    let answer = ada
+        .request(Method::GET, "/api/diary/export.csv")
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        answer.headers()[header::CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .starts_with("text/csv")
+    );
+    let table = answer.text().await.unwrap();
+    let (first, rest) = table.split_once("\r\n").or(table.split_once('\n')).unwrap();
+    assert_eq!(first, "Date,Name,Year,Rating,Rewatch,Review,Tags");
+    assert!(
+        rest.contains("\"'=HYPERLINK(\"\"http://x\"\")\",2024,3.5"),
+        "{rest}"
+    );
+    assert!(!rest.contains(",=") && !rest.contains(",\"="));
+
+    let import = async |browser: &crate::world::Browser, table: &str| -> (u16, Value) {
+        let request = browser.request(Method::POST, "/api/diary/import.csv");
+        let request = request
+            .header(header::CONTENT_TYPE, "text/csv")
+            .body(table.to_owned());
+        let answer = request.send().await.unwrap();
+        (answer.status().as_u16(), answer.json().await.unwrap())
+    };
+    let (status, answer) = import(&ada, &table).await;
+    assert_eq!(
+        (status, &answer["imported"], &answer["alreadyThere"]),
+        (200, &json!(0), &json!(1)),
+        "{answer}"
+    );
+
+    let theirs = "Date,Name,Year,Letterboxd URI,Rating,Rewatch,Tags,Watched Date\n\
+        2026-12-05,Slow River,2024,https://boxd.it/x,4,Yes,,2026-12-04\n\
+        2026-12-05,Nobody Knows It,1950,,,,,2026-12-04\n\
+        ,Slow River,2024,,,,,\n";
+    let (_, answer) = import(&ben, theirs).await;
+    assert_eq!(
+        (&answer["imported"], &answer["unreadableRows"]),
+        (&json!(1), &json!([4])),
+        "{answer}"
+    );
+    assert_eq!(answer["notFound"][0]["name"], "Nobody Knows It");
+    let (_, answer) = import(&ben, theirs).await;
+    assert_eq!(
+        (&answer["imported"], &answer["alreadyThere"]),
+        (&json!(0), &json!(1))
+    );
+    let diary = ben.ok("/api/diary").await;
+    let entry = &diary["entries"][0];
+    assert_eq!(
+        (&entry["watchedDate"], &entry["rating"]),
+        (&json!("2026-12-04"), &json!(4.0))
+    );
+    assert_eq!(
+        (&entry["tmdbId"], &entry["rewatch"]),
+        (&json!(2), &json!(true))
+    );
+    assert_eq!(import(&ben, "nothing to see").await.0, 400);
+    // More than an ordinary request may bring, and less than too much.
+    let long = format!(
+        "Date,Name,Review\n2026-12-01,Slow River,{}\n",
+        "x".repeat(200_000)
+    );
+    assert_eq!(import(&ben, &long).await.0, 200);
+    assert_eq!(world.one::<i64>("SELECT COUNT(*) FROM diary_syncs"), 0);
+}
+
+async fn synced() -> World {
+    World::with(|config, around| around.bridges(&mut config.services)).await
+}
+
+#[tokio::test]
+async fn the_other_diary_is_reached_through_the_bridge() {
+    let world = synced().await;
+    let [_, ada, _] = world.people().await;
+    let id: String = world.one("SELECT id FROM users WHERE name = 'Ada'");
+    let status = json!({ "connected": true, "username": "ada", "autoLog": true });
+    let bridge = |route: &str| format!("/bridge/internal/letterboxd/{route}");
+    world
+        .stand
+        .answer(&format!("GET {}", bridge("status")), 200, status.clone());
+    for path in [
+        "/api/diary/sync/status",
+        "/api/letterboxd/status",
+        "/api/letterboxd",
+    ] {
+        assert_eq!(ada.ok(path).await, status);
+    }
+    let asked = &world.stand.calls_to(&format!("GET {}", bridge("status")))[0];
+    assert_eq!(asked.query["userId"], id);
+    assert_eq!(asked.headers["x-strimi-bridge-secret"], SECRET);
+
+    let connect = format!("POST {}", bridge("connect"));
+    world.stand.answer(
+        &connect,
+        400,
+        json!({ "ok": false, "message": "Wrong password." }),
+    );
+    // Whose diary it is comes from who is signed in, never from the browser.
+    let sign_in = json!({ "username": "ada", "password": "hunter2-hunter2", "userId": "ben" });
+    let (status, answer) = ada.post("/api/letterboxd/connect", sign_in.clone()).await;
+    assert_eq!(
+        (status, &answer["error"]["message"]),
+        (400, &json!("Wrong password."))
+    );
+    assert_eq!(world.stand.calls_to(&connect)[0].body["userId"], json!(id));
+    world
+        .stand
+        .answer(&connect, 200, json!({ "ok": true, "connected": true }));
+    assert_eq!(ada.post("/api/diary/sync/connect", sign_in).await.0, 200);
+    let kept = std::fs::read(world.app.db.path()).unwrap();
+    let log = std::fs::read(world.app.db.path().with_extension("db-wal")).unwrap_or_default();
+    for file in [kept, log] {
+        let there = file.windows(15).any(|bytes| bytes == b"hunter2-hunter2");
+        assert!(!there, "the password is not kept");
+    }
+    world.stand.answer(&connect, 401, json!("<html>no</html>"));
+    let (status, answer) = ada
+        .post(
+            "/api/letterboxd/connect",
+            json!({ "username": "a", "password": "b" }),
+        )
+        .await;
+    assert_eq!((status, code(&answer)), (502, "diary_sync_unavailable"));
+
+    let settings = format!("PATCH {}", bridge("settings"));
+    world
+        .stand
+        .answer(&settings, 200, json!({ "ok": true, "autoLog": false }));
+    let (status, _) = ada
+        .patch("/api/diary/sync/settings", json!({ "autoLog": false }))
+        .await;
+    assert_eq!(status, 200);
+    let sent = &world.stand.calls_to(&settings)[0].body;
+    assert_eq!(*sent, json!({ "userId": id, "autoLog": false }));
+    world
+        .stand
+        .answer(&format!("POST {}", bridge("disconnect")), 204, json!(null));
+    assert_eq!(
+        ada.post("/api/letterboxd/disconnect", json!({})).await.0,
+        200
+    );
+}
+
+async fn until(world: &World, sql: &str) {
+    for _ in 0..200 {
+        if world.one::<bool>(sql) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("this never came true: {sql}");
+}
+
+#[tokio::test]
+async fn entries_follow_to_the_other_diary() {
+    let world = synced().await;
+    let [_, ada, _] = world.people().await;
+    let auto = json!({ "connected": true, "autoLog": true });
+    world
+        .stand
+        .answer("GET /bridge/internal/letterboxd/status", 200, auto);
+    let sync = "POST /bridge/internal/letterboxd/sync";
+    let undo = "POST /bridge/internal/letterboxd/undo";
+    world
+        .stand
+        .answer(sync, 200, json!({ "ok": true, "remoteEntryId": "far-1" }));
+    world.stand.answer(undo, 200, json!({ "ok": true }));
+    world.work();
+    let new = json!({ "tmdbId": 1, "title": "Harbour Lights", "rating": 4, "reviewText": "Mine." });
+    let (_, answer) = ada.post("/api/diary", new).await;
+    let id = answer["entry"]["id"].as_str().unwrap().to_owned();
+    until(&world, "SELECT remote_status = 'synced' FROM diary_entries").await;
+    let sent = &world.stand.calls_to(sync)[0];
+    assert_eq!(sent.headers["x-strimi-bridge-secret"], SECRET);
+    assert_eq!(
+        (&sent.body["entry"]["tmdbId"], &sent.body["entry"]["rating"]),
+        (&json!(1), &json!(4.0))
+    );
+    assert_eq!(
+        sent.body["entry"]["review"],
+        Value::Null,
+        "not shown to others, so not sent"
+    );
+
+    assert_eq!(
+        ada.patch(&format!("/api/diary/{id}"), json!({ "liked": true }))
+            .await
+            .0,
+        200
+    );
+    until(&world, "SELECT NOT EXISTS (SELECT 1 FROM diary_syncs)").await;
+    let sent = world.stand.calls_to(sync);
+    assert_eq!(sent.last().unwrap().body["entry"]["remoteEntryId"], "far-1");
+    assert_eq!(
+        ada.post(&format!("/api/diary/{id}/undo"), json!({}))
+            .await
+            .0,
+        200
+    );
+    until(&world, "SELECT remote_entry_id IS NULL FROM diary_entries").await;
+    assert_eq!(world.stand.calls_to(undo)[0].body["remoteEntryId"], "far-1");
+}
+
+#[tokio::test]
+async fn nothing_is_sent_that_nobody_wants_sent() {
+    let world = synced().await;
+    let [_, ada, _] = world.people().await;
+    let by_hand = json!({ "connected": true, "autoLog": false });
+    world
+        .stand
+        .answer("GET /bridge/internal/letterboxd/status", 200, by_hand);
+    let sync = "POST /bridge/internal/letterboxd/sync";
+    world
+        .stand
+        .answer(sync, 200, json!({ "ok": true, "remoteEntryId": "far-1" }));
+    world.work();
+    let new = json!({ "tmdbId": 1, "title": "Harbour Lights" });
+    let (_, answer) = ada.post("/api/diary", new).await;
+    until(&world, "SELECT NOT EXISTS (SELECT 1 FROM diary_syncs)").await;
+    assert!(world.stand.calls_to(sync).is_empty());
+    // Until they ask for it.
+    let which = json!({ "entryId": answer["entry"]["id"] });
+    let (status, answer) = ada.post("/api/diary/sync/sync", which).await;
+    assert_eq!(
+        (status, &answer["entry"]["remoteStatus"]),
+        (200, &json!("synced")),
+        "{answer}"
+    );
+    assert_eq!(world.stand.calls_to(sync).len(), 1);
+}
+
+#[tokio::test]
+async fn without_a_bridge_the_diary_stays_here() {
+    let world = World::start().await;
+    let [_, _, ben] = world.people().await;
+    let (status, answer) = ben.get("/api/diary/sync/status").await;
+    assert_eq!((status, code(&answer)), (503, "no_diary_sync"));
+    let sign_in = json!({ "username": "b", "password": "b" });
+    assert_eq!(ben.post("/api/letterboxd/connect", sign_in).await.0, 503);
+    let new = json!({ "tmdbId": 1, "title": "Harbour Lights" });
+    let (status, answer) = ben.post("/api/diary", new).await;
+    assert_eq!(
+        (status, &answer["entry"]["remoteStatus"]),
+        (201, &json!("local"))
+    );
+}

@@ -1,0 +1,1197 @@
+//! What somebody watched and what they thought of it. Films they finish here
+//! are written down by themselves. Nobody else sees any of it, except a review
+//! somebody chooses to show.
+
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
+
+use axum::{
+    Json,
+    extract::{Path, State},
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use serde::{Deserialize, Deserializer};
+use serde_json::{Value, json};
+
+use crate::{
+    app::App,
+    auth::{Me, Session},
+    bridges::Synced,
+    catalog::own_poster,
+    csv,
+    error::{Error, Result},
+    media::{MediaType, Title},
+    upstream::Viewer,
+    util::{evening, is_day, line, now, random_id, today},
+};
+
+pub const MAX_REVIEW: usize = 10_000;
+const MAX_ROWS: usize = 10_000;
+/// Films an import may look up in the catalog. Doing it again goes on from there.
+const MAX_LOOKUPS: usize = 300;
+/// How long a finished film is asked about.
+const PROMPT_SECONDS: i64 = 60 * 60 * 24 * 3;
+const TICK: Duration = Duration::from_secs(5);
+const MAX_ATTEMPTS: i64 = 8;
+const HEADINGS: [&str; 7] = [
+    "Date", "Name", "Year", "Rating", "Rewatch", "Review", "Tags",
+];
+
+const NO_ENTRY: Error = Error::new(
+    StatusCode::NOT_FOUND,
+    "no_such_entry",
+    "That is not in your diary.",
+);
+const BAD_ENTRY: Error = Error::bad_request("bad_entry", "Check the details and try again.");
+const BAD_CSV: Error = Error::bad_request(
+    "bad_csv",
+    "Choose a CSV file with a Name and a Date column.",
+);
+
+#[derive(Clone, Debug)]
+pub struct Entry {
+    id: String,
+    user_id: String,
+    title: Title,
+    name: String,
+    year: Option<String>,
+    poster: Option<String>,
+    item_id: Option<String>,
+    device: Option<String>,
+    watched_date: String,
+    rating: Option<f64>,
+    liked: bool,
+    rewatch: bool,
+    review: Option<String>,
+    spoilers: bool,
+    published: bool,
+    remote_id: Option<String>,
+    remote_status: String,
+    remote_error: Option<String>,
+    undone: bool,
+    is_automatic: bool,
+    created_at: i64,
+    dismissed: bool,
+}
+
+const COLUMNS: &str = "id, user_id, media_type, tmdb_id, title, year, poster, item_id, device_name,
+  watched_date, rating, liked, rewatch, review_text, contains_spoilers, review_published,
+  remote_entry_id, remote_status, remote_error, undone_at IS NOT NULL,
+  play_session_id IS NOT NULL, created_at, dismissed_at IS NOT NULL";
+
+impl Entry {
+    fn from_row(row: &Row) -> rusqlite::Result<Self> {
+        let media_type: String = row.get(2)?;
+        Ok(Self {
+            id: row.get(0)?,
+            user_id: row.get(1)?,
+            title: Title {
+                media_type: MediaType::parse(&media_type).unwrap_or(MediaType::Movie),
+                tmdb_id: row.get(3)?,
+            },
+            name: row.get(4)?,
+            year: row.get(5)?,
+            poster: row.get(6)?,
+            item_id: row.get(7)?,
+            device: row.get(8)?,
+            watched_date: row.get(9)?,
+            rating: row.get(10)?,
+            liked: row.get(11)?,
+            rewatch: row.get(12)?,
+            review: row.get(13)?,
+            spoilers: row.get(14)?,
+            published: row.get(15)?,
+            remote_id: row.get(16)?,
+            remote_status: row.get(17)?,
+            remote_error: row.get(18)?,
+            undone: row.get(19)?,
+            is_automatic: row.get(20)?,
+            created_at: row.get(21)?,
+            dismissed: row.get(22)?,
+        })
+    }
+
+    /// One entry of one person. Somebody else's is not there at all.
+    fn find(db: &Connection, user_id: &str, id: &str) -> Result<Self> {
+        db.prepare_cached(&format!(
+            "SELECT {COLUMNS} FROM diary_entries WHERE id = ?1 AND user_id = ?2"
+        ))?
+        .query_row([id, user_id], Self::from_row)
+        .optional()?
+        .ok_or(NO_ENTRY)
+    }
+
+    /// Newest first. `title` narrows it to one film.
+    fn all(db: &Connection, user_id: &str, title: Option<Title>) -> Result<Vec<Self>> {
+        Ok(db
+            .prepare_cached(&format!(
+                "SELECT {COLUMNS} FROM diary_entries
+                 WHERE user_id = ?1 AND undone_at IS NULL
+                   AND (?2 IS NULL OR (media_type = ?2 AND tmdb_id = ?3))
+                 ORDER BY watched_date DESC, created_at DESC, id LIMIT 20000"
+            ))?
+            .query_map(
+                params![
+                    user_id,
+                    title.map(|title| title.media_type.as_str()),
+                    title.map(|title| title.tmdb_id)
+                ],
+                Self::from_row,
+            )?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn json(&self) -> Value {
+        json!({
+            "id": self.id,
+            "mediaType": self.title.media_type,
+            "tmdbId": self.title.tmdb_id,
+            "title": self.name,
+            "year": self.year,
+            "poster": self.poster,
+            "itemId": self.item_id,
+            "deviceName": self.device,
+            "watchedDate": self.watched_date,
+            "rating": self.rating,
+            "liked": self.liked,
+            "rewatch": self.rewatch,
+            "reviewText": self.review,
+            "containsSpoilers": self.spoilers,
+            "publishReview": self.published,
+            "automatic": self.is_automatic,
+            "undone": self.undone,
+            "remoteStatus": self.remote_status,
+            "remoteError": self.remote_error,
+            "createdAt": self.created_at,
+        })
+    }
+
+    /// What the other diary gets. A review stays here until it is shown to
+    /// others. One that was, and is not any more, is taken out there too.
+    fn for_bridge(&self) -> Value {
+        let mut entry = json!({
+            "tmdbId": self.title.tmdb_id,
+            "watchedDate": self.watched_date,
+            "rating": self.rating,
+            "liked": self.liked,
+            "rewatch": self.rewatch,
+            "containsSpoilers": self.spoilers,
+        });
+        if self.published {
+            entry["review"] = json!(self.review);
+        } else if self.review.is_some() || self.remote_id.is_none() {
+            entry["review"] = Value::Null;
+        }
+        entry
+    }
+}
+
+/// Has the worker bring the copy in the other diary up to date.
+fn queue_sync(db: &Connection, app: &App, entry_id: &str) -> Result<()> {
+    if app.bridges.diary.is_none() {
+        return Ok(());
+    }
+    // Nobody knows whether one that failed halfway arrived. Trying it again by
+    // itself could write it down twice, so that takes somebody asking for it.
+    db.execute(
+        "INSERT INTO diary_syncs (entry_id, next_attempt_at)
+         SELECT id, ?2 FROM diary_entries
+         WHERE id = ?1 AND (remote_status <> 'failed' OR remote_entry_id IS NOT NULL)
+         ON CONFLICT (entry_id) DO UPDATE SET revision = revision + 1, attempts = 0,
+           next_attempt_at = excluded.next_attempt_at",
+        params![entry_id, now()],
+    )?;
+    Ok(())
+}
+
+pub async fn list(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Json<Value>> {
+    let session = app.require_session(&headers).await?;
+    let entries = app
+        .db
+        .read(move |db| Entry::all(db, &session.user_id, None))
+        .await?;
+    let prompt = entries
+        .iter()
+        .filter(|entry| {
+            entry.is_automatic
+                && !entry.dismissed
+                && entry.rating.is_none()
+                && entry.created_at > now() - PROMPT_SECONDS
+        })
+        .max_by_key(|entry| entry.created_at);
+    let shown: Vec<Value> = entries.iter().map(Entry::json).collect();
+    Ok(Json(json!({
+        "entries": shown,
+        "pendingPrompt": prompt.map(Entry::json),
+    })))
+}
+
+pub async fn of_title(
+    State(app): State<Arc<App>>,
+    Path(tmdb_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<Value>> {
+    let session = app.require_session(&headers).await?;
+    let title = Title::parse("movie", &tmdb_id)?;
+    let entries = app
+        .db
+        .read(move |db| Entry::all(db, &session.user_id, Some(title)))
+        .await?;
+    let entries: Vec<Value> = entries.iter().map(Entry::json).collect();
+    Ok(Json(json!({ "entries": entries })))
+}
+
+impl App {
+    /// The little a page about a title says about somebody's own diary.
+    pub async fn diary_summary(&self, session: &Session, title: Title) -> Result<Value> {
+        let user_id = session.user_id.clone();
+        let entries = self
+            .db
+            .read(move |db| Entry::all(db, &user_id, Some(title)))
+            .await?;
+        let Some(last) = entries.first() else {
+            return Ok(Value::Null);
+        };
+        Ok(json!({
+            "entryId": last.id,
+            "count": entries.len(),
+            "lastWatched": last.watched_date,
+            "rating": entries.iter().find_map(|entry| entry.rating),
+            "liked": entries.iter().any(|entry| entry.liked),
+        }))
+    }
+}
+
+/// Tells a field that was left out from one that was emptied.
+fn given<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<T>>, D::Error> {
+    Option::deserialize(deserializer).map(Some)
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct Change {
+    watched_date: Option<String>,
+    #[serde(deserialize_with = "given")]
+    rating: Option<Option<f64>>,
+    liked: Option<bool>,
+    rewatch: Option<bool>,
+    #[serde(deserialize_with = "given")]
+    review_text: Option<Option<String>>,
+    contains_spoilers: Option<bool>,
+    publish_review: Option<bool>,
+    /// They closed the question about it.
+    dismissed: Option<bool>,
+}
+
+impl Change {
+    /// Puts the change into an entry, unless some of it cannot be.
+    fn apply(self, entry: &mut Entry, zone: &str) -> Result<()> {
+        if let Some(day) = self.watched_date {
+            if !is_day(&day) || day > today(now(), zone) || day.as_str() < "1900" {
+                return Err(Error::bad_request(
+                    "bad_date",
+                    "Choose a day that is not in the future.",
+                ));
+            }
+            entry.watched_date = day;
+        }
+        if let Some(rating) = self.rating {
+            let fits = |stars: f64| (0.5..=5.0).contains(&stars) && (stars * 2.0).fract() == 0.0;
+            if !rating.is_none_or(fits) {
+                return Err(Error::bad_request(
+                    "bad_rating",
+                    "Give half a star to five stars.",
+                ));
+            }
+            entry.rating = rating;
+        }
+        entry.liked = self.liked.unwrap_or(entry.liked);
+        entry.rewatch = self.rewatch.unwrap_or(entry.rewatch);
+        entry.spoilers = self.contains_spoilers.unwrap_or(entry.spoilers);
+        if let Some(text) = self.review_text {
+            let text = text.filter(|text| !text.trim().is_empty());
+            let long = |text: &String| text.chars().count() > MAX_REVIEW;
+            if text.as_ref().is_some_and(long) {
+                return Err(Error::bad_request(
+                    "review_too_long",
+                    "Use at most 10,000 letters for a review.",
+                ));
+            }
+            // What others can read is never changed without saying so.
+            entry.published &= text == entry.review;
+            entry.review = text;
+        }
+        if let Some(published) = self.publish_review {
+            if published && entry.review.is_none() {
+                return Err(Error::bad_request("no_review", "Write a review first."));
+            }
+            entry.published = published;
+        }
+        entry.dismissed = self.dismissed.unwrap_or(entry.dismissed);
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NewEntry {
+    tmdb_id: i64,
+    title: String,
+    year: Option<String>,
+    poster: Option<String>,
+    #[serde(flatten)]
+    rest: serde_json::Map<String, Value>,
+}
+
+fn year(text: Option<String>) -> Result<Option<String>> {
+    let text = text.filter(|text| !text.is_empty());
+    let fits = |text: &String| text.len() == 4 && text.bytes().all(|b| b.is_ascii_digit());
+    let good = text.as_ref().is_none_or(fits);
+    good.then_some(text).ok_or(BAD_ENTRY)
+}
+
+fn insert(db: &Connection, entry: &Entry, play: Option<&str>) -> Result<bool> {
+    let added = db.execute(
+        "INSERT INTO diary_entries (id, user_id, media_type, tmdb_id, title, year, poster, item_id,
+           play_session_id, device_name, watched_date, rating, liked, rewatch, review_text,
+           contains_spoilers, review_published, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18,
+           ?18)
+         ON CONFLICT DO NOTHING",
+        params![
+            entry.id,
+            entry.user_id,
+            entry.title.media_type.as_str(),
+            entry.title.tmdb_id,
+            entry.name,
+            entry.year,
+            entry.poster,
+            entry.item_id,
+            play,
+            entry.device,
+            entry.watched_date,
+            entry.rating,
+            entry.liked,
+            entry.rewatch,
+            entry.review,
+            entry.spoilers,
+            entry.published,
+            entry.created_at
+        ],
+    )?;
+    Ok(added == 1)
+}
+
+fn blank(user_id: &str, title: Title, name: String, watched_date: String) -> Entry {
+    Entry {
+        id: random_id(),
+        user_id: user_id.to_owned(),
+        title,
+        name,
+        year: None,
+        poster: None,
+        item_id: None,
+        device: None,
+        watched_date,
+        rating: None,
+        liked: false,
+        rewatch: false,
+        review: None,
+        spoilers: false,
+        published: false,
+        remote_id: None,
+        remote_status: "local".into(),
+        remote_error: None,
+        undone: false,
+        is_automatic: false,
+        created_at: now(),
+        dismissed: false,
+    }
+}
+
+fn has_seen(db: &Connection, user_id: &str, title: Title) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS (SELECT 1 FROM diary_entries
+           WHERE user_id = ?1 AND media_type = ?2 AND tmdb_id = ?3 AND undone_at IS NULL)",
+        params![user_id, title.media_type.as_str(), title.tmdb_id],
+        |row| row.get(0),
+    )?)
+}
+
+pub async fn create(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Json(body): Json<NewEntry>,
+) -> Result<(StatusCode, Json<Value>)> {
+    let session = app.require_session(&headers).await?;
+    let title = Title::new(MediaType::Movie, body.tmdb_id)?;
+    let name = line(&body.title, 200).ok_or(BAD_ENTRY)?;
+    let change: Change = serde_json::from_value(Value::Object(body.rest)).map_err(|_| BAD_ENTRY)?;
+    let zone = session.me.timezone.clone();
+    let mut entry = blank(&session.user_id, title, name, evening(now(), &zone));
+    entry.year = year(body.year)?;
+    entry.poster = match body.poster.filter(|poster| !poster.is_empty()) {
+        Some(poster) => Some(own_poster(&poster).ok_or(BAD_ENTRY)?),
+        None => None,
+    };
+    let says_rewatch = change.rewatch.is_some();
+    change.apply(&mut entry, &zone)?;
+    let shared = Arc::clone(&app);
+    let entry = app
+        .db
+        .write(move |db| {
+            if !says_rewatch {
+                entry.rewatch = has_seen(db, &entry.user_id, title)?;
+            }
+            insert(db, &entry, None)?;
+            queue_sync(db, &shared, &entry.id)?;
+            Entry::find(db, &entry.user_id, &entry.id)
+        })
+        .await?;
+    app.finishes.notify_one();
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({ "ok": true, "entry": entry.json() })),
+    ))
+}
+
+pub async fn change(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<Change>,
+) -> Result<Json<Value>> {
+    let session = app.require_session(&headers).await?;
+    let shared = Arc::clone(&app);
+    let entry = app
+        .db
+        .write(move |db| {
+            let mut entry = Entry::find(db, &session.user_id, &id)?;
+            if entry.undone {
+                return Err(NO_ENTRY);
+            }
+            let before = entry.for_bridge();
+            body.apply(&mut entry, &session.me.timezone)?;
+            db.execute(
+                "UPDATE diary_entries SET watched_date = ?2, rating = ?3, liked = ?4, rewatch = ?5,
+                   review_text = ?6, contains_spoilers = ?7, review_published = ?8,
+                   dismissed_at = CASE WHEN ?9 THEN COALESCE(dismissed_at, ?10) END,
+                   updated_at = ?10
+                 WHERE id = ?1",
+                params![
+                    entry.id,
+                    entry.watched_date,
+                    entry.rating,
+                    entry.liked,
+                    entry.rewatch,
+                    entry.review,
+                    entry.spoilers,
+                    entry.published,
+                    entry.dismissed,
+                    now()
+                ],
+            )?;
+            // Closing the question is nobody else's business.
+            if entry.for_bridge() != before {
+                queue_sync(db, &shared, &entry.id)?;
+            }
+            Entry::find(db, &session.user_id, &entry.id)
+        })
+        .await?;
+    app.finishes.notify_one();
+    Ok(Json(json!({ "ok": true, "entry": entry.json() })))
+}
+
+impl App {
+    async fn set_undone(
+        self: &Arc<Self>,
+        user_id: String,
+        id: String,
+        undone: bool,
+    ) -> Result<Entry> {
+        let app = Arc::clone(self);
+        let entry = self
+            .db
+            .write(move |db| {
+                Entry::find(db, &user_id, &id)?;
+                let changed = db.execute(
+                    "UPDATE diary_entries SET undone_at = CASE WHEN ?2 THEN ?3 END, updated_at = ?3
+                     WHERE id = ?1 AND (undone_at IS NOT NULL) <> ?2",
+                    params![id, undone, now()],
+                )?;
+                if changed > 0 {
+                    queue_sync(db, &app, &id)?;
+                }
+                Entry::find(db, &user_id, &id)
+            })
+            .await?;
+        self.finishes.notify_one();
+        Ok(entry)
+    }
+}
+
+/// Takes an entry out. It is kept, so that the same viewing is not written
+/// down again by itself, and so that it can come back.
+pub async fn undo(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<Value>> {
+    let session = app.require_session(&headers).await?;
+    let entry = app.set_undone(session.user_id, id, true).await?;
+    Ok(Json(json!({ "ok": true, "entry": entry.json() })))
+}
+
+pub async fn restore(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<Value>> {
+    let session = app.require_session(&headers).await?;
+    let entry = app.set_undone(session.user_id, id, false).await?;
+    Ok(Json(json!({ "ok": true, "entry": entry.json() })))
+}
+
+pub async fn export(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Response> {
+    let session = app.require_session(&headers).await?;
+    let entries = app
+        .db
+        .read(move |db| Entry::all(db, &session.user_id, None))
+        .await?;
+    let mut table = csv::row(&HEADINGS);
+    for entry in entries.iter().filter(|entry| entry.title.is_movie()) {
+        table += &csv::row(&[
+            entry.watched_date.as_str(),
+            &entry.name,
+            entry.year.as_deref().unwrap_or_default(),
+            &entry
+                .rating
+                .map(|stars| stars.to_string())
+                .unwrap_or_default(),
+            if entry.rewatch { "Yes" } else { "" },
+            entry.review.as_deref().unwrap_or_default(),
+            "",
+        ]);
+    }
+    let headers = [
+        (header::CONTENT_TYPE, "text/csv; charset=utf-8"),
+        (
+            header::CONTENT_DISPOSITION,
+            "attachment; filename=\"strimi-diary.csv\"",
+        ),
+    ];
+    Ok((headers, table).into_response())
+}
+
+struct Imported {
+    row: usize,
+    name: String,
+    year: Option<String>,
+    day: String,
+    tmdb_id: Option<i64>,
+    rating: Option<f64>,
+    rewatch: bool,
+    review: Option<String>,
+}
+
+/// Reads the table another diary gives people. Rows without a film or a day
+/// are left out, and which ones is said.
+fn read_table(text: &str, last_day: &str) -> Result<(Vec<Imported>, Vec<usize>)> {
+    let mut rows = csv::parse(text).ok_or(BAD_CSV)?.into_iter();
+    let headings: Vec<String> = rows
+        .next()
+        .ok_or(BAD_CSV)?
+        .iter()
+        .map(|heading| heading.trim().to_ascii_lowercase().replace([' ', '_'], ""))
+        .collect();
+    let column = |names: &[&str]| {
+        (names.iter()).find_map(|name| headings.iter().position(|heading| heading == name))
+    };
+    let name = column(&["name", "title"]).ok_or(BAD_CSV)?;
+    // `Date` is when it was written down. The day it was watched is better.
+    let days = [column(&["watcheddate"]), column(&["date"])];
+    if days.iter().all(Option::is_none) {
+        return Err(BAD_CSV);
+    }
+    let [years, ids, ratings, rewatches, reviews] = [
+        column(&["year"]),
+        column(&["tmdbid"]),
+        column(&["rating"]),
+        column(&["rewatch"]),
+        column(&["review"]),
+    ];
+    let (mut found, mut bad) = (Vec::new(), Vec::new());
+    for (at, row) in rows.enumerate() {
+        if at >= MAX_ROWS {
+            return Err(Error::bad_request(
+                "too_many_rows",
+                "Import at most 10,000 films at a time.",
+            ));
+        }
+        let cell = |column: Option<usize>| -> Option<&str> {
+            let text = row.get(column?)?.trim();
+            (!text.is_empty()).then_some(text)
+        };
+        let day = days
+            .iter()
+            .find_map(|day| cell(*day).filter(|day| is_day(day)));
+        let stars = cell(ratings).and_then(|text| text.parse::<f64>().ok());
+        let film = cell(Some(name)).and_then(|text| line(text, 200));
+        // Two for the headings and for counting from one, as a spreadsheet does.
+        let row_number = at + 2;
+        let (Some(name), Some(day)) = (film, day.filter(|day| *day <= last_day)) else {
+            bad.push(row_number);
+            continue;
+        };
+        found.push(Imported {
+            row: row_number,
+            name,
+            year: cell(years)
+                .filter(|year| year.len() == 4 && year.bytes().all(|b| b.is_ascii_digit()))
+                .map(str::to_owned),
+            day: day.to_owned(),
+            tmdb_id: cell(ids)
+                .and_then(|id| id.parse().ok())
+                .filter(|id| crate::media::is_tmdb_id(*id)),
+            rating: stars
+                .filter(|stars| (0.5..=5.0).contains(stars) && (stars * 2.0).fract() == 0.0),
+            rewatch: cell(rewatches).is_some_and(|text| {
+                matches!(text.to_ascii_lowercase().as_str(), "yes" | "true" | "1")
+            }),
+            review: cell(reviews).map(|text| text.chars().take(MAX_REVIEW).collect()),
+        });
+    }
+    Ok((found, bad))
+}
+
+type Named = (String, Option<String>);
+
+/// Brings in a table from another diary. Doing it twice changes nothing.
+pub async fn import(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    body: String,
+) -> Result<Json<Value>> {
+    let session = app.require_session(&headers).await?;
+    let (rows, bad) = read_table(&body, &today(now(), &session.me.timezone))?;
+    // A film is found by its name and year: in their diary, in the library, and
+    // at last in the catalog, which is slow for a long list.
+    let named = |name: &str, year: Option<&str>| (name.to_lowercase(), year.map(str::to_owned));
+    let mut known: HashMap<Named, (i64, Option<String>)> = HashMap::new();
+    let viewer = app.viewer(&session)?;
+    for item in app.shelf(&viewer, false).await?.items() {
+        if let Some(title) = item.title.filter(|title| title.is_movie()) {
+            let year = item.year.map(|year| year.to_string());
+            known.insert(named(&item.name, year.as_deref()), (title.tmdb_id, None));
+        }
+    }
+    let user_id = session.user_id.clone();
+    let theirs = app
+        .db
+        .read(move |db| Entry::all(db, &user_id, None))
+        .await?;
+    for entry in theirs {
+        let key = named(&entry.name, entry.year.as_deref());
+        known.insert(key, (entry.title.tmdb_id, entry.poster));
+    }
+    let (mut lookups, mut not_found) = (0, HashSet::new());
+    let mut left = 0;
+    let mut films = Vec::new();
+    for row in rows {
+        let key = named(&row.name, row.year.as_deref());
+        let film = match (row.tmdb_id, known.get(&key)) {
+            (Some(id), _) => Some((id, None)),
+            (None, Some(film)) => Some(film.clone()),
+            (None, None) if not_found.contains(&key) || app.catalog.is_none() => None,
+            (None, None) if lookups >= MAX_LOOKUPS => {
+                left += 1;
+                continue;
+            }
+            (None, None) => {
+                lookups += 1;
+                let found = app.film_named(&row.name, row.year.as_deref()).await?;
+                found.map(|brief| (brief.title.tmdb_id, brief.poster))
+            }
+        };
+        match film {
+            Some(film) => {
+                known.insert(key, film.clone());
+                films.push((row, film));
+            }
+            None => {
+                not_found.insert(key);
+                films.push((row, (0, None)));
+            }
+        }
+    }
+    let user_id = session.user_id;
+    let (mut unmatched, mut to_add) = (Vec::new(), Vec::new());
+    for (row, film) in films {
+        if film.0 == 0 {
+            unmatched.push(json!({ "row": row.row, "name": row.name, "year": row.year }));
+        } else {
+            to_add.push((row, film));
+        }
+    }
+    let (imported, skipped) = app
+        .db
+        .write(move |db| {
+            let (mut imported, mut skipped) = (0, 0);
+            // Read oldest first, so that what was seen before is there already.
+            to_add.sort_by(|(a, _), (b, _)| a.day.cmp(&b.day));
+            for (row, (tmdb_id, poster)) in to_add {
+                let title = Title {
+                    media_type: MediaType::Movie,
+                    tmdb_id,
+                };
+                // One that was undone counts too. They took it out on purpose.
+                let there: bool = db
+                    .prepare_cached(
+                        "SELECT EXISTS (SELECT 1 FROM diary_entries WHERE user_id = ?1
+                           AND media_type = 'movie' AND tmdb_id = ?2 AND watched_date = ?3)",
+                    )?
+                    .query_row(params![user_id, tmdb_id, row.day], |row| row.get(0))?;
+                if there {
+                    skipped += 1;
+                    continue;
+                }
+                let mut entry = blank(&user_id, title, row.name, row.day);
+                entry.year = row.year;
+                entry.poster = poster;
+                entry.rating = row.rating;
+                entry.rewatch = row.rewatch;
+                entry.review = row.review;
+                // Not sent on: this is most likely where it came from.
+                insert(db, &entry, None)?;
+                imported += 1;
+            }
+            Ok((imported, skipped))
+        })
+        .await?;
+    Ok(Json(json!({
+        "ok": true,
+        "imported": imported,
+        "alreadyThere": skipped,
+        "notFound": unmatched,
+        "unreadableRows": bad,
+        // More than one go could look up. The same file again goes on from here.
+        "left": left,
+    })))
+}
+
+/// Remembers that somebody finished something. Which film it is, or whether it
+/// is one, has to be asked of the media server, so that comes later. A play is
+/// one sitting: changing the quality halfway does not make it another.
+pub fn queue_finish(db: &Connection, lease_id: &str, at: i64) -> Result<()> {
+    db.execute(
+        "INSERT INTO diary_finishes (user_id, item_id, play_session_id, finished_at,
+           next_attempt_at)
+         SELECT user_id, item_id, lease_id, ?2, ?2 FROM watch_leases WHERE lease_id = ?1
+         ON CONFLICT DO NOTHING",
+        params![lease_id, at],
+    )?;
+    Ok(())
+}
+
+pub async fn run(app: Arc<App>) {
+    loop {
+        for work in [write_down(&app).await, sync(&app).await] {
+            if let Err(error) = work {
+                eprintln!("error: keeping the diary: {error}");
+            }
+        }
+        let _ = tokio::time::timeout(TICK, app.finishes.notified()).await;
+    }
+}
+
+struct Finish {
+    user_id: String,
+    item_id: String,
+    play: String,
+    at: i64,
+    account: Option<String>,
+    device: Option<String>,
+}
+
+/// Writes down the films that were just finished.
+pub async fn write_down(app: &Arc<App>) -> Result<()> {
+    let Some(upstream) = &app.upstream else {
+        return Ok(());
+    };
+    let due: Vec<Finish> = app
+        .db
+        .read(|db| {
+            Ok(db
+                .prepare_cached(
+                    "SELECT f.user_id, f.item_id, f.play_session_id, f.finished_at,
+                       u.upstream_user_id, s.label
+                     FROM diary_finishes f JOIN users u ON u.id = f.user_id
+                       LEFT JOIN watch_leases l ON l.lease_id = f.play_session_id
+                       LEFT JOIN sessions s ON s.id = l.session_id
+                     WHERE f.next_attempt_at <= ?1 ORDER BY f.finished_at LIMIT 20",
+                )?
+                .query_map([now()], |row| {
+                    Ok(Finish {
+                        user_id: row.get(0)?,
+                        item_id: row.get(1)?,
+                        play: row.get(2)?,
+                        at: row.get(3)?,
+                        account: row.get(4)?,
+                        device: row.get(5)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<_>>()?)
+        })
+        .await?;
+    for finish in due {
+        let shared = app
+            .config
+            .upstream
+            .as_ref()
+            .and_then(|media| media.user_id.clone());
+        let viewer = Viewer {
+            user_id: finish.account.clone().or(shared),
+            device_id: "strimi".into(),
+        };
+        let query = [("ids", finish.item_id.as_str()), ("fields", "ProviderIds")];
+        let found = upstream.library(&viewer, &query).await;
+        if let Err(error) = &found {
+            eprintln!("a finished film could not be looked up: {error}");
+        }
+        let shared = Arc::clone(app);
+        app.db
+            .write(move |db| match found {
+                Ok(items) => {
+                    let film = items.into_iter().next();
+                    if let Some(film) = film
+                        && let Some(title) = film.title().filter(|title| title.is_movie())
+                    {
+                        let length = film.run_time_ticks.unwrap_or(0) / 10_000_000;
+                        let name = film.name.unwrap_or_default();
+                        let year = film.production_year.map(|year| year.to_string());
+                        log_finish(db, &shared, &finish, title, name, year, length)?;
+                    }
+                    forget_finish(db, &finish, true)
+                }
+                Err(_) => forget_finish(db, &finish, false),
+            })
+            .await?;
+    }
+    Ok(())
+}
+
+fn forget_finish(db: &Connection, finish: &Finish, done: bool) -> Result<()> {
+    let row = params![finish.user_id, finish.item_id, finish.play, now()];
+    if !done {
+        db.execute(
+            "UPDATE diary_finishes
+             SET attempts = attempts + 1, next_attempt_at = ?4 + (30 << attempts)
+             WHERE user_id = ?1 AND item_id = ?2 AND play_session_id = ?3",
+            row,
+        )?;
+    }
+    db.execute(
+        "DELETE FROM diary_finishes WHERE user_id = ?1 AND item_id = ?2 AND play_session_id = ?3
+           AND (?4 OR attempts >= ?5)",
+        params![
+            finish.user_id,
+            finish.item_id,
+            finish.play,
+            done,
+            MAX_ATTEMPTS
+        ],
+    )?;
+    Ok(())
+}
+
+fn log_finish(
+    db: &Connection,
+    app: &App,
+    finish: &Finish,
+    title: Title,
+    name: String,
+    year: Option<String>,
+    length: i64,
+) -> Result<()> {
+    // Opening the last minutes again is not watching it again. That takes at
+    // least half as long as the film does, and an undone entry stays undone.
+    let just_now: bool = db.query_row(
+        "SELECT EXISTS (SELECT 1 FROM diary_entries WHERE user_id = ?1 AND item_id = ?2
+           AND play_session_id IS NOT NULL AND created_at > ?3)",
+        params![finish.user_id, finish.item_id, finish.at - length / 2],
+        |row| row.get(0),
+    )?;
+    let Some(me) = Me::find(db, &finish.user_id)?.filter(|_| !just_now) else {
+        return Ok(());
+    };
+    let mut entry = blank(
+        &finish.user_id,
+        title,
+        name,
+        evening(finish.at, &me.timezone),
+    );
+    entry.year = year;
+    entry.poster = Some(format!(
+        "/api/library/image/{}?kind=Primary&w=342",
+        finish.item_id
+    ));
+    entry.item_id = Some(finish.item_id.clone());
+    entry.device.clone_from(&finish.device);
+    entry.rewatch = has_seen(db, &finish.user_id, title)?;
+    entry.created_at = finish.at;
+    if insert(db, &entry, Some(&finish.play))? {
+        queue_sync(db, app, &entry.id)?;
+    }
+    Ok(())
+}
+
+/// Brings the other diaries up to date.
+async fn sync(app: &Arc<App>) -> Result<()> {
+    let due: Vec<String> = app
+        .db
+        .read(|db| {
+            Ok(db
+                .prepare_cached(
+                    "SELECT entry_id FROM diary_syncs WHERE next_attempt_at <= ?1
+                     ORDER BY next_attempt_at LIMIT 20",
+                )?
+                .query_map([now()], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?)
+        })
+        .await?;
+    for id in due {
+        sync_entry(app, id, false).await?;
+    }
+    Ok(())
+}
+
+/// Sends one entry to the other diary. `wanted` is for when somebody asked for
+/// exactly this, whatever they chose for all of them.
+async fn sync_entry(app: &Arc<App>, id: String, wanted: bool) -> Result<()> {
+    // The worker and somebody's own button must not both write it down.
+    let _turn = app.turns.wait(format!("diary:{id}")).await;
+    let entry_id = id.clone();
+    let (entry, revision) = app
+        .db
+        .read(move |db| {
+            let entry = db
+                .prepare_cached(&format!(
+                    "SELECT {COLUMNS} FROM diary_entries WHERE id = ?1"
+                ))?
+                .query_row([&entry_id], Entry::from_row)
+                .optional()?
+                .ok_or(NO_ENTRY)?;
+            let revision: Option<i64> = db
+                .query_row(
+                    "SELECT revision FROM diary_syncs WHERE entry_id = ?1",
+                    [&entry_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok((entry, revision))
+        })
+        .await?;
+    if revision.is_none() && !wanted {
+        // Somebody's button was quicker.
+        return Ok(());
+    }
+    let content = (!entry.undone && entry.title.is_movie()).then(|| entry.for_bridge());
+    let result = app
+        .sync_diary(&entry.user_id, entry.remote_id.as_deref(), content, wanted)
+        .await;
+    app.db
+        .write(move |db| {
+            let say = |status: &str, error: Option<&str>| {
+                db.execute(
+                    "UPDATE diary_entries SET remote_status = ?2, remote_error = ?3 WHERE id = ?1",
+                    params![id, status, error],
+                )
+            };
+            match &result {
+                Synced::Done(remote_id) => {
+                    db.execute(
+                        "UPDATE diary_entries SET remote_entry_id = ?2 WHERE id = ?1",
+                        params![id, remote_id],
+                    )?;
+                    let status = if remote_id.is_some() {
+                        "synced"
+                    } else {
+                        "local"
+                    };
+                    say(status, None)?;
+                }
+                Synced::NotWanted => {
+                    say("local", None)?;
+                }
+                Synced::Failed(message) => {
+                    say("failed", Some(message))?;
+                }
+                Synced::Later(wait) => {
+                    say("pending", None)?;
+                    // A button that did not get through is tried again as well.
+                    db.execute(
+                        "INSERT INTO diary_syncs (entry_id, attempts, next_attempt_at)
+                         VALUES (?1, 1, ?2)
+                         ON CONFLICT (entry_id) DO UPDATE SET attempts = attempts + 1,
+                           next_attempt_at = ?3 + MAX(?4, 30 << attempts)",
+                        params![id, now() + 30, now(), wait.unwrap_or(0).clamp(0, 86_400)],
+                    )?;
+                    let over = db.execute(
+                        "DELETE FROM diary_syncs WHERE entry_id = ?1 AND attempts >= ?2",
+                        params![id, MAX_ATTEMPTS],
+                    )?;
+                    if over > 0 {
+                        say("failed", Some("Letterboxd could not be reached."))?;
+                    }
+                    return Ok(());
+                }
+            }
+            // One changed meanwhile is sent once more.
+            db.execute(
+                "DELETE FROM diary_syncs WHERE entry_id = ?1 AND revision = ?2",
+                params![id, revision],
+            )?;
+            Ok(())
+        })
+        .await
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Which {
+    entry_id: String,
+}
+
+/// Sends one entry now, for somebody who asks for it.
+pub async fn sync_now(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Json(body): Json<Which>,
+) -> Result<Json<Value>> {
+    let session = app.require_session(&headers).await?;
+    app.require_diary_bridge()?;
+    let (user_id, id) = (session.user_id.clone(), body.entry_id.clone());
+    let entry = app
+        .db
+        .read(move |db| Entry::find(db, &user_id, &id))
+        .await?;
+    if entry.undone {
+        return Err(NO_ENTRY);
+    }
+    finish_sync(app, session.user_id, body.entry_id).await
+}
+
+/// Takes one entry out here and there, now.
+pub async fn sync_undo(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Json(body): Json<Which>,
+) -> Result<Json<Value>> {
+    let session = app.require_session(&headers).await?;
+    app.require_diary_bridge()?;
+    let user_id = session.user_id.clone();
+    app.set_undone(user_id, body.entry_id.clone(), true).await?;
+    finish_sync(app, session.user_id, body.entry_id).await
+}
+
+async fn finish_sync(app: Arc<App>, user_id: String, id: String) -> Result<Json<Value>> {
+    App::to_the_end(async move {
+        sync_entry(&app, id.clone(), true).await?;
+        let entry = app
+            .db
+            .read(move |db| Entry::find(db, &user_id, &id))
+            .await?;
+        let fine = entry.remote_status == "synced" || entry.undone;
+        Ok(Json(json!({ "ok": fine, "entry": entry.json() })))
+    })
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry() -> Entry {
+        let title = Title {
+            media_type: MediaType::Movie,
+            tmdb_id: 1,
+        };
+        blank("ada", title, "Harbour Lights".into(), "2026-01-02".into())
+    }
+
+    fn changed(entry: &mut Entry, change: Value) -> Result<()> {
+        let change: Change = serde_json::from_value(change).unwrap();
+        change.apply(entry, "UTC")
+    }
+
+    #[test]
+    fn a_change_only_touches_what_it_names() {
+        let mut it = entry();
+        changed(&mut it, json!({ "rating": 3.5, "reviewText": "Fine." })).unwrap();
+        changed(&mut it, json!({ "publishReview": true })).unwrap();
+        changed(&mut it, json!({ "liked": true })).unwrap();
+        assert_eq!((it.rating, it.liked, it.published), (Some(3.5), true, true));
+        // The same words again change nothing. New ones are not shown by themselves.
+        changed(&mut it, json!({ "reviewText": "Fine." })).unwrap();
+        assert!(it.published);
+        changed(&mut it, json!({ "reviewText": "Better." })).unwrap();
+        assert!(!it.published);
+        changed(&mut it, json!({ "rating": null, "reviewText": null })).unwrap();
+        assert_eq!((it.rating, it.review.as_deref()), (None, None));
+        for bad in [
+            json!({ "rating": 0 }),
+            json!({ "rating": 5.5 }),
+            json!({ "rating": 3.2 }),
+            json!({ "watchedDate": "2999-01-01" }),
+            json!({ "watchedDate": "2026-02-30" }),
+            json!({ "publishReview": true }),
+            json!({ "reviewText": "x".repeat(MAX_REVIEW + 1) }),
+        ] {
+            assert!(changed(&mut it, bad.clone()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_private_review_stays_here() {
+        let mut it = entry();
+        it.review = Some("Mine.".into());
+        assert_eq!(it.for_bridge()["review"], Value::Null);
+        it.published = true;
+        assert_eq!(it.for_bridge()["review"], "Mine.");
+        it.published = false;
+        it.review = None;
+        it.remote_id = Some("there".into());
+        assert!(
+            it.for_bridge().get("review").is_none(),
+            "left as it is there"
+        );
+    }
+
+    #[test]
+    fn tables_from_other_diaries_are_read() {
+        let table = "Date,Name,Year,Letterboxd URI,Rating,Rewatch,Tags,Watched Date\n\
+            2026-01-05,Harbour Lights,2019,https://x,4.5,Yes,,2026-01-02\n\
+            2026-01-05,,2019,,,,,\n\
+            2999-01-05,Tomorrow,2019,,,,,\n\
+            2026-01-06,Night Ferry,19,,9,,,\n";
+        let (rows, bad) = read_table(table, "2026-12-29").unwrap();
+        assert_eq!(bad, [3, 4]);
+        assert_eq!(
+            (rows[0].day.as_str(), rows[0].rating),
+            ("2026-01-02", Some(4.5))
+        );
+        assert!(rows[0].rewatch);
+        assert_eq!((rows[1].day.as_str(), rows[1].rating), ("2026-01-06", None));
+        assert_eq!(rows[1].year, None);
+        for bad in ["", "Name\nx", "Date,\"Name", "Date,Year\n1,2"] {
+            assert!(read_table(bad, "2026-12-29").is_err(), "{bad}");
+        }
+    }
+}

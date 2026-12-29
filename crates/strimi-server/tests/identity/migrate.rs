@@ -31,7 +31,76 @@ const OLD: &str = "
   CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
   CREATE TABLE push_subscriptions (endpoint TEXT PRIMARY KEY, friend TEXT NOT NULL,
     session TEXT NOT NULL, p256dh TEXT NOT NULL, auth TEXT NOT NULL,
-    notify_new_releases INTEGER NOT NULL, created INTEGER NOT NULL);";
+    notify_new_releases INTEGER NOT NULL, created INTEGER NOT NULL);
+  CREATE TABLE continue_dismissals (id TEXT PRIMARY KEY, friend TEXT NOT NULL,
+    media_type TEXT NOT NULL, tmdb_id INTEGER, item_id TEXT NOT NULL, series_id TEXT,
+    previous_ticks INTEGER NOT NULL, previous_played_at INTEGER NOT NULL DEFAULT 0,
+    dismissed_at INTEGER NOT NULL, operation_id TEXT NOT NULL, undone_at INTEGER,
+    confirmed INTEGER NOT NULL DEFAULT 1);
+  CREATE TABLE diary_entries (id TEXT PRIMARY KEY, friend TEXT NOT NULL, tmdb_id INTEGER NOT NULL,
+    media_type TEXT NOT NULL DEFAULT 'movie', title TEXT NOT NULL, year TEXT, poster TEXT,
+    jellyfin_item_id TEXT, play_session_id TEXT, device_name TEXT, watched_date TEXT NOT NULL,
+    rating REAL, liked INTEGER NOT NULL DEFAULT 0, rewatch INTEGER NOT NULL DEFAULT 0,
+    review_ciphertext BLOB, review_iv BLOB, review_tag BLOB,
+    contains_spoilers INTEGER NOT NULL DEFAULT 0, review_published INTEGER NOT NULL DEFAULT 0,
+    remote_entry_id TEXT, remote_status TEXT NOT NULL DEFAULT 'local', remote_error TEXT,
+    undone_at INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+    dismissed_at INTEGER);
+  CREATE TABLE wishes (friend TEXT NOT NULL, media_type TEXT NOT NULL, tmdb_id INTEGER NOT NULL,
+    done_at INTEGER, created_at INTEGER NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY (friend, media_type, tmdb_id));
+  CREATE TABLE retired_orders (media_type TEXT NOT NULL, tmdb_id INTEGER NOT NULL,
+    retired_at INTEGER NOT NULL, PRIMARY KEY (media_type, tmdb_id));
+  CREATE TABLE external_requesters (friend TEXT NOT NULL, media_type TEXT NOT NULL,
+    tmdb_id INTEGER NOT NULL, added_at INTEGER NOT NULL DEFAULT 0,
+    retired_at INTEGER NOT NULL DEFAULT -1, PRIMARY KEY (friend, media_type, tmdb_id));";
+
+/// What sealed the reviews over there.
+const REVIEW_KEY: [u8; 32] = [5; 32];
+
+fn write_media(db: &Connection) {
+    use aes_gcm::{
+        Aes256Gcm, KeyInit,
+        aead::{Aead, Nonce, Payload},
+    };
+    let (ada, gone) = (user_id("Ada"), user_id("Gone"));
+    let aad = json!(["diary", ada, "reviewed", 1, 1]).to_string();
+    let payload = Payload {
+        msg: "Loved the harbour.".as_bytes(),
+        aad: aad.as_bytes(),
+    };
+    let nonce = Nonce::<Aes256Gcm>::from([3; 12]);
+    let sealed = Aes256Gcm::new(&REVIEW_KEY.into())
+        .encrypt(&nonce, payload)
+        .unwrap();
+    let (text, tag) = sealed.split_at(sealed.len() - 16);
+    db.execute(
+        "INSERT INTO diary_entries (id, friend, tmdb_id, title, year, poster, jellyfin_item_id,
+           play_session_id, watched_date, rating, liked, review_ciphertext, review_iv, review_tag,
+           review_published, remote_entry_id, remote_status, created_at, updated_at)
+         VALUES ('reviewed', ?1, 603, 'Harbour Lights', '1999',
+           'https://image.tmdb.org/t/p/w342/abc.jpg', 'item', 'play', '2026-12-01', 4.5, 1, ?2, ?3,
+           ?4, 1, 'far', 'published', 1764547200123, 1764547200123)",
+        params![ada, text, &nonce[..], tag],
+    )
+    .unwrap();
+    db.execute_batch(&format!(
+        "INSERT INTO diary_entries (id, friend, tmdb_id, title, watched_date, remote_status,
+           created_at, updated_at, undone_at) VALUES
+           ('plain', '{ada}', 604, 'Slow River', '2026-12-02', 'retry', 5000, 5000, NULL),
+           ('undone', '{ada}', 605, 'Not This', '2026-12-02', 'local', 5000, 5000, 6000),
+           ('theirs', '{gone}', 606, 'Nor This', '2026-12-02', 'local', 5000, 5000, NULL);
+         INSERT INTO wishes VALUES ('{ada}', 'movie', 700, NULL, 7000, 1),
+           ('{ada}', 'movie', 701, NULL, 7000, 0), ('{gone}', 'movie', 700, NULL, 7000, 1);
+         INSERT INTO external_requesters VALUES ('{ada}', 'tv', 800, 8000, -1),
+           ('{ada}', 'tv', 801, 8000, 9000), ('{ada}', 'tv', 802, 8000, -1);
+         INSERT INTO retired_orders VALUES ('tv', 802, 8500);
+         INSERT INTO continue_dismissals VALUES
+           ('off', '{ada}', 'tv', 800, 'episode', 'series', 77, 1111, 2222, 'op', NULL, 1),
+           ('back', '{ada}', 'movie', 603, 'item', NULL, 77, 1111, 2222, 'op2', 3333, 1);"
+    ))
+    .unwrap();
+}
 
 struct Old {
     owner: Authenticator,
@@ -120,6 +189,7 @@ fn write_old(file: &Path) -> Old {
         )
         .unwrap();
     }
+    write_media(&db);
     Old {
         owner,
         ada,
@@ -152,6 +222,84 @@ fn migrate(source: &Path, data: &Path, extra: &[&str]) -> Value {
     serde_json::from_slice(&run.stdout).unwrap()
 }
 
+/// The same with the key to the reviews.
+fn migrate_reviews(source: &Path, data: &Path) -> Value {
+    let run = Command::new(env!("CARGO_BIN_EXE_strimi-server"))
+        .arg("migrate-v1")
+        .args([Path::new("--source"), source, Path::new("--data-dir"), data])
+        .env_clear()
+        .env("STRIMI_V1_CREDENTIAL_KEY", hex(&REVIEW_KEY))
+        .output()
+        .unwrap();
+    assert!(run.status.success());
+    serde_json::from_slice(&run.stdout).unwrap()
+}
+
+#[test]
+fn diaries_wishes_and_what_was_taken_off_come_over() {
+    let old_dir = tempfile::tempdir().unwrap();
+    let source = old_dir.path().join("strimi.db");
+    write_old(&source);
+    let data = tempfile::tempdir().unwrap();
+    assert_eq!(migrate(&source, data.path(), &[]), expected(false));
+    let db = Connection::open(data.path().join("strimi.db")).unwrap();
+    let one = |sql: &str| -> String { db.query_row(sql, [], |row| row.get(0)).unwrap() };
+    let entries = "SELECT group_concat(id || ':' || remote_status || ':' || created_at || ':'
+        || ifnull(poster, '') || ':' || ifnull(review_text, '-') || ':' || review_published, ' ')
+        FROM (SELECT * FROM diary_entries ORDER BY id)";
+    assert_eq!(
+        one(entries),
+        "plain:local:5::-:0 reviewed:synced:1764547200:/api/catalog/image/w342/abc.jpg:-:0"
+    );
+    assert_eq!(
+        one("SELECT group_concat(tmdb_id || ':' || created_at) FROM wishes"),
+        "700:7"
+    );
+    let asked = "SELECT group_concat(tmdb_id || ':' || added_at) FROM external_requesters";
+    assert_eq!(one(asked), "800:8");
+    let off = "SELECT group_concat(id || ':' || dismissed_at || ':' || confirmed)
+        FROM continue_dismissals";
+    assert_eq!(one(off), "off:2222:1", "in milliseconds, as before");
+
+    // With the key the review comes along too, even afterwards.
+    let summary = migrate_reviews(&source, data.path());
+    assert_eq!(summary["reviewsLeftOut"], 0);
+    let review = "SELECT review_text || ':' || review_published FROM diary_entries
+        WHERE id = 'reviewed'";
+    assert_eq!(one(review), "Loved the harbour.:1");
+    // And going over it once more without the key does not lose it, nor what
+    // somebody changed here since.
+    db.execute(
+        "UPDATE diary_entries SET rating = 1, updated_at = ?1 WHERE id = 'plain'",
+        [now()],
+    )
+    .unwrap();
+    migrate(&source, data.path(), &[]);
+    assert_eq!(one(review), "Loved the harbour.:1");
+    assert_eq!(
+        one("SELECT CAST(rating AS TEXT) FROM diary_entries WHERE id = 'plain'"),
+        "1.0"
+    );
+}
+
+#[test]
+fn an_old_database_without_diaries_comes_over_as_well() {
+    let old_dir = tempfile::tempdir().unwrap();
+    let source = old_dir.path().join("strimi.db");
+    write_old(&source);
+    Connection::open(&source)
+        .unwrap()
+        .execute_batch(
+            "DROP TABLE diary_entries; DROP TABLE wishes; DROP TABLE external_requesters;
+             DROP TABLE retired_orders; DROP TABLE continue_dismissals;",
+        )
+        .unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let summary = migrate(&source, data.path(), &[]);
+    assert_eq!(summary["migratedUsers"], 2);
+    assert_eq!(summary["migratedDiaryEntries"], 0);
+}
+
 fn files(dir: &Path) -> Vec<(String, Vec<u8>)> {
     let mut files: Vec<_> = fs::read_dir(dir)
         .unwrap()
@@ -165,7 +313,9 @@ fn files(dir: &Path) -> Vec<(String, Vec<u8>)> {
 
 fn expected(dry_run: bool) -> Value {
     json!({ "dryRun": dry_run, "sourceFriends": 2, "migratedUsers": 2, "migratedPasskeys": 2,
-        "migratedInvites": 1, "migratedPushSubscriptions": 3, "migratedSubtitlePrefs": 1 })
+        "migratedInvites": 1, "migratedPushSubscriptions": 3, "migratedSubtitlePrefs": 1,
+        "migratedDiaryEntries": 2, "reviewsLeftOut": 1, "migratedWishes": 1,
+        "migratedRequesters": 1, "migratedContinueDismissals": 1 })
 }
 
 fn dump(db: &Connection) -> String {
@@ -179,6 +329,15 @@ fn dump(db: &Connection) -> String {
         "SELECT json_group_array(json_array(endpoint, user_id, session_id, created_at))
            FROM push_subscriptions",
         "SELECT json_group_array(json_array(user_id, preferences_json)) FROM user_preferences",
+        "SELECT json_group_array(json_array(id, user_id, tmdb_id, title, poster, watched_date,
+           rating, review_text, review_published, remote_entry_id, remote_status, created_at,
+           updated_at)) FROM diary_entries",
+        "SELECT json_group_array(json_array(user_id, media_type, tmdb_id, created_at, done_at))
+           FROM wishes",
+        "SELECT json_group_array(json_array(user_id, media_type, tmdb_id, added_at))
+           FROM external_requesters",
+        "SELECT json_group_array(json_array(id, user_id, item_id, series_id, previous_ticks,
+           previous_played_at, dismissed_at, operation_id, confirmed)) FROM continue_dismissals",
     ]
     .map(one)
     .join("\n")

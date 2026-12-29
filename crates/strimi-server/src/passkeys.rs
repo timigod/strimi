@@ -155,7 +155,7 @@ impl App {
 
     /// Runs to its end even when the browser goes away halfway, so that nothing
     /// is left half made.
-    async fn to_the_end<T: Send + 'static>(
+    pub async fn to_the_end<T: Send + 'static>(
         work: impl Future<Output = Result<T>> + Send + 'static,
     ) -> Result<T> {
         tokio::spawn(work)
@@ -612,7 +612,7 @@ pub async fn add_verify(
     app.db
         .write(move |db| {
             save_passkey(db, &session.user_id, &credential, &label)?;
-            record(db, &session.user_id, "passkey_added", caller.ip.as_deref())
+            record(db, &session.user_id, "passkey_added", Some(&caller))
         })
         .await?;
     Ok(Json(json!({ "ok": true })))
@@ -746,7 +746,7 @@ pub async fn add_device_verify(
                 return Err(CODE_GONE);
             }
             save_passkey(db, &user_id, &credential, &label)?;
-            record(db, &user_id, "passkey_added", caller.ip.as_deref())?;
+            record(db, &user_id, "passkey_added", Some(&caller))?;
             enter(db, &user_id, &caller, &tvs, "sign_in")
         })
         .await?;

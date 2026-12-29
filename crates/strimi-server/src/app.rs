@@ -1,4 +1,8 @@
-use std::sync::Arc;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use axum::{
     Json, Router,
@@ -6,7 +10,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{delete, get, post},
+    routing::{delete, get, patch, post},
 };
 use serde_json::{Value, json};
 use tokio::sync::Notify;
@@ -14,14 +18,61 @@ use tower_http::compression::CompressionLayer;
 
 use crate::{
     auth,
-    config::Config,
+    bridges::{self, Bridges, Rating},
+    catalog::{self, Brief, Catalog, Genre},
+    config::{Config, ServiceConfig, Services},
+    connect,
+    continue_watching::{self, Snapshot},
     db::Db,
-    devices,
+    devices, diary,
+    downloads::Downloads,
     error::{Error, Result},
-    gate, leases, library, manage, passkeys, preferences, push, share, stream,
+    gate, home, leases, library, manage,
+    media::{MediaType, Title},
+    passkeys, preferences, push,
+    rate_limit::{self, Buckets},
+    remote::{self, Cache, Key, Remote},
+    removal,
+    requests::{self, Board, Turns},
+    share,
+    shelf::Shelf,
+    stream,
     upstream::Upstream,
     web,
 };
+
+/// Answers of the other programs, kept so that a page full of titles does not
+/// ask the same thing again and again.
+pub struct Caches {
+    /// The library as each person sees it.
+    pub shelves: Cache<String, Arc<Shelf>>,
+    pub briefs: Cache<Title, Brief>,
+    pub genres: Cache<MediaType, Arc<Vec<Genre>>>,
+    pub history: Cache<(), Arc<Vec<Value>>>,
+    pub board: Cache<(), Arc<Board>>,
+    pub ratings: Cache<Title, Rating>,
+    /// Set while the service with the scores wants to be left alone.
+    pub resting: Cache<(), ()>,
+    /// What each person was shown when they were asked about clearing.
+    pub snapshots: Cache<String, Arc<Snapshot>>,
+}
+
+impl Caches {
+    fn new() -> Self {
+        const DAY: Duration = Duration::from_secs(60 * 60 * 24);
+        const MINUTE: Duration = Duration::from_secs(60);
+        Self {
+            shelves: Cache::new(MINUTE / 2, 200),
+            briefs: Cache::new(DAY, 2_000),
+            genres: Cache::new(DAY, 2),
+            history: Cache::new(5 * MINUTE, 1),
+            board: Cache::new(MINUTE / 12, 1),
+            ratings: Cache::new(DAY, 5_000),
+            resting: Cache::new(MINUTE, 1),
+            snapshots: Cache::new(5 * MINUTE, 1_000),
+        }
+    }
+}
 
 pub struct App {
     pub config: Config,
@@ -32,7 +83,24 @@ pub struct App {
     /// Wakes the worker when the media server should hear about a player now.
     pub reports: Notify,
     pub push: Arc<push::Sender>,
+    /// Wakes the worker when a film was finished or the diary changed.
+    pub finishes: Notify,
+    pub catalog: Option<Catalog>,
+    /// Takes requests for new titles.
+    pub requests: Option<Remote>,
+    pub downloads: Downloads,
+    pub bridges: Bridges,
+    /// Fetches the pictures of titles that are not in the library.
+    pub pictures: reqwest::Client,
+    pub caches: Caches,
+    pub turns: Turns,
+    /// When somebody last asked to look for a title again.
+    pub looked_for: Mutex<HashMap<Title, i64>>,
+    pub buckets: Buckets,
 }
+
+/// A diary of many years fits in this.
+const MAX_IMPORT: usize = 2 * 1024 * 1024;
 
 const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; \
     script-src 'self'; worker-src 'self' blob:; \
@@ -44,7 +112,29 @@ impl App {
         let db = Db::open(&config.data_dir)?;
         let push = Arc::new(push::Sender::new(&config)?);
         let upstream = config.upstream.clone().map(Upstream::new).transpose()?;
+        let client = remote::client()?;
+        let services = &config.services;
+        let keyed = |name, service: &Option<ServiceConfig>| {
+            let ServiceConfig { base, key } = service.clone()?;
+            let key = Key::Header("X-Api-Key", key);
+            Some(Remote::new(name, &client, base, key))
+        };
+        let requests = keyed("the requests service", &services.requests);
+        let downloads = Downloads {
+            movies: keyed("the movies service", &services.movies),
+            shows: keyed("the shows service", &services.shows),
+        };
         Ok(Arc::new(Self {
+            catalog: find_catalog(services, &client),
+            requests,
+            downloads,
+            bridges: Bridges::new(services, &client),
+            pictures: client,
+            caches: Caches::new(),
+            turns: Turns::default(),
+            looked_for: Mutex::default(),
+            buckets: Buckets::default(),
+            finishes: Notify::new(),
             config,
             db,
             upstream,
@@ -53,6 +143,91 @@ impl App {
             push,
         }))
     }
+}
+
+/// Where titles that are not in the library are looked up. The requests service
+/// knows them too, so nobody needs a key of their own when they have one.
+fn find_catalog(services: &Services, client: &reqwest::Client) -> Option<Catalog> {
+    if let Some(ServiceConfig { base, key }) = services.requests.clone() {
+        let base = base.join("api/v1/").ok()?;
+        let key = Key::Header("X-Api-Key", key);
+        return Some(Catalog::new(
+            Remote::new("the catalog", client, base, key),
+            true,
+        ));
+    }
+    let key = Key::Query("api_key", services.tmdb_key.clone()?);
+    let remote = Remote::new("the catalog", client, services.tmdb_url.clone(), key);
+    Some(Catalog::new(remote, false))
+}
+
+/// The library beyond playing it: what is new, what to ask for, and the diary.
+fn media_routes() -> Router<Arc<App>> {
+    let import = post(diary::import).layer(DefaultBodyLimit::max(MAX_IMPORT));
+    let sync = |base: &str| {
+        Router::new()
+            .route(&format!("{base}/status"), get(bridges::sync_status))
+            .route(&format!("{base}/connect"), post(bridges::sync_connect))
+            .route(
+                &format!("{base}/disconnect"),
+                post(bridges::sync_disconnect),
+            )
+            .route(&format!("{base}/settings"), patch(bridges::sync_settings))
+            .route(&format!("{base}/sync"), post(diary::sync_now))
+            .route(&format!("{base}/undo"), post(diary::sync_undo))
+    };
+    Router::new()
+        .route("/home", get(home::home))
+        .route("/library/shows/{series_id}/seasons", get(home::seasons))
+        .route(
+            "/library/shows/{series_id}/seasons/{season_number}",
+            get(home::episodes),
+        )
+        .route("/owner/media/remove", post(removal::remove))
+        .route(
+            "/me/continue-watching/clear-preview",
+            get(continue_watching::preview),
+        )
+        .route(
+            "/me/continue-watching/clear",
+            post(continue_watching::clear),
+        )
+        .route("/me/continue-watching/undo", post(continue_watching::undo))
+        .route(
+            "/me/continue-watching/{item_id}/remove",
+            post(continue_watching::remove),
+        )
+        .route("/me/timezone", patch(auth::change_timezone))
+        .route("/catalog/genres", get(catalog::genres))
+        .route("/catalog/browse", get(catalog::browse))
+        .route("/catalog/search", get(catalog::search))
+        .route("/catalog/image/{size}/{file}", get(catalog::image))
+        .route("/catalog/{media_type}/{tmdb_id}", get(catalog::title))
+        .route(
+            "/catalog/{media_type}/{tmdb_id}/reviews",
+            get(bridges::reviews),
+        )
+        .route("/requests", post(requests::create))
+        .route("/requests/activity", get(requests::activity))
+        .route("/requests/retry", post(requests::retry))
+        .route("/requests/cancel", post(requests::cancel))
+        .route("/requests/notify", post(requests::notify))
+        .route("/diary", get(diary::list).post(diary::create))
+        .route("/diary/title/{tmdb_id}", get(diary::of_title))
+        .route("/diary/export.csv", get(diary::export))
+        .route("/diary/import.csv", import)
+        .route("/diary/{id}", patch(diary::change))
+        .route("/diary/{id}/undo", post(diary::undo))
+        .route("/diary/{id}/restore", post(diary::restore))
+        .merge(sync("/diary/sync"))
+        .merge(sync("/letterboxd"))
+        .route("/letterboxd", get(bridges::sync_status))
+        .route("/connect/guides", get(connect::guides))
+        .route("/connect/quick-connect", post(connect::quick_connect))
+        .route(
+            "/connect/app-login",
+            get(connect::show_login).post(connect::make_login),
+        )
 }
 
 pub fn router(app: Arc<App>) -> Router {
@@ -110,10 +285,15 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/push/test", post(push::test))
         .route("/me/alerts", get(push::alerts).patch(push::change_alerts))
         .merge(manage::routes(&app))
+        .merge(media_routes())
         .route("/internal/stream-gate", get(gate::stream_gate))
         .route("/internal/viewer-handoff", post(auth::viewer_handoff))
         .route("/internal/viewer-revoke", post(auth::viewer_revoke))
         .fallback(|| async { Error::new(StatusCode::NOT_FOUND, "not_found", "Not found.") })
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&app),
+            rate_limit::check,
+        ))
         .layer(middleware::from_fn(same_site_writes))
         .layer(DefaultBodyLimit::max(64 * 1024));
 
@@ -184,7 +364,7 @@ async fn security_headers(request: Request, next: Next) -> Response {
 
 /// What this server can do. The web app shows a control only when it is here,
 /// so one build fits every kind of server.
-async fn capabilities(State(app): State<Arc<App>>) -> Result<Json<Value>> {
+async fn capabilities(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Json<Value>> {
     let people: i64 = app
         .db
         .read(|db| {
@@ -201,12 +381,22 @@ async fn capabilities(State(app): State<Arc<App>>) -> Result<Json<Value>> {
         _ => "friends",
     };
     let streaming = app.upstream.is_some();
+    let services = &app.config.services;
+    let provider = app.bridges.ratings_provider();
+    let requests = app.requests.is_some();
+    let mut diaries = vec!["csv"];
+    if app.bridges.diary.is_some() {
+        diaries.insert(0, "letterboxd");
+    }
     Ok(Json(json!({
         "version": 1,
         "mode": mode,
-        "ratings": { "available": false, "provider": null },
-        "reviews": { "available": false, "sources": [] },
-        "diary": { "available": false, "providers": [] },
+        "ratings": { "available": provider.is_some(), "provider": provider },
+        "reviews": { "available": true, "sources": app.bridges.review_sources() },
+        "diary": { "available": true, "providers": diaries },
+        "catalog": { "available": app.catalog.is_some() },
+        "requests": { "available": requests, "unwatchedLimit": services.unwatched_limit },
+        "connect": { "available": streaming, "tvHost": connect::tv_host(&app, &headers) },
         "streaming": { "available": streaming, "burnIn": streaming },
         "push": { "available": true },
         "passkeys": { "available": true },

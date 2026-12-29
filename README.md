@@ -58,6 +58,8 @@ shows up as playing something. Places are still saved for everybody.
 | `STRIMI_VAPID_PUBLIC_KEY`, `STRIMI_VAPID_PRIVATE_KEY` | made once and kept | Keys that alerts are signed with |
 | `STRIMI_VAPID_SUBJECT` | the public address | A `mailto:` or `https:` address for push services to write to |
 | `STRIMI_WEB_DIR` | built in | Serve another build of the web app |
+| `STRIMI_RATE_LIMIT` | `240` | Sign-ins, requests and the like that one address may make in a minute. The routes for connecting a TV and removing titles get a quarter of that. `0` for no limit |
+| `STRIMI_CREDENTIAL_KEY` | made once and kept | 32 bytes in hex or base64 that seal app sign-ins |
 
 Every secret can come from a file: add `_FILE` to the name.
 
@@ -92,6 +94,47 @@ name and a way to sign in, and nothing about who sent it or whether it is here.
 **Alerts** go through the push service of each browser, sealed so that it cannot
 read them. Strimi only ever posts to the services browsers really use.
 
+### More than the library
+
+All of this is optional, and works by itself. `/api/capabilities` says what is there.
+These are routes for now. The app does not show them yet.
+
+| Setting | |
+| --- | --- |
+| `STRIMI_REQUESTS_URL`, `STRIMI_REQUESTS_API_KEY` | A server that speaks the Seerr API. It takes requests, and is the catalog of titles that are not in the library |
+| `STRIMI_RADARR_URL`, `STRIMI_RADARR_API_KEY`, `STRIMI_SONARR_URL`, `STRIMI_SONARR_API_KEY` | How far each download is, looking again, cancelling, and removing a title with its files |
+| `STRIMI_TMDB_API_KEY` | The catalog when there is no requests server, and reviews from TMDB |
+| `STRIMI_MDBLIST_API_KEY` | Scores: 65 parts Metacritic and 35 parts Rotten Tomatoes |
+| `STRIMI_UNWATCHED_REQUEST_LIMIT` | How many titles a friend can have waiting that they have not started, `5` unless set. The owner has no limit |
+| `STRIMI_TV_HOST` | The name TVs connect to, such as `tv.example.com`. Without it, the host in `STRIMI_PUBLIC_URL` |
+
+**Without any of them** there is still the library, reviews by friends, the diary, and
+Continue Watching. A request is then a wish, which comes true when the title appears.
+
+**Who asked for a title** is only ever shown to the owner.
+
+**The diary** writes down every film that is watched to nine tenths in Strimi. It leaves
+and comes in as a table that Letterboxd reads and writes too:
+`/api/diary/export.csv` and `/api/diary/import.csv`. Importing the same table twice changes
+nothing.
+
+**Connect a TV** has a guide for ten kinds of device. A TV that shows six digits is let
+in with them. Apps that want a name and a password get a sign-in of their own, kept
+sealed in the database. Making the first one changes the password of that account on the
+media server, so other apps have to sign in once more.
+
+#### Bridges
+
+Three addresses can point to services of your own. Strimi sends each of them
+`STRIMI_BRIDGE_SECRET` as `X-Strimi-Bridge-Secret`, and does not start without it when one
+is set. They answer in JSON.
+
+| Setting | It answers |
+| --- | --- |
+| `STRIMI_RATINGS_BRIDGE_URL` | `POST /internal/ratings/batch` with `{"items": [{"mediaType": "movie", "id": 603}], "budgetMs": 1200}`: `{"complete": true, "ratings": {"movie:603": {"metacritic": 73, "rottenTomatoes": 83}}}` |
+| `STRIMI_REVIEWS_BRIDGE_URL` | `GET /internal/reviews/movie/603?title=...`: `{"unreleased": false, "metacritic": {...}, "rottenTomatoes": {...}}` |
+| `STRIMI_DIARY_SYNC_BRIDGE_URL` | `GET /internal/letterboxd/status?userId=...`, `PATCH` on `settings`, and `POST` on `connect`, `disconnect`, `sync` and `undo`. A Letterboxd password passes through once and is never kept here |
+
 ### Come over from the first Strimi
 
 ```sh
@@ -100,7 +143,10 @@ strimi-server migrate-v1 --source old/strimi.db --data-dir ./data
 ```
 
 It brings over friends with their passkeys, open invites, alerts with the keys they
-are signed with, and subtitle sizes. The old database is only read, and a dry run
+are signed with, subtitle sizes, diaries, wishes, who asked for what, and what was cleared
+from Continue Watching. Reviews are sealed in the old database. Set
+`STRIMI_V1_CREDENTIAL_KEY` to the key it was run with, or they are left out and counted
+under `reviewsLeftOut`. The old database is only read, and a dry run
 changes nothing on either side. Friends who were handed over before stay the same
 person and keep their places.
 
@@ -233,11 +279,13 @@ Screenshots go to `bench/out/screenshots`. Measurements go to
 
 ## What is not here yet
 
-- Pages for passkeys, devices, invites, alerts and shared titles. The server has the
-  routes, and the app still signs in with a one-time code.
-- Places in the list of who signed in. It has addresses, and nothing looks up where
-  they are.
-- Requests, downloads and library management.
+- Pages for passkeys, devices, invites, alerts, shared titles, the catalog, requests, the
+  diary and connecting a TV. The server has the routes, and the app still signs in with a
+  one-time code.
+- Alerts for every new title. People hear about the ones they wished for.
+- Looking up where somebody signed in from. Strimi writes down what the proxy in front says
+  in `CF-IPCountry`, `X-Geo-Country`, `X-Geo-Region`, `X-Geo-City` and `X-Geo-ISP`. The
+  Caddyfile takes these off, because anybody could send them. Set them there if yours knows.
 - Artwork in the app. The server passes it on, and posters are still generated colours.
 - A check on a real iPhone. Safari's own HLS player, AirPlay and iPhone full
   screen have code paths that no test here can reach.

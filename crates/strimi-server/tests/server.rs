@@ -25,7 +25,7 @@ use serde_json::{Value, json};
 use strimi_server::{
     app::{App, router},
     auth::{create_sign_in_code, create_user},
-    config::{Config, UpstreamConfig},
+    config::{Config, Services, UpstreamConfig},
     error::Error,
     gate::authorize,
     leases::{LEASE_SECONDS, LIVE_SECONDS, renew},
@@ -382,6 +382,7 @@ impl Server {
             vapid: None,
             vapid_subject: None,
             push_relay: None,
+            services: Services::default(),
         };
         change(&mut config);
         let app = App::new(config).unwrap();

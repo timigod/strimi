@@ -1,0 +1,1496 @@
+//! Asking for titles that are not here yet: who asked, how far along each one
+//! is, and how many somebody may have waiting before they start one.
+
+use std::{
+    collections::{BTreeSet, HashMap, HashSet},
+    sync::{Arc, Mutex, PoisonError, Weak},
+    time::Duration,
+};
+
+use axum::{
+    Json,
+    extract::State,
+    http::{HeaderMap, Method, StatusCode},
+    response::{IntoResponse, Response},
+};
+use rusqlite::{Connection, params};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::sync::OwnedMutexGuard;
+
+use crate::{
+    app::App,
+    attribution::{format_added_by, has_started},
+    auth::Session,
+    catalog::{Brief, Detail, MediaInfo},
+    downloads::{Film, Show},
+    error::{Error, Result},
+    media::{MediaType, Title},
+    progress::{
+        Facts, Phase, Progress, Said, Transfer, at_limit, limit_message, progress, time_span,
+        transfer_state,
+    },
+    push::Message,
+    remote::{Remote, TIMEOUT, UNAVAILABLE},
+    shelf::Shelf,
+    upstream::Viewer,
+    util::{now, today, unix_time, upstream_id},
+};
+
+/// How long one title has to rest before it is looked for again.
+pub const RETRY_SECONDS: i64 = 60;
+const PAGE: usize = 100;
+const MAX_PAGES: usize = 50;
+/// A title that has been ready this long is no longer news.
+const NEWS_SECONDS: i64 = 60 * 60 * 24 * 14;
+const SHOWN: usize = 100;
+const ARRIVALS: Duration = Duration::from_secs(60);
+
+// How the program that takes requests numbers its states.
+const DECLINED: i64 = 3;
+const FAILED: i64 = 4;
+const BLOCKED: i64 = 6;
+const DELETED: i64 = 7;
+const PARTIAL: i64 = 4;
+const AVAILABLE: i64 = 5;
+
+const BUSY: Error = Error::new(
+    StatusCode::CONFLICT,
+    "title_busy",
+    "This title is being updated. Try again in a moment.",
+);
+const NOT_ASKED: Error = Error::new(
+    StatusCode::NOT_FOUND,
+    "not_requested",
+    "Nobody has asked for that title.",
+);
+const NOT_YOURS: Error = Error::new(
+    StatusCode::FORBIDDEN,
+    "not_yours",
+    "Only the person who asked for this can cancel it.",
+);
+const ALREADY_HERE: Error = Error::new(
+    StatusCode::CONFLICT,
+    "already_here",
+    "This title is already here, so it cannot be cancelled.",
+);
+const MEMBERS_ONLY: Error = Error::new(
+    StatusCode::FORBIDDEN,
+    "members_only",
+    "Guests cannot ask for titles.",
+);
+const TOO_SOON: Error = Error::new(
+    StatusCode::TOO_MANY_REQUESTS,
+    "checked_recently",
+    "Already checked recently. Try again in a moment.",
+);
+const NOT_OUT: Error = Error::new(StatusCode::CONFLICT, "not_out_yet", "This is not out yet.");
+const BAD_SEASONS: Error = Error::bad_request("bad_seasons", "Choose seasons this show has.");
+
+/// Lets one thing at a time happen to a person or a title.
+#[derive(Default)]
+pub struct Turns(Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>);
+
+impl Turns {
+    fn door(&self, name: String) -> Arc<tokio::sync::Mutex<()>> {
+        let mut doors = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(door) = doors.get(&name).and_then(Weak::upgrade) {
+            return door;
+        }
+        doors.retain(|_, door| door.strong_count() > 0);
+        let door = Arc::new(tokio::sync::Mutex::new(()));
+        doors.insert(name, Arc::downgrade(&door));
+        door
+    }
+
+    pub async fn wait(&self, name: String) -> OwnedMutexGuard<()> {
+        self.door(name).lock_owned().await
+    }
+
+    pub fn try_take(&self, name: String) -> Option<OwnedMutexGuard<()>> {
+        self.door(name).try_lock_owned().ok()
+    }
+
+    pub fn title(&self, title: Title) -> Result<OwnedMutexGuard<()>> {
+        self.try_take(title.key()).ok_or(BUSY)
+    }
+}
+
+/// Everything asked for about one title, as the other program has it.
+#[derive(Clone, Debug, Default)]
+pub struct Order {
+    /// Account on the media server, when, and whether it was Strimi asking.
+    askers: Vec<(String, i64, bool)>,
+    /// No attempt is still open, and the last ones did not work.
+    failed: bool,
+    status: i64,
+    requested_at: i64,
+    pub seasons: BTreeSet<i64>,
+    transfers: Vec<Transfer>,
+}
+
+/// What the other programs said last.
+#[derive(Default)]
+pub struct Board {
+    /// None when there is no such program, or when it did not answer.
+    orders: Option<HashMap<Title, Order>>,
+    films: Option<HashMap<i64, Film>>,
+    shows: Option<HashMap<i64, Show>>,
+}
+
+#[derive(Clone, Debug)]
+struct Person {
+    id: String,
+    name: String,
+    is_owner: bool,
+    is_admin: bool,
+    invited_by: Option<String>,
+    account: Option<String>,
+    is_here: bool,
+}
+
+/// The board, with the people here who asked.
+pub struct Desk {
+    board: Arc<Board>,
+    people: Vec<Person>,
+    asks: HashMap<Title, Vec<(String, i64)>>,
+    /// Who wants to hear about what, and when they were told.
+    wishes: HashMap<(String, Title), Option<i64>>,
+    looked_for: HashMap<Title, i64>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Standing {
+    pub progress: Progress,
+    pub requested_at: i64,
+    pub done: i64,
+    pub total: i64,
+    /// The seasons it is about, when it is a show.
+    pub seasons: Vec<i64>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct RawOrder {
+    id: i64,
+    status: i64,
+    #[serde(rename = "type")]
+    media_type: Option<MediaType>,
+    #[serde(rename = "is4k")]
+    is_4k: bool,
+    created_at: Option<String>,
+    media: Option<RawMedia>,
+    seasons: Option<Vec<RawSeason>>,
+    requested_by: Option<RawAsker>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct RawMedia {
+    tmdb_id: i64,
+    status: i64,
+    download_status: Option<Vec<RawTransfer>>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct RawSeason {
+    season_number: Option<i64>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct RawAsker {
+    id: i64,
+    jellyfin_user_id: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct RawTransfer {
+    size: f64,
+    size_left: f64,
+    status: Option<String>,
+    time_left: Option<String>,
+    estimated_completion_time: Option<String>,
+}
+
+impl RawTransfer {
+    fn transfer(self) -> Transfer {
+        let ends = self.estimated_completion_time.as_deref();
+        let left = self.time_left.as_deref().and_then(time_span);
+        Transfer {
+            episode: None,
+            season: None,
+            size: self.size,
+            left: self.size_left,
+            ends_at: ends.and_then(unix_time).or(left.map(|left| now() + left)),
+            state: transfer_state(Said {
+                status: self.status.as_deref().unwrap_or_default(),
+                size: self.size,
+                left: self.size_left,
+                ..Said::default()
+            }),
+        }
+    }
+}
+
+/// Puts every request for a title together. Declined ones, and titles that
+/// were blocked or deleted there, are not on their way.
+fn orders(rows: Vec<RawOrder>) -> HashMap<Title, Order> {
+    let mut orders: HashMap<Title, (Order, bool)> = HashMap::new();
+    for row in rows {
+        let (Some(media_type), Some(media)) = (row.media_type, row.media) else {
+            continue;
+        };
+        let gone = matches!(media.status, BLOCKED | DELETED);
+        let Ok(title) = Title::new(media_type, media.tmdb_id) else {
+            continue;
+        };
+        if row.is_4k || row.status == DECLINED || gone {
+            continue;
+        }
+        let at = row.created_at.as_deref().and_then(unix_time).unwrap_or(0);
+        let (order, open) = orders.entry(title).or_default();
+        *open |= row.status != FAILED;
+        order.failed |= row.status == FAILED;
+        order.status = media.status;
+        order.requested_at = order.requested_at.max(at);
+        let seasons = row.seasons.unwrap_or_default().into_iter();
+        order.seasons.extend(
+            seasons
+                .filter_map(|season| season.season_number)
+                .filter(|number| *number > 0),
+        );
+        if order.transfers.is_empty() {
+            let transfers = media.download_status.unwrap_or_default().into_iter();
+            order.transfers = transfers.map(RawTransfer::transfer).collect();
+        }
+        if let Some(asker) = row.requested_by
+            && let Some(account) = asker.jellyfin_user_id.as_deref().and_then(upstream_id)
+        {
+            // The first account there is the one the key belongs to.
+            order.askers.push((account, at, asker.id == 1));
+        }
+    }
+    orders
+        .into_iter()
+        .map(|(title, (order, open))| {
+            let failed = order.failed && !open;
+            (title, Order { failed, ..order })
+        })
+        .collect()
+}
+
+impl App {
+    async fn order_page(&self, remote: &Remote, skip: usize, sort: &str) -> Result<Vec<Value>> {
+        let (take, skip) = (PAGE.to_string(), skip.to_string());
+        let query = [
+            ("take", take.as_str()),
+            ("skip", skip.as_str()),
+            ("filter", "all"),
+            ("sort", sort),
+        ];
+        let answer: Value = remote.get("api/v1/request", &query).await?;
+        Ok(answer["results"].as_array().cloned().unwrap_or_default())
+    }
+
+    /// Everything ever asked for. The long tail of it hardly changes, so only
+    /// the newest page is asked for every time.
+    async fn load_orders(&self) -> Option<HashMap<Title, Order>> {
+        let remote = self.requests.as_ref()?;
+        let newest = self.order_page(remote, 0, "modified").await.ok()?;
+        let history = match self.caches.history.get(&()) {
+            Some(history) => history,
+            None => {
+                let mut all = Vec::new();
+                for page in 0..MAX_PAGES {
+                    let rows = self.order_page(remote, page * PAGE, "added").await.ok()?;
+                    let last = rows.len() < PAGE;
+                    all.extend(rows);
+                    if last {
+                        break;
+                    }
+                }
+                let all = Arc::new(all);
+                self.caches.history.put((), Arc::clone(&all));
+                all
+            }
+        };
+        let mut seen = HashSet::new();
+        let rows = newest.into_iter().chain(history.iter().cloned());
+        let rows = rows
+            .filter_map(|row| serde_json::from_value::<RawOrder>(row).ok())
+            .filter(|row| seen.insert(row.id));
+        Some(orders(rows.collect()))
+    }
+
+    async fn board(&self, fresh: bool) -> Arc<Board> {
+        if !fresh && let Some(board) = self.caches.board.get(&()) {
+            return board;
+        }
+        // Many pages may ask at once. The first one asks for all of them.
+        let _turn = self.turns.wait("board".into()).await;
+        if !fresh && let Some(board) = self.caches.board.get(&()) {
+            return board;
+        }
+        let (orders, films, shows) = tokio::join!(
+            self.load_orders(),
+            self.downloads.films(),
+            self.downloads.all_shows()
+        );
+        let board = Arc::new(Board {
+            orders,
+            films,
+            shows,
+        });
+        self.caches.board.put((), Arc::clone(&board));
+        board
+    }
+
+    pub async fn desk(&self, fresh: bool) -> Result<Desk> {
+        let board = self.board(fresh).await;
+        let looked_for = self.looked_for();
+        self.db
+            .read(move |db| {
+                let mut asks: HashMap<Title, Vec<(String, i64)>> = HashMap::new();
+                for (user, title, at) in rows_of(db, "external_requesters", "added_at")? {
+                    asks.entry(title).or_default().push((user, at.unwrap_or(0)));
+                }
+                let wishes = rows_of(db, "wishes", "done_at")?.into_iter();
+                Ok(Desk {
+                    board,
+                    people: people(db)?,
+                    asks,
+                    wishes: wishes
+                        .map(|(user, title, at)| ((user, title), at))
+                        .collect(),
+                    looked_for,
+                })
+            })
+            .await
+    }
+
+    fn looked_for(&self) -> HashMap<Title, i64> {
+        let mut looked = self
+            .looked_for
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        looked.retain(|_, at| now() - *at < crate::progress::SEARCH_SECONDS.max(RETRY_SECONDS));
+        looked.clone()
+    }
+
+    /// What the other programs said before this is out of date.
+    pub fn forget_board(&self) {
+        self.caches.board.clear();
+        self.caches.history.clear();
+    }
+}
+
+fn people(db: &Connection) -> Result<Vec<Person>> {
+    Ok(db
+        .prepare_cached(
+            "SELECT id, name, role = 'owner', is_admin, invited_by, upstream_user_id,
+               revoked_at IS NULL
+             FROM users WHERE role <> 'guest'",
+        )?
+        .query_map([], |row| {
+            Ok(Person {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                is_owner: row.get(2)?,
+                is_admin: row.get(3)?,
+                invited_by: row.get(4)?,
+                account: row.get(5)?,
+                is_here: row.get(6)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+type TitleRow = (String, Title, Option<i64>);
+
+/// Every row of one of the tables that name a person and a title.
+fn rows_of(db: &Connection, table: &'static str, column: &'static str) -> Result<Vec<TitleRow>> {
+    let sql = format!("SELECT user_id, media_type, tmdb_id, {column} FROM {table} ORDER BY 4, 1");
+    let rows: Vec<(String, String, i64, Option<i64>)> = db
+        .prepare_cached(&sql)?
+        .query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(user, media_type, id, at)| {
+            Some((
+                user,
+                Title::new(MediaType::parse(&media_type)?, id).ok()?,
+                at,
+            ))
+        })
+        .collect())
+}
+
+impl Desk {
+    fn order(&self, title: Title) -> Option<&Order> {
+        self.board.orders.as_ref()?.get(&title)
+    }
+
+    fn film(&self, title: Title) -> Option<&Film> {
+        let films = self.board.films.as_ref().filter(|_| title.is_movie())?;
+        films.get(&title.tmdb_id)
+    }
+
+    fn show(&self, title: Title) -> Option<&Show> {
+        let shows = self.board.shows.as_ref().filter(|_| !title.is_movie())?;
+        shows.get(&title.tmdb_id)
+    }
+
+    /// The people here who asked for a title, first one first.
+    fn askers(&self, title: Title) -> Vec<&Person> {
+        let ours = self.asks.get(&title).map_or(&[][..], Vec::as_slice);
+        let mut asked: Vec<(i64, &Person)> = ours
+            .iter()
+            .filter_map(|(user, at)| {
+                Some((*at, self.people.iter().find(|person| person.id == *user)?))
+            })
+            .collect();
+        for (account, at, was_strimi) in self.order(title).into_iter().flat_map(|o| &o.askers) {
+            // Strimi asks with one key for everybody. It wrote down who it was for.
+            if *was_strimi && !ours.is_empty() {
+                continue;
+            }
+            let person =
+                (self.people.iter()).find(|person| person.account.as_ref() == Some(account));
+            if let Some(person) = person {
+                asked.push((*at, person));
+            }
+        }
+        asked.sort_by_key(|(at, _)| *at);
+        let mut seen = HashSet::new();
+        asked
+            .into_iter()
+            .map(|(_, person)| person)
+            .filter(|person| seen.insert(&person.id))
+            .collect()
+    }
+
+    /// Who asked for a title, in words. Nobody but the owner ever gets this.
+    pub fn added_by(&self, session: &Session, title: Title, full: bool) -> Option<String> {
+        if session.role != "owner" {
+            return None;
+        }
+        format_added_by(self.askers(title).iter().map(|person| &person.name), full)
+    }
+
+    pub fn is_theirs(&self, user_id: &str, title: Title) -> bool {
+        self.askers(title).iter().any(|person| person.id == user_id)
+    }
+
+    pub fn is_wished(&self, user_id: &str, title: Title) -> bool {
+        let wish = self.wishes.get(&(user_id.to_owned(), title));
+        wish.is_some_and(Option::is_none)
+    }
+
+    /// The owner may cancel anything. An admin may for the friends they
+    /// invited, and everybody else only what nobody else wants too.
+    fn may_cancel(&self, session: &Session, title: Title) -> bool {
+        if session.me.is_owner {
+            return true;
+        }
+        let mut askers = self.askers(title);
+        askers.retain(|person| person.is_here);
+        let theirs = |person: &&Person| {
+            let invited = session.me.is_admin
+                && person.invited_by.as_ref() == Some(&session.user_id)
+                && !person.is_owner
+                && !person.is_admin;
+            person.id == session.user_id || invited
+        };
+        !askers.is_empty() && askers.iter().all(theirs)
+    }
+
+    /// The seasons that count for a show: those asked for, or else those that
+    /// are being fetched.
+    fn scope(&self, title: Title) -> Vec<i64> {
+        let asked = self.order(title).map(|order| order.seasons.clone());
+        let asked = asked.unwrap_or_default();
+        let Some(show) = self.show(title) else {
+            return asked.into_iter().collect();
+        };
+        let numbers = |keep: &dyn Fn(i64, bool) -> bool| -> Vec<i64> {
+            let seasons = show.seasons.iter().filter(|season| season.number > 0);
+            seasons
+                .filter(|season| keep(season.number, season.monitored))
+                .map(|season| season.number)
+                .collect()
+        };
+        // Some shows number their seasons by year over there, and then none match.
+        [
+            numbers(&|number, _| asked.contains(&number)),
+            numbers(&|_, monitored| monitored),
+            numbers(&|_, _| true),
+        ]
+        .into_iter()
+        .find(|seasons| !seasons.is_empty())
+        .unwrap_or_default()
+    }
+
+    /// How far along a title is, or none when nobody asked for it and nothing
+    /// of it is on its way.
+    pub fn standing(&self, title: Title, shelf: &Shelf, brief: Option<&Brief>) -> Option<Standing> {
+        let order = self.order(title);
+        let asked_at = self.asks.get(&title);
+        let asked_at = asked_at.and_then(|asks| asks.iter().map(|(_, at)| *at).max());
+        let film = self.film(title);
+        let show = self.show(title);
+        let theirs = film
+            .map(|film| &film.transfers)
+            .or(show.map(|show| &show.transfers));
+        let transfers = theirs.or(order.map(|order| &order.transfers));
+        let mut transfers = transfers.cloned().unwrap_or_default();
+        if order.is_none() && asked_at.is_none() && transfers.is_empty() {
+            return None;
+        }
+        let watchable = shelf.is_watchable(title);
+        let seasons = if title.is_movie() {
+            Vec::new()
+        } else {
+            self.scope(title)
+        };
+        let mut released = brief.and_then(Brief::is_out).unwrap_or(true);
+        let (done, total) = if title.is_movie() {
+            released &= film.is_none_or(|film| film.is_out);
+            let here = watchable || film.is_some_and(|film| film.has_file);
+            (i64::from(here), 1)
+        } else if let Some(show) = show {
+            transfers.retain(|transfer| transfer.season.is_none_or(|n| seasons.contains(&n)));
+            let counts = seasons.iter().filter_map(|number| show.season(*number));
+            let (done, out, planned) = counts.fold((0, 0, 0), |sum, season| {
+                (
+                    sum.0 + season.done,
+                    sum.1 + season.out,
+                    sum.2 + season.planned,
+                )
+            });
+            released &= out > 0 || planned == 0;
+            (done, out)
+        } else {
+            (shelf.find(title).map_or(0, |item| item.episodes), 0)
+        };
+        let requested_at = [
+            order.map(|order| order.requested_at),
+            asked_at,
+            self.looked_for.get(&title).copied(),
+        ];
+        let requested_at = requested_at.into_iter().flatten().max().unwrap_or(0);
+        let facts = Facts {
+            media_type: title.media_type,
+            failed: order.is_some_and(|order| order.failed),
+            available: order.is_some_and(|order| order.status == AVAILABLE),
+            watchable,
+            done,
+            total,
+            released,
+            requested_at,
+            transfers,
+        };
+        Some(Standing {
+            progress: progress(&facts, now()),
+            requested_at,
+            done,
+            total,
+            seasons,
+        })
+    }
+
+    /// Episodes of a show that are out, by the program that fetches it.
+    pub fn episodes_out(&self, title: Title) -> Option<i64> {
+        let seasons = &self.show(title)?.seasons;
+        let counted = seasons.iter().filter(|season| season.number > 0);
+        Some(counted.map(|season| season.out.max(season.done)).sum())
+    }
+
+    /// The same for one season.
+    pub fn season_out(&self, title: Title, number: i64) -> Option<i64> {
+        let season = self.show(title)?.season(number)?;
+        Some(season.out.max(season.done))
+    }
+
+    /// The seasons of a show, with where each of them stands.
+    pub fn seasons(&self, detail: &Detail) -> Vec<Value> {
+        let title = detail.brief.title;
+        let show = self.show(title);
+        let order = self.order(title);
+        let day = today(now(), "UTC");
+        let gone = detail.media.status == Some(DELETED);
+        detail
+            .seasons
+            .iter()
+            .map(|season| {
+                let counts = show.and_then(|show| show.season(season.number));
+                let known = detail.media.seasons.iter().flatten();
+                let known = known
+                    .filter(|info| !gone && info.season_number == Some(season.number))
+                    .find_map(|info| info.status);
+                let asked = order.is_some_and(|order| order.seasons.contains(&season.number));
+                let status = match (counts, known) {
+                    (Some(counts), _) if counts.done > 0 && counts.done >= counts.out => {
+                        "available"
+                    }
+                    (Some(counts), _) if counts.done > 0 => "partial",
+                    (None, Some(AVAILABLE)) => "available",
+                    (None, Some(PARTIAL)) => "partial",
+                    (_, Some(2 | 3)) => "requested",
+                    _ if asked => "requested",
+                    _ => "none",
+                };
+                json!({
+                    "seasonNumber": season.number,
+                    "name": season.name,
+                    "episodeCount": season.episodes,
+                    "availableCount": counts.map(|counts| counts.done),
+                    "airDate": season.air_date,
+                    "released": season.air_date.as_ref().is_some_and(|date| *date <= day)
+                        || counts.is_some_and(|counts| counts.out > 0),
+                    "status": status,
+                })
+            })
+            .collect()
+    }
+
+    /// Whether a title was here, or was let go of, and is not coming. It no
+    /// longer waits for anybody.
+    fn is_gone(&self, user_id: &str, title: Title, shelf: &Shelf) -> bool {
+        if shelf.is_watchable(title) {
+            return false;
+        }
+        let on_disk = self.film(title).is_some_and(|film| film.has_file)
+            || (self.show(title)).is_some_and(|show| show.seasons.iter().any(|s| s.done > 0));
+        let coming = self
+            .film(title)
+            .is_some_and(|film| !film.transfers.is_empty())
+            || (self.show(title)).is_some_and(|show| !show.transfers.is_empty());
+        if on_disk || coming {
+            return false;
+        }
+        let told = self.wishes.get(&(user_id.to_owned(), title));
+        let was_ready = told.is_some_and(Option::is_some);
+        // Asked for a while ago, and the other program has never heard of it.
+        let asks = self.asks.get(&title).into_iter().flatten();
+        let asked_at = asks.map(|(_, at)| *at).max().unwrap_or(0);
+        let dropped = self.board.orders.is_some()
+            && self.order(title).is_none()
+            && now() - asked_at > 10 * 60;
+        was_ready || dropped
+    }
+}
+
+/// How many titles somebody has waiting, and what they could do about it.
+struct Waiting {
+    count: usize,
+    playable: usize,
+    cancellable: bool,
+    /// Whether there is no room for the title in question.
+    full: bool,
+}
+
+impl App {
+    /// Every title somebody has started, in any app. Clearing one from
+    /// Continue Watching does not take that back.
+    async fn started(
+        &self,
+        session: &Session,
+        viewer: &Viewer,
+        shelf: &Shelf,
+    ) -> Result<HashSet<Title>> {
+        let linked = session.upstream_user_id.is_some();
+        let mut started: HashSet<Title> = shelf
+            .items()
+            .iter()
+            .filter(|item| linked && has_started(item.seen))
+            .filter_map(|item| item.title)
+            .collect();
+        let user_id = session.user_id.clone();
+        let (titles, items): (Vec<TitleRow>, Vec<String>) = self
+            .db
+            .read(move |db| {
+                let titles = db
+                    .prepare_cached(
+                        "SELECT media_type, tmdb_id FROM continue_dismissals
+                           WHERE user_id = ?1 AND tmdb_id IS NOT NULL
+                         UNION SELECT media_type, tmdb_id FROM diary_entries
+                           WHERE user_id = ?1 AND undone_at IS NULL",
+                    )?
+                    .query_map([&user_id], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+                    .into_iter()
+                    .filter_map(|(media_type, id)| {
+                        let title = Title::new(MediaType::parse(&media_type)?, id).ok()?;
+                        Some((user_id.clone(), title, None))
+                    })
+                    .collect();
+                let items = db
+                    .prepare_cached(
+                        "SELECT item_id FROM watch_progress WHERE user_id = ?1 AND position_ms > 0
+                         ORDER BY updated_at DESC LIMIT 200",
+                    )?
+                    .query_map([&user_id], |row| row.get(0))?
+                    .collect::<rusqlite::Result<_>>()?;
+                Ok((titles, items))
+            })
+            .await?;
+        started.extend(titles.into_iter().map(|(_, title, _)| title));
+        let Some(upstream) = &self.upstream else {
+            return Ok(started);
+        };
+        let mut unknown = Vec::new();
+        for id in items {
+            match shelf.by_id(&id) {
+                Some(item) => started.extend(item.title),
+                // An episode, most likely.
+                None => unknown.push(id),
+            }
+        }
+        let mut episodes = self.library_items(viewer, &unknown).await?;
+        if linked {
+            episodes.extend(upstream.resumable(viewer).await?);
+        }
+        for item in episodes {
+            let series = item.series_id.as_ref().and_then(|id| shelf.by_id(id));
+            started.extend(item.title().or_else(|| series?.title));
+        }
+        Ok(started)
+    }
+
+    /// None when what somebody has seen cannot be told. Nobody is held back
+    /// because another program is down.
+    async fn waiting(
+        self: &Arc<Self>,
+        session: &Session,
+        desk: &Desk,
+        adding: Option<Title>,
+    ) -> Result<Option<Waiting>> {
+        let viewer = self.viewer(session)?;
+        let read = async {
+            let shelf = self.shelf(&viewer, adding.is_some()).await?;
+            let started = self.started(session, &viewer, &shelf).await?;
+            Ok::<_, Error>((shelf, started))
+        };
+        let (shelf, started) = match read.await {
+            Ok(read) => read,
+            Err(error) => {
+                eprintln!("the limit was not checked: {error}");
+                return Ok(None);
+            }
+        };
+        let orders = desk.board.orders.iter().flat_map(HashMap::keys);
+        let mut mine: HashSet<Title> = desk.asks.keys().chain(orders).copied().collect();
+        mine.retain(|title| {
+            desk.is_theirs(&session.user_id, *title)
+                && !desk.is_gone(&session.user_id, *title, &shelf)
+        });
+        let briefs = self.briefs(mine.iter().copied().collect()).await;
+        let mut upcoming = HashSet::new();
+        let (mut count, mut playable, mut cancellable) = (0, 0, false);
+        for title in &mine {
+            let Some(standing) = desk.standing(*title, &shelf, briefs.get(title)) else {
+                continue;
+            };
+            if standing.progress.phase == Phase::Upcoming {
+                upcoming.insert(*title);
+            } else if !started.contains(title) {
+                count += 1;
+                playable += usize::from(shelf.is_watchable(*title));
+                cancellable |= can_cancel(desk, session, *title, &standing, &shelf);
+            }
+        }
+        let limit = self.config.services.unwatched_limit as usize;
+        let full = |title| at_limit(&title, limit, &mine, &started, &upcoming);
+        Ok(Some(Waiting {
+            count,
+            playable,
+            cancellable,
+            full: adding.is_some_and(full),
+        }))
+    }
+
+    /// What somebody can do about one title, and what has become of it.
+    pub fn request_state(
+        &self,
+        session: &Session,
+        detail: &Detail,
+        shelf: &Shelf,
+        desk: &Desk,
+    ) -> Value {
+        let title = detail.brief.title;
+        let standing = desk.standing(title, shelf, Some(&detail.brief));
+        let phase = standing.as_ref().map(|standing| standing.progress.phase);
+        let member = session.role != "guest";
+        // A show that is partly here can always have more of it asked for.
+        let more = desk
+            .seasons(detail)
+            .iter()
+            .any(|season| season["status"] == "none");
+        let can_request = match phase {
+            None if title.is_movie() => !shelf.is_watchable(title),
+            None => more || !shelf.is_watchable(title),
+            Some(Phase::Failed) => true,
+            Some(_) => !title.is_movie() && more,
+        };
+        let out = detail.brief.is_out();
+        json!({
+            "phase": phase,
+            "progress": standing.as_ref().and_then(|standing| standing.progress.percent),
+            "done": standing.as_ref().map(|standing| standing.done),
+            "total": standing.as_ref().map(|standing| standing.total),
+            "canRetry": member && standing.as_ref().is_some_and(can_retry),
+            "canCancel": member && standing.as_ref()
+                .is_some_and(|standing| can_cancel(desk, session, title, standing, shelf)),
+            "canRequest": member && self.requests.is_some() && can_request,
+            "notOutYet": phase == Some(Phase::Upcoming) || (phase.is_none() && out == Some(false)),
+            "wished": desk.is_wished(&session.user_id, title),
+            "message": phase.map(Phase::message),
+        })
+    }
+}
+
+fn can_retry(standing: &Standing) -> bool {
+    let progress = standing.progress;
+    let missing =
+        progress.phase == Phase::Ready && !progress.more && standing.done < standing.total;
+    matches!(
+        progress.phase,
+        Phase::Waiting | Phase::Stuck | Phase::Failed
+    ) || missing
+}
+
+fn can_cancel(
+    desk: &Desk,
+    session: &Session,
+    title: Title,
+    standing: &Standing,
+    shelf: &Shelf,
+) -> bool {
+    standing.done == 0
+        && standing.progress.phase != Phase::Ready
+        // All of it has arrived, and is being put in its place.
+        && standing.progress.percent != Some(100)
+        && !shelf.is_watchable(title)
+        && desk.may_cancel(session, title)
+}
+
+pub async fn activity(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Json<Value>> {
+    let session = app.require_session(&headers).await?;
+    let viewer = app.viewer(&session)?;
+    let desk = app.desk(false).await?;
+    let shelf = app.shelf(&viewer, false).await?;
+    let orders = desk.board.orders.iter().flat_map(HashMap::keys);
+    let titles: HashSet<Title> = desk.asks.keys().chain(orders).copied().collect();
+    let mut standings: Vec<(Title, Standing)> = titles
+        .into_iter()
+        .filter(|title| !desk.is_gone(&session.user_id, *title, &shelf))
+        .filter_map(|title| Some((title, desk.standing(title, &shelf, None)?)))
+        .filter(|(_, standing)| {
+            standing.progress.phase != Phase::Ready
+                || standing.progress.more
+                || now() - standing.requested_at < NEWS_SECONDS
+        })
+        .collect();
+    standings.sort_by_key(|(title, standing)| (-standing.requested_at, *title));
+    standings.truncate(SHOWN);
+    let briefs = app.briefs(standings.iter().map(|(title, _)| *title).collect());
+    let (briefs, waiting) = tokio::join!(briefs, app.waiting(&session, &desk, None));
+    let member = session.role != "guest";
+    let items: Vec<Value> = standings
+        .into_iter()
+        .filter_map(|(title, _)| {
+            // Said again, now that it is known when each of them comes out.
+            let brief = briefs.get(&title);
+            let standing = desk.standing(title, &shelf, brief)?;
+            let item = shelf.find(title);
+            let film = desk.film(title).and_then(|film| film.name.clone());
+            let show = desk.show(title).and_then(|show| show.name.clone());
+            let name = brief.map(|brief| brief.name.clone());
+            let progress = standing.progress;
+            let mut row = json!({
+                "mediaType": title.media_type,
+                "tmdbId": title.tmdb_id,
+                "title": name.or(film).or(show).or(item.map(|item| item.name.clone())),
+                "year": brief.and_then(|brief| brief.year.clone()),
+                "released": brief.and_then(|brief| brief.released.clone()),
+                "posterUrl": brief.and_then(|brief| brief.poster.clone()),
+                "itemId": item.map(|item| &item.id),
+                "phase": progress.phase,
+                "progress": progress.percent,
+                "secondsLeft": progress.seconds_left,
+                "more": progress.more,
+                "done": standing.done,
+                "total": standing.total,
+                "message": progress.phase.message(),
+                "requestedAt": standing.requested_at,
+                "mine": desk.is_theirs(&session.user_id, title),
+                "wished": desk.is_wished(&session.user_id, title),
+                "canRetry": member && can_retry(&standing),
+                "canCancel": member && can_cancel(&desk, &session, title, &standing, &shelf),
+            });
+            if let Some(names) = desk.added_by(&session, title, false) {
+                row["addedBy"] = json!(names);
+            }
+            Some(row)
+        })
+        .collect();
+    let limit = app.config.services.unwatched_limit;
+    Ok(Json(json!({
+        "items": items,
+        "unwatchedCount": waiting?.map_or(0, |waiting| waiting.count),
+        // The owner can ask for as many as they like.
+        "unwatchedLimit": (!session.me.is_owner).then_some(limit),
+    })))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Asked {
+    media_type: MediaType,
+    tmdb_id: i64,
+    /// Left out for every season there is.
+    seasons: Option<Vec<i64>>,
+}
+
+pub async fn create(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Json(body): Json<Asked>,
+) -> Result<Response> {
+    let session = app.require_session(&headers).await?;
+    if session.role == "guest" {
+        return Err(MEMBERS_ONLY);
+    }
+    let title = Title::new(body.media_type, body.tmdb_id)?;
+    let mut seasons = body.seasons.filter(|seasons| !seasons.is_empty());
+    if let Some(seasons) = &mut seasons {
+        seasons.sort_unstable();
+        seasons.dedup();
+        let fits = seasons.iter().all(|number| (1..=9_999).contains(number));
+        if title.is_movie() || seasons.len() > 100 || !fits {
+            return Err(BAD_SEASONS);
+        }
+    }
+    // A browser that goes away does not leave half a request behind.
+    App::to_the_end(async move { ask_for(&app, &session, title, seasons).await }).await
+}
+
+async fn ask_for(
+    app: &Arc<App>,
+    session: &Session,
+    title: Title,
+    seasons: Option<Vec<i64>>,
+) -> Result<Response> {
+    let viewer = app.viewer(session)?;
+    let detail = match &app.catalog {
+        Some(_) => Some(app.detail(title).await?),
+        None => None,
+    };
+    if let (Some(seasons), Some(detail)) = (&seasons, &detail) {
+        let known = |number: &i64| detail.seasons.iter().any(|season| season.number == *number);
+        if !seasons.iter().all(known) {
+            return Err(BAD_SEASONS);
+        }
+    }
+    // One at a time for each person, so that two at once cannot share a place.
+    let _person = app.turns.wait(format!("asks:{}", session.user_id)).await;
+    let _title = app.turns.title(title)?;
+    let shelf = app.shelf(&viewer, true).await?;
+    let desk = app.desk(true).await?;
+    if is_all_here(title, detail.as_ref(), seasons.as_deref(), &shelf, &desk) {
+        let answer = json!({ "ok": true, "phase": Phase::Ready });
+        return Ok(Json(answer).into_response());
+    }
+    if !session.me.is_owner
+        && let Some(waiting) = app.waiting(session, &desk, Some(title)).await?
+        && waiting.full
+    {
+        let limit = app.config.services.unwatched_limit;
+        let message = limit_message(waiting.count, waiting.cancellable, waiting.playable);
+        let answer = json!({
+            "code": "unwatched_limit",
+            "error": { "code": "unwatched_limit", "message": message },
+            "message": message,
+            "limit": limit,
+        });
+        return Ok((StatusCode::CONFLICT, Json(answer)).into_response());
+    }
+    if let Some(remote) = &app.requests {
+        place_order(remote, title, seasons.as_deref()).await?;
+    }
+    let user_id = session.user_id.clone();
+    app.db
+        .write(move |db| {
+            let row = params![user_id, title.media_type.as_str(), title.tmdb_id, now()];
+            db.execute(
+                "INSERT INTO external_requesters (user_id, media_type, tmdb_id, added_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (user_id, media_type, tmdb_id) DO UPDATE SET added_at = excluded.added_at",
+                row,
+            )?;
+            wish(db, &user_id, title)
+        })
+        .await?;
+    app.forget_board();
+    let brief = detail.as_ref().map(|detail| &detail.brief);
+    let phase = if brief.and_then(Brief::is_out) == Some(false) {
+        Phase::Upcoming
+    } else if app.requests.is_none() {
+        Phase::Waiting
+    } else {
+        Phase::Searching
+    };
+    let answer = json!({ "ok": true, "phase": phase });
+    Ok((StatusCode::CREATED, Json(answer)).into_response())
+}
+
+fn wish(db: &Connection, user_id: &str, title: Title) -> Result<()> {
+    db.execute(
+        "INSERT INTO wishes (user_id, media_type, tmdb_id, created_at) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (user_id, media_type, tmdb_id) DO UPDATE SET
+           created_at = excluded.created_at, done_at = NULL",
+        params![user_id, title.media_type.as_str(), title.tmdb_id, now()],
+    )?;
+    Ok(())
+}
+
+/// Whether everything somebody asks for can be watched already.
+fn is_all_here(
+    title: Title,
+    detail: Option<&Detail>,
+    seasons: Option<&[i64]>,
+    shelf: &Shelf,
+    desk: &Desk,
+) -> bool {
+    if !shelf.is_watchable(title) || title.is_movie() {
+        return shelf.is_watchable(title);
+    }
+    let Some(detail) = detail else { return false };
+    let rows = desk.seasons(detail);
+    let mut wanted = rows
+        .iter()
+        .filter(|row| match seasons {
+            Some(seasons) => seasons.iter().any(|number| row["seasonNumber"] == *number),
+            None => row["released"] == true,
+        })
+        .peekable();
+    wanted.peek().is_some() && wanted.all(|row| row["status"] == "available")
+}
+
+/// Hands a request on. One that is there already is no error: if it failed
+/// before, asking again means trying again.
+async fn place_order(remote: &Remote, title: Title, seasons: Option<&[i64]>) -> Result<()> {
+    let mut body = json!({
+        "mediaType": title.media_type,
+        "mediaId": title.tmdb_id,
+        "is4k": false,
+    });
+    if !title.is_movie() {
+        body["seasons"] = seasons.map_or(json!("all"), |seasons| json!(seasons));
+    }
+    let answer = remote
+        .send(Method::POST, "api/v1/request", &[], Some(&body), TIMEOUT)
+        .await
+        .map_err(|_| UNAVAILABLE)?;
+    if answer.status == StatusCode::CREATED {
+        return Ok(());
+    }
+    if !answer.status.is_success() && answer.status != StatusCode::CONFLICT {
+        eprintln!("a request was answered with {}", answer.status);
+        return Err(UNAVAILABLE);
+    }
+    retry_failed(remote, title, seasons).await.map(drop)
+}
+
+async fn media_info(remote: &Remote, title: Title) -> Result<Option<MediaInfo>> {
+    let path = format!("api/v1/{}/{}", title.media_type.as_str(), title.tmdb_id);
+    let answer = remote
+        .send(Method::GET, &path, &[], None, TIMEOUT)
+        .await
+        .map_err(|_| UNAVAILABLE)?;
+    // The catalog behind it can forget a title. Then nobody asked for it either.
+    if answer.status == StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    if !answer.status.is_success() {
+        eprintln!("the requests service answered {}", answer.status);
+        return Err(UNAVAILABLE);
+    }
+    serde_json::from_value(answer.body["mediaInfo"].clone()).map_err(|_| UNAVAILABLE)
+}
+
+/// Tries the requests again that did not work. One request can hold several
+/// seasons, and trying it again fetches all of them, so it is only tried when
+/// every one of them is wanted. True when there was one to try.
+async fn retry_failed(remote: &Remote, title: Title, seasons: Option<&[i64]>) -> Result<bool> {
+    let info = media_info(remote, title).await?.unwrap_or_default();
+    let mut tried = false;
+    for request in info.requests.iter().flatten() {
+        let Some(id) = request.id.filter(|_| request.status == Some(FAILED)) else {
+            continue;
+        };
+        let theirs = request.seasons.iter().flatten();
+        let mut theirs = theirs.filter_map(|season| season.season_number);
+        let wanted = seasons.is_none_or(|seasons| theirs.all(|number| seasons.contains(&number)));
+        if request.is_4k == Some(true) || !wanted {
+            continue;
+        }
+        let path = format!("api/v1/request/{id}/retry");
+        remote.call(Method::POST, &path, &[], None).await?;
+        tried = true;
+    }
+    Ok(tried)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Named {
+    media_type: MediaType,
+    tmdb_id: i64,
+}
+
+/// Looks for a title once more, and only for what of it was asked for.
+pub async fn retry(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Json(body): Json<Named>,
+) -> Result<Json<Value>> {
+    let session = app.require_session(&headers).await?;
+    if session.role == "guest" {
+        return Err(MEMBERS_ONLY);
+    }
+    let title = Title::new(body.media_type, body.tmdb_id)?;
+    let viewer = app.viewer(&session)?;
+    App::to_the_end(async move {
+        let _title = app.turns.title(title)?;
+        if app
+            .looked_for()
+            .get(&title)
+            .is_some_and(|at| now() - at < RETRY_SECONDS)
+        {
+            return Err(TOO_SOON);
+        }
+        let desk = app.desk(true).await?;
+        let shelf = app.shelf(&viewer, true).await?;
+        let briefs = app.briefs(vec![title]).await;
+        let standing = desk
+            .standing(title, &shelf, briefs.get(&title))
+            .ok_or(NOT_ASKED)?;
+        if standing.progress.phase == Phase::Upcoming {
+            return Err(NOT_OUT);
+        }
+        if !can_retry(&standing) {
+            // It is on its way or here already, so there is nothing to look for.
+            return Ok(Json(
+                json!({ "ok": true, "phase": standing.progress.phase }),
+            ));
+        }
+        look_again(&app, &desk, title, &standing).await?;
+        // Only now, so that one that did not get through can be tried again.
+        let mut looked = app
+            .looked_for
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        looked.insert(title, now());
+        drop(looked);
+        app.forget_board();
+        Ok(Json(json!({ "ok": true, "phase": Phase::Searching })))
+    })
+    .await
+}
+
+async fn look_again(app: &App, desk: &Desk, title: Title, standing: &Standing) -> Result<()> {
+    if let Some(film) = desk.film(title) {
+        return app.downloads.look_for_film(film.id).await;
+    }
+    if let Some(show) = desk.show(title) {
+        let missing = |number: &&i64| {
+            let season = show.season(**number);
+            season.is_some_and(|season| season.done < season.out)
+        };
+        for season in standing.seasons.iter().filter(missing) {
+            app.downloads.look_for_season(show.id, *season).await?;
+        }
+        return Ok(());
+    }
+    let Some(remote) = &app.requests else {
+        return Ok(());
+    };
+    let asked = desk.order(title).map(|order| &order.seasons);
+    let seasons: Option<Vec<i64>> = asked
+        .filter(|seasons| !seasons.is_empty())
+        .map(|seasons| seasons.iter().copied().collect());
+    if !retry_failed(remote, title, seasons.as_deref()).await? {
+        place_order(remote, title, seasons.as_deref()).await?;
+    }
+    Ok(())
+}
+
+pub async fn cancel(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Json(body): Json<Named>,
+) -> Result<Json<Value>> {
+    let session = app.require_session(&headers).await?;
+    if session.role == "guest" {
+        return Err(MEMBERS_ONLY);
+    }
+    let title = Title::new(body.media_type, body.tmdb_id)?;
+    let viewer = app.viewer(&session)?;
+    App::to_the_end(async move {
+        let _title = app.turns.title(title)?;
+        let desk = app.desk(true).await?;
+        let shelf = app.shelf(&viewer, true).await?;
+        if app.requests.is_some() && desk.board.orders.is_none() {
+            return Err(UNAVAILABLE);
+        }
+        if desk.order(title).is_none() && !desk.asks.contains_key(&title) {
+            return Err(NOT_ASKED);
+        }
+        if !desk.may_cancel(&session, title) {
+            return Err(NOT_YOURS);
+        }
+        let status = desk.order(title).map(|order| order.status);
+        let fetched = desk.film(title).is_some() || desk.show(title).is_some();
+        // Nobody else can say whether there are files, so this has to do.
+        let said_here = !fetched && matches!(status, Some(PARTIAL | AVAILABLE));
+        if shelf.is_watchable(title) || said_here || !app.downloads.cancel(title).await? {
+            return Err(ALREADY_HERE);
+        }
+        app.withdraw(title).await?;
+        Ok(Json(json!({ "ok": true })))
+    })
+    .await
+}
+
+impl App {
+    /// Takes a title off the books: there, and here for everybody.
+    pub async fn withdraw(&self, title: Title) -> Result<bool> {
+        let mut known = false;
+        if let Some(remote) = &self.requests {
+            let info = media_info(remote, title).await?;
+            if let Some(id) = info.and_then(|info| info.id) {
+                remote.delete(&format!("api/v1/media/{id}"), &[]).await?;
+                known = true;
+            }
+        }
+        let rows = self
+            .db
+            .write(move |db| {
+                let row = params![title.media_type.as_str(), title.tmdb_id];
+                let mut rows = 0;
+                for table in ["external_requesters", "wishes"] {
+                    rows += db.execute(
+                        &format!("DELETE FROM {table} WHERE media_type = ?1 AND tmdb_id = ?2"),
+                        row,
+                    )?;
+                }
+                Ok(rows)
+            })
+            .await?;
+        self.forget_board();
+        Ok(known || rows > 0)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Notify {
+    media_type: MediaType,
+    tmdb_id: i64,
+    enabled: bool,
+}
+
+/// Turns the alert for when a title is ready on or off.
+pub async fn notify(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Json(body): Json<Notify>,
+) -> Result<Json<Value>> {
+    let session = app.require_session(&headers).await?;
+    if session.role == "guest" {
+        return Err(MEMBERS_ONLY);
+    }
+    let title = Title::new(body.media_type, body.tmdb_id)?;
+    app.db
+        .write(move |db| {
+            if body.enabled {
+                return wish(db, &session.user_id, title);
+            }
+            // Whether it was ever ready still counts, so only an open one goes.
+            db.execute(
+                "DELETE FROM wishes WHERE user_id = ?1 AND media_type = ?2 AND tmdb_id = ?3
+                   AND done_at IS NULL",
+                params![session.user_id, title.media_type.as_str(), title.tmdb_id],
+            )?;
+            Ok(())
+        })
+        .await?;
+    Ok(Json(json!({ "ok": true, "wished": body.enabled })))
+}
+
+/// Tells people when what they wished for is ready.
+pub async fn run(app: Arc<App>) {
+    if app.upstream.is_none() {
+        return;
+    }
+    loop {
+        if let Err(error) = tell_arrivals(&app).await {
+            eprintln!("error: looking for arrivals: {error}");
+        }
+        tokio::time::sleep(ARRIVALS).await;
+    }
+}
+
+struct Wisher {
+    user_id: String,
+    account: Option<String>,
+    wants_alerts: bool,
+    titles: Vec<Title>,
+}
+
+/// One round of that. Returns how many wishes came true.
+pub async fn tell_arrivals(app: &Arc<App>) -> Result<usize> {
+    let wishers: Vec<Wisher> = app
+        .db
+        .read(|db| {
+            let mut wishers: Vec<Wisher> = db
+                .prepare(
+                    "SELECT id, upstream_user_id, alert_mode <> 'off' FROM users
+                     WHERE revoked_at IS NULL AND id IN
+                       (SELECT user_id FROM wishes WHERE done_at IS NULL)",
+                )?
+                .query_map([], |row| {
+                    Ok(Wisher {
+                        user_id: row.get(0)?,
+                        account: row.get(1)?,
+                        wants_alerts: row.get(2)?,
+                        titles: Vec::new(),
+                    })
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            for (user, title, done) in rows_of(db, "wishes", "done_at")? {
+                if done.is_none()
+                    && let Some(wisher) = wishers.iter_mut().find(|wisher| wisher.user_id == user)
+                {
+                    wisher.titles.push(title);
+                }
+            }
+            Ok(wishers)
+        })
+        .await?;
+    if wishers.is_empty() {
+        return Ok(0);
+    }
+    let desk = app.desk(false).await?;
+    let mut arrived = 0;
+    for wisher in wishers {
+        let shared = app
+            .config
+            .upstream
+            .as_ref()
+            .and_then(|media| media.user_id.clone());
+        let viewer = Viewer {
+            user_id: wisher.account.clone().or(shared),
+            device_id: "strimi".into(),
+        };
+        let shelf = app.shelf(&viewer, false).await?;
+        for title in wisher.titles {
+            let Some(item) = shelf.find(title).filter(|_| shelf.is_watchable(title)) else {
+                continue;
+            };
+            // Something that is here without anybody asking is as ready as it gets.
+            let standing = desk.standing(title, &shelf, None);
+            if standing.is_some_and(|standing| standing.progress.phase != Phase::Ready) {
+                continue;
+            }
+            let user_id = wisher.user_id.clone();
+            // Written first: hearing nothing is better than hearing it every minute.
+            let told = app
+                .db
+                .write(move |db| {
+                    Ok(db.execute(
+                        "UPDATE wishes SET done_at = ?4 WHERE user_id = ?1 AND media_type = ?2
+                           AND tmdb_id = ?3 AND done_at IS NULL",
+                        params![user_id, title.media_type.as_str(), title.tmdb_id, now()],
+                    )?)
+                })
+                .await?;
+            arrived += told;
+            if told == 0 || !wisher.wants_alerts {
+                continue;
+            }
+            let message = Message {
+                title: format!("{} is ready", item.name),
+                body: "You can watch it now.".into(),
+                url: format!("/app/title/{}/{}", title.media_type.as_str(), title.tmdb_id),
+                tag: title.key(),
+            };
+            if let Err(error) = app.alert(&wisher.user_id, &message).await {
+                eprintln!("an alert was not sent: {error}");
+            }
+        }
+    }
+    Ok(arrived)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn order(rows: Value) -> HashMap<Title, Order> {
+        orders(serde_json::from_value(rows).unwrap())
+    }
+
+    #[test]
+    fn requests_for_one_title_come_together() {
+        let row = |id: i64, status: i64, media: i64, extra: Value| {
+            let mut row = json!({ "id": id, "status": status, "type": "tv", "is4k": false,
+                "createdAt": format!("2026-01-0{id}T00:00:00Z"),
+                "media": { "tmdbId": 7, "status": media }, "seasons": [{ "seasonNumber": id }],
+                "requestedBy": { "id": id, "jellyfinUserId": format!("jf-{id}") } });
+            for (name, value) in extra.as_object().unwrap() {
+                row[name] = value.clone();
+            }
+            row
+        };
+        let none = json!({});
+        let found = order(json!([
+            row(1, 2, 3, none.clone()),
+            row(2, 4, 3, none.clone()),
+            row(3, DECLINED, 3, none.clone()),
+            row(4, 2, 3, json!({ "is4k": true })),
+        ]));
+        let title = Title::new(MediaType::Tv, 7).unwrap();
+        let both = &found[&title];
+        assert!(!both.failed, "one of them is still open");
+        assert_eq!(both.seasons, BTreeSet::from([1, 2]));
+        let askers: Vec<_> = both
+            .askers
+            .iter()
+            .map(|(who, _, ours)| (&**who, *ours))
+            .collect();
+        assert_eq!(askers, [("jf-1", true), ("jf-2", false)]);
+        assert!(order(json!([row(2, FAILED, 3, none.clone())]))[&title].failed);
+        assert!(order(json!([row(1, 2, DELETED, none)])).is_empty());
+    }
+
+    #[tokio::test]
+    async fn turns_are_taken_one_at_a_time() {
+        let turns = Turns::default();
+        let title = Title::new(MediaType::Movie, 1).unwrap();
+        let first = turns.title(title).unwrap();
+        assert!(turns.title(title).is_err());
+        assert!(turns.try_take("other".into()).is_some());
+        drop(first);
+        assert!(turns.title(title).is_ok());
+    }
+}

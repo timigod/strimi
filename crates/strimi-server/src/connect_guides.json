@@ -1,0 +1,1007 @@
+{
+  "title": "Connect a TV",
+  "lede": "Strimi plays through a free app on your TV. Which one depends on your TV's app store, not its brand. It takes about two minutes, once.",
+  "finder": {
+    "title": "Not sure what your TV has?",
+    "text": "Look at your TV and answer one or two quick questions. Works for any TV, whatever the brand.",
+    "button": "Help me find the right setup",
+    "checks": [
+      {
+        "id": "find-tv",
+        "step": "Check 1 of 2",
+        "title": "Do you see the Google Play Store?",
+        "lede": "Turn on your TV and press **Home** on the remote you use for Netflix or YouTube. Open **Apps** and scroll down. Look for this colorful triangle.",
+        "answers": [
+          {
+            "id": "find-google-tv",
+            "guide": "google-tv",
+            "title": "Set up your Google TV or Android TV",
+            "name": "Yes, I see Google Play Store",
+            "cue": "Or the screen says Google TV or Android TV."
+          },
+          {
+            "id": "find-store",
+            "check": "find-store",
+            "title": "Which one looks like your TV?",
+            "name": "No, I do not see it",
+            "cue": "Show me the other home screens."
+          }
+        ],
+        "hint": "The name on the front of the TV does not tell you this. The same brand can sell TVs with different app stores."
+      },
+      {
+        "id": "find-store",
+        "back": "find-tv",
+        "step": "Check 2 of 2",
+        "title": "Which one looks like your TV?",
+        "lede": "Press **Home** again on the same remote. The orange outline shows what to look for.",
+        "answers": [
+          {
+            "id": "find-samsung",
+            "guide": "samsung",
+            "title": "Set up your Samsung TV",
+            "name": "Samsung Apps",
+            "cue": "A Samsung home bar along the bottom, with Apps in it."
+          },
+          {
+            "id": "find-lg",
+            "guide": "lg",
+            "title": "Set up your LG TV",
+            "name": "LG Apps",
+            "cue": "The LG home screen, with Apps or LG Content Store."
+          },
+          {
+            "id": "find-roku",
+            "guide": "roku",
+            "title": "Set up your Roku",
+            "name": "Roku",
+            "cue": "Purple colors, a menu down the left with Streaming Channels, and purple arrows on the remote."
+          },
+          {
+            "id": "find-fire-tv",
+            "guide": "fire-tv",
+            "title": "Set up your Fire TV",
+            "name": "Fire TV",
+            "cue": "It says Fire TV when it turns on, and has the Amazon Appstore."
+          },
+          {
+            "id": "find-apple-tv",
+            "guide": "apple-tv",
+            "title": "Set up your Apple TV",
+            "name": "Apple TV",
+            "cue": "A blue App Store icon, and a small black Apple TV box by the TV."
+          },
+          {
+            "id": "find-none",
+            "check": "stick",
+            "title": "Use a streaming stick",
+            "name": "None of these",
+            "cue": "For example, an older TV, or one that says VIDAA or VIZIO."
+          }
+        ]
+      },
+      {
+        "id": "stick",
+        "back": "find-store",
+        "title": "Use a streaming stick",
+        "lede": "Some TVs have no app that can play Strimi. Plug any one of these into the TV's HDMI port and watch through that. Already have one? Pick it.",
+        "answers": [
+          {
+            "id": "stick-apple-tv",
+            "guide": "apple-tv",
+            "title": "Set up your Apple TV",
+            "name": "Apple TV",
+            "cue": ""
+          },
+          {
+            "id": "stick-fire-tv",
+            "guide": "fire-tv",
+            "title": "Set up your Fire TV Stick",
+            "name": "Fire TV Stick",
+            "cue": ""
+          },
+          {
+            "id": "stick-roku",
+            "guide": "roku",
+            "title": "Set up your Roku",
+            "name": "Roku",
+            "cue": ""
+          },
+          {
+            "id": "stick-google-tv",
+            "guide": "google-tv",
+            "title": "Set up your Chromecast or Google TV",
+            "name": "Chromecast or Google TV",
+            "cue": ""
+          },
+          {
+            "id": "stick-xbox",
+            "guide": "xbox",
+            "title": "Set up your Xbox",
+            "name": "Xbox",
+            "cue": ""
+          }
+        ],
+        "tips": {
+          "title": "No stick yet? Use your phone or laptop",
+          "items": [
+            "**iPhone, iPad, or Mac** Open {site}, then turn on **Screen Mirroring** and pick your TV. Your TV needs AirPlay.",
+            "**Chrome on a computer** Open {site}, then the Chrome menu. Choose **Cast, save, and share**, then **Cast**, open **Sources**, choose **Cast tab**, and pick your TV. Your TV needs Google Cast.",
+            "**Any laptop** Connect it to the TV with an HDMI cable."
+          ]
+        }
+      }
+    ]
+  },
+  "guides": [
+    {
+      "id": "apple-tv",
+      "name": "Apple TV",
+      "title": "Set up your Apple TV",
+      "kind": "box",
+      "isTv": true,
+      "escape": {
+        "text": "Do not see the Apple App Store on your TV?",
+        "link": "Help me find the right setup",
+        "to": "find-tv"
+      },
+      "apps": [
+        {
+          "id": "moonfin",
+          "name": "Moonfin",
+          "tags": [
+            "Easiest setup",
+            "Free"
+          ],
+          "why": "One 6-digit code. Search and request shows right on your TV.",
+          "steps": [
+            {
+              "text": "Open the **App Store** on your Apple TV and install **Moonfin**.",
+              "notes": [
+                "Your Apple TV needs to be updated to tvOS 18 or later."
+              ]
+            },
+            {
+              "text": "Open Moonfin and select **Add Server**, then **Server Address**."
+            },
+            {
+              "text": "Enter this address, then select **Connect** and **Continue**.",
+              "notes": [
+                "Click the address box on your Apple TV, then use the keyboard notification on your iPhone to paste it, or type the {length} characters with your remote."
+              ],
+              "address": "{host}"
+            },
+            {
+              "text": "Your TV shows a 6-digit code and a QR code. Scan it with your phone, or enter the code below and select **Sign in this device**.",
+              "slot": "code"
+            }
+          ]
+        },
+        {
+          "id": "sodalite",
+          "name": "Sodalite",
+          "tags": [
+            "Cinematic look",
+            "Free"
+          ],
+          "why": "Dolby Vision and Atmos on Apple TV 4K. Same 6-digit code. Your Apple TV needs to be updated to tvOS 26.",
+          "steps": [
+            {
+              "text": "Open the **App Store** on your Apple TV and install **Sodalite**."
+            },
+            {
+              "text": "Open Sodalite, enter this server address, and select **Connect**.",
+              "notes": [
+                "Click the address box on your Apple TV, then use the keyboard notification on your iPhone to paste it, or type the {length} characters with your remote."
+              ],
+              "address": "{host}"
+            },
+            {
+              "text": "Select **Use Quick Connect**. Your TV shows a 6-digit code. Enter it below and select **Sign in this device**.",
+              "slot": "code"
+            }
+          ]
+        },
+        {
+          "id": "infuse",
+          "name": "Infuse",
+          "tags": [
+            "Most polished",
+            "Free (limited) or Pro"
+          ],
+          "why": "Sign in once on your iPhone and iCloud sets up your Apple TV. No code.",
+          "steps": [
+            {
+              "text": "Start on your **iPhone**, so there is nothing to type on the TV. Install **Infuse**.",
+              "link": {
+                "name": "Infuse on the App Store",
+                "url": "https://apps.apple.com/us/app/infuse/id1136220934"
+              },
+              "notes": [
+                "The free plan plays standard 1080p video. For 4K HDR, Dolby Vision or Dolby Atmos, use Infuse Pro (paid)."
+              ]
+            },
+            {
+              "text": "Open Infuse, tap the **Settings** gear icon (bottom right), then tap **Add Files**."
+            },
+            {
+              "text": "Under **Media Servers**, tap **Add Media Server** and choose **Jellyfin**."
+            },
+            {
+              "text": "Paste the Server Address (**{address}**), Username, and Password from below. Under the **Advanced** tab, turn off **Direct Mode** (use Library Mode), then tap **Add**.",
+              "notes": [
+                "This fills Recently Added and Picks of the Day, and lets you reorder Favorites on your Home Screen."
+              ],
+              "address": "{address}",
+              "slot": "login"
+            },
+            {
+              "text": "Make sure **iCloud Sync** is enabled in Infuse Settings."
+            },
+            {
+              "text": "Open Infuse on your Apple TV. It picks up Strimi automatically.",
+              "notes": [
+                "Use the same Apple Account on both."
+              ]
+            }
+          ],
+          "fallback": {
+            "title": "No iPhone? Set up on the Apple TV",
+            "steps": [
+              {
+                "text": "In Infuse on your Apple TV, open **Settings** (gear icon), then **Shares**, then **Add Media Server**. Choose **Jellyfin**."
+              },
+              {
+                "text": "Enter the Server Address (**{address}**), Username, and Password from above. Under the **Advanced** tab, turn off **Direct Mode** (use Library Mode), then save.",
+                "notes": [
+                  "This fills Recently Added and Picks of the Day, and lets you reorder Favorites on your Home Screen."
+                ],
+                "address": "{address}"
+              },
+              {
+                "text": "Optional: in **Settings**, **Shares**, **Strimi**, select **Add Favorite(s)** to pin Movies and TV to your Home Screen."
+              }
+            ]
+          },
+          "codeInstead": true
+        }
+      ],
+      "more": {
+        "text": "These use the same server address and 6-digit code as Moonfin.",
+        "links": [
+          {
+            "name": "Strimr",
+            "url": "https://apps.apple.com/us/app/strimr/id6757491271",
+            "text": "A separate free app with a similar name. Your Apple TV needs to be updated to tvOS 26."
+          },
+          {
+            "name": "Swiftfin",
+            "url": "https://apps.apple.com/us/app/swiftfin/id1604098728",
+            "text": "Simple and free."
+          }
+        ]
+      }
+    },
+    {
+      "id": "lg",
+      "name": "LG TV",
+      "title": "Set up your LG TV",
+      "kind": "tv",
+      "isTv": true,
+      "escape": {
+        "text": "Do not see the LG Content Store (Apps) on your TV?",
+        "link": "Help me find the right setup",
+        "to": "find-tv"
+      },
+      "apps": [
+        {
+          "id": "jellyfin",
+          "name": "Jellyfin",
+          "tags": [],
+          "why": "",
+          "steps": [
+            {
+              "text": "Open the **LG Content Store** (Apps) on your TV, search for **Jellyfin**, and install it.",
+              "notes": [
+                "Jellyfin is the free app that plays Strimi on LG TVs. Once connected, it may open as Strimi.",
+                "No Jellyfin in your LG store?"
+              ],
+              "choice": {
+                "text": "Use a streaming stick instead",
+                "to": "stick",
+                "back": "lg"
+              }
+            },
+            {
+              "text": "Open **Jellyfin** on your TV. It asks for a server address."
+            },
+            {
+              "text": "Enter this full address, including **{scheme}://**, and select **Connect**.",
+              "notes": [
+                "Typing is easiest with the **LG ThinQ** phone app keyboard or your Magic Remote."
+              ],
+              "address": "{address}",
+              "callout": "**The screen may go blank for 10 to 20 seconds.** That is normal on older LG TVs. Leave it alone and it will load."
+            },
+            {
+              "text": "Your TV asks for a username. Ignore it. If a keyboard pops up, press **Back** on the remote, then select **Use Quick Connect**. Enter the 6-digit code below and select **Sign in this device**.",
+              "screen": {
+                "fields": [
+                  "Username",
+                  "Password",
+                  "Sign In"
+                ],
+                "select": "Use Quick Connect"
+              },
+              "slot": "code"
+            }
+          ]
+        }
+      ],
+      "tip": "**The easiest way to add shows is here on your phone or laptop.** They appear on the TV when they are ready.",
+      "more": {
+        "text": "Comfortable with developer tools? Moonfin runs on LG TVs through Homebrew Channel or Dev Manager.",
+        "links": [
+          {
+            "name": "Moonfin Smart TV guide",
+            "url": "https://github.com/Moonfin-Client/Smart-TV/wiki/Installation-and-Sideloading",
+            "text": ""
+          }
+        ]
+      }
+    },
+    {
+      "id": "samsung",
+      "name": "Samsung TV",
+      "title": "Set up your Samsung TV",
+      "kind": "tv",
+      "isTv": true,
+      "escape": {
+        "text": "Do not see the Samsung App Store (Apps) on your TV?",
+        "link": "Help me find the right setup",
+        "to": "find-tv"
+      },
+      "apps": [
+        {
+          "id": "jellyfin",
+          "name": "Jellyfin",
+          "tags": [],
+          "why": "",
+          "steps": [
+            {
+              "text": "Open the **Samsung App Store** (Apps) on your TV, search for **Jellyfin**, and install it.",
+              "notes": [
+                "Jellyfin is the free app that plays Strimi on Samsung TVs. Once connected, it may open as Strimi.",
+                "For Samsung TVs from 2021 or newer. Older TV, or no Jellyfin in your store?"
+              ],
+              "choice": {
+                "text": "Use a streaming stick instead",
+                "to": "stick",
+                "back": "samsung"
+              }
+            },
+            {
+              "text": "Open **Jellyfin** on your TV. It asks for a server address."
+            },
+            {
+              "text": "Enter this full address, including **{scheme}://**, and select **Connect**.",
+              "notes": [
+                "Paste it from your phone with the **SmartThings** app keyboard."
+              ],
+              "address": "{address}"
+            },
+            {
+              "text": "Your TV asks for a username. Ignore it and select **Use Quick Connect**. Enter the 6-digit code below and select **Sign in this device**.",
+              "screen": {
+                "fields": [
+                  "Username",
+                  "Password",
+                  "Sign In"
+                ],
+                "select": "Use Quick Connect"
+              },
+              "slot": "code"
+            }
+          ]
+        }
+      ],
+      "tip": "**The easiest way to add shows is here on your phone or laptop.** They appear on the TV when they are ready.",
+      "more": {
+        "text": "Comfortable with developer tools? Moonfin runs on Samsung TVs from 2017 to 2020 through Apps2Samsung.",
+        "links": [
+          {
+            "name": "Moonfin Smart TV guide",
+            "url": "https://github.com/Moonfin-Client/Smart-TV/wiki/Installation-and-Sideloading",
+            "text": ""
+          }
+        ]
+      }
+    },
+    {
+      "id": "google-tv",
+      "name": "Chromecast or Google TV",
+      "title": "Set up your Chromecast or Google TV",
+      "kind": "stick",
+      "isTv": true,
+      "escape": {
+        "text": "Do not see the Google Play Store on your TV?",
+        "link": "Help me find the right setup",
+        "to": "find-tv"
+      },
+      "notes": [
+        {
+          "after": "find-google-tv",
+          "text": "**Your TV uses the Google Play Store.** That makes Moonfin or Wholphin the right app, whatever brand the TV is."
+        },
+        {
+          "after": "google-tv",
+          "text": "Your Chromecast needs to be one that came with a remote. No remote?",
+          "choice": {
+            "text": "Use a different stick",
+            "to": "stick",
+            "back": "google-tv"
+          }
+        }
+      ],
+      "apps": [
+        {
+          "id": "moonfin",
+          "name": "Moonfin",
+          "tags": [
+            "Easiest",
+            "Built-in requests"
+          ],
+          "why": "One 6-digit code. Search and request shows right on your TV.",
+          "steps": [
+            {
+              "text": "Open the **Google Play Store** on your TV and install **Moonfin**.",
+              "notes": [
+                "Store not on the home screen? Open **Apps** and scroll down, or search for Moonfin."
+              ]
+            },
+            {
+              "text": "Open Moonfin and select **Add Server**, then **Server Address**."
+            },
+            {
+              "text": "Enter this address, then select **Connect** and **Continue**.",
+              "notes": [
+                "Paste it with the Google TV phone app keyboard, or type the {length} characters with your remote."
+              ],
+              "address": "{host}"
+            },
+            {
+              "text": "Your TV shows a 6-digit code and a QR code. Scan it with your phone, or enter the code below and select **Sign in this device**.",
+              "slot": "code"
+            }
+          ]
+        },
+        {
+          "id": "wholphin",
+          "name": "Wholphin",
+          "tags": [
+            "Cleanest TV look",
+            "Free"
+          ],
+          "why": "Simple, clean and top rated. Same 6-digit code.",
+          "steps": [
+            {
+              "text": "Open the **Google Play Store** on your TV and install **Wholphin**.",
+              "notes": [
+                "Store not on the home screen? Open **Apps** and scroll down, or search for Wholphin."
+              ]
+            },
+            {
+              "text": "Open Wholphin, select **Add Server**, then **Enter server address**."
+            },
+            {
+              "text": "Enter this address.",
+              "notes": [
+                "Paste it with the Google TV phone app keyboard, or type the {length} characters with your remote."
+              ],
+              "address": "{host}"
+            },
+            {
+              "text": "Select **Add User**. Your TV shows a 6-digit code. Enter it below and select **Sign in this device**.",
+              "slot": "code"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "fire-tv",
+      "name": "Fire TV",
+      "title": "Set up your Fire TV",
+      "kind": "stick",
+      "isTv": true,
+      "escape": {
+        "text": "Do not see the Amazon Appstore on your TV?",
+        "link": "Help me find the right setup",
+        "to": "find-tv"
+      },
+      "apps": [
+        {
+          "id": "moonfin",
+          "name": "Moonfin",
+          "tags": [],
+          "why": "",
+          "steps": [
+            {
+              "text": "Open the **Amazon Appstore** on your Fire TV and install **Moonfin**.",
+              "notes": [
+                "Free, and works on every Fire TV stick, including the newest ones."
+              ]
+            },
+            {
+              "text": "Open Moonfin and select **Add Server**, then **Server Address**."
+            },
+            {
+              "text": "Enter this address, then select **Connect** and **Continue**.",
+              "notes": [
+                "Paste it with the Amazon Fire TV phone app keyboard, or type the {length} characters with your remote."
+              ],
+              "address": "{host}"
+            },
+            {
+              "text": "Your TV shows a 6-digit code and a QR code. Scan it with your phone, or enter the code below and select **Sign in this device**.",
+              "slot": "code"
+            }
+          ]
+        }
+      ],
+      "more": {
+        "text": "These use the same server address and 6-digit code as Moonfin.",
+        "links": [
+          {
+            "name": "Wholphin",
+            "url": "https://play.google.com/store/apps/details?id=com.github.damontecres.wholphin",
+            "text": "A cleaner look for older Fire TV sticks. Does not run on the newest ones."
+          }
+        ]
+      }
+    },
+    {
+      "id": "roku",
+      "name": "Roku",
+      "title": "Set up your Roku",
+      "kind": "box",
+      "isTv": true,
+      "escape": {
+        "text": "Do not see the Roku Channel Store on your TV?",
+        "link": "Help me find the right setup",
+        "to": "find-tv"
+      },
+      "apps": [
+        {
+          "id": "moonfin",
+          "name": "Moonfin",
+          "tags": [],
+          "why": "",
+          "steps": [
+            {
+              "text": "Open the **Roku Channel Store** (Streaming Channels) and add **Moonfin**."
+            },
+            {
+              "text": "Open Moonfin on your Roku and select **Add Server**."
+            },
+            {
+              "text": "Enter this address, then select **Connect** and **Continue**.",
+              "notes": [
+                "Paste it with the Roku mobile app keyboard, or type the {length} characters with your remote."
+              ],
+              "address": "{host}"
+            },
+            {
+              "text": "Your TV shows a 6-digit code and a QR code. Scan it with your phone, or enter the code below and select **Sign in this device**.",
+              "slot": "code"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "xbox",
+      "name": "Xbox",
+      "title": "Set up your Xbox",
+      "kind": "console",
+      "isTv": true,
+      "apps": [
+        {
+          "id": "moonfin",
+          "name": "Moonfin",
+          "tags": [],
+          "why": "",
+          "steps": [
+            {
+              "text": "Open the **Microsoft Store** on your Xbox and install **Moonfin**."
+            },
+            {
+              "text": "Open Moonfin and select **Add Server**, then **Server Address**."
+            },
+            {
+              "text": "Enter this address, then select **Connect** and **Continue**.",
+              "notes": [
+                "Paste it with the **Xbox** mobile app keyboard, or type the {length} characters with your controller."
+              ],
+              "address": "{host}"
+            },
+            {
+              "text": "Your TV shows a 6-digit code and a QR code. Scan it with your phone, or enter the code below and select **Sign in this device**.",
+              "slot": "code"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "iphone",
+      "name": "iPhone or iPad",
+      "title": "Set up your iPhone or iPad",
+      "kind": "phone",
+      "isTv": false,
+      "apps": [
+        {
+          "id": "browser",
+          "name": "Browser",
+          "tags": [
+            "Instant",
+            "No install"
+          ],
+          "why": "Watch at {site}. Add it to your Home Screen for alerts.",
+          "browser": {
+            "on": "ios",
+            "title": "You can watch right here",
+            "text": "Nothing to install. Add Strimi to your Home Screen to get alerts when something is ready.",
+            "canInstall": true
+          },
+          "steps": [
+            {
+              "text": "Open **{site}** in Safari on your iPhone or iPad."
+            },
+            {
+              "text": "Sign in with your Passkey and select **Watch in Browser**, or **Watch Now** on any title. No app or code needed."
+            },
+            {
+              "text": "Add Strimi to your iPhone or iPad Home Screen to get alerts when something is ready."
+            }
+          ]
+        },
+        {
+          "id": "moonfin",
+          "name": "Moonfin",
+          "tags": [
+            "Easiest app",
+            "Free"
+          ],
+          "why": "A native player. Signs in with a 6-digit code.",
+          "steps": [
+            {
+              "text": "Install **Moonfin** on your iPhone or iPad.",
+              "link": {
+                "name": "Moonfin on the App Store",
+                "url": "https://apps.apple.com/us/app/moonfin/id6761283970"
+              }
+            },
+            {
+              "text": "Open Moonfin and select **Add Server**, then **Server Address**."
+            },
+            {
+              "text": "Enter this address, then select **Connect** and **Continue**.",
+              "notes": [
+                "Tap Copy, then paste it into Moonfin."
+              ],
+              "address": "{host}"
+            },
+            {
+              "text": "Moonfin shows a 6-digit code. Enter it below and tap **Sign in this device**.",
+              "slot": "code"
+            }
+          ]
+        },
+        {
+          "id": "infuse",
+          "name": "Infuse",
+          "tags": [
+            "Most polished",
+            "Free (limited) or Pro"
+          ],
+          "why": "Sign in once and iCloud sets up your Apple TV and Mac. No code.",
+          "steps": [
+            {
+              "text": "Install **Infuse** on your iPhone or iPad.",
+              "link": {
+                "name": "Infuse on the App Store",
+                "url": "https://apps.apple.com/us/app/infuse/id1136220934"
+              },
+              "notes": [
+                "The free plan plays standard 1080p video. For 4K HDR, Dolby Vision or Dolby Atmos, use Infuse Pro (paid)."
+              ]
+            },
+            {
+              "text": "Open Infuse, tap the **Settings** gear icon (bottom right), then tap **Add Files**."
+            },
+            {
+              "text": "Under **Media Servers**, tap **Add Media Server** and choose **Jellyfin**."
+            },
+            {
+              "text": "Paste the Server Address (**{address}**), Username, and Password from below. Under the **Advanced** tab, turn off **Direct Mode** (use Library Mode), then tap **Add**.",
+              "notes": [
+                "This fills Recently Added and Picks of the Day, and lets you reorder Favorites on your Home Screen."
+              ],
+              "address": "{address}",
+              "slot": "login"
+            },
+            {
+              "text": "Make sure **iCloud Sync** is enabled in Infuse Settings so your Apple TV and Mac pick up Strimi automatically.",
+              "notes": [
+                "Use the same Apple Account on each device."
+              ]
+            }
+          ],
+          "codeInstead": true
+        }
+      ],
+      "more": {
+        "text": "These use the same server address and 6-digit code as Moonfin.",
+        "links": [
+          {
+            "name": "Sodalite",
+            "url": "https://apps.apple.com/us/app/id6764418563",
+            "text": "Free, with a cinematic look. Needs iOS 26."
+          },
+          {
+            "name": "Streamyfin",
+            "url": "https://apps.apple.com/us/app/streamyfin/id6593660679",
+            "text": "Free, with offline downloads."
+          },
+          {
+            "name": "Strimr",
+            "url": "https://apps.apple.com/us/app/strimr/id6757491271",
+            "text": "A separate free app with a similar name."
+          },
+          {
+            "name": "Swiftfin",
+            "url": "https://apps.apple.com/us/app/swiftfin/id1604098728",
+            "text": "Simple and free."
+          }
+        ]
+      }
+    },
+    {
+      "id": "android",
+      "name": "Android phone",
+      "title": "Set up your Android phone",
+      "kind": "phone",
+      "isTv": false,
+      "apps": [
+        {
+          "id": "browser",
+          "name": "Browser",
+          "tags": [
+            "Instant",
+            "No install"
+          ],
+          "why": "Watch at {site}. Add it to your Home Screen for alerts.",
+          "browser": {
+            "on": "android",
+            "title": "You can watch right here",
+            "text": "Nothing to install. Add Strimi to your Home Screen to get alerts when something is ready.",
+            "canInstall": true
+          },
+          "steps": [
+            {
+              "text": "Open **{site}** in Chrome on your Android phone."
+            },
+            {
+              "text": "Sign in with your Passkey and select **Watch in Browser**, or **Watch Now** on any title. No app or code needed."
+            },
+            {
+              "text": "Add Strimi to your phone's Home Screen to get alerts when something is ready."
+            }
+          ]
+        },
+        {
+          "id": "streamyfin",
+          "name": "Streamyfin",
+          "tags": [
+            "Best native app",
+            "Free"
+          ],
+          "why": "A polished player with offline downloads. Uses a 6-digit code.",
+          "steps": [
+            {
+              "text": "Install **Streamyfin** on your Android phone.",
+              "link": {
+                "name": "Streamyfin on Google Play",
+                "url": "https://play.google.com/store/apps/details?id=com.fredrikburmester.streamyfin"
+              }
+            },
+            {
+              "text": "Open Streamyfin, enter this server address, and tap **Connect**.",
+              "notes": [
+                "Tap Copy, then paste it into Streamyfin."
+              ],
+              "address": "{host}"
+            },
+            {
+              "text": "Tap **Quick Connect**. Streamyfin shows a 6-digit code. Enter it below and tap **Sign in this device**.",
+              "slot": "code"
+            }
+          ]
+        },
+        {
+          "id": "moonfin",
+          "name": "Moonfin",
+          "tags": [
+            "Built-in requests",
+            "Free"
+          ],
+          "why": "Search and request shows inside the app. Same 6-digit code.",
+          "steps": [
+            {
+              "text": "Install **Moonfin** on your Android phone.",
+              "link": {
+                "name": "Moonfin on Google Play",
+                "url": "https://play.google.com/store/apps/details?id=org.moonfin.androidtv"
+              }
+            },
+            {
+              "text": "Open Moonfin and select **Add Server**, then **Server Address**."
+            },
+            {
+              "text": "Enter this address, then select **Connect** and **Continue**.",
+              "notes": [
+                "Tap Copy, then paste it into Moonfin."
+              ],
+              "address": "{host}"
+            },
+            {
+              "text": "Moonfin shows a 6-digit code. Enter it below and tap **Sign in this device**.",
+              "slot": "code"
+            }
+          ]
+        }
+      ],
+      "more": {
+        "text": "These use the same server address and 6-digit code as Moonfin.",
+        "links": [
+          {
+            "name": "Findroid",
+            "url": "https://play.google.com/store/apps/details?id=dev.jdtech.jellyfin",
+            "text": "Cleanest native Android look. Direct play only, so it needs a fast connection."
+          }
+        ]
+      }
+    },
+    {
+      "id": "computer",
+      "name": "Computer",
+      "title": "Set up your computer",
+      "kind": "laptop",
+      "isTv": false,
+      "apps": [
+        {
+          "id": "browser",
+          "name": "Browser",
+          "tags": [
+            "Easiest",
+            "Any computer"
+          ],
+          "why": "Watch in Safari, Chrome, Edge, or Firefox. Nothing to install.",
+          "browser": {
+            "on": "desktop",
+            "title": "You can watch right here",
+            "text": "Nothing to install and no code needed.",
+            "canInstall": false
+          },
+          "steps": [
+            {
+              "text": "Open **{site}** in Safari, Chrome, Edge, or Firefox on your Mac, Windows PC, or Chromebook."
+            },
+            {
+              "text": "Sign in with your Passkey and select **Watch in Browser**, or **Watch Now** on any title. No app or code needed."
+            }
+          ]
+        },
+        {
+          "id": "sodalite",
+          "name": "Sodalite for Mac",
+          "tags": [
+            "Native app",
+            "Free"
+          ],
+          "why": "Signs in with a 6-digit code. Needs macOS 26.",
+          "steps": [
+            {
+              "text": "Install **Sodalite** on your Mac.",
+              "link": {
+                "name": "Sodalite on the App Store",
+                "url": "https://apps.apple.com/us/app/id6764418563"
+              }
+            },
+            {
+              "text": "Open Sodalite, enter this server address, and select **Connect**.",
+              "notes": [
+                "Select Copy, then paste it into Sodalite."
+              ],
+              "address": "{host}"
+            },
+            {
+              "text": "Select **Use Quick Connect**. Your Mac shows a 6-digit code. Enter it below and select **Sign in this device**.",
+              "slot": "code"
+            }
+          ]
+        },
+        {
+          "id": "infuse",
+          "name": "Infuse for Mac",
+          "tags": [
+            "Most polished",
+            "Free (limited) or Pro"
+          ],
+          "why": "Already on your iPhone? iCloud signs in your Mac. No code.",
+          "steps": [
+            {
+              "text": "Install **Infuse** on your Mac. If you already use it with Strimi on your iPhone, open it and you are done.",
+              "link": {
+                "name": "Infuse on the App Store",
+                "url": "https://apps.apple.com/us/app/infuse/id1136220934"
+              },
+              "notes": [
+                "The free plan plays standard 1080p video. For 4K HDR, Dolby Vision or Dolby Atmos, use Infuse Pro (paid)."
+              ]
+            },
+            {
+              "text": "Open Infuse, open **Settings**, then choose **Add Files**."
+            },
+            {
+              "text": "Under **Media Servers**, tap **Add Media Server** and choose **Jellyfin**."
+            },
+            {
+              "text": "Paste the Server Address (**{address}**), Username, and Password from below. Under the **Advanced** tab, turn off **Direct Mode** (use Library Mode), then tap **Add**.",
+              "notes": [
+                "This fills Recently Added and Picks of the Day, and lets you reorder Favorites on your Home Screen."
+              ],
+              "address": "{address}",
+              "slot": "login"
+            },
+            {
+              "text": "Make sure **iCloud Sync** is enabled in Infuse Settings so your iPhone and Apple TV pick up Strimi automatically.",
+              "notes": [
+                "Use the same Apple Account on each device."
+              ]
+            }
+          ],
+          "codeInstead": true
+        }
+      ]
+    }
+  ],
+  "code": {
+    "label": "Enter your 6-digit code",
+    "button": "Sign in this device"
+  },
+  "appLogin": {
+    "title": "Your app sign-in",
+    "entry": "Using Infuse or an app without a code?",
+    "text": "Apps like Infuse use a server address, username, and password instead of a 6-digit code.",
+    "warning": "Setting this up the first time signs out other connected TV and mobile apps once. After that, you can view and reuse the same sign-in anytime.",
+    "button": "Create app sign-in",
+    "tip": "**Using Infuse?** Sign in once on Infuse for iPhone and iCloud automatically signs in your Apple TV and Mac.",
+    "reset": "Replaces your app password and signs out connected TV and mobile apps. Continue?"
+  },
+  "flow": [
+    {
+      "title": "Find it here",
+      "text": "Search on this phone or laptop and choose Add to Strimi."
+    },
+    {
+      "title": "Strimi gets it",
+      "text": "Usually ready to stream in a few minutes. Follow it in Library."
+    },
+    {
+      "title": "Press play on your TV",
+      "text": "It appears there by itself."
+    }
+  ]
+}

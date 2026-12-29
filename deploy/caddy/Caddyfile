@@ -109,5 +109,9 @@
 		header_up -X-Strimi-Gate-Secret
 		# A private admin page adds this one. Nobody can from out here.
 		header_up -X-Strimi-Admin-Secret
+		# Where somebody is. Anybody can claim these, so they go, unless you set
+		# them here from something that knows.
+		header_up -CF-IPCountry
+		header_up -X-Geo-*
 	}
 }
