@@ -187,7 +187,7 @@ pub struct Desk {
     wishes: HashMap<(String, Title), Option<i64>>,
     withdrawn: HashMap<(String, Title), i64>,
     looked_for: HashMap<Title, i64>,
-    pending: HashSet<Title>,
+    pending: HashMap<Title, BTreeSet<i64>>,
 }
 
 #[derive(Clone, Debug)]
@@ -443,11 +443,32 @@ impl App {
                         .filter(|p| p.is_here)
                         .map(|p| p.id.as_str())
                         .collect();
-                    rows_of(db, "pending_requests", "next_attempt_at")?
-                        .into_iter()
-                        .filter(|(u, _, _)| active.contains(u.as_str()))
-                        .map(|(_, t, _)| t)
-                        .collect()
+                    let mut map: HashMap<Title, BTreeSet<i64>> = HashMap::new();
+                    let mut query = db.prepare_cached(
+                        "SELECT user_id, media_type, tmdb_id, seasons, expected
+                         FROM pending_requests",
+                    )?;
+                    let mut rows = query.query([])?;
+                    while let Some(row) = rows.next()? {
+                        let user: String = row.get(0)?;
+                        if !active.contains(user.as_str()) {
+                            continue;
+                        }
+                        let kind: String = row.get(1)?;
+                        let id: i64 = row.get(2)?;
+                        let Ok(title) = Title::parse(&kind, &id.to_string()) else {
+                            continue;
+                        };
+                        let seasons_raw: String = row.get(3)?;
+                        let expected_raw: String = row.get(4)?;
+                        let parsed = serde_json::from_str::<Option<Vec<i64>>>(&seasons_raw)
+                            .ok()
+                            .flatten()
+                            .or_else(|| serde_json::from_str::<Vec<i64>>(&expected_raw).ok())
+                            .unwrap_or_default();
+                        map.entry(title).or_default().extend(parsed);
+                    }
+                    map
                 };
                 Ok(Desk {
                     board,
@@ -646,11 +667,44 @@ impl Desk {
         active.next().is_some_and(|p| p.id == session.user_id) && active.next().is_none()
     }
 
+    fn has_pending(&self, title: Title) -> bool {
+        self.pending.contains_key(&title)
+    }
+
+    fn pending_has_season(&self, title: Title, season: i64) -> bool {
+        self.pending
+            .get(&title)
+            .is_some_and(|seasons| seasons.is_empty() || seasons.contains(&season))
+    }
+
+    /// True when at least one active unsent retry row for `title` is not yet
+    /// satisfied by an accepted order (including partial-season refills and new seasons).
+    fn unsent_pending(&self, title: Title) -> bool {
+        let Some(wanted) = self.pending.get(&title) else {
+            return false;
+        };
+        let Some(order) = self.order(title) else {
+            return true;
+        };
+        if title.is_movie() {
+            return order.failed;
+        }
+        if wanted.is_empty() {
+            return order.failed || order.seasons.is_empty();
+        }
+        wanted.iter().any(|season| !order.seasons.contains(season))
+    }
+
     /// The seasons that count for a show: those asked for, or else those that
     /// are being fetched.
     fn scope(&self, title: Title) -> Vec<i64> {
-        let asked = self.order(title).map(|order| order.seasons.clone());
-        let asked = asked.unwrap_or_default();
+        let mut asked = self
+            .order(title)
+            .map(|order| order.seasons.clone())
+            .unwrap_or_default();
+        if let Some(pending) = self.pending.get(&title) {
+            asked.extend(pending.iter().copied());
+        }
         let Some(show) = self.show(title) else {
             return asked.into_iter().collect();
         };
@@ -714,8 +768,7 @@ impl Desk {
             .or(show.map(|show| &show.transfers));
         let transfers = theirs.or(order.map(|order| &order.transfers));
         let mut transfers = transfers.cloned().unwrap_or_default();
-        if order.is_none() && !active_ask && !self.pending.contains(&title) && transfers.is_empty()
-        {
+        if order.is_none() && !active_ask && !self.has_pending(title) && transfers.is_empty() {
             return None;
         }
         let seasons = if title.is_movie() {
@@ -749,11 +802,12 @@ impl Desk {
             self.looked_for.get(&title).copied(),
         ];
         let requested_at = requested_at.into_iter().flatten().max().unwrap_or(0);
+        let unsent = self.unsent_pending(title);
         let facts = Facts {
             media_type: title.media_type,
             failed: order.is_some_and(|order| order.failed),
-            refilling: order.is_some_and(|order| order.refilling),
-            available: order.is_some_and(|order| order.status == AVAILABLE),
+            refilling: order.is_some_and(|order| order.refilling) || (!title.is_movie() && unsent),
+            available: order.is_some_and(|order| order.status == AVAILABLE) && !unsent,
             // A different season may be watchable while this request is still empty.
             watchable: watchable && (title.is_movie() || total == 0 || done > 0),
             done,
@@ -813,7 +867,9 @@ impl Desk {
                 let known = known
                     .filter(|info| !gone && info.season_number == Some(season.number))
                     .find_map(|info| info.status);
-                let asked = order.is_some_and(|order| order.seasons.contains(&season.number));
+                let pending_season = self.pending_has_season(title, season.number);
+                let asked = order.is_some_and(|order| order.seasons.contains(&season.number))
+                    || pending_season;
                 let ready = counts.map_or(here, |c| c.done.max(here));
                 let out = counts.map_or(season.episodes, |c| c.out.max(ready));
                 let status = if ready > 0 && ready >= out {
@@ -832,7 +888,7 @@ impl Desk {
                     "availableCount": ready,
                     "readyEpisodes": ready,
                     "airedEpisodes": counts.map(|_| out),
-                    "refilling": self.board.native && asked && ready > 0 && ready < out,
+                    "refilling": (self.board.native || pending_season) && asked && ready > 0 && ready < out,
                     "airDate": season.air_date,
                     "released": season.air_date.as_ref().is_some_and(|date| *date <= day)
                         || counts.is_some_and(|counts| counts.out > 0),
@@ -847,7 +903,7 @@ impl Desk {
     fn is_gone(&self, user_id: &str, title: Title, shelf: &Shelf) -> bool {
         if !shelf.complete
             || !self.complete(title)
-            || self.pending.contains(&title)
+            || self.has_pending(title)
             || shelf.is_watchable(title)
         {
             return false;
@@ -1039,10 +1095,10 @@ impl App {
         let phase = standing.as_ref().map(|standing| standing.progress.phase);
         let member = session.role != "guest";
         // A show that is partly here can always have more of it asked for.
-        let more = desk
-            .seasons(detail)
-            .iter()
-            .any(|season| matches!(season["status"].as_str(), Some("none" | "partial")));
+        let more = desk.seasons(detail).iter().any(|season| {
+            matches!(season["status"].as_str(), Some("none" | "partial"))
+                && season["refilling"] != json!(true)
+        });
         let can_request = match phase {
             None if title.is_movie() => !shelf.is_watchable(title),
             None => more || !shelf.is_watchable(title),
@@ -1102,7 +1158,8 @@ fn pending_request(desk: &Desk, title: Title, standing: &Standing, shelf: &Shelf
     shelf.complete
         && desk.complete(title)
         && standing.progress.phase != Phase::Ready
-        && (desk.board.native && !title.is_movie() && standing.done < standing.total
+        && (desk.unsent_pending(title)
+            || desk.board.native && !title.is_movie() && standing.done < standing.total
             || standing.done == 0 && !shelf.is_watchable(title))
 }
 
@@ -1834,8 +1891,9 @@ pub async fn cancel(
         }
         let status = desk.order(title).map(|order| order.status);
         let fetched = desk.film(title).is_some() || desk.show(title).is_some();
+        let unsent = desk.unsent_pending(title);
         // Nobody else can say whether there are files, so this has to do.
-        let said_here = !fetched && matches!(status, Some(PARTIAL | AVAILABLE));
+        let said_here = !unsent && !fetched && matches!(status, Some(PARTIAL | AVAILABLE));
         if said_here
             || !standing
                 .as_ref()
@@ -1844,8 +1902,14 @@ pub async fn cancel(
             return Err(ALREADY_HERE);
         }
         // A failed acknowledgement can leave both a pending retry and a live order.
-        if desk.pending.contains(&title) && status.is_none() && !fetched {
+        if unsent && status.is_none() && !fetched {
             app.clear_request(title).await?;
+            return Ok(Json(json!({ "ok": true })));
+        }
+        // An unsent retry alongside an already-ready order cancels only the unsent retry
+        // without tearing down the existing season's files.
+        if unsent && status == Some(AVAILABLE) {
+            app.clear_pending(title).await?;
             return Ok(Json(json!({ "ok": true })));
         }
         if let Some(native) = &app.acquire {
@@ -1892,6 +1956,20 @@ impl App {
             .await?;
         self.forget_board();
         Ok(rows > 0)
+    }
+
+    async fn clear_pending(&self, title: Title) -> Result<()> {
+        self.db
+            .write(move |db| {
+                db.execute(
+                    "DELETE FROM pending_requests WHERE media_type = ?1 AND tmdb_id = ?2",
+                    params![title.media_type.as_str(), title.tmdb_id],
+                )?;
+                Ok(())
+            })
+            .await?;
+        self.forget_board();
+        Ok(())
     }
 }
 
@@ -2010,7 +2088,7 @@ pub async fn tell_arrivals(app: &Arc<App>) -> Result<usize> {
             wishes: HashMap::new(),
             withdrawn: HashMap::new(),
             looked_for: app.looked_for(),
-            pending: HashSet::new(),
+            pending: HashMap::new(),
         };
         for ((user, account), titles) in wishers {
             let viewer = Viewer {

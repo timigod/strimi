@@ -224,7 +224,7 @@ pub fn progress(facts: &Facts, now: i64) -> Progress {
     let complete = if is_movie {
         facts.done > 0 || facts.available
     } else {
-        facts.done > 0 && facts.done >= facts.total
+        !facts.refilling && facts.done > 0 && facts.done >= facts.total
     };
     if complete {
         // The file is there. The library may still have to notice it.
