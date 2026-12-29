@@ -4,7 +4,8 @@ import type { JSX } from 'solid-js'
 import { call } from '../api.ts'
 import { capabilities } from '../store.ts'
 import { Art, Empty, Failed, Waiting } from '../ui/cards.tsx'
-import { afterWatching, attempt, today, useApi } from '../ui/data.ts'
+import { afterWatching, attempt, every, today, useApi } from '../ui/data.ts'
+import type { Answer } from '../ui/data.ts'
 import { Dialog } from '../ui/dialog.tsx'
 import type { DialogHandle } from '../ui/dialog.tsx'
 import { EntryEditor, NotSent, Rated } from '../ui/diary-entry.tsx'
@@ -17,6 +18,12 @@ const FIRST = 40
 
 export default function DiaryView(): JSX.Element {
   const diary = useApi<Diary>(() => '/diary')
+  const hasLetterboxd = (): boolean => capabilities()?.diary.providers.includes('letterboxd') === true
+  const link = useApi<Status>(() => (hasLetterboxd() ? '/letterboxd/status' : undefined))
+  const refresh = async (): Promise<void> => {
+    await diary.refresh()
+    if (hasLetterboxd()) await link.refresh()
+  }
   let editor!: EditorHandle
   const [all, setAll] = createSignal(false)
   const entries = () => diary.value?.entries ?? []
@@ -30,17 +37,19 @@ export default function DiaryView(): JSX.Element {
     return [...found]
   })
   const monthName = (month: string): string => dayWords(`${month}-01`, '0001-01-01').slice(2)
-  afterWatching(diary.refresh)
+  afterWatching(refresh)
+  // While the server is still sending a film to Letterboxd, keep checking until it settles.
+  every(1_000, refresh, () => hasLetterboxd() && entries().some((entry) => entry.remoteStatus === 'pending'))
   return (
     <>
-      <Show when={diary.value} fallback={diary.error ? <Failed text={diary.error} retry={diary.refresh} /> : <Waiting shape="rows" count={5} />}>
+      <Show when={diary.value} fallback={diary.error ? <Failed text={diary.error} retry={refresh} /> : <Waiting shape="rows" count={5} />}>
         <Show when={entries().length > 0} fallback={<Empty text="Films you finish here go into your diary by themselves." />}>
           <For each={months()}>
             {([month, inMonth]) => (
               <section class="diary-month" aria-label={monthName(month)}>
                 <h2>{monthName(month)}</h2>
                 <ol>
-                  <For each={inMonth}>{(entry) => <li><Line entry={entry} open={() => editor.open(entry)} /><NotSent entry={entry} onAnswer={diary.refresh} /></li>}</For>
+                  <For each={inMonth}>{(entry) => <li><Line entry={entry} open={() => editor.open(entry)} /><NotSent entry={entry} onAnswer={refresh} /></li>}</For>
                 </ol>
               </section>
             )}
@@ -48,12 +57,12 @@ export default function DiaryView(): JSX.Element {
           <Show when={!all() && entries().length > FIRST}><button class="button" type="button" onClick={() => setAll(true)}>Show all {entries().length}</button></Show>
         </Show>
       </Show>
-      <Show when={capabilities()?.diary.providers.includes('letterboxd')}>
-        <Show when={diary.value?.leftBehind.length}><StillThere entries={diary.value?.leftBehind ?? []} refresh={diary.refresh} /></Show>
-        <Letterboxd refresh={diary.refresh} />
+      <Show when={hasLetterboxd()}>
+        <Show when={diary.value?.leftBehind.length}><StillThere entries={diary.value?.leftBehind ?? []} refresh={refresh} /></Show>
+        <Letterboxd link={link} refresh={refresh} />
       </Show>
-      <Files hasAny={entries().length > 0} refresh={diary.refresh} />
-      <EntryEditor ref={(handle) => (editor = handle)} onSaved={() => void diary.refresh()} />
+      <Files hasAny={entries().length > 0} refresh={refresh} />
+      <EntryEditor ref={(handle) => (editor = handle)} onSaved={() => void refresh()} />
     </>
   )
 }
@@ -110,16 +119,15 @@ interface Status {
   autoLog: boolean
 }
 
-function Letterboxd(props: { refresh: () => Promise<void> }): JSX.Element {
+function Letterboxd(props: { link: Answer<Status>; refresh: () => Promise<void> }): JSX.Element {
   let dialog!: DialogHandle
   let username!: HTMLInputElement
   let password!: HTMLInputElement
   const [busy, setBusy] = createSignal(false)
-  const link = useApi<Status>(() => '/letterboxd/status')
   const act = async (run: () => Promise<unknown>, said?: string): Promise<boolean> => {
     setBusy(true)
     const done = await attempt(async () => (await run(), true))
-    await link.refresh()
+    await props.link.refresh()
     setBusy(false)
     if (done && said) toast(said)
     return done === true
@@ -132,10 +140,10 @@ function Letterboxd(props: { refresh: () => Promise<void> }): JSX.Element {
     dialog.close()
     await props.refresh()
   }
-  const isOn = () => link.value?.status === 'connected'
-  const signedOut = () => link.value?.status === 'expired' || link.value?.status === 'reconnect'
+  const isOn = () => props.link.value?.status === 'connected'
+  const signedOut = () => props.link.value?.status === 'expired' || props.link.value?.status === 'reconnect'
   return (
-    <Show when={link.value}>
+    <Show when={props.link.value}>
       {(status) => (
         <section class="panel-box" aria-label="Letterboxd">
           <div class="line">

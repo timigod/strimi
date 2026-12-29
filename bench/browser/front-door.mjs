@@ -269,6 +269,15 @@ export async function whatWasWatched(run) {
   await page.getByText('Connected as harbourfan').waitFor()
   await otherDiaryRefused(run)
   await otherDiaryHoldsOn(run)
+  // If Letterboxd expires during an edit, the card updates on its own without reloading.
+  await page.route('**/api/letterboxd/status', (route) => route.fulfill({ json: { connected: false, status: 'expired', username: 'harbourfan', autoLog: true } }))
+  await line.click()
+  await button(dialog(page), 'Save').click()
+  await said(page, 'Saved in your diary')
+  check('an expired sign-in updates the card without a reload', await until(async () => await page.getByText('Letterboxd signed you out. Connect again.').count() === 1 && await button(page, 'Disconnect').count() === 0))
+  await page.unroute('**/api/letterboxd/status')
+  await page.reload()
+  await page.getByText('Connected as harbourfan').waitFor()
   await button(page, 'Disconnect').click()
   check('the other diary connects and disconnects', await until(async () => await page.getByText('Connected as').count() === 0))
   for (const status of ['expired', 'reconnect']) {
