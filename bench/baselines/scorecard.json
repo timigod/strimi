@@ -4,7 +4,7 @@
     "system": "linux x64",
     "processor": "Intel(R) Xeon(R) E-2388G CPU @ 3.20GHz",
     "threads": 16,
-    "node": "v22.21.1"
+    "node": "v23.7.0"
   },
   "checks": {
     "server": {
@@ -16,87 +16,87 @@
       "failed": 0
     },
     "browser": {
-      "passed": 1375,
+      "passed": 1405,
       "failed": 0
     }
   },
   "shellGzipBytes": {
-    "total": 25488,
+    "total": 25512,
     "budget": 25600,
     "files": {
-      "index.html": 460,
+      "index.html": 459,
       "theme.js": 500,
-      "assets/index.js": 21618,
+      "assets/index.js": 21643,
       "assets/index.css": 2910
     }
   },
   "laterGzipBytes": {
     "assets/abr.js": 1066,
-    "assets/add-device.js": 759,
+    "assets/add-device.js": 755,
     "assets/archivo.woff2": 90152,
     "assets/browse.css": 427,
-    "assets/browse.js": 2137,
-    "assets/cards.js": 2443,
+    "assets/browse.js": 2134,
+    "assets/cards.js": 2442,
+    "assets/connect.js": 6815,
     "assets/connect.css": 2010,
-    "assets/connect.js": 6819,
     "assets/controls.js": 4369,
     "assets/controls.css": 1805,
-    "assets/data.js": 642,
-    "assets/devices.js": 486,
+    "assets/data.js": 641,
+    "assets/devices.js": 484,
     "assets/dialog.css": 498,
-    "assets/dialog.js": 477,
-    "assets/diary-entry.js": 2130,
-    "assets/diary-entry.css": 496,
-    "assets/entry.js": 1009,
+    "assets/dialog.js": 476,
+    "assets/diary-entry.js": 2478,
+    "assets/diary-entry.css": 534,
     "assets/entry.css": 645,
-    "assets/finished.js": 330,
+    "assets/entry.js": 1007,
+    "assets/finished.js": 329,
     "assets/forms.css": 631,
     "assets/hls.light.js": 113475,
     "assets/home.css": 1321,
-    "assets/home.js": 3106,
-    "assets/icons.js": 1254,
-    "assets/invite.js": 988,
+    "assets/home.js": 3102,
+    "assets/icons.js": 1255,
+    "assets/invite.js": 984,
     "assets/library.css": 693,
-    "assets/library.js": 2319,
-    "assets/manage.css": 501,
+    "assets/library.js": 2315,
     "assets/manage.js": 3730,
+    "assets/manage.css": 501,
     "assets/passkey.js": 831,
-    "assets/play.js": 520,
-    "assets/playback.js": 4257,
+    "assets/play.js": 519,
+    "assets/playback.js": 4258,
     "assets/qr.js": 3962,
-    "assets/share.js": 386,
-    "assets/shelf-grid.js": 970,
-    "assets/sign-in.js": 906,
-    "assets/styled.js": 3849,
+    "assets/share.js": 384,
+    "assets/shelf-grid.js": 967,
+    "assets/sign-in.js": 902,
+    "assets/styled.js": 3847,
     "assets/subtitles.css": 603,
-    "assets/subtitles.js": 795,
-    "assets/title.js": 6534,
+    "assets/subtitles.js": 793,
+    "assets/title.js": 6532,
     "assets/title.css": 1981,
-    "assets/ui.js": 939,
     "assets/ui.css": 2620,
-    "assets/you.js": 1040,
-    "assets/you.css": 744,
-    "assets/you-devices.js": 1934,
-    "assets/you-diary.js": 3072,
+    "assets/ui.js": 1023,
+    "assets/you.css": 760,
+    "assets/you.js": 1042,
+    "assets/you-devices.js": 1929,
+    "assets/you-diary.js": 3065,
     "assets/you-settings.js": 2463
   },
   "server": {
     "coldStartMs": {
-      "median": 22.6,
-      "p95": 36.8,
+      "median": 23,
+      "p95": 32.5,
       "runs": 15
     },
     "binaryMiB": 16,
-    "idleRssMiB": 14.2,
+    "idleRssMiB": 14.1,
     "gate": {
       "requests": 3000,
       "atOnce": 16,
-      "medianMs": 3.22,
-      "p95Ms": 7.53,
-      "perSecond": 4245
+      "medianMs": 2.62,
+      "p95Ms": 5.8,
+      "perSecond": 5216
     },
-    "revokeToRefusalMs": 1.86,
-    "busyRssMiB": 20.7
+    "revokeToRefusalMs": 1.41,
+    "busyRssMiB": 20.9
   },
   "caddy": {
     "version": "v2.11.9"
@@ -109,33 +109,33 @@
     "frozenPages": 0,
     "chromiumRevocationNoticeS": 1.3,
     "chromium-tablet": {
-      "firstPictureMs": 353,
-      "styledWhilePausedMs": 42
-    },
-    "chromium-phone": {
-      "firstPictureMs": 379,
-      "styledWhilePausedMs": 47
+      "firstPictureMs": 371,
+      "styledWhilePausedMs": 36
     },
     "chromium-desktop": {
-      "firstPictureMs": 343,
-      "styledWhilePausedMs": 69
+      "firstPictureMs": 346,
+      "styledWhilePausedMs": 79
+    },
+    "chromium-phone": {
+      "firstPictureMs": 397,
+      "styledWhilePausedMs": 33
     },
     "chromiumStepDownS": 13.3,
     "chromiumFullScreenTested": true,
     "webkit-phone": {
-      "firstPictureMs": 687,
-      "styledWhilePausedMs": 124
+      "firstPictureMs": 482,
+      "styledWhilePausedMs": 146
     },
     "webkit-tablet": {
-      "firstPictureMs": 698,
-      "styledWhilePausedMs": 140
+      "firstPictureMs": 643,
+      "styledWhilePausedMs": 123
     },
     "webkit-desktop": {
-      "firstPictureMs": 821,
-      "styledWhilePausedMs": 173
+      "firstPictureMs": 769,
+      "styledWhilePausedMs": 176
     },
-    "webkitRevocationNoticeS": 1.4,
-    "webkitStepDownS": 10.9,
+    "webkitRevocationNoticeS": 1.3,
+    "webkitStepDownS": 11.5,
     "webkitFullScreenTested": true
   }
 }
