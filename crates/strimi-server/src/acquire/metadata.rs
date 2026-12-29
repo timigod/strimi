@@ -161,7 +161,7 @@ impl ServerMetadata {
             || (detail.language.as_deref() == Some("ja")
                 && detail.genres.iter().any(|g| g == "Animation"));
         let brief = detail.brief;
-        let target = Target {
+        let mut target = Target {
             ids: ids.clone(),
             title: brief.name.clone(),
             aliases: detail.original.into_iter().collect(),
@@ -173,6 +173,14 @@ impl ServerMetadata {
             wanted: Wanted::Movie,
             episode_map,
         };
+        if kind == MediaType::Movie
+            && let Some(seconds) = detail
+                .runtime
+                .and_then(|minutes| u32::try_from(minutes).ok())
+                .and_then(|minutes| minutes.checked_mul(60))
+        {
+            target = target.with_runtime_seconds(seconds);
+        }
         let details = Sidecars {
             title: Details {
                 title: brief.name,

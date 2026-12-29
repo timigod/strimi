@@ -322,8 +322,12 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
                     db::put(&tx, &format!("prefetch:{id}:{sn}"), "1", now)?
                 } else {
                     tx.execute(
-                        "DELETE FROM acquire_meta WHERE key IN (?1,?2)",
-                        params![format!("evicted:{id}:{sn}"), format!("prefetch:{id}:{sn}")],
+                        "DELETE FROM acquire_meta WHERE key IN (?1,?2) OR key GLOB ?3",
+                        params![
+                            format!("evicted:{id}:{sn}"),
+                            format!("prefetch:{id}:{sn}"),
+                            format!("miss:{id}:{sn}:*"),
+                        ],
                     )?;
                 }
             }

@@ -426,6 +426,20 @@ impl Worker {
                 AND tmdb_id=?2 AND season_number=?3) WHERE tmdb_id=?2 AND season_number=?3",params![now(),id,sn])?!=1 {
             return Err(NO_COPY);
         }
+        if !title.is_movie() {
+            db.execute(
+                "DELETE FROM acquire_meta WHERE key IN (?1,?2) OR key GLOB ?3",
+                params![
+                    format!("evicted:{id}:{sn}"),
+                    format!("prefetch:{id}:{sn}"),
+                    format!("miss:{id}:{sn}:*"),
+                ],
+            )?;
+        }
+        db.execute(
+            "DELETE FROM acquire_evictions WHERE kind=?1 AND title=?2 AND season=?3",
+            params![k.as_str(), id, sn],
+        )?;
         if target.canonicalize().map_err(internal)? != target
             || &strimi_acquire::retention::MediaFile::inspect(target.to_owned())
                 .map_err(internal)?
