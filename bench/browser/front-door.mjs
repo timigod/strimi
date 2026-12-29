@@ -1,6 +1,6 @@
 /** What people do before and after they watch: find, ask, set up a TV, look back, let friends in. */
 import { startMediaServer } from '../lib/media-server.mjs'
-import { startOtherServices } from '../lib/other-services.mjs'
+import { HELD_ON_TO, startOtherServices } from '../lib/other-services.mjs'
 import { client, freePort, startStrimi } from '../lib/strimi.mjs'
 import { choose, until } from './one-thing.mjs'
 import { noOverflow, openPage, openSettings, openTitle, tooLow, videoIs } from './walk.mjs'
@@ -8,13 +8,23 @@ import { noOverflow, openPage, openSettings, openTitle, tooLow, videoIs } from '
 const button = (where, name) => where.getByRole('button', { name, exact: true })
 const heading = (page, name) => page.getByRole('heading', { name, exact: true })
 const dialog = (page) => page.locator('dialog[open]')
-const said = (page, text) => page.locator('.toast', { hasText: text }).waitFor()
+const said = (page, text) => page.locator('.toast', { hasText: text }).last().waitFor()
 
 /** The same three things that hold for every page. */
 async function sound(run, name) {
   await noOverflow(run, name)
   const low = await tooLow(run.page, '.app-shell, dialog[open]')
   run.check(`${name}: everything that can be tapped is at least 44 px high`, low.length === 0, low)
+}
+
+/** Leaves somebody in the middle of one episode of a show, with none finished. */
+async function begin(api, show, number) {
+  const { itemId, title } = (await api('GET', '/api/library/items')).body.items.find((item) => item.title === show)
+  const { episodes } = (await api('GET', `/api/library/shows/${itemId}/seasons/1`)).body
+  const episode = episodes.find((one) => one.episodeNumber === number)
+  const { leaseId, generation } = (await api('POST', '/api/watch/leases', { itemId: episode.itemId, maxBitrate: 4_000_000 })).body
+  await api('POST', '/api/watch/progress', { leaseId, generation, title, positionMs: 8_000, durationMs: 24_000 })
+  await api('POST', '/api/watch/stop', { leaseId, generation })
 }
 
 /** What is new, and what somebody was in the middle of. */
@@ -42,8 +52,13 @@ export async function atHome(run) {
   const rail = page.getByRole('region', { name: 'Continue watching' })
   const cards = rail.locator('.going')
   check('Continue watching has what was begun', await until(async () => await cards.count() === 3), await cards.count())
-  await button(rail, 'Remove Paper Satellites from Continue watching').click()
+  // The first one, so that another title takes its place.
+  const leaving = await cards.first().locator('.name').textContent()
+  await button(rail, `Remove ${leaving} from Continue watching`).click()
   check('one of them goes with one tap', await until(async () => await cards.count() === 2), await cards.count())
+  const words = page.locator('.toast span').last()
+  await words.waitFor()
+  check('and it is named as it goes', await words.textContent() === `${leaving} removed`, { leaving, said: await words.textContent() })
   await page.locator('.toast button', { hasText: 'Undo' }).last().click()
   check('and comes back with Undo', await until(async () => await cards.count() === 3), await cards.count())
   const onTop = await rail.locator('.glyph').first().evaluate((mark) => {
@@ -72,6 +87,7 @@ export async function atHome(run) {
 /** Everything on the page of a title: asking for it, reading about it, sharing it. */
 export async function wholeTitle(run) {
   const { page, origin, check, engine, api, context, shot } = run
+  await begin(api, 'Night Ferry', 3)
   await page.goto(`${origin}/app`)
   await openPage(run, 'Browse')
   await page.locator('input[type=search]').fill('night fer')
@@ -79,6 +95,13 @@ export async function wholeTitle(run) {
   await openTitle(page, 'Night Ferry')
   await page.locator('.episode').first().waitFor()
   check('a show has its episodes', await page.locator('.episode').count() === 3 && await page.getByText('3 of 8 episodes are ready').isVisible())
+  const main = page.locator('.title-do .main')
+  check('a show goes on with the episode that was begun', await until(async () => (await main.textContent()).trim() === 'Resume S1 E3'), await main.textContent())
+  await main.click()
+  await videoIs(page, () => document.querySelector('video').currentTime > 8)
+  check('and at the place where it was left', true)
+  await page.evaluate(() => history.back())
+  await page.waitForFunction(() => !document.querySelector('.app-shell').inert)
   await button(page, 'Season 2').click()
   await page.getByText(/^Starts /).waitFor()
   check('a season that is not out says when it starts', await page.locator('.episode').count() === 0)
@@ -228,18 +251,26 @@ export async function whatWasWatched(run) {
   check('a file from elsewhere comes in, and says what was not found', await heading(page, '1 film came in').count() === 1, await dialog(page).textContent())
   await shot('dark-diary-import')
   await button(dialog(page), 'Done').click()
+  // With another film below it, which moves up when this one goes.
+  await line.click()
+  await button(page, 'Take it out').click()
+  check('one of several can be taken out', await until(async () => await line.count() === 0))
+  await page.locator('.toast button', { hasText: 'Undo' }).last().click()
+  check('and it is the one that comes back', await until(async () => await line.count() === 1))
 
   await page.getByRole('button', { name: 'Connect', exact: true }).click()
   await page.getByLabel('Letterboxd username').fill('harbourfan')
   await page.getByLabel('Password').fill('made-up')
   await button(dialog(page), 'Connect').click()
   await page.getByText('Connected as harbourfan').waitFor()
+  await otherDiaryHoldsOn(run)
   await button(page, 'Disconnect').click()
   check('the other diary connects and disconnects', await until(async () => await page.getByText('Connected as').count() === 0))
 
   await button(page, 'Devices').click()
   await page.getByText('This device', { exact: true }).waitFor()
   check('devices are counted', await page.getByText('1 of 5').count() === 1)
+  check('the last passkey cannot be removed', await button(page, 'Remove').count() === 0)
   await button(page, 'Add a phone or computer').click()
   await page.locator('.qr path').waitFor({ state: 'attached' })
   await sound(run, 'the code for another device')
@@ -247,6 +278,17 @@ export async function whatWasWatched(run) {
   await button(dialog(page), 'Close').click()
 
   await openSettings(run)
+  // A browser that was told no does not ask again, so the page has to say it.
+  const alerts = page.getByLabel('Alerts on this device')
+  await page.getByRole('region', { name: 'Alerts', exact: true }).waitFor()
+  check('this browser can have alerts', run.engine === 'webkit' || await alerts.count() === 1)
+  if (await alerts.count()) {
+    await page.evaluate(() => Object.defineProperty(Notification, 'permission', { configurable: true, get: () => 'denied' }))
+    await alerts.click()
+    await page.getByRole('status').filter({ hasText: 'Alerts are blocked in your browser settings.' }).waitFor()
+    check('blocked alerts say so', await alerts.isChecked() === false)
+    await shot('dark-alerts-blocked')
+  }
   await choose(page, 'Off')
   check('alerts can be turned off', await until(async () => (await api('GET', '/api/me/alerts')).body.mode === 'off'))
   await choose(page, 'Match device')
@@ -254,6 +296,37 @@ export async function whatWasWatched(run) {
   check('the theme can match the device', await until(() => page.evaluate(() => document.documentElement.dataset.theme === 'light')))
   await sound(run, 'the settings')
   await shot('light-settings-by-device')
+}
+
+/** A film that is taken out here, while its copy in the other diary stays. */
+async function otherDiaryHoldsOn(run) {
+  const { page, check, api, shot } = run
+  const entry = async () => (await api('GET', '/api/diary')).body.entries.find((one) => one.title === HELD_ON_TO)
+  await openPage(run, 'Browse')
+  await openTitle(page, HELD_ON_TO)
+  await button(page, 'Seen it').click()
+  await button(page, 'Save').click()
+  await said(page, 'Saved in your diary')
+  check('a film goes to the other diary too', await until(async () => (await entry())?.inOtherDiary === true), await entry())
+  // The page may show the diary as it was before the film got there.
+  await page.route('**/api/diary', async (route) => {
+    const response = await route.fetch()
+    const diary = await response.json()
+    await route.fulfill({ response, json: { ...diary, entries: diary.entries.map((one) => ({ ...one, inOtherDiary: false })) } })
+  })
+  await openPage(run, 'You')
+  const line = page.locator('.diary-line', { hasText: HELD_ON_TO })
+  await line.click()
+  await button(page, 'Take it out').click()
+  await said(page, 'Taken out here. Letterboxd did not accept this diary entry.')
+  const still = page.getByRole('region', { name: 'Still on Letterboxd' })
+  await still.getByText('Letterboxd did not accept this diary entry.').waitFor()
+  check('a copy that would not go is said to be there still', await still.getByText(HELD_ON_TO).count() === 1 && await line.count() === 0)
+  await sound(run, 'the diary with a copy left behind')
+  await shot('dark-diary-left-behind')
+  await button(still, `Take ${HELD_ON_TO} off Letterboxd`).click()
+  await said(page, `${HELD_ON_TO} is off Letterboxd`)
+  check('and is gone after another try', await until(async () => await still.count() === 0))
 }
 
 /** The owner lets somebody in, looks after them, and takes a film away. Alone, since it changes what others see. */
@@ -284,15 +357,22 @@ export async function runningIt(run) {
   }
   try {
     const cookie = await strimi.signIn('Timi', 'jf-timi')
-    await strimi.signIn('Ada', 'jf-ada')
     const [name, value] = cookie.split('=')
     await context.addCookies([{ name, value, url: origin, httpOnly: true, sameSite: 'Lax' }])
     await page.goto(`${origin}/app`)
     await page.locator('.hero').waitFor()
     check('the owner sees who added a title', await page.locator('.hero').getByText('Added by Timi').count() === 1)
+    const { mode } = (await client(strimi.origin, cookie)('GET', '/api/capabilities')).body
     await openPage(own, 'You')
-    await page.getByRole('link', { name: 'Friends' }).click()
+    const friends = page.getByRole('link', { name: 'Friends', exact: true })
+    check('an owner who is alone here can get to Friends', mode === 'solo' && await friends.isVisible(), mode)
+    await shot('dark-you-alone')
+    await friends.click()
     await heading(page, 'Friends').waitFor()
+    check('and invite the first one', await button(page, 'Invite a friend').isVisible())
+    await strimi.signIn('Ada', 'jf-ada')
+    await page.reload()
+    await page.locator('.person', { hasText: 'Ada' }).waitFor()
     await sound(own, 'friends')
     await button(page, 'Invite a friend').click()
     await page.getByLabel('Their name').fill('Kemi')
@@ -335,13 +415,31 @@ export async function runningIt(run) {
       await dialog(second).getByRole('button', { name: /^Sign out/ }).click()
       await second.locator('.hero').waitFor()
       check('one device makes room for another', true)
+      const onSecond = { ...own, page: second }
+      await openPage(onSecond, 'You')
+      await button(second, 'Devices').click()
+      const keys = second.getByRole('region', { name: 'Passkeys' }).locator('.line')
+      check('there is a passkey for each device', await until(async () => await keys.count() === 2), await keys.count())
+      const removeKey = () => keys.first().getByRole('button', { name: /^Remove/ }).click()
+      await removeKey()
+      await sound(onSecond, 'the question before a passkey goes')
+      await button(dialog(second), 'Keep it').click()
+      check('a passkey stays when somebody thinks again', await keys.count() === 2)
+      await removeKey()
+      await button(dialog(second), 'Remove passkey').click()
+      await said(second, 'Passkey removed')
+      check('and goes when they are sure, but never the last one', await until(async () => await keys.count() === 1 && await keys.getByRole('button').count() === 0))
       await door.reload()
       await heading(door, 'Sign in').waitFor()
       check('and the one before is out', true)
     }
     await page.goto(`${origin}/app/manage?tab=sign-ins`)
     await page.locator('.line', { hasText: 'Signed in' }).first().waitFor()
+    const happened = await page.locator('.line .what').allTextContents()
+    if (engine === 'chromium') check('joining is in plain words', happened.some((line) => line.includes('Kemi') && line.includes('Joined from an invite')), happened)
+    check('no sign-in shows a name from inside the program', !happened.some((line) => /[a-z]_[a-z]|register|revoked/.test(line)), happened)
     await sound(own, 'the sign-ins')
+    await shot('dark-sign-ins')
 
     await page.goto(`${origin}/app/title/movie/9004`)
     await button(page, 'Remove').click()
@@ -360,7 +458,7 @@ export async function runningIt(run) {
 
 /** Without a catalog, critics or requests, nothing is offered that would not work. */
 export async function onItsOwn(run) {
-  const { page, origin, check, shot, problems } = run
+  const { page, origin, check, shot, problems, api } = run
   await page.goto(`${origin}/app`)
   await page.locator('.hero').waitFor()
   await openPage(run, 'Browse')
@@ -371,6 +469,11 @@ export async function onItsOwn(run) {
   await page.locator('.title-do .main').waitFor()
   check('a title has no dead controls', await button(page, 'Add to Strimi').count() === 0 && await page.locator('.source').count() === 0)
   await shot('dark-solo-title')
+  await begin(api, 'Night Ferry', 2)
+  await openPage(run, 'Browse')
+  await openTitle(page, 'Night Ferry')
+  const main = page.locator('.title-do .main')
+  check('a show goes on with the episode that was begun', await until(async () => (await main.textContent()).trim() === 'Resume S1 E2'), await main.textContent())
   await openPage(run, 'Library')
   await page.locator('.title-card').first().waitFor()
   check('Library has no requests', await page.locator('.request').count() === 0)

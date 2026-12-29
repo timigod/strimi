@@ -251,6 +251,7 @@ export async function subtitlesOnAPhone(run) {
     const word = document.querySelector('.subtitle-preview p').getBoundingClientRect()
     return { above: word.top - frame.top, below: frame.bottom - word.bottom, left: word.left - frame.left, right: frame.right - word.right }
   })
+  await page.locator('.subtitle-preview p').waitFor()
   const inside = await preview()
   check('the preview on You holds the largest words, raised all the way', Object.values(inside).every((space) => space >= 0), inside)
   await page.locator('.subtitle-preview').scrollIntoViewIfNeeded()

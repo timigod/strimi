@@ -19,6 +19,12 @@ import { recovery, revocation } from './slow-network.mjs'
 import { walk } from './walk.mjs'
 
 const ENGINES = { chromium, webkit }
+/**
+ * Chromium plays nothing on a page that nobody has touched. Looking at a page
+ * from here counts as a touch, so a film opened by its address would play or
+ * stay paused by which came first.
+ */
+const LAUNCH = { chromium: { args: ['--autoplay-policy=no-user-gesture-required'] }, webkit: {} }
 const VIEWPORTS = {
   phone: { width: 390, height: 844 },
   tablet: { width: 768, height: 1024 },
@@ -54,7 +60,7 @@ await main('browser', 240_000, async ({ check, measured }) => {
     await strimi.signIn('Timi', 'jf-timi')
     const slowStrimi = await started(startStrimi({ mediaOrigin: slowMedia.origin }), (one) => one.stop())
     for (const [name, type] of Object.entries(ENGINES)) {
-      browsers[name] = await started(type.launch({ timeout: 20_000 }), (one) => one.close())
+      browsers[name] = await started(type.launch({ timeout: 20_000, ...LAUNCH[name] }), (one) => one.close())
       measured.engines[name] = browsers[name].version()
     }
     /**

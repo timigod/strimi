@@ -45,11 +45,18 @@ async function seed(run) {
   await run.progress(2, 23_900)
 }
 
-/** Everything on screen that can be tapped and is too low to hit. */
+/** Everything on screen that can be tapped and is too low to hit, or too narrow. */
 export const tooLow = (page, inside) => page.evaluate((selector) => [...document.querySelectorAll(selector)]
   .flatMap((part) => [...part.querySelectorAll('a, button, input, select, textarea, [role=button]')])
-  .filter((element) => element.checkVisibility({ visibilityProperty: true }) && element.getBoundingClientRect().height < 44)
-  .map((element) => `${element.getAttribute('aria-label') ?? element.name ?? element.textContent}: ${element.getBoundingClientRect().height}`), inside)
+  .filter((element) => element.checkVisibility({ visibilityProperty: true }))
+  .map((element) => ({ element, box: element.getBoundingClientRect() }))
+  .filter(({ element, box }) => box.height < 44 || (box.width < 44 && element.matches('a, button')))
+  .map(({ element, box }) => `${element.getAttribute('aria-label') || element.name || element.textContent}: ${box.width} x ${box.height}`), inside)
+
+/** Every button on screen that says nothing to somebody who cannot see it. */
+const unnamed = (page) => page.evaluate(() => [...document.querySelectorAll('.app-shell :is(a, button)')]
+  .filter((element) => element.checkVisibility({ visibilityProperty: true }) && !element.ariaLabel && !element.textContent.trim())
+  .map((element) => element.outerHTML.slice(0, 120)))
 
 export const openPage = async ({ page }, name) => {
   await page.locator('nav[aria-label="Main"]:visible a', { hasText: name }).click()
@@ -110,6 +117,8 @@ async function shell(run) {
     await noOverflow(run, name)
     const low = await tooLow(page, '.app-shell')
     check(`${name}: everything that can be tapped is at least 44 px high`, low.length === 0, low)
+    const silent = await unnamed(page)
+    check(`${name}: every button and link has a name`, silent.length === 0, silent)
   }
   await openPage(run, 'Home')
   const rail = await page.evaluate(() => document.querySelector('.rail > *').getBoundingClientRect().left)
