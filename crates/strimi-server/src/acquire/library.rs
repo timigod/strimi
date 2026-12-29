@@ -135,6 +135,15 @@ impl Library for ServerLibrary {
     fn inventory(&self) -> BoxFuture<'_, Result<Option<Inventory>>> {
         Box::pin(async move { Ok(self.scan().await) })
     }
+    fn indexed<'a>(
+        &'a self,
+        kind: MediaType,
+        id: i64,
+        sn: u32,
+        files: &'a [strimi_acquire::importer::ImportedFile],
+    ) -> BoxFuture<'a, Result<bool>> {
+        Box::pin(async move { Ok(self.is_indexed(kind, id, sn, files).await) })
+    }
 }
 
 type Key = (MediaType, i64, u32);
@@ -271,6 +280,41 @@ pub(super) fn scan_files(
     }
     Ok(files)
 }
+fn verified_legacy(roots: &MediaRoots, kind: MediaType, path: &Path) -> Option<Option<MediaFile>> {
+    let base = root(roots, kind);
+    if !base.try_exists().ok()? {
+        return Some(None);
+    }
+    verified(base).ok()?;
+    let rel = match path.strip_prefix(base) {
+        Ok(rel) => rel,
+        Err(_) => return Some(None),
+    };
+    let mut comps = rel.components();
+    let first = comps.next()?;
+    let folder = base.join(first);
+    // Tagged folders belong strictly to scan_files; an unlisted path inside one
+    // must not be adopted via the legacy fallback.
+    if tagged(&folder).is_some() {
+        return Some(None);
+    }
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !VIDEO_EXTENSIONS.contains(&ext.as_str()) {
+        return Some(None);
+    }
+    let mut cur = path.parent()?;
+    while cur != base {
+        verified(cur).ok()?;
+        cur = cur.parent()?;
+    }
+    verified(path).ok()?;
+    Some(Some(MediaFile::inspect(path.to_path_buf()).ok()?))
+}
+
 fn timestamp(value: &Value) -> Option<i64> {
     Some(value.as_str()?.parse::<jiff::Timestamp>().ok()?.as_second())
 }
@@ -341,10 +385,71 @@ impl ServerLibrary {
         self.refresh_pending.store(false, Ordering::Release);
         Ok(true)
     }
+    async fn is_indexed(
+        &self,
+        kind: MediaType,
+        id: i64,
+        sn: u32,
+        files: &[strimi_acquire::importer::ImportedFile],
+    ) -> bool {
+        if files.is_empty() {
+            return false;
+        }
+        let Some(up) = self.upstream.as_ref() else {
+            return false;
+        };
+        let Some(rows) = pages(up, "Items", false).await else {
+            return false;
+        };
+        let mut series = BTreeMap::new();
+        for row in rows.iter().filter(|v| v["Type"] == "Series") {
+            if let Some(tid) = tmdb(row)
+                && let Some(sid) = row["Id"].as_str()
+            {
+                series.insert(sid.to_owned(), tid);
+            }
+        }
+        let mut indexed = BTreeMap::<PathBuf, Option<u32>>::new();
+        for row in &rows {
+            let Some(path) = row["Path"].as_str().map(PathBuf::from) else {
+                continue;
+            };
+            match kind {
+                MediaType::Movie if row["Type"] == "Movie" && tmdb(row) == Some(id) => {
+                    indexed.insert(path, None);
+                }
+                MediaType::Tv
+                    if row["Type"] == "Episode"
+                        && row["SeriesId"]
+                            .as_str()
+                            .and_then(|s| series.get(s))
+                            .copied()
+                            == Some(id)
+                        && row["ParentIndexNumber"].as_u64() == Some(u64::from(sn)) =>
+                {
+                    let ep = row["IndexNumber"]
+                        .as_u64()
+                        .and_then(|n| u32::try_from(n).ok())
+                        .filter(|n| *n > 0);
+                    if ep.is_some() {
+                        indexed.insert(path, ep);
+                    }
+                }
+                _ => {}
+            }
+        }
+        files.iter().all(|file| match indexed.get(&file.path) {
+            Some(None) => kind == MediaType::Movie,
+            Some(Some(ep)) => {
+                kind == MediaType::Tv && file.episodes.first().is_some_and(|key| key.1 == *ep)
+            }
+            None => false,
+        })
+    }
     async fn scan(&self) -> Option<Inventory> {
         let up = self.upstream.as_ref()?;
         let roster = viewers(up).await?;
-        let files = scan_files(&self.roots, None, false).ok()?;
+        let mut files = scan_files(&self.roots, None, false).ok()?;
         let mut inv = Inventory {
             viewers: roster.clone(),
             ..Default::default()
@@ -389,6 +494,34 @@ impl ServerLibrary {
                     _ => return None,
                 }
                 let path = PathBuf::from(row["Path"].as_str()?);
+                if !files.contains_key(&path) && index == 0 {
+                    let legacy_key = if row["Type"] == "Movie" {
+                        tmdb(row).map(|id| (MediaType::Movie, id, 0))
+                    } else {
+                        let id = row["SeriesId"]
+                            .as_str()
+                            .and_then(|s| series.get(s))
+                            .copied();
+                        let sn = row["ParentIndexNumber"]
+                            .as_u64()
+                            .and_then(|n| u32::try_from(n).ok())
+                            .filter(|n| *n > 0);
+                        let ep = row["IndexNumber"]
+                            .as_u64()
+                            .and_then(|n| u32::try_from(n).ok())
+                            .filter(|n| *n > 0);
+                        match (id, sn, ep) {
+                            (Some(id), Some(sn), Some(_)) => Some((MediaType::Tv, id, sn)),
+                            _ => None,
+                        }
+                    };
+                    if let Some(key @ (kind, _, _)) = legacy_key
+                        && let Some(media) = verified_legacy(&self.roots, kind, &path)?
+                    {
+                        by_title.entry(key).or_default().push(media.clone());
+                        files.insert(path.clone(), (key, media));
+                    }
+                }
                 let Some(&((kind, id, sn), _)) = files.get(&path) else {
                     continue;
                 };
@@ -439,7 +572,9 @@ impl ServerLibrary {
             .filter_map(|&(k, id, _)| (k == MediaType::Tv).then_some(id))
             .collect();
         for id in shows {
-            let title = self.metadata.lookup(MediaType::Tv, id).await.ok()?;
+            let Ok(title) = self.metadata.lookup(MediaType::Tv, id).await else {
+                continue;
+            };
             let mut show = Show {
                 tmdb_id: id,
                 seasons: Default::default(),
@@ -453,11 +588,34 @@ impl ServerLibrary {
                 s.episodes.insert(ep, (at, here));
                 s.occupied |= here;
             }
-            inv.shows.push(show);
+            let fits = records
+                .iter()
+                .filter(|((k, tid, _), _)| *k == MediaType::Tv && *tid == id)
+                .all(|((_, _, sn), r)| {
+                    show.seasons
+                        .get(sn)
+                        .is_some_and(|s| r.episodes.iter().all(|e| s.episodes.contains_key(e)))
+                });
+            if fits {
+                inv.shows.push(show);
+            }
         }
         for item in playing(up).await? {
-            let key = ids.get(item["Id"].as_str()?)?;
-            records.get_mut(key)?.playing = true;
+            let id = item["Id"].as_str()?;
+            if let Some(key) = ids.get(id) {
+                records.get_mut(key)?.playing = true;
+            } else if let Some(tid) = tmdb(&item) {
+                let kind = if item["Type"] == "Movie" {
+                    MediaType::Movie
+                } else {
+                    MediaType::Tv
+                };
+                for (&(k, t, _), rec) in &mut records {
+                    if k == kind && t == tid {
+                        rec.playing = true;
+                    }
+                }
+            }
         }
         if viewers(up).await? != roster {
             return None;
@@ -479,19 +637,6 @@ impl ServerLibrary {
             let size = media.iter().try_fold(0u64, |n, file| {
                 n.checked_add(file.path.metadata().ok()?.len())
             })?;
-            let season = inv
-                .shows
-                .iter()
-                .find(|s| s.tmdb_id == id)
-                .and_then(|s| s.seasons.get(&sn));
-            if kind == MediaType::Tv
-                && !r
-                    .episodes
-                    .iter()
-                    .all(|e| season.is_some_and(|s| s.episodes.contains_key(e)))
-            {
-                return None;
-            }
             inv.items.push(RetentionItem {
                 media_type: kind,
                 tmdb_id: id,

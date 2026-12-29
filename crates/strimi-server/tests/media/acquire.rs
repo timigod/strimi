@@ -224,6 +224,8 @@ async fn complete_inventory_keep_and_refused_deletions() {
     assert_eq!(ada.post(REMOVE, title(7)).await.0, 403);
 }
 
+const VIDEO: &[u8] = include_bytes!("../../../strimi-acquire/tests/data/video.mkv");
+
 async fn transfers(root: &Path) -> (String, Arc<Mutex<Vec<String>>>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -232,7 +234,7 @@ async fn transfers(root: &Path) -> (String, Arc<Mutex<Vec<String>>>) {
     let log = calls.clone();
     let storage = root.join("done/job");
     fs::create_dir_all(&storage).unwrap();
-    fs::write(storage.join("River.S01E02.mkv"), "video").unwrap();
+    fs::write(storage.join("River.S01E02.mkv"), VIDEO).unwrap();
     let app=Router::new().fallback(move |uri:Uri|{
         let base=url.clone();
         let storage=storage.clone();
@@ -249,23 +251,24 @@ async fn transfers(root: &Path) -> (String, Arc<Mutex<Vec<String>>>) {
                     if ep==1 || !tor{
                         xml+=&format!("<item><title>River.S01E{ep:02}.1080p.WEB-DL.x264</title><guid>item{ep}</guid><enclosure url='{link}' length='1073741824'/><x:attr name='seeders' value='7'/><x:attr name='tmdbid' value='10'/></item>");
                     }
-                    xml+"</channel></rss>"
+                    (xml+"</channel></rss>").into_bytes()
                 }
                 "/api"=>match q["mode"].as_str(){
-                    "addurl"=>json!({"status":true,"nzo_ids":[q["name"].chars().last().unwrap().to_string()]}).to_string(),
-                    "queue" if !q.contains_key("name")=>json!({"queue":{"slots":[{"nzo_id":"1","status":"Paused","labels":["ENCRYPTED"]},{"nzo_id":"3","status":"Downloading","percentage":"50","timeleft":"00:04:00"}]}}).to_string(),
-                    "history"=>json!({"history":{"slots":[{"nzo_id":"2","status":"Completed","storage":storage}]}}).to_string(),
-                    _=>json!({"status":true}).to_string()
+                    "addurl"=>json!({"status":true,"nzo_ids":[q["name"].chars().last().unwrap().to_string()]}).to_string().into_bytes(),
+                    "queue" if !q.contains_key("name")=>json!({"queue":{"slots":[{"nzo_id":"1","status":"Paused","labels":["ENCRYPTED"]},{"nzo_id":"3","status":"Downloading","percentage":"50","timeleft":"00:04:00"}]}}).to_string().into_bytes(),
+                    "history"=>json!({"history":{"slots":[{"nzo_id":"2","status":"Completed","storage":storage}]}}).to_string().into_bytes(),
+                    _=>json!({"status":true}).to_string().into_bytes()
                 },
-                "/torrents/checkcached"=>ok(json!({(HASH):{"name":"River"}})),
-                "/torrents/createtorrent"=>ok(json!({"torrent_id":7})),
-                "/torrents/mylist"=>ok(json!([{"id":7,"download_finished":true,"download_present":true,"files":[{"id":9,"name":"River.S01E01.mkv","size":5}]}])),
-                "/torrents/requestdl"=>ok(json!(format!("{base}/video"))),
-                "/video"=>"video".into(),
-                "/sub/subtitles"=>json!({"data":[{"attributes":{"language":"en","moviehash_match":true,"files":[{"file_id":12,"file_name":"good.srt"}]}}]}).to_string(),
-                "/sub/download"=>json!({"link":format!("{base}/words")}).to_string(),
-                "/words"=>"1\n00:00:00,000 --> 00:00:03,000\nHello\n".into(),
-                _=>String::new()
+                "/torrents/checkcached"=>ok(json!({(HASH):{"name":"River"}})).into_bytes(),
+                "/torrents/createtorrent"=>ok(json!({"torrent_id":7})).into_bytes(),
+                "/torrents/controltorrent"=>ok(json!(null)).into_bytes(),
+                "/torrents/mylist"=>ok(json!([{"id":7,"download_finished":true,"download_present":true,"files":[{"id":9,"name":"River.S01E01.mkv","size":VIDEO.len()}]}])).into_bytes(),
+                "/torrents/requestdl"=>ok(json!(format!("{base}/video"))).into_bytes(),
+                "/video"=>VIDEO.to_vec(),
+                "/sub/subtitles"=>json!({"data":[{"attributes":{"language":"en","feature_details":{"parent_tmdb_id":10,"season_number":1,"episode_number":q.get("episode_number").and_then(|n|n.parse::<u32>().ok())},"moviehash_match":true,"files":[{"file_id":12,"file_name":"good.srt"}]}}]}).to_string().into_bytes(),
+                "/sub/download"=>json!({"link":format!("{base}/words")}).to_string().into_bytes(),
+                "/words"=>b"1\n00:00:00,000 --> 00:00:03,000\nHello\n".to_vec(),
+                _=>Vec::new()
             }
         }
     });
@@ -291,10 +294,46 @@ async fn encrypted_transfer_falls_back_imports_and_alerts_early() {
         .lock()
         .unwrap()
         .push(json!({"NowPlayingItem":{"Id":"other"}}));
+    let video = |ep| {
+        root.join(format!(
+            "tv/River (2020) [tmdbid-10]/Season 01/River (2020) [tmdbid-10] - S01E{ep:02}.mkv"
+        ))
+    };
+    let index_river = |eps: &[u32]| {
+        let mut rows = show("river", "River", 10, 1, 2);
+        rows.retain(|row| {
+            row["Type"] != "Episode"
+                || row["IndexNumber"]
+                    .as_u64()
+                    .is_some_and(|ep| eps.contains(&(ep as u32)))
+        });
+        for row in &mut rows {
+            if row["Type"] == "Episode"
+                && let Some(ep) = row["IndexNumber"].as_u64()
+            {
+                row["Path"] = json!(video(ep as u32));
+            }
+        }
+        world
+            .stand
+            .items
+            .lock()
+            .unwrap()
+            .retain(|row| row["Id"] != "river" && row["SeriesId"] != "river");
+        world.stand.add(rows);
+    };
     assert_eq!(ada.post(ASK, tv.clone()).await.0, 201);
     let r = tick(&owner).await;
     assert_eq!(r["failed"], 1, "{r}");
-    assert_eq!(r["imported"], 1);
+    // E02 is published via hardlink and awaits media server indexing before source retirement.
+    assert_eq!(r["imported"], 0, "{r}");
+    assert_eq!(
+        video(2).metadata().unwrap().ino(),
+        root.join("done/job/River.S01E02.mkv")
+            .metadata()
+            .unwrap()
+            .ino()
+    );
     let db = Connection::open(world.app.config.data_dir.join("acquire.db")).unwrap();
     assert_eq!(
         db.query_row("SELECT reason FROM acquire_blocklist", [], |r| r
@@ -304,22 +343,17 @@ async fn encrypted_transfer_falls_back_imports_and_alerts_early() {
     );
     assert_eq!(ada.post("/api/requests/cancel", tv.clone()).await.0, 409);
     world.stand.sessions.lock().unwrap().clear();
-    world.stand.add(show("river", "River", 10, 1, 2));
-    assert_eq!(tick(&owner).await["imported"], 1);
+    index_river(&[2]);
+    // Tick confirms E02 is indexed (retiring its staging link) and stages E01 via cloud fallback.
+    let r2 = tick(&owner).await;
+    assert_eq!(r2["imported"], 1, "{r2}");
+    assert!(!root.join("done/job/River.S01E02.mkv").exists());
+    // Next tick confirms E01 is indexed in the library and runs subtitle fetch.
+    index_river(&[1, 2]);
+    let r3 = tick(&owner).await;
+    assert_eq!(r3["imported"], 1, "{r3}");
     tick(&owner).await;
-    let video = |ep| {
-        root.join(format!(
-            "tv/River (2020) [tmdbid-10]/Season 01/River (2020) [tmdbid-10] - S01E{ep:02}.mkv"
-        ))
-    };
-    assert_eq!(
-        video(2).metadata().unwrap().ino(),
-        root.join("done/job/River.S01E02.mkv")
-            .metadata()
-            .unwrap()
-            .ino()
-    );
-    assert_eq!(fs::read(video(1)).unwrap(), b"video");
+    assert_eq!(fs::read(video(1)).unwrap(), VIDEO);
     assert!(
         fs::read_to_string(video(1).with_extension("en.srt"))
             .unwrap()
@@ -384,7 +418,7 @@ async fn encrypted_transfer_falls_back_imports_and_alerts_early() {
     assert!(!video(1).with_extension("nfo").exists());
     tick(&owner).await;
     assert!(!video(1).exists() && !video(2).exists());
-    assert!(root.join("done/job/River.S01E02.mkv").exists());
+    assert!(!root.join("done/job/River.S01E02.mkv").exists());
     assert_eq!(
         db.query_row("SELECT count(*) FROM acquire_seasons", [], |r| r
             .get::<_, i64>(0))
@@ -525,4 +559,61 @@ async fn maintenance_cli_requires_two_consents_and_complete_playback_data() {
     assert_eq!(run(&["retention", "--execute"]).await["freedBytes"], 4);
     assert!(!path.exists());
     assert_eq!(world.stand.calls_to("POST /jf/Library/Refresh").len(), 1);
+}
+
+#[tokio::test]
+async fn legacy_folders_join_retention_while_refusing_symlinks() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let legacy_movie_dir = root.join("movies/Angel Dust (1994)");
+    let legacy_tv_dir = root.join("tv/River/Season 01");
+    fs::create_dir_all(&legacy_movie_dir).unwrap();
+    fs::create_dir_all(&legacy_tv_dir).unwrap();
+    let movie_path = legacy_movie_dir.join("Angel Dust.mkv");
+    let ep_path = legacy_tv_dir.join("River - S01E01.mkv");
+    fs::write(&movie_path, b"film").unwrap();
+    fs::write(&ep_path, b"episode").unwrap();
+    let world =
+        make_world(json!({"roots":roots(root),"retention":{"low_pct":0.0,"high_pct":0.000001}}))
+            .await;
+    let [owner, _, _] = world.people().await;
+    let stand = &world.stand;
+    stand.answer("GET /jf/Users", 200, json!([{"Id":ADA},{"Id":BEN}]));
+    let mut movie = film("angel", "Angel Dust", 7, 1);
+    movie["DateCreated"] = json!("2020-01-01T00:00:00Z");
+    movie["Path"] = json!(movie_path);
+    movie["UserData"] = json!({"Played":false,"IsFavorite":false,"PlayCount":0,"PlaybackPositionTicks":0,"PlayedPercentage":0});
+    let mut tv = show("river", "River", 10, 1, 1);
+    for row in &mut tv {
+        row["DateCreated"] = json!("2021-01-01T00:00:00Z");
+        row["UserData"] = json!({"Played":false,"IsFavorite":false,"PlayCount":0,"PlaybackPositionTicks":0,"PlayedPercentage":0});
+        if row["Type"] == "Episode" {
+            row["Path"] = json!(ep_path);
+        }
+    }
+    let mut items = vec![movie];
+    items.extend(tv);
+    let total = items.len();
+    for user in [ADA, BEN] {
+        stand.answer(
+            &format!("GET /jf/Users/{user}/Items"),
+            200,
+            json!({"Items":items,"TotalRecordCount":total}),
+        );
+    }
+    let plan = owner.ok(PLAN).await;
+    assert_eq!(plan["complete"], true, "{plan}");
+    let ids: Vec<i64> = plan["evictions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|row| row["tmdbId"].as_i64())
+        .collect();
+    assert!(ids.contains(&7) && ids.contains(&10), "{plan}");
+
+    let outside = root.join("outside.mkv");
+    fs::write(&outside, b"outside").unwrap();
+    fs::remove_file(&movie_path).unwrap();
+    symlink(&outside, &movie_path).unwrap();
+    assert_eq!(owner.ok(PLAN).await["complete"], false);
 }
