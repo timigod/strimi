@@ -31,56 +31,53 @@ async fn an_admin_looks_after_the_friends_they_invited_and_nobody_else() {
     let owner_id = owner.id().await;
     let (mut bob, _) = world.join(&mut owner, "Bob").await;
     let bob_id = bob.id().await;
-    let (mut aleph, aleph_id) = admin(&world, &mut owner, "Aleph").await;
-    let (_, tade_id) = admin(&world, &mut owner, "tade").await;
-    assert_eq!(aleph.me().await["isAdmin"], true);
+    let (mut nora, nora_id) = admin(&world, &mut owner, "Nora").await;
+    let (_, owen_id) = admin(&world, &mut owner, "owen").await;
+    assert_eq!(nora.me().await["isAdmin"], true);
 
     // Friends see none of this.
     for path in ["friends", "invites", "activity", "health"] {
         let path = format!("/api/manage/{path}");
         assert_eq!(bob.get(&path).await.0, 403, "{path}");
         assert_eq!(world.browser().get(&path).await.0, 401, "{path}");
-        assert_eq!(aleph.get(&path).await.0, 200, "{path}");
+        assert_eq!(nora.get(&path).await.0, 200, "{path}");
     }
 
     let invites = "/api/manage/invites";
     for body in [json!({ "unlimited": true }), json!({ "isOwner": true })] {
-        assert_eq!(aleph.post(invites, body).await.0, 403);
+        assert_eq!(nora.post(invites, body).await.0, 403);
     }
-    let (_, own) = aleph.post(invites, json!({ "label": "Sam" })).await;
+    let (_, own) = nora.post(invites, json!({ "label": "Sam" })).await;
     let (_, owners) = owner
         .post(invites, json!({ "label": "Secret", "unlimited": true }))
         .await;
-    let (_, seen) = aleph.get(invites).await;
+    let (_, seen) = nora.get(invites).await;
     assert_eq!(seen["invites"].as_array().unwrap().len(), 1);
     assert_eq!(seen["invites"][0]["label"], "Sam");
     let (_, seen) = owner.get(invites).await;
     assert_eq!(seen["invites"].as_array().unwrap().len(), 2);
-    assert!(seen.to_string().contains("\"createdByName\":\"Aleph\""));
+    assert!(seen.to_string().contains("\"createdByName\":\"Nora\""));
     let cancel = |invite: &Value| format!("{invites}/{}/cancel", invite["hash"].as_str().unwrap());
-    assert_eq!(aleph.post(&cancel(&owners), json!({})).await.0, 403);
-    assert_eq!(aleph.post(&cancel(&own), json!({})).await.0, 200);
+    assert_eq!(nora.post(&cancel(&owners), json!({})).await.0, 403);
+    assert_eq!(nora.post(&cancel(&own), json!({})).await.0, 200);
 
     // Somebody of their own.
-    let (mut sam, mut sam_key) = world.join(&mut aleph, "Sam").await;
+    let (mut sam, mut sam_key) = world.join(&mut nora, "Sam").await;
     let sam_id = sam.id().await;
     let theirs = format!("/api/manage/friends/{sam_id}");
-    let row = friend(&mut aleph, &sam_id).await;
+    let row = friend(&mut nora, &sam_id).await;
     assert_eq!(
         (&row["invitedByName"], &row["canManage"]),
-        (&json!("Aleph"), &json!(true))
+        (&json!("Nora"), &json!(true))
     );
+    assert_eq!(nora.patch(&theirs, json!({ "name": "Sammy" })).await.0, 200);
     assert_eq!(
-        aleph.patch(&theirs, json!({ "name": "Sammy" })).await.0,
-        200
-    );
-    assert_eq!(
-        aleph.patch(&theirs, json!({ "deviceLimit": 3 })).await.0,
+        nora.patch(&theirs, json!({ "deviceLimit": 3 })).await.0,
         200
     );
     assert_eq!(sam.me().await["name"], "Sammy");
     for body in [json!({ "deviceLimit": null }), json!({ "isAdmin": true })] {
-        assert_eq!(aleph.patch(&theirs, body).await.0, 403);
+        assert_eq!(nora.patch(&theirs, body).await.0, 403);
     }
     // What the owner lifted, an admin cannot put back.
     assert_eq!(
@@ -88,7 +85,7 @@ async fn an_admin_looks_after_the_friends_they_invited_and_nobody_else() {
         200
     );
     assert_eq!(
-        aleph.patch(&theirs, json!({ "deviceLimit": 2 })).await.0,
+        nora.patch(&theirs, json!({ "deviceLimit": 2 })).await.0,
         403
     );
     assert_eq!(
@@ -106,32 +103,23 @@ async fn an_admin_looks_after_the_friends_they_invited_and_nobody_else() {
 
     let mut phone = world.browser();
     assert_eq!(phone.login(&mut sam_key).await.0, 200);
-    let (status, answer) = aleph.patch(&theirs, json!({ "deviceLimit": 1 })).await;
+    let (status, answer) = nora.patch(&theirs, json!({ "deviceLimit": 1 })).await;
     assert_eq!((status, code(&answer)), (409, "too_many_devices"));
-    let (_, devices) = aleph.get(&format!("{theirs}/devices")).await;
+    let (_, devices) = nora.get(&format!("{theirs}/devices")).await;
     assert_eq!(devices["devices"].as_array().unwrap().len(), 2);
     let device = format!("{theirs}/devices/web/{}", phone.session().await);
-    assert_eq!(aleph.delete(&device).await.0, 200);
+    assert_eq!(nora.delete(&device).await.0, 200);
     assert_eq!(phone.me().await, Value::Null);
 
     // Everybody else is out of reach, themselves included.
-    for id in [
-        &owner_id,
-        &bob_id,
-        &aleph_id,
-        &tade_id,
-        &"nobody".to_owned(),
-    ] {
+    for id in [&owner_id, &bob_id, &nora_id, &owen_id, &"nobody".to_owned()] {
         let path = format!("/api/manage/friends/{id}");
-        assert_eq!(aleph.patch(&path, json!({ "name": "Mine" })).await.0, 403);
-        assert_eq!(aleph.get(&format!("{path}/devices")).await.0, 403);
-        assert_eq!(aleph.delete(&format!("{path}/devices/web/x")).await.0, 403);
-        assert_eq!(
-            aleph.post(&format!("{path}/revoke"), json!({})).await.0,
-            403
-        );
+        assert_eq!(nora.patch(&path, json!({ "name": "Mine" })).await.0, 403);
+        assert_eq!(nora.get(&format!("{path}/devices")).await.0, 403);
+        assert_eq!(nora.delete(&format!("{path}/devices/web/x")).await.0, 403);
+        assert_eq!(nora.post(&format!("{path}/revoke"), json!({})).await.0, 403);
     }
-    assert_eq!(friend(&mut aleph, &bob_id).await["canManage"], false);
+    assert_eq!(friend(&mut nora, &bob_id).await["canManage"], false);
     assert_eq!(owner.get("/api/manage/friends/nobody/devices").await.0, 404);
 
     // The owner sees who came in from where.
@@ -151,7 +139,7 @@ async fn an_admin_looks_after_the_friends_they_invited_and_nobody_else() {
         .await;
     assert_eq!(older["events"][0], all["events"][1]);
 
-    let (status, answer) = aleph.post(&format!("{theirs}/revoke"), json!({})).await;
+    let (status, answer) = nora.post(&format!("{theirs}/revoke"), json!({})).await;
     assert_eq!((status, &answer["mediaAccount"]), (200, &json!("removed")));
     assert_eq!(sam.me().await, Value::Null);
 }
@@ -177,58 +165,58 @@ async fn an_admin_sees_the_sign_ins_of_their_own_friends_only() {
     let owner_id = owner.id().await;
     let (mut bob, _) = world.join(&mut owner, "Bob").await;
     let bob_id = bob.id().await;
-    let (mut aleph, aleph_id) = admin(&world, &mut owner, "Aleph").await;
+    let (mut nora, nora_id) = admin(&world, &mut owner, "Nora").await;
     // The owner's own way in is not always noted, and has to be for this.
     let came_in = "INSERT INTO access_events (user_id, user_name, at, event, ip, city)
          VALUES (?1, 'Timi', 1, 'sign_in', '203.0.113.9', 'Lagos')";
     world.db().execute(came_in, [&owner_id]).unwrap();
 
     // Nobody invited yet, so there is only themselves.
-    assert_eq!(seen_by(&mut aleph, "").await, [aleph_id.as_str()]);
+    assert_eq!(seen_by(&mut nora, "").await, [nora_id.as_str()]);
     for id in [&owner_id, &bob_id] {
         let nobody: [String; 0] = [];
         let query = format!("?userId={id}");
-        assert_eq!(seen_by(&mut aleph, &query).await, nobody);
+        assert_eq!(seen_by(&mut nora, &query).await, nobody);
     }
 
-    let (mut sam, _) = world.join(&mut aleph, "Sam").await;
+    let (mut sam, _) = world.join(&mut nora, "Sam").await;
     let sam_id = sam.id().await;
-    let mut theirs = [aleph_id.clone(), sam_id.clone()];
+    let mut theirs = [nora_id.clone(), sam_id.clone()];
     theirs.sort();
-    assert_eq!(seen_by(&mut aleph, "").await, theirs);
+    assert_eq!(seen_by(&mut nora, "").await, theirs);
     assert_eq!(
-        seen_by(&mut aleph, &format!("?userId={sam_id}")).await,
+        seen_by(&mut nora, &format!("?userId={sam_id}")).await,
         [sam_id.as_str()]
     );
-    let (_, answer) = aleph.get("/api/manage/activity").await;
+    let (_, answer) = nora.get("/api/manage/activity").await;
     assert!(!answer.to_string().contains("203.0.113.9"));
 
-    let mut all = [owner_id, bob_id, aleph_id.clone(), sam_id.clone()];
+    let mut all = [owner_id, bob_id, nora_id.clone(), sam_id.clone()];
     all.sort();
     assert_eq!(seen_by(&mut owner, "").await, all);
     // Once a friend runs things too, only the owner looks after them.
     let path = format!("/api/manage/friends/{sam_id}");
     assert_eq!(owner.patch(&path, json!({ "isAdmin": true })).await.0, 200);
-    assert_eq!(seen_by(&mut aleph, "").await, [aleph_id]);
+    assert_eq!(seen_by(&mut nora, "").await, [nora_id]);
 }
 
 #[tokio::test]
 async fn losing_the_admin_role_takes_open_invites_along() {
     let world = World::start().await;
     let mut owner = world.owner().await;
-    let (mut aleph, aleph_id) = admin(&world, &mut owner, "Aleph").await;
-    let (mut sam, _) = world.join(&mut aleph, "Sam").await;
+    let (mut nora, nora_id) = admin(&world, &mut owner, "Nora").await;
+    let (mut sam, _) = world.join(&mut nora, "Sam").await;
     let sam_id = sam.id().await;
-    let path = format!("/api/manage/friends/{aleph_id}");
+    let path = format!("/api/manage/friends/{nora_id}");
 
-    let (_, invite) = aleph.post("/api/manage/invites", json!({})).await;
+    let (_, invite) = nora.post("/api/manage/invites", json!({})).await;
     let invite = format!("/api/invites/{}", invite["token"].as_str().unwrap());
     assert_eq!(owner.patch(&path, json!({ "isAdmin": false })).await.0, 200);
     assert_eq!(sam.get(&invite).await.0, 410);
-    assert_eq!(aleph.get("/api/manage/friends").await.0, 403);
+    assert_eq!(nora.get("/api/manage/friends").await.0, 403);
 
     owner.patch(&path, json!({ "isAdmin": true })).await;
-    let (_, invite) = aleph.post("/api/manage/invites", json!({})).await;
+    let (_, invite) = nora.post("/api/manage/invites", json!({})).await;
     let invite = format!("/api/invites/{}", invite["token"].as_str().unwrap());
     assert_eq!(
         owner.post(&format!("{path}/revoke"), json!({})).await.0,
@@ -312,10 +300,10 @@ async fn an_account_strimi_did_not_make_is_left_alone() {
 async fn the_admin_door_opens_for_its_secret_and_for_the_owner() {
     let world = World::start().await;
     let mut owner = world.owner().await;
-    let (mut aleph, _) = admin(&world, &mut owner, "Aleph").await;
+    let (mut nora, _) = admin(&world, &mut owner, "Nora").await;
     let door = "/api/admin/friends";
     assert_eq!(owner.get(door).await.0, 200);
-    assert_eq!(aleph.get(door).await.0, 403);
+    assert_eq!(nora.get(door).await.0, 403);
     let mut page = world.browser();
     assert_eq!(page.get(door).await.0, 401);
     let right = [("x-strimi-admin-secret", ADMIN_SECRET)];

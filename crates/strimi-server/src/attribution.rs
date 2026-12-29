@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 
-/// `Aleph`, `Aleph, Tade`, or `Aleph + 2 others`. Only ever shown to the owner.
+/// `Nora`, `Nora, Owen`, or `Nora + 2 others`. Only ever shown to the owner.
 /// With `full` everybody is named, for the page of one title.
 pub fn format_added_by<S: AsRef<str>>(
     names: impl IntoIterator<Item = S>,
@@ -75,10 +75,10 @@ mod tests {
         for (names, full, expected) in [
             (&[][..], false, None),
             (&["", "  "], false, None),
-            (&["Aleph"], false, Some("Aleph")),
-            (&["Aleph", " aleph ", "Tade"], false, Some("Aleph, Tade")),
-            (&["Aleph", "Tade", "Ada"], false, Some("Aleph + 2 others")),
-            (&["Aleph", "Tade", "Ada"], true, Some("Aleph, Tade, Ada")),
+            (&["Nora"], false, Some("Nora")),
+            (&["Nora", " nora ", "Owen"], false, Some("Nora, Owen")),
+            (&["Nora", "Owen", "Ada"], false, Some("Nora + 2 others")),
+            (&["Nora", "Owen", "Ada"], true, Some("Nora, Owen, Ada")),
         ] {
             assert_eq!(format_added_by(names, full).as_deref(), expected);
         }
