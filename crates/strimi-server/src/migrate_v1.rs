@@ -55,6 +55,7 @@ struct Friend {
     joined_at: Option<i64>,
 }
 
+/// Every invite there ever was, since one that is spent has to close here too.
 struct Invite {
     hash: Vec<u8>,
     label: Option<String>,
@@ -62,6 +63,7 @@ struct Invite {
     is_owner: bool,
     unlimited: bool,
     expires_at: i64,
+    redeemed_at: Option<i64>,
 }
 
 struct Subscription {
@@ -176,10 +178,11 @@ impl Source {
             .collect::<rusqlite::Result<_>>()?;
         let invites: Vec<(String, Invite)> = db
             .prepare(
-                "SELECT hash, label, created_by, is_owner, unlimited, expires / 1000 FROM invites
-                 WHERE redeemed_at IS NULL AND expires / 1000 > ?1 ORDER BY rowid",
+                "SELECT hash, label, created_by, is_owner, unlimited, expires / 1000,
+                   redeemed_at / 1000
+                 FROM invites ORDER BY rowid",
             )?
-            .query_map([at], |row| {
+            .query_map([], |row| {
                 let invite = Invite {
                     hash: Vec::new(),
                     label: row.get(1)?,
@@ -187,18 +190,22 @@ impl Source {
                     is_owner: row.get(3)?,
                     unlimited: row.get(4)?,
                     expires_at: row.get(5)?,
+                    redeemed_at: row.get(6)?,
                 };
                 Ok((row.get(0)?, invite))
             })?
             .collect::<rusqlite::Result<_>>()?;
         let invites = invites
             .into_iter()
-            .map(|(hash, invite)| {
-                let hash = unhex(&hash)
-                    .filter(|hash| hash.len() == 32)
-                    .ok_or_else(|| failed("an invite in the source has no proper hash"))?;
-                Ok(Invite { hash, ..invite })
-            })
+            .filter_map(
+                |(hash, invite)| match unhex(&hash).filter(|hash| hash.len() == 32) {
+                    Some(hash) => Some(Ok(Invite { hash, ..invite })),
+                    None if invite.is_open(at) => {
+                        Some(Err(failed("an invite in the source has no proper hash")))
+                    }
+                    None => None,
+                },
+            )
             .collect::<Result<_>>()?;
         let subscriptions = db
             .prepare(
@@ -258,8 +265,13 @@ impl Source {
             }
         }
         for invite in &self.invites {
-            summary.migrated_invites += invite.save(db)?;
+            if invite.is_open(at) {
+                summary.migrated_invites += invite.save(db)?;
+            } else {
+                close_invite(db, &invite.hash, invite.redeemed_at, at)?;
+            }
         }
+        self.close_deleted_invites(db, at)?;
         if self.take_over_keys(db)? {
             for subscription in &self.subscriptions {
                 if people.contains(subscription.friend.as_str()) {
@@ -290,6 +302,21 @@ impl Source {
         }
         self.media.write(db, &people, &mut summary)?;
         Ok(summary)
+    }
+
+    /// Closes those that came over before and are not there at all any more.
+    fn close_deleted_invites(&self, db: &Connection, at: i64) -> Result<()> {
+        let there: HashSet<&[u8]> = self.invites.iter().map(|one| one.hash.as_slice()).collect();
+        let came_over: Vec<Vec<u8>> = db
+            .prepare("SELECT hash FROM invites WHERE migrated_from_v1 = 1")?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for hash in came_over {
+            if !there.contains(hash.as_slice()) {
+                close_invite(db, &hash, None, at)?;
+            }
+        }
+        Ok(())
     }
 
     /// Browsers only take alerts signed with the keys they subscribed under.
@@ -483,14 +510,30 @@ fn rename_user(db: &Connection, from: &str, to: &str) -> Result<()> {
     Ok(())
 }
 
+/// What happened to an invite here already is left as it is.
+fn close_invite(db: &Connection, hash: &[u8], redeemed_at: Option<i64>, at: i64) -> Result<()> {
+    db.execute(
+        "UPDATE invites SET redeemed_at = ?2, cancelled_at = CASE WHEN ?2 IS NULL THEN ?3 END
+         WHERE hash = ?1 AND redeemed_at IS NULL AND cancelled_at IS NULL",
+        params![hash, redeemed_at, at],
+    )?;
+    Ok(())
+}
+
 impl Invite {
+    fn is_open(&self, at: i64) -> bool {
+        self.redeemed_at.is_none() && self.expires_at > at
+    }
+
     fn save(&self, db: &Connection) -> Result<usize> {
         Ok(db.execute(
-            "INSERT INTO invites (hash, label, created_by, is_owner, unlimited, expires_at)
-             VALUES (?1, ?2, (SELECT id FROM users WHERE id = ?3), ?4, ?5, ?6)
+            "INSERT INTO invites (hash, label, created_by, is_owner, unlimited, expires_at,
+               migrated_from_v1)
+             VALUES (?1, ?2, (SELECT id FROM users WHERE id = ?3), ?4, ?5, ?6, 1)
              ON CONFLICT (hash) DO UPDATE SET label = excluded.label,
                created_by = excluded.created_by, is_owner = excluded.is_owner,
-               unlimited = excluded.unlimited, expires_at = excluded.expires_at
+               unlimited = excluded.unlimited, expires_at = excluded.expires_at,
+               migrated_from_v1 = 1
              WHERE redeemed_at IS NULL AND cancelled_at IS NULL",
             params![
                 self.hash,

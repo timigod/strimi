@@ -535,3 +535,96 @@ async fn an_owner_from_before_has_no_limit_here() {
     };
     assert_eq!((limit("Timi"), limit("Ada")), (None, Some(5)));
 }
+
+#[tokio::test]
+async fn an_invite_that_is_spent_over_there_closes_here_too() {
+    let old_dir = tempfile::tempdir().unwrap();
+    let source = old_dir.path().join("strimi.db");
+    let mut old = write_old(&source);
+    let v1 = Connection::open(&source).unwrap();
+    let day = 86_400_000;
+    let expires = now_ms() + day;
+    for (token, expires) in [
+        ("redeemed", expires),
+        ("deleted", expires),
+        ("used-here", expires),
+        ("cut-short", expires),
+        ("kept", expires),
+    ] {
+        v1.execute(
+            "INSERT INTO invites (hash, label, expires) VALUES (?1, ?2, ?3)",
+            params![hex(&sha256(token.as_bytes())), token, expires],
+        )
+        .unwrap();
+    }
+    // Old ones with a strange hash were never a reason to stop.
+    v1.execute(
+        "INSERT INTO invites (hash, expires, redeemed_at) VALUES ('odd', 1, 1)",
+        [],
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let data = config(&dir).data_dir;
+    assert_eq!(migrate(&source, &data, &[])["migratedInvites"], 6);
+
+    let world = World::open(dir, |_| {}).await;
+    let mut owner = world.browser();
+    assert_eq!(owner.login(&mut old.owner).await.0, 200);
+    let (status, made) = owner
+        .post("/api/manage/invites", json!({ "label": "Made here" }))
+        .await;
+    assert_eq!(status, 201);
+    let mut joined = world.browser();
+    let token = json!({ "token": "used-here" });
+    let (status, _) = joined
+        .register(&token, "Newcomer", &mut Authenticator::new())
+        .await;
+    assert_eq!(status, 200);
+    let row = |label: &str| {
+        world.one::<String>(&format!(
+            "SELECT COALESCE(redeemed_at, '-') || '/' || (cancelled_at IS NOT NULL)
+             FROM invites WHERE label = '{label}'"
+        ))
+    };
+    let used_here = row("used-here");
+
+    let change = |sql: &str, token: &str| {
+        let hash = hex(&sha256(token.as_bytes()));
+        assert_eq!(v1.execute(sql, [hash]).unwrap(), 1);
+    };
+    change(
+        "UPDATE invites SET redeemed_at = 1760000000123 WHERE hash = ?1",
+        "redeemed",
+    );
+    change("DELETE FROM invites WHERE hash = ?1", "deleted");
+    change("DELETE FROM invites WHERE hash = ?1", "used-here");
+    change(
+        "UPDATE invites SET expires = 1000 WHERE hash = ?1",
+        "cut-short",
+    );
+    let before = [row("redeemed"), row("deleted"), row("cut-short")];
+    assert_eq!(before, ["-/0", "-/0", "-/0"]);
+    migrate(&source, &data, &["--dry-run"]);
+    assert_eq!([row("redeemed"), row("deleted"), row("cut-short")], before);
+    for _ in 0..2 {
+        migrate(&source, &data, &[]);
+        let mut visitor = world.browser();
+        for token in ["redeemed", "deleted", "cut-short"] {
+            let page = visitor.get(&format!("/api/invites/{token}")).await;
+            assert_eq!(page.0, 410, "{token}: {}", page.1);
+            let body = json!({ "token": token, "name": "Late" });
+            let options = "/api/passkeys/register/options";
+            assert_eq!(visitor.post(options, body).await.0, 410, "{token}");
+        }
+        assert_eq!(row("redeemed"), "1760000000/0");
+        assert_eq!(
+            (row("deleted"), row("cut-short")),
+            ("-/1".into(), "-/1".into())
+        );
+        assert_eq!(row("used-here"), used_here, "what happened here stands");
+        for token in ["kept", "open", made["token"].as_str().unwrap()] {
+            let path = format!("/api/invites/{token}");
+            assert_eq!(visitor.get(&path).await.0, 200, "{token}");
+        }
+    }
+}

@@ -156,8 +156,9 @@ it here too, or the app sign-ins they made have to be made again.
 
 Keep the same host name, or the old passkeys will not work. It can be run again, but
 do that before people use the new one: names, limits and roles are taken from the old
-database each time. Somebody who lost their place there after an earlier run has to
-be revoked here as well.
+database each time. Invites that were used or deleted there since an earlier run close
+here too. Somebody who lost their place there after an earlier run has to be revoked
+here as well.
 
 ### Hand somebody over from another program
 
