@@ -800,7 +800,7 @@ async fn a_film_that_waited_out_an_outage_can_be_sent_by_hand() {
     .await;
     // The other tries, without the hours between them.
     world.run("UPDATE diary_syncs SET attempts = 7, next_attempt_at = 0");
-    world.app.finishes.notify_one();
+    world.app.finishes.notify_waiters();
     until(&world, "SELECT remote_status = 'failed' FROM diary_entries").await;
     assert_eq!(world.one::<i64>(WAITING), 0);
     let entry = ada.ok("/api/diary").await["entries"][0].clone();
