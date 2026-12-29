@@ -100,7 +100,9 @@ export async function startMediaServer({ port = 0 } = {}) {
   /** `slowFor` is the one viewer whose encodings take eleven seconds to begin. `hostile` answers every request for media the way a page would be sent. */
   const settings = { segmentDelayMs: 0, slowFor: undefined, hostile: false, broken: false }
 
-  const server = http.createServer(async (request, response) => {
+  // Let the client's idle pool retire sockets first. Otherwise a new request
+  // can land just as the fixture closes a connection between browser walks.
+  const server = http.createServer({ keepAliveTimeout: 120_000 }, async (request, response) => {
     const url = new URL(request.url, 'http://media')
     const seen = { at: performance.now(), method: request.method, raw: request.url, url, cookie: request.headers.cookie, range: request.headers.range, headerNames: Object.keys(request.headers).sort(), status: 0 }
     requests.push(seen)

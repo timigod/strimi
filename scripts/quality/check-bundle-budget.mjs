@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-/** Weighs what a first visit downloads, and checks that the player waits. */
+/** Weighs every first-visit resource and checks that the player waits. */
+import { parse } from 'parse5'
 import fs from 'node:fs'
 import path from 'node:path'
 import { gzipSync } from 'node:zlib'
@@ -10,13 +11,24 @@ export const SHELL_BUDGET = 25 * 1024
 export function measureBundle() {
   const size = (file) => gzipSync(fs.readFileSync(path.join(DIST, file)), { level: 9 }).length
   const html = fs.readFileSync(path.join(DIST, 'index.html'), 'utf8')
-  const linked = [...html.matchAll(/(?:src|href)="\/([^"]+\.(?:js|css))"/g)].map((match) => match[1])
-  // Follow static imports too: they download with the page.
-  const eager = new Set(linked)
+  const graph = JSON.parse(fs.readFileSync(path.join(DIST, 'bundle-modules.json'), 'utf8'))
+  const eager = new Set()
+  const visit = (node) => {
+    const attr = Object.fromEntries((node.attrs ?? []).map(({ name, value }) => [name, value]))
+    const link = node.tagName === 'link' && attr.rel?.toLowerCase().split(/\s+/).some((rel) =>
+      ['stylesheet', 'modulepreload', 'preload'].includes(rel))
+    const address = link ? attr.href : node.tagName === 'script' && attr.src
+    if (address) {
+      const url = new URL(address, 'https://strimi.invalid/')
+      if (url.origin !== 'https://strimi.invalid') throw new Error('External resource in the shell')
+      eager.add(decodeURIComponent(url.pathname.slice(1)))
+    }
+    node.childNodes?.forEach(visit)
+  }
+  visit(parse(html))
   for (const file of eager) {
-    if (!file.endsWith('.js')) continue
-    const code = fs.readFileSync(path.join(DIST, file), 'utf8')
-    for (const match of code.matchAll(/(?:from|import)\s*"\.\/([^"]+\.js)"/g)) eager.add(`assets/${match[1]}`)
+    if (graph[file]?.player) throw new Error('The player loads with the shell in ' + file)
+    for (const dependency of graph[file]?.imports ?? []) eager.add(dependency)
   }
   const shell = Object.fromEntries(['index.html', ...eager].map((file) => [file, size(file)]))
   const lazy = Object.fromEntries(fs.readdirSync(path.join(DIST, 'assets'))
@@ -30,11 +42,6 @@ if (process.argv[1] === import.meta.filename) {
   const kib = (bytes) => `${(bytes / 1024).toFixed(2)} KiB`
   for (const [file, bytes] of Object.entries(shell)) console.log(`  shell  ${kib(bytes).padStart(11)}  ${file}`)
   for (const [file, bytes] of Object.entries(lazy)) console.log(`  later  ${kib(bytes).padStart(11)}  ${file}`)
-  const eagerPlayer = Object.keys(shell).filter((file) => /hls|styled|playback|controls|ass-|font-names/.test(file))
-  if (eagerPlayer.length > 0) {
-    console.error(`The player loads with the shell: ${eagerPlayer.join(', ')}`)
-    process.exit(1)
-  }
   if (total > SHELL_BUDGET) {
     console.error(`The shell is ${kib(total)} gzipped. The budget is ${kib(SHELL_BUDGET)}.`)
     process.exit(1)

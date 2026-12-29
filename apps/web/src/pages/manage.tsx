@@ -5,7 +5,7 @@ import { call } from '../api.ts'
 import { back, query, setSearch } from '../router.ts'
 import { user } from '../store.ts'
 import { Empty, Failed, Tabs, Waiting } from '../ui/cards.tsx'
-import { attempt, today, useApi } from '../ui/data.ts'
+import { attempt, refreshDevices, today, useApi } from '../ui/data.ts'
 import { DeviceLine, seconds } from '../ui/devices.tsx'
 import type { Device } from '../ui/devices.tsx'
 import { Dialog } from '../ui/dialog.tsx'
@@ -44,7 +44,7 @@ export default function Manage(): JSX.Element {
   return (
     <div class="page narrow">
       <h1>Friends</h1>
-      <Show when={user()?.isOwner || user()?.isAdmin} fallback={<div class="empty"><p>Only the owner can open this.</p><button class="button" type="button" onClick={back}>Back</button></div>}>
+      <Show when={user()?.isOwner || user()?.isAdmin} fallback={<div class="empty"><p>Only the owner or an admin can open this.</p><button class="button" type="button" onClick={back}>Back</button></div>}>
         <Tabs label="What to show" tabs={VIEWS} value={view()} onChange={(next) => setSearch(next === 'people' ? '' : `?tab=${next}`)} />
         <Show when={view() === 'people'} fallback={<SignIns />}><People /></Show>
       </Show>
@@ -192,7 +192,7 @@ function Person(props: { friend: Friend; refresh: () => Promise<void>; close: ()
   }
   const signOut = async (device: Device): Promise<void> => {
     if (await attempt(() => call('DELETE', `/manage/friends/${props.friend.id}/devices/${device.kind}/${encodeURIComponent(device.id)}`))) toast(`${device.name} is signed out`)
-    await devices.refresh()
+    refreshDevices()
   }
   const revoke = async (): Promise<void> => {
     setBusy(true)
@@ -266,7 +266,7 @@ function SignIns(): JSX.Element {
   const [older, setOlder] = createSignal<SignIn[]>([])
   const [ended, setEnded] = createSignal(false)
   const [busy, setBusy] = createSignal(false)
-  const events = () => [...(newest.value?.events ?? []), ...older()]
+  const events = () => [...new Map([...(newest.value?.events ?? []), ...older()].map((event) => [event.id, event])).values()]
   const days = createMemo(() => {
     const found = new Map<string, SignIn[]>()
     for (const event of events()) found.set(dayOf(event.at), [...(found.get(dayOf(event.at)) ?? []), event])

@@ -14,8 +14,7 @@ import { SubtitleControls, SubtitleStage } from '../ui/subtitles.tsx'
 import { toast } from '../ui/toasts.tsx'
 
 const THEMES = [['dark', 'Dark'], ['light', 'Light'], ['system', 'Match device']] as const satisfies [Theme, string][]
-const MODES = [['all', 'All'], ['mine', 'Mine'], ['off', 'Off']] as const satisfies [User['alertMode'], string][]
-const MEANS = { all: 'New films and shows, and anything you asked for.', mine: 'Only what you asked for.', off: '' }
+const MODES = [['mine', 'Mine'], ['off', 'Off']] as const satisfies [User['alertMode'], string][]
 const SAMPLE: Cue[] = [
   { startMs: 0, endMs: 1, lines: [[{ text: 'The harbour is quiet tonight.', italic: false, bold: false }]] },
 ]
@@ -39,7 +38,7 @@ export default function Settings(): JSX.Element {
   }
   return (
     <>
-      <Segments legend="Appearance" name="theme" options={THEMES} value={preferences.theme} onChange={(theme) => changePreferences((draft) => ({ ...draft, theme }))} />
+      <Segments legend="Appearance" name="theme" options={THEMES} value={preferences().theme} onChange={(theme) => changePreferences((draft) => ({ ...draft, theme }))} />
       <Show when={capabilities()?.push.available}><Alerts /></Show>
       <section class="section" aria-label="Subtitles">
         <h2>Subtitles</h2>
@@ -72,13 +71,14 @@ function Alerts(): JSX.Element {
   const [busy, setBusy] = createSignal(false)
   const [blocked, setBlocked] = createSignal(false)
   onMount(() => void alertsAreOn().then(setHere, () => undefined))
-  const mode = () => user()?.alertMode ?? 'mine'
+  const mode = () => user()?.alertMode === 'off' ? 'off' : 'mine'
   const choose = async (next: User['alertMode']): Promise<void> => {
     const me = user()
     if (!me) return
     const before = me.alertMode
     setUser({ ...me, alertMode: next })
-    if (!(await attempt(() => call('PATCH', '/me/alerts', { mode: next })))) setUser({ ...me, alertMode: before })
+    const saved = await attempt(async () => (await call('PATCH', '/me/alerts', { mode: next }), true))
+    if (!saved && user()?.id === me.id && mode() === next) setUser({ ...me, alertMode: before })
   }
   const flip = async (box: HTMLInputElement): Promise<void> => {
     setBusy(true)
@@ -98,8 +98,7 @@ function Alerts(): JSX.Element {
   }
   return (
     <section class="section" aria-label="Alerts">
-      <Segments legend="Alerts" name="alerts" options={MODES} value={mode()} onChange={(next) => void choose(next)} />
-      <Show when={MEANS[mode()]}>{(words) => <p class="small dim">{words()}</p>}</Show>
+      <Segments legend="Alerts for titles you asked for" name="alerts" options={MODES} value={mode()} onChange={(next) => void choose(next)} />
       <Show when={mode() !== 'off'}>
         <Show when={canGetAlerts() && !needsHomeScreen()} fallback={<p class="small dim">{needsHomeScreen() ? 'To get alerts on this device, add Strimi to your Home Screen and open it from there.' : 'This browser cannot show alerts.'}</p>}>
           <label class="switch"><span>Alerts on this device</span><input type="checkbox" checked={here()} disabled={busy()} onChange={(event) => void flip(event.currentTarget)} /></label>

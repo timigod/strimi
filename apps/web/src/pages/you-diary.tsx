@@ -1,10 +1,10 @@
-import { dayWords } from '@strimi/core/wording'
+import { dayWords, monthWords } from '@strimi/core/wording'
 import { createMemo, createSignal, For, Show } from 'solid-js'
 import type { JSX } from 'solid-js'
 import { call } from '../api.ts'
 import { capabilities } from '../store.ts'
 import { Art, Empty, Failed, Waiting } from '../ui/cards.tsx'
-import { afterWatching, attempt, every, today, useApi } from '../ui/data.ts'
+import { attempt, refreshTitles, every, today, useApi } from '../ui/data.ts'
 import type { Answer } from '../ui/data.ts'
 import { Dialog } from '../ui/dialog.tsx'
 import type { DialogHandle } from '../ui/dialog.tsx'
@@ -36,8 +36,7 @@ export default function DiaryView(): JSX.Element {
     }
     return [...found]
   })
-  const monthName = (month: string): string => dayWords(`${month}-01`, '0001-01-01').slice(2)
-  afterWatching(refresh)
+  const monthName = (month: string): string => monthWords(month, today().slice(0, 7))
   // While the server is still sending a film to Letterboxd, keep checking until it settles.
   every(1_000, refresh, () => hasLetterboxd() && entries().some((entry) => entry.remoteStatus === 'pending'))
   return (
@@ -49,7 +48,7 @@ export default function DiaryView(): JSX.Element {
               <section class="diary-month" aria-label={monthName(month)}>
                 <h2>{monthName(month)}</h2>
                 <ol>
-                  <For each={inMonth}>{(entry) => <li><Line entry={entry} open={() => editor.open(entry)} /><NotSent entry={entry} onAnswer={refresh} /></li>}</For>
+                  <For each={inMonth}>{(entry) => <li><Line entry={entry} open={() => editor.open(entry)} /><NotSent entry={entry} onAnswer={refreshTitles} /></li>}</For>
                 </ol>
               </section>
             )}
@@ -58,11 +57,11 @@ export default function DiaryView(): JSX.Element {
         </Show>
       </Show>
       <Show when={hasLetterboxd()}>
-        <Show when={diary.value?.leftBehind.length}><StillThere entries={diary.value?.leftBehind ?? []} refresh={refresh} /></Show>
+        <Show when={diary.value?.leftBehind.length}><StillThere entries={diary.value?.leftBehind ?? []} /></Show>
         <Letterboxd link={link} refresh={refresh} />
       </Show>
-      <Files hasAny={entries().length > 0} refresh={refresh} />
-      <EntryEditor ref={(handle) => (editor = handle)} onSaved={() => void refresh()} />
+      <Files hasAny={entries().length > 0} />
+      <EntryEditor ref={(handle) => (editor = handle)} onSaved={refreshTitles} />
     </>
   )
 }
@@ -86,12 +85,12 @@ function Line(props: { entry: Entry; open: () => void }): JSX.Element {
 }
 
 /** Films taken out here that are in the other diary still. */
-function StillThere(props: { entries: Entry[]; refresh: () => Promise<void> }): JSX.Element {
+function StillThere(props: { entries: Entry[] }): JSX.Element {
   const [busy, setBusy] = createSignal(false)
   const again = async ({ id, title }: Entry): Promise<void> => {
     setBusy(true)
     const answer = await attempt(() => call<TakenOut>('POST', '/letterboxd/undo', { entryId: id }))
-    await props.refresh()
+    refreshTitles()
     setBusy(false)
     if (answer) toast(answer.ok ? `${title} is off Letterboxd` : String(answer.message))
   }
@@ -182,7 +181,7 @@ interface Imported {
   left: number
 }
 
-function Files(props: { hasAny: boolean; refresh: () => Promise<void> }): JSX.Element {
+function Files(props: { hasAny: boolean }): JSX.Element {
   let result!: DialogHandle
   const [busy, setBusy] = createSignal(false)
   const [came, setCame] = createSignal<Imported>()
@@ -196,7 +195,7 @@ function Files(props: { hasAny: boolean; refresh: () => Promise<void> }): JSX.El
     if (!answer) return
     setCame(answer)
     result.open()
-    await props.refresh()
+    refreshTitles()
   }
   const films = (count: number): string => `${count} film${count === 1 ? '' : 's'}`
   return (

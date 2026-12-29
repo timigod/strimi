@@ -25,10 +25,10 @@ const COMING: Record<Phase, string | undefined> = {
 
 const counted = (count: number, one: string): string => `${count} ${one}${count === 1 ? '' : 's'}`
 
-/** One episode is enough to start, so a show says how many there are. */
+/** Only count episodes when the show is known to be incomplete. */
 export function availability(title: Standing): string | undefined {
   if (!title.inLibrary) return title.requestStatus ? COMING[title.requestStatus] : undefined
-  if (title.readyEpisodes && title.partial !== false) return `Ready · ${counted(title.readyEpisodes, 'ep')}`
+  if (title.readyEpisodes && title.partial === true) return `Ready · ${counted(title.readyEpisodes, 'ep')}`
   return 'Ready'
 }
 
@@ -46,6 +46,13 @@ export const boldParts = (text: string): { text: string; bold: boolean }[] =>
   text.split('**').map((part, index) => ({ text: part, bold: index % 2 === 1 })).filter((part) => part.text !== '')
 
 const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December']
+export function monthWords(month: string, todayMonth: string): string {
+  if (!isDay(`${month}-01`)) return month
+  const [year, number] = month.split('-') as [string, string]
+  const name = MONTHS[Number(number) - 1] as string
+  return year === todayMonth.slice(0, 4) ? name : `${name} ${year}`
+}
+
 const DAY_MS = 86_400_000
 const dayNumber = (day: string): number => Math.round(Date.parse(day.slice(0, 10)) / DAY_MS)
 /** A day that is not in the calendar turns into another one, or into none. */

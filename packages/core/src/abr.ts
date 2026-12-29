@@ -58,6 +58,7 @@ interface Stall {
 
 export interface AbrState {
   readonly engine: Engine
+  readonly device: DeviceClass
   readonly quality: Quality
   /** Undefined only for `best`, the original file. */
   readonly bitrate: Bitrate | undefined
@@ -99,6 +100,7 @@ export function startAbr(options: {
   const { engine, device, quality, now, hintBitsPerSecond } = options
   return {
     engine,
+    device,
     quality,
     bitrate: { auto: startBitrate(device, hintBitsPerSecond), best: undefined, 'save-data': ABR.saveDataCap }[quality],
     stalls: [],
@@ -184,7 +186,7 @@ function stepUp(state: AbrState, current: Bitrate, now: number): Bitrate | undef
   if (now - state.calmSince < ABR.recoveryMs[state.engine]) return undefined
   // Where the network can be measured, a calm minute is not enough evidence.
   const fits = (bitrate: Bitrate): boolean =>
-    state.engine === 'native' || (state.lastThroughput ?? 0) >= bitrate * ABR.headroom
+    state.engine === 'native' ? bitrate <= ABR.startCap[state.device] : (state.lastThroughput ?? 0) >= bitrate * ABR.headroom
   const allowed = (bitrate: Bitrate): boolean => state.quality === 'auto' || bitrate <= ABR.saveDataCap
   return BITRATES.findLast((bitrate) => bitrate > current && allowed(bitrate) && fits(bitrate))
 }

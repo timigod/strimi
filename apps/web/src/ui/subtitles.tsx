@@ -12,8 +12,8 @@ export function SubtitleStage(props: { cues: readonly Cue[]; height: number; pla
   return (
     <div
       class={`subtitle-stage ${props.place}`}
-      data-backdrop={preferences.subtitles.backdrop}
-      style={subtitleVariables(preferences.subtitles, props.height)}
+      data-backdrop={preferences().subtitles.backdrop}
+      style={subtitleVariables(preferences().subtitles, props.height)}
     >
       <For each={props.cues}>
         {(cue) => (
@@ -41,12 +41,12 @@ export function SubtitleControls(props: { name: string }): JSX.Element {
     changePreferences((draft) => ({ ...draft, subtitles: { ...draft.subtitles, ...part } }))
   return (
     <>
-      <Segments legend="Size" name={`${props.name}-size`} options={SIZES} value={preferences.subtitles.size} onChange={(size) => change({ size })} />
-      <Segments half legend="Weight" name={`${props.name}-weight`} options={WEIGHTS} value={preferences.subtitles.weight} onChange={(weight) => change({ weight })} />
-      <Segments half legend="Behind the words" name={`${props.name}-backdrop`} options={BACKDROPS} value={preferences.subtitles.backdrop} onChange={(backdrop) => change({ backdrop })} />
+      <Segments legend="Size" name={`${props.name}-size`} options={SIZES} value={preferences().subtitles.size} onChange={(size) => change({ size })} />
+      <Segments half legend="Weight" name={`${props.name}-weight`} options={WEIGHTS} value={preferences().subtitles.weight} onChange={(weight) => change({ weight })} />
+      <Segments half legend="Behind the words" name={`${props.name}-backdrop`} options={BACKDROPS} value={preferences().subtitles.backdrop} onChange={(backdrop) => change({ backdrop })} />
       <label class="field">
         <span>Height</span>
-        <input class="range" type="range" min="0" max={MAX_LIFT} value={preferences.subtitles.lift} onInput={(event) => change({ lift: event.currentTarget.valueAsNumber })} />
+        <input class="range" type="range" min="0" max={MAX_LIFT} value={preferences().subtitles.lift} onInput={(event) => change({ lift: event.currentTarget.valueAsNumber })} />
       </label>
     </>
   )

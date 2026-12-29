@@ -3,6 +3,7 @@ import type { Route, Tab } from '@strimi/core/routes'
 import { safePath } from '@strimi/core/way-out'
 import type { WayOut } from '@strimi/core/way-out'
 import { batch, createSignal } from 'solid-js'
+import { toast } from './ui/toasts.tsx'
 import { nameTitle } from './store.ts'
 
 const HOME: Route = { page: 'home' }
@@ -38,6 +39,7 @@ function follow(): void {
     }
     setWatching(watchedAt(location.pathname))
   })
+  if (!watching()) openedHere = false
 }
 addEventListener('popstate', () => {
   leftBehind = pathTo(route())
@@ -61,9 +63,15 @@ export function land(path: string): void {
 // An alert that was tapped while Strimi was open.
 navigator.serviceWorker?.addEventListener('message', ({ data }: MessageEvent<{ open?: string }>) => {
   if (!data?.open) return
-  const { pathname, search } = new URL(data.open)
-  history.pushState({ depth: depth() + 1 }, '', pathname + search)
-  follow()
+  const { pathname, search, origin } = new URL(data.open, location.origin)
+  if (origin !== location.origin || !routeAt(pathname)) return
+  const open = (): void => {
+    if (watching()) showPage()
+    history.pushState({ depth: depth() + 1 }, '', pathname + search)
+    follow()
+  }
+  if (watching()) toast('Ready to watch', { label: 'Open', run: open })
+  else open()
 })
 
 /** Changes what a page shows without another step for Back to undo. */
@@ -83,6 +91,12 @@ export function watch(itemId: string, name?: string): void {
   if (name) nameTitle(itemId, name)
   openedHere = true
   history.pushState(null, '', `/app/watch/${itemId}`)
+  follow()
+}
+
+/** Continue on the same player history entry, keeping its original way back. */
+export function showWatching(itemId: string): void {
+  history.replaceState(history.state, '', `/app/watch/${itemId}${location.search}`)
   follow()
 }
 

@@ -1,14 +1,15 @@
 import { describe, expect, it } from 'vitest'
-import { agoWords, availability, boldParts, dayWords, eventWords, lengthOf, roomLeft, timeLeft } from '../src/wording.ts'
+import { agoWords, availability, boldParts, dayWords, monthWords, eventWords, lengthOf, roomLeft, timeLeft } from '../src/wording.ts'
 import type { Phase } from '../src/wording.ts'
 
 describe('how ready a title is', () => {
   it('says how many episodes there are to start with', () => {
-    expect(availability({ inLibrary: true, readyEpisodes: 1 })).toBe('Ready · 1 ep')
+    expect(availability({ inLibrary: true, readyEpisodes: 1, partial: true })).toBe('Ready · 1 ep')
     expect(availability({ inLibrary: true, readyEpisodes: 2, partial: true })).toBe('Ready · 2 eps')
+    expect(availability({ inLibrary: true, readyEpisodes: 8 })).toBe('Ready')
     expect(availability({ inLibrary: true, readyEpisodes: 8, partial: false })).toBe('Ready')
     expect(availability({ inLibrary: true, readyEpisodes: null, requestStatus: 'downloading' })).toBe('Ready')
-    expect(availability({ inLibrary: true, readyEpisodes: 0 })).toBe('Ready')
+    expect(availability({ inLibrary: true, readyEpisodes: 0, partial: true })).toBe('Ready')
   })
   it.each<[Phase, string]>([
     ['upcoming', 'Not out yet'], ['searching', 'Getting it'], ['downloading', 'Getting it'], ['importing', 'Adding to the library'], ['stuck', 'Getting it'],
@@ -54,6 +55,13 @@ describe('days', () => {
     ['2026-12-3', '2026-12-3'], ['2026-12-281', '2026-12-281'], ['On 2026-12-28', 'On 2026-12-28'], ['2026-12-28 or so', '2026-12-28 or so'],
   ])('%j from another site is said as %j', (text, words) => {
     expect(dayWords(text, '2026-12-29')).toBe(words)
+  })
+  it('labels diary months without inventing dates', () => {
+    expect(monthWords('2026-12', '2026-01')).toBe('December')
+    expect(monthWords('2025-01', '2026-12')).toBe('January 2025')
+    expect(monthWords('2026/12', '2026-12')).toBe('2026/12')
+    expect(monthWords('2026-13', '2026-12')).toBe('2026-13')
+    expect(availability({ inLibrary: true, readyEpisodes: 62 })).toBe('Ready')
   })
   it('are named by month', () => {
     const months = Array.from({ length: 12 }, (_, index) => dayWords(`2024-${String(index + 1).padStart(2, '0')}-09`, '2026-12-29'))

@@ -6,7 +6,8 @@ import type Hls from 'hls.js'
 import { batch, createMemo, createRoot, createSignal } from 'solid-js'
 import { api, ApiError } from '../api.ts'
 import type { Lease, LeaseRef, LeaseRequest, Place } from '../api.ts'
-import { activity, messageOf, refreshActivity, titleOf } from '../store.ts'
+import { activity, messageOf, refreshActivity, titleOf, user } from '../store.ts'
+import { settleWatch } from '../ui/data.ts'
 import { toast } from '../ui/toasts.tsx'
 import type { StyledTrack } from './styled.ts'
 import type { TheatreElements } from './theatre-host.tsx'
@@ -96,7 +97,11 @@ function build({ root, video, canvas, track }: TheatreElements) {
   let opening = false
   let wantsToPlay = true
   let normalRate = 1
-  let lastSeenAt: number | undefined
+  let startup: AbortController | undefined
+  let hevcFailed = false
+  let usingHevc = false
+  let released = Promise.resolve()
+  const pending = new Set<Promise<Lease | undefined>>()
   let frame = 0
   let styled: StyledTrack | undefined
   /** Goes up whenever other subtitles are asked for, or the same ones another way. */
@@ -116,7 +121,7 @@ function build({ root, video, canvas, track }: TheatreElements) {
     wantsToPlay = true
     confirmedPause = undefined
     moved = false
-    queuedSave = undefined
+    hevcFailed = false
     saveSeq += 1
     batch(() => {
       setLease(undefined)
@@ -157,28 +162,34 @@ function build({ root, video, canvas, track }: TheatreElements) {
       itemId,
       ...choice,
       ...(abr?.bitrate !== undefined && { maxBitrate: abr.bitrate }),
-      hevc: abr?.quality === 'best' && playsHevc(),
+      hevc: !hevcFailed && abr?.quality === 'best' && playsHevc(),
       ...(replacing && { replaces: { leaseId: replacing.leaseId, generation: replacing.generation } }),
     }
     try {
-      if (replacing) await placesSent
+      await (replacing ? placesSent : released)
       if (mine !== run) return
       // What is already here plays on. More of the old stream would be refused or thrown away.
       hls?.stopLoad()
-      const next = await api.lease(request).catch((error: unknown) => {
+      const acquisition = api.lease(request).catch((error: unknown) => {
         // A choice made just before this one overtook the old stream, so start a new one.
         // A stream that somebody ended stays ended.
         if (mine !== run || !replacing || !(error instanceof ApiError) || error.code !== 'lease_replaced') throw error
         const { replaces: _, ...fresh } = request
         return api.lease(fresh)
       })
-      if (mine !== run) {
-        // Somebody left, or chose again. Nobody will use this one. Naming its
-        // generation means that a newer one under the same name is left alone.
-        void api.stop(next).then(refreshActivity).catch(() => undefined)
-        return
-      }
-      held = next
+      // A lease may arrive after Back. Include its stop in the same settlement.
+      const settled = acquisition.then(async (next) => {
+        if (mine !== run) {
+          await api.stop(next)
+          return undefined
+        }
+        held = next
+        return next
+      })
+      pending.add(settled)
+      const next = await settled.finally(() => pending.delete(settled))
+      if (!next || mine !== run) return
+      usingHevc = Boolean(request.hevc)
       heardAt = Date.now()
       swapping = false
       if (opening) {
@@ -191,6 +202,7 @@ function build({ root, video, canvas, track }: TheatreElements) {
       await attach(next.masterUrl)
       if (mine !== run) return
       await showSubtitle(subtitle() ?? (first ? next.subtitles.find((one) => one.isDefault) : undefined))
+      if (mine !== run || !held) return
       clearInterval(timer)
       timer = setInterval(tick, TICK_MS)
     } catch (error) {
@@ -201,33 +213,46 @@ function build({ root, video, canvas, track }: TheatreElements) {
   async function attach(url: string): Promise<void> {
     hls?.destroy()
     hls = undefined
+    const mine = run
+    cancelStartup()
+    startup = new AbortController()
+    const once = { once: true, signal: startup.signal }
     if (engine === 'native') {
+      video.addEventListener('loadedmetadata', () => {
+        if (mine !== run) return
+        startup = undefined
+        video.currentTime = startAtMs / 1000
+        if (wantsToPlay) void play()
+      }, once)
       video.src = url
-      video.addEventListener('loadedmetadata', () => (video.currentTime = startAtMs / 1000), { once: true })
-    } else {
-      const mine = run
-      const { default: Player } = await import('hls.js/light')
-      if (mine !== run) return
-      const { default: patience } = Player.DefaultConfig.fragLoadPolicy
-      const player = new Player({
-        startPosition: startAtMs / 1000, maxBufferLength: 30, backBufferLength: 30,
-        fragLoadPolicy: { default: { ...patience, maxTimeToFirstByteMs: FIRST_BYTE_MS } },
-      })
-      hls = player
-      listen(Player, player)
-      player.loadSource(url)
-      player.attachMedia(video)
+      video.load()
+      return
     }
-    // Not waited for: this settles only once the picture moves, which can need the help that follows.
-    if (wantsToPlay) void play()
+    const { default: Player } = await import('hls.js/light')
+    if (mine !== run) return
+    const { default: patience } = Player.DefaultConfig.fragLoadPolicy
+    const player = new Player({
+      startPosition: startAtMs / 1000, maxBufferLength: 30, backBufferLength: 30,
+      fragLoadPolicy: { default: { ...patience, maxTimeToFirstByteMs: FIRST_BYTE_MS } },
+    })
+    hls = player
+    listen(Player, player)
+    // Starting before the first decoded frame can make the gap controller
+    // seek while the decoder is still preparing the first sample.
+    video.addEventListener('loadeddata', () => {
+      if (mine !== run) return
+      startup = undefined
+      if (wantsToPlay) void play()
+    }, once)
+    player.loadSource(url)
+    player.attachMedia(video)
   }
 
   function listen(Player: typeof Hls, player: Hls): void {
     const mine = run
     let mediaRecovered = false
-    // After an error in the picture the stream is attached again, which leaves the video paused.
     player.on(Player.Events.MEDIA_ATTACHED, () => {
-      if (mine === run && wantsToPlay && video.paused) void play()
+      if (mediaRecovered && mine === run && wantsToPlay && video.paused) void play()
     })
     player.on(Player.Events.FRAG_BUFFERED, (_, { stats }) => {
       const ms = stats.loading.end - stats.loading.start
@@ -241,6 +266,7 @@ function build({ root, video, canvas, track }: TheatreElements) {
       // Asking again cannot help, so there is no waiting for the buffer to run out.
       if (code === 401 || code === 403) return void refused('This was stopped, or signed out somewhere else.')
       if (!error.fatal) return
+      if (error.type === Player.ErrorTypes.MEDIA_ERROR && usingHevc && retryCodec()) return
       if (error.type === Player.ErrorTypes.MEDIA_ERROR && !mediaRecovered) {
         mediaRecovered = true
         return player.recoverMediaError()
@@ -286,7 +312,20 @@ function build({ root, video, canvas, track }: TheatreElements) {
     return tellStream(held, send)
   }
 
+  function retryCodec(): boolean {
+    const code = video.error?.code
+    if (code !== MediaError.MEDIA_ERR_DECODE && code !== MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED) return false
+    if (swapping || !held) return true
+    if (!usingHevc || hevcFailed) fail('This title could not be played.')
+    else {
+      hevcFailed = true
+      reload()
+    }
+    return true
+  }
+
   function fail(message: string): void {
+    run += 1
     startAtMs = placeMs()
     clearInterval(timer)
     void release()
@@ -299,9 +338,15 @@ function build({ root, video, canvas, track }: TheatreElements) {
   }
 
   /** Where the film is. A stream that has just been attached still says 0. */
-  const placeMs = (): number => video.currentTime * 1000 || startAtMs
+  const placeMs = (): number => video.readyState > 0 ? video.currentTime * 1000 : startAtMs
+
+  function cancelStartup(): void {
+    startup?.abort()
+    startup = undefined
+  }
 
   function detach(): void {
+    cancelStartup()
     hls?.destroy()
     hls = undefined
     video.pause()
@@ -331,13 +376,12 @@ function build({ root, video, canvas, track }: TheatreElements) {
   }
 
   /** Lets go of the open stream, once the place in the film is saved. */
-  async function release(): Promise<void> {
+  function release(): Promise<void> {
     const current = held
     held = undefined
     swapping = false
-    if (!current) return
-    await placesSent
-    await api.stop(current).then(refreshActivity).catch(() => undefined)
+    if (current) released = placesSent.then(() => api.stop(current)).catch(() => undefined)
+    return released
   }
 
   function feed(event: AbrEvent): void {
@@ -349,28 +393,18 @@ function build({ root, video, canvas, track }: TheatreElements) {
 
   function tick(): void {
     feed({ type: 'tick' })
-    const ranges = video.buffered
-    setBufferedMs(ranges.length ? ranges.end(ranges.length - 1) * 1000 : 0)
+    setBufferedMs(bufferEnd() * 1000)
     if (!video.paused && now() - savedAt >= SAVE_MS) save()
     if (Date.now() - heardAt >= HEARTBEAT_MS) void tell(api.heartbeat)
-    unstick()
   }
 
-  /**
-   * WebKit can lose a seek made while a stream is starting: it has the picture,
-   * says it is playing and seeking, and never moves. Pausing and playing again
-   * does not free it. The smallest further seek does.
-   */
-  function unstick(): void {
-    const ready = !video.paused && !video.ended && video.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA
-    if (ready && video.currentTime === lastSeenAt) video.currentTime += 0.01
-    lastSeenAt = ready ? video.currentTime : undefined
-  }
+  const bufferAhead = (): number => Math.max(0, bufferEnd() - video.currentTime)
 
-  function bufferAhead(): number {
+  function bufferEnd(): number {
     const at = video.currentTime
-    for (let index = 0; index < video.buffered.length; index += 1) {
-      if (video.buffered.start(index) <= at + 0.1 && video.buffered.end(index) >= at) return video.buffered.end(index) - at
+    const ranges = video.buffered
+    for (let index = 0; index < ranges.length; index += 1) {
+      if (ranges.start(index) <= at && at <= ranges.end(index)) return ranges.end(index)
     }
     return 0
   }
@@ -381,7 +415,7 @@ function build({ root, video, canvas, track }: TheatreElements) {
     if (!current || !held || swapping || video.readyState === 0) return
     const { title, durationMs } = current
     const positionMs = Math.round(video.ended ? durationMs : placeMs())
-    const isLook = positionMs < RESUME_AFTER_MS && !current.resumeMs && !activity.rows.some((row) => row.key === current.itemId)
+    const isLook = positionMs < RESUME_AFTER_MS && !current.resumeMs && !activity().some((row) => row.key === current.itemId)
     return isLook ? undefined : { title, positionMs, durationMs, paused: video.paused }
   }
 
@@ -416,7 +450,8 @@ function build({ root, video, canvas, track }: TheatreElements) {
   }
 
   /** Ends this sitting. The video element stays, empty, for the next one. */
-  function close(): void {
+  async function close(continuing = false): Promise<void> {
+    const viewer = user()
     run += 1
     clearInterval(timer)
     cancelAnimationFrame(frame)
@@ -424,10 +459,11 @@ function build({ root, video, canvas, track }: TheatreElements) {
     confirmedPause = undefined
     moved = false
     saveSeq += 1
-    void release()
-    // Left open, full screen would go on covering the page with an empty player.
-    void leaveFullScreen()
-    detach()
+    const stopped = release()
+    if (!continuing) {
+      void leaveFullScreen()
+      detach()
+    } else cancelStartup()
     itemId = ''
     abr = undefined
     batch(() => {
@@ -435,6 +471,10 @@ function build({ root, video, canvas, track }: TheatreElements) {
       setLease(undefined)
       setSubtitle(undefined)
     })
+    await Promise.allSettled([stopped, ...pending])
+    if (!viewer || viewer.id !== user()?.id) return
+    settleWatch(continuing)
+    void refreshActivity().catch(() => undefined)
   }
 
   async function play(): Promise<void> {
@@ -449,6 +489,7 @@ function build({ root, video, canvas, track }: TheatreElements) {
 
   function togglePlay(): void {
     if (status() === 'ended') return seek(0)
+    if (startup) return
     if (video.paused) return void play()
     wantsToPlay = false
     video.pause()
@@ -632,6 +673,7 @@ function build({ root, video, canvas, track }: TheatreElements) {
       moved = true
       confirmedPause = undefined
     }
+    startAtMs = placeMs()
     follow()
   })
   on('ended', () => {
@@ -646,6 +688,7 @@ function build({ root, video, canvas, track }: TheatreElements) {
     void release()
   })
   on('error', () => {
+    if (retryCodec()) return
     // Without hls.js the browser reports a refused segment here.
     if (engine === 'native' && video.hasAttribute('src')) void refused('Playback stopped. It may have been ended somewhere else.')
   })
@@ -665,6 +708,7 @@ function build({ root, video, canvas, track }: TheatreElements) {
 
   addEventListener('pagehide', () => {
     if (!held) return
+    hls?.stopLoad()
     const at = place()
     api.stopNow(held, at && !unchangedPause(at) ? at : undefined)
   })

@@ -15,8 +15,7 @@ export function followViewport(): void {
     const height = layout.keyboard ? `${layout.height}px` : '100dvh'
     document.documentElement.style.setProperty('--app-h', height)
     setKeyboardOpen(layout.keyboard)
-    // iOS pushes the whole page up to show an input. The shell already fits.
-    if (layout.keyboard && (scrollY !== 0 || visible.offsetTop !== 0)) scrollTo(0, 0)
+    document.documentElement.style.setProperty('--vv-top', `${layout.keyboard ? visible.offsetTop : 0}px`)
   }
   visible.addEventListener('resize', update)
   visible.addEventListener('scroll', update)

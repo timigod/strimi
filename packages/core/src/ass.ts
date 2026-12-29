@@ -175,7 +175,7 @@ function cueOf(row: Row, styles: Styles): AssCue {
     if (!found) return
     const [, plain, rest, name, value] = found as unknown as [string, string | undefined, string | undefined, string, string?]
     if (plain === 'fn') look = { ...look, font: rest ? family(rest) : base.font }
-    else if (plain === 'r') look = styles.get(named(rest))?.look ?? base
+    else if (plain === 'r') look = rest ? styles.get(named(rest))?.look ?? look : base
     else if (name === 'pos' || name === 'move') {
       const place = /^\(\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)/.exec(String(value))
       if (place) cue.at ??= { x: Number(place[1]), y: Number(place[2]) }
@@ -188,10 +188,11 @@ function cueOf(row: Row, styles: Styles): AssCue {
     else if (name === 'shad') look = { ...look, shadow: number(value, base.shadow) }
     else if (name === 'p') drawing = number(value, 0) > 0
     else if (name === 'alpha') {
-      const alpha = colour(value, 0)
+      const alpha = (part: 'fill' | 'outlineColour' | 'shadowColour'): number =>
+        fade(look[part], colour(value, base[part] >>> 24))
       look = {
-        ...look, fill: fade(look.fill, alpha), outlineColour: fade(look.outlineColour, alpha),
-        shadowColour: fade(look.shadowColour, alpha),
+        ...look, fill: alpha('fill'), outlineColour: alpha('outlineColour'),
+        shadowColour: alpha('shadowColour'),
       }
     } else {
       const part = ({ 3: 'outlineColour', 4: 'shadowColour' } as const)[name.charAt(0)] ?? 'fill'

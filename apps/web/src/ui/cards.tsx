@@ -1,7 +1,7 @@
 import type { Route } from '@strimi/core/routes'
 import { pathTo } from '@strimi/core/routes'
 import { availability, timeLeft } from '@strimi/core/wording'
-import { createSignal, For, onCleanup, onMount, Show } from 'solid-js'
+import { createEffect, createSignal, For, on, onCleanup, onMount, Show } from 'solid-js'
 import type { JSX } from 'solid-js'
 import { go, leftBehind, onLinkClick, watch } from '../router.ts'
 import { Next, Play } from './icons.tsx'
@@ -20,7 +20,7 @@ export function hueOf(name: string): number {
 export function Art(props: { src: string | null | undefined; name: string; class?: string; eager?: boolean; words?: boolean }): JSX.Element {
   const [state, setState] = createSignal<'waiting' | 'here' | 'gone'>('waiting')
   let image: HTMLImageElement | undefined
-  onMount(() => image?.complete && image.naturalWidth > 0 && setState('here'))
+  createEffect(on(() => props.src, () => setState(image?.complete && image.naturalWidth > 0 ? 'here' : 'waiting')))
   return (
     <div class={`art ${props.class ?? ''}`} style={{ '--hue': hueOf(props.name) }}>
       <Show when={(!props.src || state() === 'gone') && props.words !== false}><span class="art-words">{props.name}</span></Show>

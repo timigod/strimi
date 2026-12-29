@@ -1,4 +1,4 @@
-import { cssColour, cuesAt, fontNames, parseAss } from '@strimi/core'
+import { cssColour, cuesAt, fontFaces, fontNames, parseAss } from '@strimi/core'
 import type { AssCue, AssLook, AssScript, AssSpan, Rect } from '@strimi/core'
 
 /** Used for a font the video names and does not bring, and that is not on this device. */
@@ -43,14 +43,21 @@ export async function openStyled(canvas: HTMLCanvasElement, url: string, fontUrl
 
   const fonts = Promise.all(fontUrls.map(async (address) => {
     try {
-      const file = await (await fetchOk(address)).arrayBuffer()
-      const names = fontNames(file)
-      for (const name of names?.families ?? []) {
-        const face = new FontFace(name, file, { weight: names?.bold ? '700' : '400', style: names?.italic ? 'italic' : 'normal' })
-        await face.load()
-        if (closed) return
-        document.fonts.add(face)
-        faces.push(face)
+      const attachment = await (await fetchOk(address)).arrayBuffer()
+      for (const file of fontFaces(attachment)) {
+        const names = fontNames(file)
+        if (!names) continue
+        for (const name of names.families) {
+          if (closed) return
+          const face = new FontFace(name, file, {
+            weight: String(names.weight ?? (names.bold ? 700 : 400)),
+            style: names.slant ?? (names.italic ? 'italic' : 'normal'),
+          })
+          if (!await face.load().catch(() => undefined)) continue
+          if (closed) return
+          document.fonts.add(face)
+          faces.push(face)
+        }
       }
     } catch { /* One broken font is no reason to show no words. */ }
   })).then(() => {

@@ -1,6 +1,6 @@
 @layer components {
   .title-page { min-height: 100%; }
-  .stage { position: relative; overflow: hidden; background: var(--bg); color: var(--text); }
+  .stage { position: relative; border-radius: 0 0 var(--stage-radius, 0) var(--stage-radius, 0); overflow: hidden; background: var(--bg); color: var(--text); }
   .backdrop { position: absolute; inset: 0 0 auto; height: min(62vh, 118vw, 560px); overflow: hidden; }
   .backdrop::after {
     content: '';

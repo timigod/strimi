@@ -9,7 +9,7 @@ import type { ActivityRow } from '../api.ts'
 import { onLinkClick, query, setSearch, watch } from '../router.ts'
 import { activity, capabilities } from '../store.ts'
 import { Art, Done, Empty, routeOf, Tabs } from '../ui/cards.tsx'
-import { afterWatching, attempt, every, today, useApi } from '../ui/data.ts'
+import { attempt, refreshTitles, every, today, useApi } from '../ui/data.ts'
 import { Again, Close, Play } from '../ui/icons.tsx'
 import { clock, share } from '../ui/parts.tsx'
 import { play } from '../ui/play.ts'
@@ -45,7 +45,6 @@ function Requests(): JSX.Element {
     setShown('rows', reconcile(keepOrder(shown.rows, (answer.value?.items ?? []).map(keyed)), { key: 'key' }))
   }))
   every(5_000, answer.refresh)
-  afterWatching(answer.refresh)
   const [all, setAll] = createSignal(false)
   const room = () => answer.value && roomLeft(answer.value.unwatchedCount, answer.value.unwatchedLimit)
   return (
@@ -53,14 +52,14 @@ function Requests(): JSX.Element {
       <section class="section" aria-label="Requests">
         <h2>Requests</h2>
         <Show when={room()}>{(words) => <p class="room">{words()}</p>}</Show>
-        <ul class="requests"><For each={shown.rows}>{(item, index) => <Show when={all() || index() < FEW}><Request item={item} refresh={answer.refresh} /></Show>}</For></ul>
+        <ul class="requests"><For each={shown.rows}>{(item, index) => <Show when={all() || index() < FEW}><Request item={item} /></Show>}</For></ul>
         <Show when={!all() && shown.rows.length > FEW}><button class="link all" type="button" onClick={() => setAll(true)}>Show all {shown.rows.length}</button></Show>
       </section>
     </Show>
   )
 }
 
-function Request(props: { item: Tracked; refresh: () => Promise<void> }): JSX.Element {
+function Request(props: { item: Tracked }): JSX.Element {
   const [busy, setBusy] = createSignal(false)
   const to = () => routeOf(props.item)
   const words = createMemo((): string => {
@@ -75,7 +74,7 @@ function Request(props: { item: Tracked; refresh: () => Promise<void> }): JSX.El
     setBusy(true)
     const { mediaType, tmdbId } = props.item
     if (await attempt(() => call('POST', path, { mediaType, tmdbId }))) toast(said)
-    await props.refresh()
+    refreshTitles()
     setBusy(false)
   }
   return (
@@ -110,9 +109,11 @@ const finished = (row: ActivityRow): boolean => row.durationMs > 0 && row.positi
 
 /** Every row, updated in place: the same buttons stay as the numbers change. */
 function History(): JSX.Element {
+  const [shown, setShown] = createStore<{ rows: ActivityRow[] }>({ rows: [] })
+  createEffect(on(activity, (rows) => setShown('rows', reconcile(keepOrder(shown.rows, rows), { key: 'key' }))))
   return (
     <div class="rows">
-      <For each={activity.rows} fallback={<Empty text="What you watch is kept here, with your place in it." browse />}>
+      <For each={shown.rows} fallback={<Empty text="What you watch is kept here, with your place in it." browse />}>
         {(row) => (
           <div class="row" data-key={row.key}>
             <div class="wide">

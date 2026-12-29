@@ -7,7 +7,7 @@ import type { Refusal } from '../api.ts'
 import { back, go, route, watch } from '../router.ts'
 import { capabilities, messageOf, setHeading, user } from '../store.ts'
 import { Art, Done, Failed, Score, Waiting } from '../ui/cards.tsx'
-import { afterWatching, attempt, every, today, useApi } from '../ui/data.ts'
+import { attempt, refreshTitles, every, today, useApi } from '../ui/data.ts'
 import type { Answer } from '../ui/data.ts'
 import { Dialog } from '../ui/dialog.tsx'
 import type { DialogHandle } from '../ui/dialog.tsx'
@@ -52,10 +52,10 @@ function fromLibrary(card: Card, about: Playable | undefined, playableItemId: st
 
 export default function TitlePage(): JSX.Element {
   const at = untrack(route) as { kind: Kind | 'item'; id: string }
-  const inCatalog = at.kind !== 'item' && capabilities()?.catalog.available
-  const hub = useApi<Hub>(() => (inCatalog ? `/catalog/${at.kind}/${at.id}` : undefined))
+  const inCatalog = () => at.kind !== 'item' && capabilities()?.catalog.available
+  const hub = useApi<Hub>(() => (inCatalog() ? `/catalog/${at.kind}/${at.id}` : undefined))
   // The library knows less, and answers when the catalog cannot.
-  const library = useApi<{ items: Card[] }>(() => (!inCatalog || hub.error ? '/library/items' : undefined))
+  const library = useApi<{ items: Card[] }>(() => (capabilities() && (!inCatalog() || hub.error) ? '/library/items' : undefined))
   const card = () => library.value?.items.find((one) => (at.kind === 'item' ? one.itemId === at.id : one.mediaType === at.kind && String(one.tmdbId) === at.id))
   const next = useApi<{ itemId: string | null }>(() => (card()?.mediaType === 'tv' ? `/library/shows/${card()?.itemId}/next` : undefined))
   const playableId = () => (hub.value ? hub.value.library.playableItemId : card()?.mediaType === 'tv' ? next.value?.itemId : card()?.itemId)
@@ -64,20 +64,18 @@ export default function TitlePage(): JSX.Element {
     const found = card()
     return hub.value ?? (found && fromLibrary(found, place.value, playableId() ?? null))
   })
-  const refresh = () => Promise.all([hub.refresh(), next.refresh(), place.refresh()])
-  afterWatching(refresh)
   every(8_000, hub.refresh, () => ['searching', 'downloading', 'importing', 'stuck'].includes(hub.value?.request.phase ?? ''))
   const isGone = () => !title() && (hub.error ?? library.error ?? (library.value && 'This title is not here any more.'))
   createMemo(() => setHeading(title()?.title))
   onCleanup(() => setHeading(undefined))
   return (
     <Show when={title()} fallback={<div class="page">{isGone() ? <Failed text={String(isGone())} retry={() => Promise.all([hub.refresh(), library.refresh()])} /> : <Waiting shape="rows" count={3} />}</div>}>
-      {(one) => <Page title={one()} place={place.value} refresh={refresh} />}
+      {(one) => <Page title={one()} place={place.value} />}
     </Show>
   )
 }
 
-function Page(props: { title: Hub; place: Playable | undefined; refresh: () => Promise<unknown> }): JSX.Element {
+function Page(props: { title: Hub; place: Playable | undefined }): JSX.Element {
   const longest = () => Math.max(1, ...props.title.title.split(/[\s-]+/).map((word) => word.length))
   const facts = () => {
     const { year, runtime, genres, library } = props.title
@@ -98,18 +96,16 @@ function Page(props: { title: Hub; place: Playable | undefined; refresh: () => P
             <Show when={props.title.addedBy}>{(name) => <p class="small dim">Added by {name()}</p>}</Show>
           </div>
           <div class="title-do">
-            <Actions title={props.title} place={props.place} refresh={props.refresh} />
+            <Actions title={props.title} place={props.place} />
           </div>
         </div>
       </header>
       <div class="page">
-        <Show when={props.title.overview}>
-          <div class="about">
-            <p class="overview">{props.title.overview}</p>
-            <Scores title={props.title} />
-          </div>
-        </Show>
-        <Show when={props.title.mediaType === 'tv'}><Seasons title={props.title} place={props.place} refresh={props.refresh} /></Show>
+        <div class="about">
+          <Show when={props.title.overview}><p class="overview">{props.title.overview}</p></Show>
+          <Scores title={props.title} />
+        </div>
+        <Show when={props.title.mediaType === 'tv'}><Seasons title={props.title} place={props.place} /></Show>
         <Show when={props.title.cast.length > 0}>
           <section class="section" aria-label="Cast">
             <h2>Cast</h2>
@@ -146,12 +142,43 @@ function Scores(props: { title: Hub }): JSX.Element {
   )
 }
 
-function Actions(props: { title: Hub; place: Playable | undefined; refresh: () => Promise<unknown> }): JSX.Element {
-  let editor!: EditorHandle
-  let removal!: DialogHandle
+function Add(props: { body: object; season?: string }): JSX.Element {
   let full!: DialogHandle
   const [busy, setBusy] = createSignal(false)
   const [refusal, setRefusal] = createSignal('')
+  const add = async (): Promise<void> => {
+    setBusy(true)
+    try {
+      await call('POST', '/requests', props.body)
+    } catch (error) {
+      const { answer } = error as Refusal
+      const isFull = error instanceof ApiError && error.status === 409
+        && (error.code === 'unwatched_limit' || (answer as { code?: string } | undefined)?.code === 'unwatched_limit')
+      if (isFull) {
+        setRefusal(messageOf(error))
+        full.open()
+      } else toast(messageOf(error))
+    }
+    refreshTitles()
+    setBusy(false)
+  }
+  return (
+    <>
+      <button class="button" classList={{ 'primary main': !props.season }} type="button" disabled={busy()} onClick={add}>
+        <icons.Plus /> {props.season ? `Get ${props.season}` : 'Add to Strimi'}
+      </button>
+      <Dialog label="You have a few waiting" ref={(handle) => (full = handle)}>
+        <p>{refusal()}</p>
+        <div class="buttons"><button class="button primary" type="button" onClick={() => (full.close(), go({ page: 'library' }))}>See what is waiting</button></div>
+      </Dialog>
+    </>
+  )
+}
+
+function Actions(props: { title: Hub; place: Playable | undefined }): JSX.Element {
+  let editor!: EditorHandle
+  let removal!: DialogHandle
+  const [busy, setBusy] = createSignal(false)
   const which = () => ({ mediaType: props.title.mediaType, tmdbId: props.title.tmdbId })
   const request = () => props.title.request
   const here = () => props.title.library.available
@@ -170,24 +197,9 @@ function Actions(props: { title: Hub; place: Playable | undefined; refresh: () =
   const act = async (run: () => Promise<unknown>, said?: string): Promise<void> => {
     setBusy(true)
     const done = await attempt(run)
-    await props.refresh()
+    refreshTitles()
     setBusy(false)
     if (done !== undefined && said) toast(said)
-  }
-  const add = async (): Promise<void> => {
-    setBusy(true)
-    try {
-      await call('POST', '/requests', which())
-    } catch (error) {
-      const { answer } = error as Refusal
-      const isFull = error instanceof ApiError && (answer as { code?: string } | undefined)?.code === 'unwatched_limit'
-      if (isFull) {
-        setRefusal(messageOf(error))
-        full.open()
-      } else toast(messageOf(error))
-    }
-    await props.refresh()
-    setBusy(false)
   }
   const shareIt = async (from: HTMLElement): Promise<void> => {
     const { title, year, overview, posterUrl } = props.title
@@ -207,6 +219,7 @@ function Actions(props: { title: Hub; place: Playable | undefined; refresh: () =
     const done = await attempt(() => call('POST', '/owner/media/remove', { mediaType: props.title.mediaType, ...(props.title.tmdbId && { tmdbId: props.title.tmdbId }), ...(library.itemId && { itemId: library.itemId }) }))
     setBusy(false)
     if (!done) return
+    refreshTitles()
     removal.close()
     toast(`${title} was removed`)
     back()
@@ -214,7 +227,7 @@ function Actions(props: { title: Hub; place: Playable | undefined; refresh: () =
   const isComing = () => !here() && request().phase !== null && request().phase !== 'upcoming'
   const wait = () => {
     const { phase, secondsLeft } = request()
-    return phase === 'downloading' && secondsLeft ? `About ${lengthOf(secondsLeft / 60)} left` : undefined
+    return phase === 'downloading' && secondsLeft != null && secondsLeft > 0 ? `About ${lengthOf(secondsLeft / 60)} left` : undefined
   }
   return (
     <>
@@ -230,7 +243,7 @@ function Actions(props: { title: Hub; place: Playable | undefined; refresh: () =
         </Show>
       </Show>
       <Show when={!here() && !request().phase && request().canRequest && !request().notOutYet && asks()}>
-        <button class="button primary main" type="button" disabled={busy()} onClick={add}><icons.Plus /> Add to Strimi</button>
+        <Add body={which()} />
       </Show>
       <Show when={isComing()}>
         <div class="coming" role="status">
@@ -267,7 +280,7 @@ function Actions(props: { title: Hub; place: Playable | undefined; refresh: () =
           <button type="button" onClick={() => removal.open()}><icons.Bin /><span>Remove</span></button>
         </Show>
       </div>
-      <EntryEditor ref={(handle) => (editor = handle)} onSaved={() => void props.refresh()} />
+      <EntryEditor ref={(handle) => (editor = handle)} onSaved={refreshTitles} />
       <Dialog label={`Remove ${props.title.title}?`} ref={(handle) => (removal = handle)}>
         <p>It goes for everybody, and the files are deleted.</p>
         <div class="buttons">
@@ -275,18 +288,13 @@ function Actions(props: { title: Hub; place: Playable | undefined; refresh: () =
           <button class="button" type="button" onClick={() => removal.close()}>Keep it</button>
         </div>
       </Dialog>
-      <Dialog label="You have a few waiting" ref={(handle) => (full = handle)}>
-        <p>{refusal()}</p>
-        <div class="buttons"><button class="button primary" type="button" onClick={() => (full.close(), go({ page: 'library' }))}>See what is waiting</button></div>
-      </Dialog>
     </>
   )
 }
 
-function Seasons(props: { title: Hub; place: Playable | undefined; refresh: () => Promise<unknown> }): JSX.Element {
+function Seasons(props: { title: Hub; place: Playable | undefined }): JSX.Element {
   const seriesId = () => props.title.library.itemId
   const known = useApi<{ seasons: Season[] }>(() => (seriesId() ? `/library/shows/${seriesId()}/seasons` : undefined))
-  afterWatching(known.refresh)
   /** The catalog has the seasons that are not here. The library knows what has been seen of the others. */
   const seasons = createMemo(() => {
     const here = known.value?.seasons ?? []
@@ -297,15 +305,14 @@ function Seasons(props: { title: Hub; place: Playable | undefined; refresh: () =
   const season = () => {
     const wanted = chosen() ?? props.place?.seasonNumber
     return seasons().find((one) => one.seasonNumber === wanted)
-      ?? seasonToOpen(seasons().map((one) => ({ ...one, watchedCount: one.watchedCount ?? 0 })))
+      ?? seasonToOpen(seasons().map((one) => ({ ...one, availableCount: one.availableCount ?? 0, watchedCount: one.watchedCount ?? 0 })))
   }
   /** One season that can neither be watched nor told about says nothing. */
-  const hasSomething = () => seasons().length > 1 || (season()?.availableCount ?? 0) > 0 || season()?.released === false || season()?.status === 'requested'
+  const hasSomething = () => seasons().length > 1 || (season()?.availableCount ?? 0) > 0 || season()?.released === false || season()?.status === 'requested' || (season()?.status === 'none' && props.title.library.available && capabilities()?.requests.available)
   const episodes = useApi<{ episodes: Episode[] }>(() => {
     const at = season()
     return seriesId() && at?.availableCount ? `/library/shows/${seriesId()}/seasons/${at.seasonNumber}` : undefined
   })
-  afterWatching(episodes.refresh)
   return (
     <Show when={hasSomething() ? season() : undefined}>
       {(open) => (
@@ -318,8 +325,8 @@ function Seasons(props: { title: Hub; place: Playable | undefined; refresh: () =
               </For>
             </div>
           </Show>
-          <SeasonState title={props.title} season={open()} refresh={props.refresh} />
-          <Show when={open().availableCount > 0}><Episodes of={props.title.title} answer={episodes} /></Show>
+          <SeasonState title={props.title} season={open()} />
+          <Show when={(open().availableCount ?? 0) > 0}><Episodes of={props.title.title} answer={episodes} /></Show>
         </section>
       )}
     </Show>
@@ -327,26 +334,19 @@ function Seasons(props: { title: Hub; place: Playable | undefined; refresh: () =
 }
 
 /** How much of a season is here, and what can be done about the rest. */
-function SeasonState(props: { title: Hub; season: Season; refresh: () => Promise<unknown> }): JSX.Element {
-  const [busy, setBusy] = createSignal(false)
+function SeasonState(props: { title: Hub; season: Season }): JSX.Element {
   const words = () => {
     const { availableCount, episodeCount, released, airDate, status } = props.season
-    if (availableCount > 0) return availableCount < episodeCount ? `${availableCount} of ${episodeCount} episodes are ready` : undefined
+    if (availableCount && availableCount > 0) return availableCount < episodeCount ? `${availableCount} of ${episodeCount} episodes are ready` : undefined
     if (released === false) return airDate ? `Starts ${dayWords(airDate, today())}` : 'Not out yet'
     return status === 'requested' ? 'On its way' : undefined
   }
-  const canGet = () => props.season.availableCount === 0 && props.season.released !== false && props.season.status === 'none'
+  const canGet = () => (props.season.availableCount ?? 0) === 0 && props.season.released !== false && props.season.status === 'none'
     && props.title.library.available && capabilities()?.requests.available
-  const get = async (): Promise<void> => {
-    setBusy(true)
-    await attempt(() => call('POST', '/requests', { mediaType: 'tv', tmdbId: props.title.tmdbId, seasons: [props.season.seasonNumber] }))
-    await props.refresh()
-    setBusy(false)
-  }
   return (
     <>
       <Show when={words()}>{(text) => <p class="season-state">{text()}</p>}</Show>
-      <Show when={canGet()}><div class="buttons"><button class="button" type="button" disabled={busy()} onClick={get}><icons.Plus /> Get {props.season.name}</button></div></Show>
+      <Show when={canGet()}><div class="buttons"><Add season={props.season.name} body={{ mediaType: 'tv', tmdbId: props.title.tmdbId, seasons: [props.season.seasonNumber] }} /></div></Show>
     </>
   )
 }

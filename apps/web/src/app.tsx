@@ -22,6 +22,8 @@ const CODE = {
   invite: () => import('./pages/invite.tsx'),
   'add-device': () => import('./pages/add-device.tsx'),
 }
+// The router has already read the initial path. Load it alongside the session.
+void CODE[route().page]().catch(() => undefined)
 const PAGES: Record<string, Component> = Object.fromEntries(Object.entries(CODE).map(([name, load]) => [name, lazy(load)]))
 const SignIn = lazy(() => import('./pages/sign-in.tsx'))
 const Finished = lazy(() => import('./ui/finished.tsx'))
@@ -58,6 +60,10 @@ export function App(): JSX.Element {
   const [scrolled, setScrolled] = createSignal(false)
   const inside = () => Boolean(user()) && !isEntry()
   const hasWatched = createMemo<boolean>((before) => before || watching() !== undefined, false)
+  // Expiry can sign somebody out while a filtered shelf is still open.
+  createEffect(on(user, (next, before) => {
+    if (before && next === null && route().page === 'browse') land('/app')
+  }))
   followTheme()
   rememberScroll(() => scroller)
   onMount(() => {
@@ -72,6 +78,7 @@ export function App(): JSX.Element {
     const next = safeNext(new URLSearchParams(location.search).get('next'))
     if (next) land(next)
     // The rest of the app, while somebody looks at the first page.
+    if ((navigator as Navigator & { connection?: { saveData?: boolean } }).connection?.saveData) return
     const warm = setTimeout(() => Object.values(CODE).slice(0, 6).forEach((load) => void load().catch(() => undefined)), 1_500)
     onCleanup(() => clearTimeout(warm))
   })
@@ -174,6 +181,6 @@ function rememberScroll(scroller: () => HTMLElement): void {
 
 function followTheme(): void {
   const light = matchMedia('(prefers-color-scheme: light)')
-  light.addEventListener('change', () => window.strimiTheme.use(preferences.theme))
-  createEffect(() => window.strimiTheme.use(preferences.theme))
+  light.addEventListener('change', () => window.strimiTheme.use(preferences().theme))
+  createEffect(() => window.strimiTheme.use(preferences().theme))
 }

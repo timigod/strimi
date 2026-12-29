@@ -3,15 +3,9 @@ import { BURNED_IN, countPixels, SIGN, TOAST } from './pixels.mjs'
 
 const PAGES = [['home', '/app', 'Home'], ['browse', '/app/browse', 'Browse'], ['library', '/app/library', 'Library'],
   ['connect', '/app/connect', 'Connect'], ['you', '/app/you', 'You']]
-/**
- * What WebKit reports for things that are not faults: the style Playwright adds
- * while it takes a picture, and a request given up because the stream was
- * replaced or the page left. Requests to other sites are counted separately.
- */
-const NOISE = /Refused to apply a stylesheet because its hash|\/(stream|api)\/.*due to access control checks/
 
 export async function walk(run) {
-  const { page, origin, check, engine, problems, outside } = run
+  const { page, origin, check, problems, outside } = run
   await seed(run)
   await page.goto(`${origin}/app`)
   await page.locator('.hero').waitFor()
@@ -25,8 +19,7 @@ export async function walk(run) {
   await comingBack(run)
   await bothThemes(run)
   check('nothing was requested from anywhere else', outside.length === 0, outside)
-  const real = problems.filter((text) => !(engine === 'webkit' && NOISE.test(text)))
-  check('no errors in the console', real.length === 0, real)
+  check('no errors in the console', problems.length === 0, problems)
 }
 
 /** Two titles part way through, saved the way the player saves them. */
@@ -190,6 +183,20 @@ async function shell(run) {
     && open.shell === viewport.height - keyboard && open.input < open.shell, open)
   await run.shot('dark-browse-keyboard')
   await resize(undefined)
+  await openPage(run, 'You')
+  await page.getByRole('button', { name: 'Connect', exact: true }).click()
+  await page.getByLabel('Letterboxd username').focus()
+  const keyboardTop = viewport.height - keyboard
+  await resize(keyboardTop)
+  await run.shot('dark-dialog-keyboard')
+  const modalKeyboard = await page.evaluate(() => {
+    const input = document.querySelector('dialog[open] input[name="username"]').getBoundingClientRect()
+    const submit = document.querySelector('dialog[open] button[type="submit"]').getBoundingClientRect()
+    return { inputBottom: input.bottom, submitBottom: submit.bottom, focused: document.activeElement?.name === 'username' }
+  })
+  check('a modal form stays above the keyboard', modalKeyboard.focused && modalKeyboard.inputBottom < keyboardTop && modalKeyboard.submitBottom < keyboardTop, modalKeyboard)
+  await page.keyboard.press('Escape')
+  await resize(undefined)
   gaps.push(await tabBarGap(page))
   check('the tab bar sits exactly on the bottom, before and after a keyboard', gaps.every(({ gap, height }) => gap === 0 && height >= 54), gaps)
   check('the address is still the app', page.url().startsWith(origin))
@@ -254,7 +261,7 @@ async function player(run) {
   await noOverflow(run, 'the player')
 
   const wake = () => page.locator('.surface').dispatchEvent('pointermove', { pointerType: 'mouse', pointerId: 99 })
-  const choose = (name) => page.getByRole('radio', { name, exact: true }).first().check({ force: true })
+  const choose = (name) => page.getByRole('radio', { name, exact: true }).first().check()
   const openPanel = async (name) => {
     await wake()
     if (!(await page.locator('.panel').isVisible())) await page.getByRole('button', { name }).click()
@@ -439,6 +446,25 @@ async function player(run) {
   check('the stream before it was stopped', media.stops.length > leaseBefore)
 
   await openPanel('Quality')
+  if (size === 'phone') {
+    await page.setViewportSize({ width: 393, height: 852 })
+    await page.evaluate(() => {
+      document.documentElement.style.setProperty('--safe-top', '59px')
+      document.documentElement.style.setProperty('--safe-bottom', '34px')
+    })
+    const layout = await page.evaluate(() => {
+      const video = document.querySelector('video').getBoundingClientRect()
+      const panel = document.querySelector('.panel').getBoundingClientRect()
+      return { video: video.height, gap: panel.top - video.bottom, bottom: panel.bottom }
+    })
+    check('a short panel leaves room for the full picture on a phone', layout.video >= 393 * 9 / 16 && Math.abs(layout.gap) < 1 && layout.bottom <= 752, layout)
+    await run.shot('dark-player-safe-area')
+    await page.evaluate(() => {
+      document.documentElement.style.removeProperty('--safe-top')
+      document.documentElement.style.removeProperty('--safe-bottom')
+    })
+    await page.setViewportSize(viewport)
+  }
   await run.shot('dark-player-quality')
   const names = await page.locator('.panel label').allTextContents()
   check('quality is three plain choices', /^Auto, now (high|medium|low)$/.test(names[0]) && names.slice(1).join() === 'Best,Save data', names)
@@ -514,7 +540,7 @@ async function comingBack(run) {
   await playTitle(page, 'Northbound, Slowly')
   await videoIs(page, () => document.querySelector('video').currentTime > 0.1)
   const play = media.playsOf(run.viewer).at(-1)
-  await page.goto(`${origin}/healthz`)
+  await page.goto('about:blank')
   const wasStopped = () => media.stops.some((stop) => stop.playSessionId === play)
   await waitUntil(wasStopped)
   check('closing the page stops its encoding', wasStopped(), play)
@@ -541,6 +567,11 @@ async function bothThemes(run) {
       })
       if (more) await run.shot(`${theme.toLowerCase()}-${name}-bottom`)
       await page.evaluate(() => (document.querySelector('.app-scroll').scrollTop = 0))
+    }
+    if (theme === 'Light') {
+      await openPage(run, 'Browse')
+      await openTitle(page, 'Harbour Lights')
+      await run.shot('light-title')
     }
   }
   await page.waitForTimeout(500)

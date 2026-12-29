@@ -40,7 +40,9 @@ export async function startOtherServices() {
   const page = (title) => ({ ...told(title, true), mediaInfo: { id: title.id, status: statusOf(title) } })
   const isOut = (title) => title.released <= new Date().toISOString().slice(0, 10)
 
-  const server = http.createServer(async (request, response) => {
+  // Let the client's idle pool retire sockets first. Otherwise a new request
+  // can land just as the fixture closes a connection between browser walks.
+  const server = http.createServer({ keepAliveTimeout: 120_000 }, async (request, response) => {
     const url = new URL(request.url, 'http://others')
     requests.push({ method: request.method, path: url.pathname, headerNames: Object.keys(request.headers) })
     const send = (status, body, type = 'application/json') => {

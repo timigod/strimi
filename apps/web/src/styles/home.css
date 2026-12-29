@@ -1,5 +1,5 @@
 @layer components {
-  .hero { position: relative; display: grid; align-content: end; min-height: min(calc(var(--app-h, 100dvh) * 0.74), 660px); padding: calc(var(--top) + 30vh) var(--side-right) 12px var(--side-left); overflow: hidden; background: var(--bg); color: var(--text); touch-action: pan-y; }
+  .hero { position: relative; border-radius: 0 0 var(--stage-radius, 0) var(--stage-radius, 0); display: grid; align-content: end; min-height: min(calc(var(--app-h, 100dvh) * 0.74), 660px); padding: calc(var(--top) + 30vh) var(--side-right) 12px var(--side-left); overflow: hidden; background: var(--bg); color: var(--text); touch-action: pan-y; }
   .hero-pictures { position: absolute; inset: 0; }
   /* The picture runs out into the page, so the words never fight with it. */
   .hero-pictures::after {
