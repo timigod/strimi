@@ -511,3 +511,27 @@ async fn an_app_sign_in_made_here_still_opens_under_the_old_id() {
         }
     }
 }
+
+#[tokio::test]
+async fn an_owner_from_before_has_no_limit_here() {
+    let old_dir = tempfile::tempdir().unwrap();
+    let source = old_dir.path().join("strimi.db");
+    write_old(&source);
+    Connection::open(&source)
+        .unwrap()
+        .execute("UPDATE friends SET device_limit = 5", [])
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let data = config(&dir).data_dir;
+    migrate(&source, &data, &[]);
+    let db = Connection::open(data.join("strimi.db")).unwrap();
+    let limit = |name: &str| -> Option<i64> {
+        db.query_row(
+            "SELECT device_limit FROM users WHERE name = ?1",
+            [name],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!((limit("Timi"), limit("Ada")), (None, Some(5)));
+}

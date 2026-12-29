@@ -379,3 +379,17 @@ async fn without_a_secret_the_admin_door_stays_shut() {
     }
     assert_eq!(owner.get("/api/admin/friends").await.0, 200);
 }
+
+#[tokio::test]
+async fn an_owner_is_never_held_to_a_number_of_devices() {
+    let world = World::start().await;
+    let mut owner = world.owner().await;
+    let own = format!("/api/manage/friends/{}", owner.id().await);
+    for limit in [json!(1), json!(5), json!(null)] {
+        let (status, answer) = owner.patch(&own, json!({ "deviceLimit": limit })).await;
+        assert_eq!((status, code(&answer)), (400, "owner_has_no_limit"));
+    }
+    assert_eq!(owner.me().await["deviceLimit"], Value::Null);
+    let named = json!({ "name": "Timi A" });
+    assert_eq!(owner.patch(&own, named).await.0, 200);
+}

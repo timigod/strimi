@@ -236,7 +236,13 @@ async fn change_friend(
         return Err(FORBIDDEN);
     }
     let (who, target) = (actor.clone(), id.clone());
-    app.db.read(move |db| managed(db, &who, &target)).await?;
+    let friend = app.db.read(move |db| managed(db, &who, &target)).await?;
+    if friend.is_owner && limit.is_some() {
+        return Err(Error::bad_request(
+            "owner_has_no_limit",
+            "An owner can use as many devices as they like.",
+        ));
+    }
     let tvs = match limit {
         Some(Some(_)) => app.tvs(&id).await?.len(),
         _ => 0,

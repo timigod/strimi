@@ -394,7 +394,8 @@ impl Friend {
                 self.joined_at.unwrap_or(at),
                 self.is_admin,
                 self.invited_by,
-                self.device_limit,
+                // An owner is never held to a number here.
+                self.device_limit.filter(|_| !self.is_owner),
                 self.timezone,
                 account
             ],

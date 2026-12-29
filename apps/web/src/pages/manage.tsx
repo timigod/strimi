@@ -209,7 +209,7 @@ function Person(props: { friend: Friend; refresh: () => Promise<void>; close: ()
         <label class="field"><span>Name</span><input class="input" name="name" required maxlength="50" autocomplete="off" value={props.friend.name} /></label>
         <button class="button" type="submit" disabled={busy()}>Save</button>
       </form>
-      <Show when={user()?.isOwner || props.friend.deviceLimit !== null}>
+      <Show when={!props.friend.isOwner && (user()?.isOwner || props.friend.deviceLimit !== null)}>
         <label class="field"><span>Devices at once</span>
           <select class="input" disabled={busy()} onChange={(event) => void limit(event.currentTarget)}>
             <For each={LIMITS}>{(count) => <option value={count} selected={props.friend.deviceLimit === count}>{count}</option>}</For>
