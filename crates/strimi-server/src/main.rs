@@ -107,7 +107,8 @@ async fn run() -> Result<(), Failure> {
             let result = match Config::load(&args) {
                 Ok(config) => strimi_server::acquire::probe(config).await,
                 Err(_) => {
-                    serde_json::json!({"ok":false,"checks":[{"name":"configuration","ok":false}]})
+                    eprintln!("probe failed: configuration: invalid_config");
+                    serde_json::json!({"ok":false,"checks":[{"name":"configuration","ok":false,"reason":"invalid_config"}]})
                 }
             };
             println!("{result}");

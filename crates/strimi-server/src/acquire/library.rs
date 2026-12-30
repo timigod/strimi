@@ -18,6 +18,7 @@ use strimi_acquire::{
     Error, Result,
     config::MediaRoots,
     engine::{Inventory, Library, Metadata},
+    importer::is_video,
     parser::{self, EpisodeSpec, VIDEO_EXTENSIONS},
     retention::{MediaFile, RetentionItem, Show},
     types::{BoxFuture, EpisodeKey, MediaType},
@@ -150,7 +151,7 @@ impl Library for ServerLibrary {
             // A tagged file can predate this installation or still be waiting
             // for a scan. Only use explicit coordinates in the right folder.
             for (path, ((_, _, sn), _)) in
-                scan_files(&self.roots, Some((MediaType::Tv, id)), false)?
+                scan_files(&self.roots, Some((MediaType::Tv, id)), Scan::Videos)?
             {
                 let name = path
                     .file_name()
@@ -311,12 +312,48 @@ fn imported(name: &str, title: &str, kind: MediaType, sn: u32, ext: &str) -> boo
         })
 }
 
+pub(super) enum Scan<'a> {
+    Videos,
+    Imported,
+    Removal(&'a mut BTreeSet<PathBuf>),
+}
+
+/// Only the importer's exact layout grants ownership. The index, journal
+/// and disk are independent evidence of presence, never deletion authority.
+pub(super) fn removal_inventory(
+    db: &rusqlite::Connection,
+    roots: &MediaRoots,
+    kind: MediaType,
+    id: i64,
+    indexed: Vec<PathBuf>,
+) -> crate::error::Result<Files> {
+    use crate::removal::NOT_OWNED;
+    let mut known: BTreeSet<_> = indexed.into_iter().collect();
+    let mut rows =
+        db.prepare("SELECT DISTINCT path FROM acquire_files WHERE media_type=? AND tmdb_id=?")?;
+    for path in rows.query_map(rusqlite::params![kind.as_str(), id], |row| {
+        row.get::<_, String>(0)
+    })? {
+        known.insert(path?.into());
+    }
+    let owned =
+        scan_files(roots, Some((kind, id)), Scan::Removal(&mut known)).map_err(|_| NOT_OWNED)?;
+    if known
+        .iter()
+        .any(|path| !owned.contains_key(path) || !is_video(path))
+    {
+        return Err(NOT_OWNED);
+    }
+    Ok(owned)
+}
+
 /// Only folders in the importer's layout are owned by the server.
 pub(super) fn scan_files(
     roots: &MediaRoots,
     only: Option<(MediaType, i64)>,
-    sidecars: bool,
+    mut scan: Scan<'_>,
 ) -> Result<Files> {
+    let sidecars = !matches!(scan, Scan::Videos);
     let mut files = Files::new();
     let mut titles = BTreeSet::new();
     for kind in [MediaType::Movie, MediaType::Tv] {
@@ -339,7 +376,7 @@ pub(super) fn scan_files(
                 .file_name()
                 .and_then(|s| s.to_str())
                 .ok_or_else(missing)?;
-            let mut dirs = vec![(folder.clone(), 0)];
+            let mut dirs = vec![(folder.clone(), Some(0))];
             while let Some((dir, sn)) = dirs.pop() {
                 for entry in fs::read_dir(dir)? {
                     let path = entry?.path();
@@ -347,7 +384,7 @@ pub(super) fn scan_files(
                         .file_name()
                         .and_then(|s| s.to_str())
                         .ok_or_else(missing)?;
-                    if kind == MediaType::Tv && sn == 0 && name.starts_with("Season ") {
+                    if kind == MediaType::Tv && sn == Some(0) && name.starts_with("Season ") {
                         verified(&path)?;
                         let n = name[7..]
                             .parse::<u32>()
@@ -357,15 +394,39 @@ pub(super) fn scan_files(
                         if name != format!("Season {n:02}") {
                             return Err(missing());
                         }
-                        dirs.push((path, n));
+                        dirs.push((path, Some(n)));
                         continue;
                     }
+                    if let Scan::Removal(known) = &mut scan {
+                        // Inspect nonstandard subfolders too, without granting
+                        // importer ownership to any of their contents.
+                        if path.is_dir() {
+                            verified(&path)?;
+                            dirs.push((path, None));
+                            continue;
+                        }
+                        if is_video(&path) {
+                            verified(&path)?;
+                            if !path.symlink_metadata()?.is_file() {
+                                return Err(missing());
+                            }
+                            // Preserve unrelated non-video extras. Even a file
+                            // without episode coordinates can be playable.
+                            if kind == MediaType::Movie
+                                || parser::parse(name).episode_spec != EpisodeSpec::Movie
+                                || strimi_acquire::contains_video(&path)?
+                            {
+                                known.insert(path.clone());
+                            }
+                        }
+                    }
+                    let Some(sn) = sn else { continue };
                     let ext = path
                         .extension()
                         .and_then(|s| s.to_str())
                         .unwrap_or("")
                         .to_ascii_lowercase();
-                    if VIDEO_EXTENSIONS.contains(&ext.as_str())
+                    if is_video(&path)
                         || sidecars && matches!(ext.as_str(), "nfo" | "srt" | "ass" | "vtt" | "ssa")
                     {
                         verified(&path)?;
@@ -563,7 +624,7 @@ impl ServerLibrary {
     async fn scan(&self) -> Option<Inventory> {
         let up = self.upstream.as_ref()?;
         let roster = viewers(up).await.ok()?;
-        let mut files = scan_files(&self.roots, None, false).ok()?;
+        let mut files = scan_files(&self.roots, None, Scan::Videos).ok()?;
         let mut inv = Inventory {
             viewers: roster.clone(),
             ..Default::default()

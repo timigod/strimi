@@ -28,6 +28,9 @@ export async function nativeAcquisition({ page, context, engine, check, shot }) 
     const { pathname, searchParams: q } = new URL(req.url, 'http://fixture')
     const json = (value) => res.end(JSON.stringify(value))
     const unavailable = () => { res.statusCode = 503; res.end('private-fixture-value') }
+    if (state.badRow && ['/trending/all/week', '/search/multi'].includes(pathname)) {
+      return json({ results: [{ ...movie, id: 'unreadable' }] })
+    }
     if (pathname === '/trending/all/week' && state.unreadable) {
       res.setHeader('Content-Type', 'text/html')
       return res.end('<html>Unavailable</html>')
@@ -216,7 +219,21 @@ export async function nativeAcquisition({ page, context, engine, check, shot }) 
     await page.getByText(/could not load/).waitFor()
     check('unreadable catalog never looks empty', !await page.getByText('Nothing fits that.').count())
     await shot('browse-unreadable')
+    state.badRow = true
+    await page.reload()
+    await page.getByText(/could not load/).waitFor()
+    check('a malformed title offers a retry on Browse', await button('Try again').isVisible())
+    await shot('browse-malformed-title')
     const warning = page.getByText('Catalog search is temporarily unavailable. Try again in a moment.')
+    await browse.fill('Unlisted title')
+    await warning.waitFor()
+    check('malformed titles cannot produce a false miss', !await page.getByText(/Nothing is called/).count())
+    await shot('browse-malformed-empty')
+    await browse.fill('Attack on Titan')
+    await card.waitFor()
+    check('malformed titles preserve local results and warn', await card.count() === 1 && await warning.isVisible())
+    await shot('browse-malformed-local')
+    state.badRow = false
     await browse.fill('Unlisted title')
     await page.getByText(/Nothing is called/).waitFor()
     check('a healthy miss has no warning', !await warning.count())

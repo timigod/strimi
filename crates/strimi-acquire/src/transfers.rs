@@ -164,7 +164,7 @@ impl SabnzbdClient {
             let page = listing["slots"]
                 .as_array()
                 .ok_or_else(|| Error::unexpected(SAB, "missing slots"))?;
-            let count = slot_count(&listing["noofslots"]).ok_or_else(incomplete)?;
+            let count = listing_total(mode, listing, page.len()).ok_or_else(incomplete)?;
             if total.is_some_and(|n| n != count)
                 || count > MAX_SLOTS
                 || start + page.len() > count
@@ -254,6 +254,31 @@ fn slot_count(v: &Value) -> Option<usize> {
     number(v)
         .filter(|n| *n >= 0.0 && n.fract() == 0.0)
         .map(|n| n as usize)
+}
+// History can report the page length in noofslots. Queue uses it for
+// the whole queue, including paused jobs omitted from the active count.
+fn listing_total(mode: &str, listing: &Value, page_len: usize) -> Option<usize> {
+    if mode == "queue" {
+        return slot_count(&listing["noofslots"]);
+    }
+    let mut declared = None;
+    for key in ["total", "noofslots_total"] {
+        if let Some(value) = listing.get(key) {
+            let n = slot_count(value)?;
+            if declared.is_some_and(|previous| previous != n) {
+                return None;
+            }
+            declared = Some(n);
+        }
+    }
+    if let Some(value) = listing.get("noofslots") {
+        let n = slot_count(value)?;
+        if declared.is_some_and(|total| n != total && n != page_len) {
+            return None;
+        }
+        return declared.or(Some(n));
+    }
+    declared
 }
 fn clock_seconds(value: &str) -> Option<i64> {
     let mut parts = value.split(':');
@@ -668,6 +693,20 @@ mod sab_tests {
             client(|_,_| json!({"noofslots":2,"slots":[{"nzo_id":"a","status":"Queued"},{"nzo_id":"a","status":"Queued"}]})).await,
         ] {
             assert!(sab.history().await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn history_totals_must_agree_with_each_other_and_the_page() {
+        let sab = client(|_, start| json!({"noofslots":1,"noofslots_total":"2","slots":[{"nzo_id":start.to_string(),"status":"Failed"}]})).await;
+        assert_eq!(sab.history().await.unwrap().len(), 2);
+        for listing in [
+            json!({"noofslots":10,"total":20,"noofslots_total":21}),
+            json!({"noofslots":20,"total":10}),
+            json!({"noofslots":10,"total":"bad"}),
+            json!({"noofslots":9,"total":20}),
+        ] {
+            assert_eq!(listing_total("history", &listing, 10), None);
         }
     }
 

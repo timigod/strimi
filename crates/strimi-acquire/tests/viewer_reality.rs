@@ -18,7 +18,7 @@ use strimi_acquire::{
     importer::{ImportedFile, Sidecars, import_completed},
     retention::{DiskUsage, RetentionItem, plan_retention},
     scoring::{EpisodeMap, Target, Wanted},
-    types::{BoxFuture, DAY, MediaType, ProviderIds},
+    types::{BoxFuture, DAY, GIB, MediaType, ProviderIds},
 };
 use tempfile::{TempDir, tempdir};
 
@@ -60,6 +60,10 @@ struct State {
     indexed: AtomicBool,
     complete: AtomicBool,
     history_size: AtomicUsize,
+    split_total: AtomicBool,
+    shrink_total: AtomicBool,
+    available_gib: AtomicUsize,
+    id_size_gib: AtomicUsize,
     caps: AtomicUsize,
     id_queries: AtomicUsize,
     text_queries: AtomicUsize,
@@ -77,6 +81,12 @@ struct State {
 }
 struct Shelf(Arc<State>);
 impl Library for Shelf {
+    fn disk_usage(&self, path: &Path) -> Result<DiskUsage> {
+        match self.0.available_gib.load(SeqCst) {
+            0 => strimi_acquire::retention::disk_usage(path),
+            n => DiskUsage::new(100 * GIB, n as u64 * GIB),
+        }
+    }
     fn streaming(&self) -> BoxFuture<'_, Result<bool>> {
         Box::pin(async move {
             if self.0.unavailable.load(SeqCst) {
@@ -150,7 +160,18 @@ impl Rig {
                     if mode != 0 {
                         if q["t"] == "caps" {
                             state.caps.fetch_add(1,SeqCst);
-                            return r#"<caps><searching><movie-search available="yes" supportedParams="q,tmdbid"/></searching></caps>"#.into();
+                            return r#"<caps><searching><movie-search available="yes" supportedParams="q,tmdbid"/><tv-search available="yes" supportedParams="q,tmdbid,season,ep"/></searching></caps>"#.into();
+                        }
+                        if let Some(ep) = q.get("ep") {
+                            let spec = if q.contains_key("tmdbid") {
+                                state.id_queries.fetch_add(1,SeqCst);
+                                if ep == "1" { "E01" } else { "E01E02" }
+                            } else {
+                                assert_eq!((q["q"].as_str(),ep.as_str()),("River","2"));
+                                state.text_queries.fetch_add(1,SeqCst);
+                                "E02"
+                            };
+                            return format!("<rss><channel><item><title>River.S01{spec}.1080p.WEB-DL.x264</title><guid>{spec}</guid><enclosure url='{url}/{spec}' length='1073741824'/></item></channel></rss>");
                         }
                         let (guid,quality) = if q.contains_key("tmdbid") {
                             state.id_queries.fetch_add(1,SeqCst);
@@ -160,7 +181,8 @@ impl Rig {
                             state.text_queries.fetch_add(1,SeqCst);
                             ("replacement","1080p.WEB-DL.x264")
                         };
-                        return format!("<rss><channel><item><title>River.2020.{quality}</title><guid>{guid}</guid><enclosure url='{url}/{guid}' length='1073741824'/></item></channel></rss>");
+                        let size = if guid == "original" { state.id_size_gib.load(SeqCst).max(1) as u64 * GIB } else { GIB };
+                        return format!("<rss><channel><item><title>River.2020.{quality}</title><guid>{guid}</guid><enclosure url='{url}/{guid}' length='{size}'/></item></channel></rss>");
                     }
                     let ep = q.get("ep");
                     let title = ep.map_or_else(|| "River.2020".to_owned(), |e| format!("River.S01E{e:0>2}"));
@@ -193,6 +215,8 @@ impl Rig {
                             0 => 10,
                             n => n,
                         };
+                        let split = state.split_total.load(SeqCst);
+                        let limit = if split { 10 } else { limit };
                         let slots: Vec<_> = (start..total).take(limit).map(|index| {
                             if index + 1 == total {
                                 json!({"nzo_id":"pack","status":"Completed","storage":job})
@@ -200,6 +224,10 @@ impl Rig {
                                 json!({"nzo_id":index.to_string(),"status":"Failed"})
                             }
                         }).collect();
+                        if split {
+                            let count = if start > 0 && state.shrink_total.load(SeqCst) { total - 1 } else { total };
+                            return json!({"history":{"slots":slots,"noofslots":slots.len(),"total":count}}).to_string();
+                        }
                         return json!({"history":{"slots":slots,"noofslots":total}}).to_string();
                     }
                 }
@@ -1050,4 +1078,116 @@ async fn stalled_retry_imports_completed_history_before_cancelling() {
         scalar::<i64>(&engine, "SELECT count(*) FROM acquire_blocklist"),
         0
     );
+}
+
+#[tokio::test]
+async fn disk_gate_falls_back_before_suppressing_text() {
+    // The second ID hit fits the pause cap but not download plus extraction.
+    for (size, available, paused, text) in [
+        (20, 20, true, 1),
+        (6, 20, true, 1),
+        (20, 35, true, 1),
+        (3, 20, true, 0),
+        (6, 20, false, 1),
+    ] {
+        let mut r = Rig::new().await;
+        r.cfg.sabnzbd.as_mut().unwrap().min_free_gib = 10;
+        r.state.available_gib.store(available, SeqCst);
+        r.state.id_result.store(2, SeqCst);
+        r.state.id_size_gib.store(size, SeqCst);
+        let mut engine = r.open();
+        engine.request_movie(10, "friend").await.unwrap();
+        if paused {
+            engine
+                .connection()
+                .execute(
+                    "INSERT OR REPLACE INTO acquire_meta VALUES('paused','1',0)",
+                    [],
+                )
+                .unwrap();
+        }
+        let report = engine.tick().await.unwrap();
+        assert_eq!(report.submitted, 1, "{size}: {:?}", report.errors);
+        assert_eq!(
+            scalar::<bool>(
+                &engine,
+                "SELECT CAST(value AS INTEGER) FROM acquire_meta WHERE key='paused'"
+            ),
+            paused
+        );
+        assert_eq!(r.state.id_queries.load(SeqCst), 1);
+        assert_eq!(r.state.text_queries.load(SeqCst), text);
+        assert_eq!(
+            scalar::<i64>(&engine, "SELECT budget FROM acquire_transfers") as u64,
+            if text == 1 { GIB } else { size as u64 * GIB }
+        );
+    }
+}
+
+#[tokio::test]
+async fn immediate_neighbor_uses_only_episodes_still_missing_after_reservation() {
+    let r = Rig::new().await;
+    r.state.id_result.store(2, SeqCst);
+    let mut engine = r.open();
+    engine.request_tv(10, &[1], "friend").await.unwrap();
+    let report = engine.tick().await.unwrap();
+    assert_eq!(report.submitted, 2, "{:?}", report.errors);
+    assert_eq!(r.state.id_queries.load(SeqCst), 2);
+    assert_eq!(r.state.text_queries.load(SeqCst), 1);
+    assert_eq!(
+        scalar::<String>(
+            &engine,
+            "SELECT group_concat(episodes,',' ORDER BY id) FROM acquire_transfers"
+        ),
+        "[1],[2]"
+    );
+}
+
+#[tokio::test]
+async fn history_page_count_never_proves_absence_or_duplicates_a_completed_pack() {
+    let r = Rig::new().await;
+    let mut engine = r.pack().await;
+    for ep in 1..=3 {
+        fs::write(r.job().join(format!("River.S01E{ep:02}.mkv")), VIDEO).unwrap();
+    }
+    r.state.complete.store(true, SeqCst);
+    r.state.indexed.store(true, SeqCst);
+    r.state.history_size.store(20, SeqCst);
+    r.state.split_total.store(true, SeqCst);
+    r.state.shrink_total.store(true, SeqCst);
+    for i in 1..=3 {
+        let report = engine.tick().await.unwrap();
+        assert!(!report.errors.is_empty());
+        assert_eq!(r.state.history_pages.load(SeqCst), 2 * i);
+        assert_eq!((report.imported, report.submitted), (0, 0));
+        assert_eq!(
+            scalar::<i64>(&engine, "SELECT absences FROM acquire_transfers"),
+            0
+        );
+        r.now.fetch_add(60, SeqCst);
+    }
+    r.state.shrink_total.store(false, SeqCst);
+    let report = engine.tick().await.unwrap();
+    assert_eq!(r.state.history_pages.load(SeqCst), 8);
+    assert_eq!(
+        (report.imported, report.submitted),
+        (1, 0),
+        "{:?}",
+        report.errors
+    );
+    assert_eq!(status(&engine), "completed");
+    assert_eq!(
+        scalar::<i64>(&engine, "SELECT count(*) FROM acquire_files"),
+        3
+    );
+    for _ in 0..3 {
+        r.now.fetch_add(60, SeqCst);
+        let report = engine.tick().await.unwrap();
+        assert_eq!((report.imported, report.submitted), (0, 0));
+    }
+    assert_eq!(
+        scalar::<i64>(&engine, "SELECT count(*) FROM acquire_transfers"),
+        1
+    );
+    assert!(r.state.queued.lock().unwrap().is_empty());
 }

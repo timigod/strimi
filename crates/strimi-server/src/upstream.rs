@@ -396,7 +396,14 @@ impl Upstream {
         let query = [
             ("recursive", "true"),
             ("includeItemTypes", kind),
-            ("fields", "ProviderIds,Path"),
+            (
+                "fields",
+                if kind == "Series" {
+                    "ProviderIds,Path"
+                } else {
+                    "ProviderIds,Path,MediaSources"
+                },
+            ),
             ("enableImages", "false"),
             ("enableTotalRecordCount", "true"),
         ];
@@ -1011,10 +1018,17 @@ pub struct UserData {
     pub unplayed_item_count: Option<i64>,
 }
 
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct SourcePath {
+    pub path: Option<std::path::PathBuf>,
+}
+
 /// A film, show, season or episode as the library lists it.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct LibraryItem {
+    pub media_sources: Option<Vec<SourcePath>>,
     pub path: Option<std::path::PathBuf>,
     pub id: String,
     pub name: Option<String>,

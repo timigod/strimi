@@ -359,7 +359,8 @@ impl Batch {
         Ok(self.manifest)
     }
 }
-pub(crate) fn is_video(path: &Path) -> bool {
+/// Whether the importer recognizes this media extension.
+pub fn is_video(path: &Path) -> bool {
     path.extension()
         .and_then(|s| s.to_str())
         .is_some_and(|s| VIDEO_EXTENSIONS.contains(&s.to_ascii_lowercase().as_str()))

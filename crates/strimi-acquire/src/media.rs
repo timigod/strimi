@@ -36,6 +36,16 @@ pub(crate) fn validate(path: &Path, target: &crate::scoring::Target, count: usiz
     probe(path, expected, english_target, target.episode_map.silent)
 }
 
+/// Identify an unindexed video without imposing import language or audio
+/// requirements. An unreadable file cannot prove that a folder is empty.
+pub fn contains_video(path: &Path) -> Result<bool> {
+    match probe(path, None, false, true) {
+        Ok(()) => Ok(true),
+        Err(Error::NotImportable(_)) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 fn probe(path: &Path, expected: Option<f64>, english_target: bool, silent: bool) -> Result<()> {
     let mut file = File::open(path)?;
     let size = file.metadata()?.len();

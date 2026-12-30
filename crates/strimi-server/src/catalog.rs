@@ -350,19 +350,35 @@ impl Raw {
     }
 }
 
-fn listing(answer: &Value, known: Option<MediaType>) -> Listing {
+fn listing(answer: &Value, known: Option<MediaType>) -> Result<Listing> {
     let pages = answer["totalPages"]
         .as_i64()
         .or(answer["total_pages"].as_i64());
-    let rows = answer["results"].as_array().cloned().unwrap_or_default();
-    Listing {
-        total_pages: pages.unwrap_or(1).clamp(1, MAX_PAGES),
-        // One odd row does not take the others with it.
-        items: rows
-            .into_iter()
-            .filter_map(|row| serde_json::from_value::<Raw>(row).ok()?.brief(known))
-            .collect(),
+    let rows = answer["results"].as_array().ok_or(UNAVAILABLE)?;
+    let mut items = Vec::new();
+    let mut declared = false;
+    for row in rows {
+        let kind = row
+            .get("mediaType")
+            .or_else(|| row.get("media_type"))
+            .and_then(Value::as_str);
+        if kind.map_or(known, MediaType::parse).is_none() {
+            continue;
+        }
+        declared = true;
+        if let Ok(raw) = serde_json::from_value::<Raw>(row.clone())
+            && let Some(item) = raw.brief(known)
+        {
+            items.push(item);
+        }
     }
+    if declared && items.is_empty() {
+        return Err(UNAVAILABLE);
+    }
+    Ok(Listing {
+        total_pages: pages.unwrap_or(1).clamp(1, MAX_PAGES),
+        items,
+    })
 }
 
 impl RawIds {
@@ -565,10 +581,7 @@ impl Catalog {
             }
         }
         let answer: Value = self.remote.get(path, &query).await?;
-        if !answer["results"].is_array() {
-            return Err(UNAVAILABLE);
-        }
-        let mut listing = listing(&answer, shelf.media_type());
+        let mut listing = listing(&answer, shelf.media_type())?;
         if popular_shows {
             listing.items.retain(|item| !item.everyday);
         }
@@ -616,10 +629,7 @@ impl Catalog {
         if !answer.status.is_success() {
             return Err(Error::Http(answer.status));
         }
-        if !answer.body["results"].is_array() {
-            return Err(UNAVAILABLE);
-        }
-        Ok(listing(&answer.body, movie.then_some(MediaType::Movie)))
+        listing(&answer.body, movie.then_some(MediaType::Movie))
     }
 
     /// Whether TMDB itself is asked, and nobody in between.
@@ -1348,7 +1358,7 @@ mod tests {
             { "id": 603, "mediaType": "movie", "title": "The Matrix", "releaseDate": "1999-03-30",
               "posterPath": "/a.jpg", "overview": "Wake up." } ] });
         for answer in [theirs, ours] {
-            let list = listing(&answer, None);
+            let list = listing(&answer, None).unwrap();
             assert_eq!((list.total_pages, list.items.len()), (500, 1));
             let film = &list.items[0];
             assert_eq!(film.title.key(), "movie:603");

@@ -126,7 +126,7 @@ pub struct FeedSet {
     clock: Clock,
 }
 
-pub(crate) type Eligible = Arc<dyn Fn(&Release) -> bool + Send + Sync>;
+pub(crate) type CanDispatch = Arc<dyn Fn(&Release) -> bool + Send + Sync>;
 
 type Parameters = Vec<(&'static str, String)>;
 
@@ -168,7 +168,7 @@ impl FeedSet {
     pub(crate) async fn search_movie_for(
         &self,
         query: &MovieQuery,
-        eligible: Eligible,
+        can_dispatch: CanDispatch,
     ) -> SearchOutcome {
         let mut params = Vec::new();
         push_ids(&mut params, &query.ids);
@@ -177,7 +177,7 @@ impl FeedSet {
             params,
             with_year(&query.title, query.year),
             false,
-            eligible,
+            can_dispatch,
         )
         .await
     }
@@ -186,7 +186,11 @@ impl FeedSet {
         self.search_tv_for(query, Arc::new(|_| true)).await
     }
 
-    pub(crate) async fn search_tv_for(&self, query: &TvQuery, eligible: Eligible) -> SearchOutcome {
+    pub(crate) async fn search_tv_for(
+        &self,
+        query: &TvQuery,
+        can_dispatch: CanDispatch,
+    ) -> SearchOutcome {
         let mut params = Vec::new();
         push_ids(&mut params, &query.ids);
         if let Some(season) = query.season {
@@ -200,7 +204,7 @@ impl FeedSet {
             params,
             query.title.clone(),
             false,
-            eligible,
+            can_dispatch,
         )
         .await
     }
@@ -225,14 +229,14 @@ impl FeedSet {
         wanted: Parameters,
         words: String,
         raw: bool,
-        eligible: Eligible,
+        can_dispatch: CanDispatch,
     ) -> SearchOutcome {
         let mut running = JoinSet::new();
         for (index, feed) in self.feeds.iter().enumerate() {
             let (feed, http, clock) = (feed.clone(), self.http.clone(), self.clock.clone());
             let wanted = wanted.clone();
             let words = words.clone();
-            let eligible = eligible.clone();
+            let can_dispatch = can_dispatch.clone();
             running.spawn(async move {
                 let mut guard = feed.gate.lock().await;
                 let answer = if feed.is_resting(clock()) {
@@ -254,8 +258,8 @@ impl FeedSet {
                     let mut result = SearchOutcome::default();
                     for query in queries {
                         let answer = feed.ask(&http, &clock, media, &query).await;
-                        let stop =
-                            !answer.failures.is_empty() || answer.releases.iter().any(&*eligible);
+                        let stop = !answer.failures.is_empty()
+                            || answer.releases.iter().any(&*can_dispatch);
                         // Keep diagnostics from both queries, counting this feed once.
                         let answered = result.answered.max(answer.answered);
                         result.merge(answer);

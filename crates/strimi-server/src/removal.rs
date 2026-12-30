@@ -92,16 +92,18 @@ async fn take_out(
     let title = named.or_else(|| item?.title);
     let _turn = title.map(|title| app.turns.title(title)).transpose()?;
     let mut indexed = Vec::new();
-    if !body.force || body.media_type == MediaType::Tv {
-        let scope = ensure_idle(
+    let check_playback = !body.force || body.media_type == MediaType::Tv;
+    if check_playback || app.acquire.is_some() {
+        let scope = removal_scope(
             app,
             viewer,
             title,
             item.map(|i| i.id.as_str()),
             body.media_type,
+            check_playback,
         )
         .await?;
-        if body.media_type == MediaType::Tv {
+        if app.acquire.is_some() || body.media_type == MediaType::Tv {
             if !shelf.complete
                 || (app.acquire.is_some() && scope.unverified)
                 || (app.acquire.is_none() && scope.grouped)
@@ -166,7 +168,7 @@ pub(crate) const NO_COPY: Error = Error::new(
 pub(crate) const NOT_OWNED: Error = Error::new(
     StatusCode::CONFLICT,
     "unverified_files",
-    "Strimi cannot safely remove all the files for this show. Nothing was removed.",
+    "Strimi cannot safely remove all the files for this title. Nothing was removed.",
 );
 
 #[derive(Default)]
@@ -214,24 +216,30 @@ impl Scope {
     fn include(&mut self, row: &LibraryItem) {
         self.ids.insert(row.id.clone());
         self.providers.extend(providers(row));
-        if let Some(path) = row.path.as_ref().filter(|p| !p.as_os_str().is_empty()) {
-            if row.kind == "Series" {
+        if row.kind == "Series" {
+            if let Some(path) = row.path.as_ref().filter(|p| !p.as_os_str().is_empty()) {
                 self.folders.insert(path.clone());
-            } else {
-                self.files.insert(path.clone());
             }
+        } else {
+            self.playable(row);
         }
     }
 
-    fn episode(&mut self, row: &LibraryItem) {
+    fn playable(&mut self, row: &LibraryItem) {
         self.ids.insert(row.id.clone());
-        if let Some(path) = &row.path {
+        // A single library card can represent several playable versions.
+        let sources = row.media_sources.iter().flatten().map(|s| s.path.as_ref());
+        for path in std::iter::once(row.path.as_ref()).chain(sources) {
+            let Some(path) = path.filter(|p| !p.as_os_str().is_empty()) else {
+                self.unverified = true;
+                continue;
+            };
             self.files.insert(path.clone());
-            if let Some(parent) = path.parent() {
+            if row.is_episode()
+                && let Some(parent) = path.parent()
+            {
                 self.folders.insert(parent.to_owned());
             }
-        } else {
-            self.unverified = true;
         }
     }
 
@@ -262,12 +270,13 @@ impl Scope {
 }
 
 /// The playback write lock covers the entire check and the subsequent mutation.
-async fn ensure_idle(
+async fn removal_scope(
     app: &App,
     viewer: &Viewer,
     title: Option<Title>,
     item: Option<&str>,
     kind: MediaType,
+    check_playback: bool,
 ) -> Result<Scope> {
     let up = app.require_upstream()?;
     let mut scope = Scope::default();
@@ -322,7 +331,7 @@ async fn ensure_idle(
             for ep in up.episodes(viewer, id, None).await? {
                 let parent = ep.series_id.as_deref().unwrap_or(id);
                 if ep.playable_in(parent) && !scope.unrelated.contains(parent) {
-                    scope.episode(&ep);
+                    scope.playable(&ep);
                 }
             }
         }
@@ -331,7 +340,7 @@ async fn ensure_idle(
                 continue;
             }
             if scope.contains(ep) {
-                scope.episode(ep);
+                scope.playable(ep);
             } else if ep
                 .series_id
                 .as_ref()
@@ -349,6 +358,9 @@ async fn ensure_idle(
                 scope.unverified = true;
             }
         }
+    }
+    if !check_playback {
+        return Ok(scope);
     }
     let leases = app
         .db
@@ -476,7 +488,7 @@ pub async fn replace(
             return Err(NO_COPY);
         }
         let id = shelf.find(title).map(|i| i.id.as_str());
-        ensure_idle(&app, &viewer, Some(title), id, title.media_type).await?;
+        removal_scope(&app, &viewer, Some(title), id, title.media_type, true).await?;
         let (sn, ep) = (
             body.season_number.unwrap_or_default(),
             body.episode_number.unwrap_or_default(),

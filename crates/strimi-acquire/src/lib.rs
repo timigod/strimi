@@ -53,3 +53,4 @@ pub mod types;
 pub use config::AcquireConfig;
 pub use engine::AcquireEngine;
 pub use error::{Error, Result};
+pub use media::contains_video;

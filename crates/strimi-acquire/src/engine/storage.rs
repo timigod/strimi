@@ -13,8 +13,84 @@ fn volume(path: &Path, library: &impl Library) -> Result<(u64, u64)> {
     ))
 }
 
-/// One copy for incoming data, another during extraction and, if needed,
-/// a copy on the library volume. Hard links need no additional payload.
+struct Plan {
+    copies: BTreeMap<i64, u64>,
+    limit: u64,
+}
+
+/// The search and the transaction use exactly the same device and copy counts.
+/// Incoming and extracted data share a reservation when on the same volume.
+fn plan(
+    db: &Connection,
+    cfg: &AcquireConfig,
+    media: &impl Library,
+    kind: MediaType,
+    sab: bool,
+    single: bool,
+) -> Result<Plan> {
+    let library = volume(
+        if kind == MediaType::Movie {
+            &cfg.roots.movies_dir
+        } else {
+            &cfg.roots.tv_dir
+        },
+        media,
+    )?;
+    let staging = volume(&cfg.roots.staging_dir, media)?;
+    let source = if sab {
+        cfg.sabnzbd.as_ref().map(|c| &c.complete_dir)
+    } else {
+        cfg.debrid.as_ref().map(|c| &c.download_dir)
+    };
+    let source = volume(source.unwrap_or(&cfg.roots.staging_dir), media)?;
+    let mut needs = vec![source];
+    if sab || kind == MediaType::Tv && single && staging.0 != source.0 && staging.0 != library.0 {
+        needs.push(staging);
+    }
+    if library.0 != source.0 {
+        needs.push(library);
+    }
+    let mut copies = BTreeMap::new();
+    let mut limit = u64::MAX;
+    let floor = cfg.min_free_gib().saturating_mul(GIB);
+    for (dev, available) in needs {
+        let dev = bytes_sql(dev)?;
+        let count = copies.entry(dev).or_insert(0);
+        *count += 1;
+        let reserved: i64 = db.query_row(
+            "SELECT coalesce(sum(bytes),0) FROM acquire_reservations WHERE device=?",
+            [dev],
+            |r| r.get(0),
+        )?;
+        limit = limit.min(
+            available
+                .saturating_sub(floor)
+                .saturating_sub(reserved as u64)
+                / *count,
+        );
+    }
+    Ok(Plan { copies, limit })
+}
+
+pub(super) fn capacity(
+    db: &Connection,
+    cfg: &AcquireConfig,
+    media: &impl Library,
+    kind: MediaType,
+    protocol: FeedProtocol,
+    single: bool,
+) -> Result<u64> {
+    Ok(plan(
+        db,
+        cfg,
+        media,
+        kind,
+        protocol == FeedProtocol::Newznab,
+        single,
+    )?
+    .limit)
+}
+
 pub(super) fn reserve(
     db: &Connection,
     cfg: &AcquireConfig,
@@ -22,56 +98,23 @@ pub(super) fn reserve(
     j: &Job,
     admit: bool,
 ) -> Result<bool> {
-    let library = if j.kind == MediaType::Movie {
-        &cfg.roots.movies_dir
-    } else {
-        &cfg.roots.tv_dir
-    };
-    let staging = &cfg.roots.staging_dir;
-    let source = if j.backend == "sabnzbd" {
-        cfg.sabnzbd.as_ref().map(|c| &c.complete_dir)
-    } else {
-        cfg.debrid.as_ref().map(|c| &c.download_dir)
+    // This job has no reservation yet, either on insertion or on startup
+    // after clearing the reservation table. Refresh free space at commit.
+    let plan = plan(
+        db,
+        cfg,
+        media,
+        j.kind,
+        j.backend == "sabnzbd",
+        j.episodes.len() == 1,
+    )?;
+    if admit && j.budget > plan.limit {
+        return Ok(false);
     }
-    .unwrap_or(staging);
-    let mut needs = BTreeMap::<u64, (u64, u64)>::new();
-    let mut add = |dir: &Path| -> Result<()> {
-        let (dev, available) = volume(dir, media)?;
-        let entry = needs.entry(dev).or_insert((0, available));
-        entry.0 = entry.0.saturating_add(j.budget);
-        Ok(())
-    };
-    if j.backend == "sabnzbd"
-        || j.kind == MediaType::Tv
-            && j.episodes.len() == 1
-            && volume(staging, media)?.0 != volume(source, media)?.0
-            && volume(staging, media)?.0 != volume(library, media)?.0
-    {
-        add(staging)?
-    }
-    add(source)?;
-    if volume(library, media)?.0 != volume(source, media)?.0 {
-        add(library)?
-    }
-    for (dev, (bytes, available)) in needs {
-        let dev = bytes_sql(dev)?;
-        let reserved: i64 = db.query_row(
-            "SELECT coalesce(sum(bytes),0) FROM acquire_reservations WHERE device=? AND job!=?",
-            params![dev, j.id],
-            |r| r.get(0),
-        )?;
-        let floor = cfg.min_free_gib().saturating_mul(GIB);
-        if admit
-            && available
-                .saturating_sub(floor)
-                .saturating_sub(reserved as u64)
-                < bytes
-        {
-            return Ok(false);
-        }
+    for (dev, count) in plan.copies {
         db.execute(
-            "INSERT OR REPLACE INTO acquire_reservations VALUES(?,?,?)",
-            params![j.id, dev, bytes_sql(bytes)?],
+            "INSERT INTO acquire_reservations VALUES(?,?,?)",
+            params![j.id, dev, bytes_sql(j.budget.saturating_mul(count))?],
         )?;
     }
     Ok(true)

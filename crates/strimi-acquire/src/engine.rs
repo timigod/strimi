@@ -8,11 +8,11 @@ use crate::{
     AcquireConfig, Error, Result,
     config::FeedProtocol,
     db,
-    feeds::{FeedSet, MovieQuery, SearchOutcome, TvQuery},
+    feeds::{FeedSet, MovieQuery, Release, SearchOutcome, TvQuery},
     http,
     importer::{self, Sidecars},
     retention::{self, DiskUsage, Intent, Intents, RetentionItem, Show, WatchProgress},
-    scoring::{Candidate, SeasonSize, Target, Wanted, quality_profile, rank_releases},
+    scoring::{Candidate, SeasonSize, Target, Wanted, quality_profile},
     subtitles::{SubtitleMetadata, ensure_subtitles},
     transfers::{
         Priority, SabnzbdClient, TorBoxClient, Torrent, Transfer, TransferStatus, choose_priority,
@@ -239,6 +239,59 @@ impl Search {
         }
     }
 }
+struct Dispatch {
+    blocked: BTreeSet<String>,
+    missing: BTreeSet<u32>,
+    season: u32,
+    paused: bool,
+    sab: Option<u64>,
+    cloud: Option<(u64, u64)>,
+}
+
+fn budget(c: &Candidate, target: &Target) -> u64 {
+    c.release.size_bytes.unwrap_or_else(|| {
+        crate::scoring::size_bounds(
+            target,
+            crate::parser::parse(&c.release.title).resolution,
+            c.episodes.len(),
+        )
+        .1
+    })
+}
+
+impl Dispatch {
+    fn can_dispatch(&self, r: &Release, target: &Target) -> Option<Candidate> {
+        if self.blocked.contains(&r.key()) {
+            return None;
+        }
+        let c = crate::scoring::evaluate(r, target).ok()?;
+        if c.points <= 0
+            || c.episodes
+                .iter()
+                .any(|(sn, ep)| *sn != self.season || !self.missing.contains(ep))
+        {
+            return None;
+        }
+        let limit = match r.protocol {
+            FeedProtocol::Newznab if r.link.is_some() => self.sab?,
+            FeedProtocol::Torznab
+                if r.magnet.is_some() || r.link.is_some() || r.infohash.is_some() =>
+            {
+                let (single, other) = self.cloud?;
+                if c.episodes.len() == 1 { single } else { other }
+            }
+            _ => return None,
+        };
+        let size = budget(&c, target);
+        if size > limit
+            || self.paused && (size > 15 * GIB || matches!(target.wanted, Wanted::Season { .. }))
+        {
+            return None;
+        }
+        Some(c)
+    }
+}
+
 impl<M: Metadata, L: Library> AcquireEngine<M, L> {
     pub fn new(db: Connection, cfg: AcquireConfig, metadata: M, library: L) -> Result<Self> {
         Self::with_clock(db, cfg, metadata, library, system_clock())
@@ -573,7 +626,7 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
         self.poll(now, &mut report).await?;
         self.release_holds(now, &mut report).await?;
         self.subtitle_work(now, &mut report).await?;
-        let usage = retention::disk_usage(&self.cfg.roots.staging_dir)?;
+        let usage = self.library.disk_usage(&self.cfg.roots.staging_dir)?;
         let paused = disk_paused(
             usage.avail_bytes,
             self.cfg.min_free_gib(),
@@ -1033,39 +1086,64 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
             ELSE 'scheduled' END WHERE media_type='tv' AND tmdb_id=?1 AND status IN ('pending','ready','scheduled')",[id])?;
         Ok(())
     }
+    fn dispatch_policy(&self, s: &Search, paused: bool) -> Result<Dispatch> {
+        let mut blocked = self
+            .db
+            .prepare(
+                "SELECT release_guid FROM acquire_blocklist WHERE media_type=?1 AND tmdb_id=?2",
+            )?
+            .query_map(params![s.kind.as_str(), s.id], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<BTreeSet<_>>>()?;
+        let mut missing = s.missing.clone();
+        for job in self.jobs()?.into_iter().filter(|job| !job.cleanup) {
+            blocked.insert(job.guid);
+            if job.kind == s.kind && job.tmdb == s.id && job.sn == s.sn {
+                for ep in job.episodes {
+                    missing.remove(&ep);
+                }
+            }
+        }
+        let capacity = |protocol, single| {
+            storage::capacity(&self.db, &self.cfg, &self.library, s.kind, protocol, single)
+        };
+        let sab = self
+            .sab
+            .as_ref()
+            .map(|_| capacity(FeedProtocol::Newznab, false))
+            .transpose()?;
+        let cloud = if self.cloud.is_some() {
+            let other = capacity(FeedProtocol::Torznab, false)?;
+            let single = if s.kind == MediaType::Tv {
+                capacity(FeedProtocol::Torznab, true)?
+            } else {
+                other
+            };
+            Some((single, other))
+        } else {
+            None
+        };
+        Ok(Dispatch {
+            blocked,
+            missing,
+            season: s.sn,
+            paused,
+            sab,
+            cloud,
+        })
+    }
+
     async fn find(
         &self,
         s: &Search,
         now: i64,
+        paused: bool,
     ) -> Result<(Vec<Candidate>, SearchOutcome, Option<Error>)> {
         let mut cache_error = None;
         let t = &s.target;
-        let blocked=self.db.prepare("SELECT release_guid FROM acquire_blocklist WHERE media_type=?1 AND tmdb_id=?2 UNION SELECT release_guid FROM acquire_transfers WHERE cleanup=0 AND status IN ('queued','downloading','extracting','submitting','reconciling','verifying','holding','stalled','mismatch')")?.query_map(params![s.kind.as_str(),s.id],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<BTreeSet<_>>>()?;
-        let (sab, cloud) = (self.sab.is_some(), self.cloud.is_some());
-        let available = move |r: &crate::feeds::Release| {
-            !blocked.contains(&r.key())
-                && match r.protocol {
-                    FeedProtocol::Newznab => sab && r.link.is_some(),
-                    FeedProtocol::Torznab => {
-                        cloud && (r.magnet.is_some() || r.link.is_some() || r.infohash.is_some())
-                    }
-                }
-        };
-        let missing = s.missing.clone();
-        let season = s.sn;
-        let covers_missing = move |c: &Candidate| {
-            c.episodes
-                .iter()
-                .all(|(sn, ep)| *sn == season && missing.contains(ep))
-        };
-        let eligible = |target: &Target| -> crate::feeds::Eligible {
-            let (target, available, covers_missing) =
-                (target.clone(), available.clone(), covers_missing.clone());
-            std::sync::Arc::new(move |r| {
-                available(r)
-                    && crate::scoring::evaluate(r, &target)
-                        .is_ok_and(|c| c.points > 0 && covers_missing(&c))
-            })
+        let policy = std::sync::Arc::new(self.dispatch_policy(s, paused)?);
+        let predicate = |target: &Target| -> crate::feeds::CanDispatch {
+            let (target, policy) = (target.clone(), policy.clone());
+            std::sync::Arc::new(move |r| policy.can_dispatch(r, &target).is_some())
         };
         let mut outcome = if s.kind == MediaType::Movie {
             self.feeds
@@ -1075,7 +1153,7 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
                         title: t.title.clone(),
                         year: t.year,
                     },
-                    eligible(t),
+                    predicate(t),
                 )
                 .await
         } else {
@@ -1087,17 +1165,20 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
                         season: Some(s.sn),
                         episode: s.ep(),
                     },
-                    eligible(t),
+                    predicate(t),
                 )
                 .await
         };
-        let candidates = |outcome: &mut SearchOutcome, target: &Target| {
-            outcome.releases.retain(&available);
-            let mut ranked = rank_releases(&outcome.releases, target);
-            ranked.retain(&covers_missing);
+        let candidates = |outcome: &SearchOutcome, target: &Target| {
+            let mut ranked: Vec<_> = outcome
+                .releases
+                .iter()
+                .filter_map(|r| policy.can_dispatch(r, target))
+                .collect();
+            ranked.sort_by_key(|c| std::cmp::Reverse(c.points));
             ranked
         };
-        let mut ranked = candidates(&mut outcome, t);
+        let mut ranked = candidates(&outcome, t);
         if ranked.is_empty()
             && let Wanted::Season { episodes, .. } = &t.wanted
         {
@@ -1113,11 +1194,11 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
                             season: Some(s.sn),
                             episode: Some(ep),
                         },
-                        eligible(&single),
+                        predicate(&single),
                     )
                     .await;
                 outcome.merge(answer);
-                ranked = candidates(&mut outcome, &single);
+                ranked = candidates(&outcome, &single);
             }
         }
         let ep = match &t.wanted {
@@ -1153,18 +1234,12 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
         report: &mut TickReport,
     ) -> Result<()> {
         let searches = self.searches(now, paused, usage, report).await?;
-        let results = match searches.as_slice() {
-            [a, b] => {
-                let (first, second) = tokio::join!(self.find(a, now), self.find(b, now));
-                vec![first?, second?]
-            }
-            [a] => vec![self.find(a, now).await?],
-            _ => vec![],
-        };
-        let mut pending: std::collections::VecDeque<_> =
-            searches.into_iter().zip(results).collect();
+        // Search feeds concurrently within one request. Start the next
+        // request only after reserving this one's space, guid and episodes.
+        let mut pending = std::collections::VecDeque::from(searches);
         let mut spare = pending.len() == 1;
-        while let Some((s, (ranked, outcome, cache_error))) = pending.pop_front() {
+        while let Some(s) = pending.pop_front() {
+            let (ranked, outcome, cache_error) = self.find(&s, now, paused).await?;
             report.errors.extend(cache_error);
             let degraded = outcome.degraded();
             let mut retry_at = if degraded {
@@ -1194,27 +1269,7 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
                 if !attempted.insert(c.release.key()) {
                     continue;
                 }
-                let size = c.release.size_bytes.unwrap_or_else(|| {
-                    crate::scoring::size_bounds(
-                        &s.target,
-                        crate::parser::parse(&c.release.title).resolution,
-                        c.episodes.len(),
-                    )
-                    .1
-                });
-                if paused && (size > 15 * GIB || matches!(s.target.wanted, Wanted::Season { .. })) {
-                    continue;
-                }
-                let active = self.jobs()?;
-                if active.iter().filter(|j| !j.cleanup).any(|j| {
-                    j.guid == c.release.key()
-                        || j.tmdb == s.id
-                            && j.kind == s.kind
-                            && j.sn == s.sn
-                            && c.episodes.iter().any(|key| j.episodes.contains(&key.1))
-                }) {
-                    continue;
-                }
+                let size = budget(&c, &s.target);
                 match self.submit(&s, &c, size, now).await {
                     Ok(()) => {
                         sent = true;
@@ -1274,8 +1329,7 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
                     let mut next = s;
                     next.lookahead = None;
                     next.target.wanted = Wanted::Episode((next.sn, ep));
-                    let result = self.find(&next, now).await?;
-                    pending.push_back((next, result));
+                    pending.push_back(next);
                 }
             }
         }

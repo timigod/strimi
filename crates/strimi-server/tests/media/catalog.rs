@@ -390,3 +390,44 @@ async fn an_older_namesake_can_be_on_a_later_page() {
         .unwrap();
     assert_eq!(matched.title.tmdb_id, 2);
 }
+
+#[tokio::test]
+async fn unreadable_catalog_distinguishes_title_failures_from_empty_results() {
+    let world = World::full().await;
+    world.stand.add([film("here", "Harbour Lights", 1, 1)]);
+    let [_, ada, _] = world.people().await;
+    let bad = json!({"media_type":"movie","id":"invalid","title":"Harbour"});
+    let person = json!({"mediaType":"person","id":3,"name":"Person"});
+    for (results, broken, count) in [
+        (json!([bad]), true, 0),
+        (json!([person,{"mediaType":"tv","id":2}]), true, 0),
+        (json!([]), false, 0),
+        (json!([person]), false, 0),
+        (json!([bad, found("movie", 2, "Harbour")]), false, 1),
+    ] {
+        for path in ["discover/trending", "search"] {
+            world.stand.answer(
+                &format!("GET /seerr/api/v1/{path}"),
+                200,
+                json!({"results":results}),
+            );
+        }
+        let (status, landing) = ada.get("/api/catalog/browse?type=trending").await;
+        assert_eq!(status, if broken { 502 } else { 200 }, "{landing}");
+        if !broken {
+            assert_eq!(landing["items"].as_array().unwrap().len(), count);
+        }
+        for (query, local) in [("Harbour", 1), ("Absent", 0)] {
+            let search = ada.ok(&format!("/api/catalog/search?q={query}")).await;
+            assert_eq!(search["degraded"], broken, "{search}");
+            assert_eq!(
+                search["items"].as_array().unwrap().len(),
+                count + local,
+                "{search}"
+            );
+            if local > 0 {
+                assert_eq!(search["items"][0]["itemId"], "here");
+            }
+        }
+    }
+}

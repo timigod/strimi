@@ -360,8 +360,12 @@ impl Worker {
                 .map_err(internal)?,
             Command::Retry(t) => self.engine.retry(kind(t), t.tmdb_id).map_err(internal)?,
             Command::Cancel(t) => {
-                let files = library::scan_files(&self.cfg.roots, Some((kind(t), t.tmdb_id)), false)
-                    .map_err(internal)?;
+                let files = library::scan_files(
+                    &self.cfg.roots,
+                    Some((kind(t), t.tmdb_id)),
+                    library::Scan::Videos,
+                )
+                .map_err(internal)?;
                 let db = self.engine.connection();
                 if t.is_movie() {
                     let exists: bool = db.query_row(
@@ -439,7 +443,8 @@ impl Worker {
         use rusqlite::OptionalExtension;
         let k = kind(title);
         let id = title.tmdb_id;
-        let files = library::scan_files(&self.cfg.roots, Some((k, id)), true).map_err(internal)?;
+        let files = library::scan_files(&self.cfg.roots, Some((k, id)), library::Scan::Imported)
+            .map_err(internal)?;
         let db = self.engine.connection().unchecked_transaction()?;
         let (path, size): (String, i64) = db
             .query_row(
@@ -547,11 +552,8 @@ impl Worker {
     fn remove(&mut self, t: Title, indexed: Vec<std::path::PathBuf>) -> Result<Value> {
         let k = kind(t);
         let id = t.tmdb_id;
-        let files = library::scan_files(&self.cfg.roots, Some((k, id)), true).map_err(internal)?;
-        // Check the entire title before cancelling jobs or deleting even one file.
-        if indexed.iter().any(|path| !files.contains_key(path)) {
-            return Err(crate::removal::NOT_OWNED);
-        }
+        let files =
+            library::removal_inventory(self.engine.connection(), &self.cfg.roots, k, id, indexed)?;
         let known: bool = self.engine.connection().query_row(
             "SELECT EXISTS(SELECT 1 FROM acquire_titles WHERE media_type=? AND tmdb_id=?)",
             params![k.as_str(), id],

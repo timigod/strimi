@@ -8,7 +8,7 @@ use std::{
     process::Command,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicUsize, Ordering},
     },
 };
 use strimi_server::{
@@ -22,7 +22,7 @@ async fn probe_exercises_get_contracts_without_opening_data_or_printing_inputs()
     let base = format!("http://{}", listener.local_addr().unwrap());
     let requests = Arc::new(Mutex::new(vec![]));
     let seen = requests.clone();
-    let broken = Arc::new(AtomicBool::new(false));
+    let broken = Arc::new(AtomicUsize::new(0));
     let fail = broken.clone();
     let app = Router::new().fallback(move |method: Method, uri: Uri| {
         let q: HashMap<_, _> =
@@ -39,16 +39,29 @@ async fn probe_exercises_get_contracts_without_opening_data_or_printing_inputs()
         seen.lock()
             .unwrap()
             .push((read, uri.path().to_owned(), mode.clone(), start.clone()));
-        let bad = fail.load(Ordering::SeqCst);
+        let case = fail.load(Ordering::SeqCst);
+        let bad = case >= 2;
         async move {
             match (uri.path(), mode.as_str()) {
-                ("/api", "queue") => json!({"queue":{"noofslots":0,"slots":[]}}).to_string(),
+                ("/api", "queue") => {
+                    json!({"queue":{"noofslots":0,"total":1,"noofslots_total":1,"slots":[]}})
+                        .to_string()
+                }
                 ("/api", "history") => {
                     let mut data: Value = serde_json::from_str(include_str!(
                         "../../strimi-acquire/tests/wire/sab-history.json"
                     ))
                     .unwrap();
-                    let skip = if bad { 0 } else { start.parse().unwrap() };
+                    let skip: usize = if case == 2 { 0 } else { start.parse().unwrap() };
+                    if case != 2 {
+                        let key = if case == 1 {
+                            "noofslots_total"
+                        } else {
+                            "total"
+                        };
+                        data["history"]["noofslots"] = json!(10);
+                        data["history"][key] = json!(if bad && skip > 0 { 19 } else { 20 });
+                    }
                     data["history"]["slots"] =
                         json!(&data["history"]["slots"].as_array().unwrap()[skip..skip + 10]);
                     data.to_string()
@@ -99,8 +112,10 @@ async fn probe_exercises_get_contracts_without_opening_data_or_printing_inputs()
         false
     );
     assert!(requests.lock().unwrap().is_empty());
-    for bad in [false, true] {
-        broken.store(bad, Ordering::SeqCst);
+    // Two explicit total spellings, a repeated page and a shrinking total.
+    for case in 0..4 {
+        let bad = case >= 2;
+        broken.store(case, Ordering::SeqCst);
         let output = Command::new(env!("CARGO_BIN_EXE_strimi-server"))
             .env_clear()
             .args(["probe", "--json"])
@@ -287,5 +302,51 @@ async fn pagination_rejects_duplicate_drift_and_no_progress() {
             device_id: "test".into(),
         };
         assert!(up.items(&viewer).await.is_err());
+    }
+}
+
+#[test]
+fn invalid_configuration_is_private_read_only_and_distinct_from_no_services() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = "private-fixture-value";
+    for input in [
+        Some(("STRIMI_ACQUIRE_CONFIG_JSON", format!("{{{marker}"))),
+        Some((
+            "STRIMI_ACQUIRE_CONFIG_JSON",
+            json!({"roots":{"tv_dir":marker}}).to_string(),
+        )),
+        Some((
+            "STRIMI_ACQUIRE_CONFIG",
+            dir.path().join(marker).display().to_string(),
+        )),
+        Some(("STRIMI_MEDIA_UPSTREAM_URL", marker.to_owned())),
+        None,
+    ] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_strimi-server"));
+        command
+            .env_clear()
+            .current_dir(dir.path())
+            .args(["probe", "--json"])
+            .env("STRIMI_DATA_DIR", dir.path().join("missing"));
+        let mut checks = json!([]);
+        if let Some((key, value)) = input {
+            command.env(key, value);
+            checks = json!([{"name":"configuration","ok":false,"reason":"invalid_config"}]);
+        }
+        let output = command.output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!stderr.contains(marker) && !stderr.contains(dir.path().to_str().unwrap()));
+        assert_eq!(
+            stderr
+                .lines()
+                .any(|line| line == "probe failed: configuration: invalid_config"),
+            checks != json!([])
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            json!({"ok":false,"checks":checks})
+        );
+        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
     }
 }

@@ -2468,3 +2468,172 @@ async fn next_after_played_overlap_keeps_the_longest_covered_span() {
     }
     assert_eq!(ada.ok("/api/library/shows/r/next").await["itemId"], "r-e3");
 }
+
+fn table_rows(db: &Connection, table: &str) -> Vec<Vec<rusqlite::types::Value>> {
+    let mut stmt = db
+        .prepare(&format!("SELECT * FROM {table} ORDER BY 1,2,3"))
+        .unwrap();
+    let n = stmt.column_count();
+    stmt.query_map([], |row| (0..n).map(|i| row.get(i)).collect())
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+async fn refuses_mixed_files(w: &World, owner: &Browser, kind: &str, paths: &[&Path]) {
+    let db = Connection::open(w.app.config.data_dir.join("acquire.db")).unwrap();
+    let snapshot = || {
+        let mut rows = vec![];
+        for table in [
+            "acquire_titles",
+            "acquire_seasons",
+            "acquire_transfers",
+            "acquire_files",
+            "acquire_keep",
+            "acquire_reservations",
+        ] {
+            rows.push(table_rows(&db, table));
+        }
+        for table in [
+            "external_requesters",
+            "wishes",
+            "pending_requests",
+            "request_withdrawals",
+        ] {
+            rows.push(table_rows(&w.db(), table));
+        }
+        rows
+    };
+    let bytes = || {
+        paths
+            .iter()
+            .map(|path| fs::read(path).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let originals = bytes();
+    let before = snapshot();
+    for force in [false, true] {
+        let (code, reply) = owner
+            .post(REMOVE, json!({"mediaType":kind,"tmdbId":10,"force":force}))
+            .await;
+        assert_eq!(code, 409, "{reply}");
+        assert_eq!(reply["error"]["code"], "unverified_files");
+        assert_eq!(snapshot(), before);
+        assert_eq!(bytes(), originals);
+    }
+}
+
+#[tokio::test]
+async fn disk_inventory_without_seeded_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let w = native(dir.path()).await;
+    let [owner, ada, _] = w.people().await;
+    let folder = dir.path().join("tv/River [tmdbid-10]/Season 01");
+    let owned = folder.join("River [tmdbid-10] - S01E01.mkv");
+    let legacy = folder.join("River.S01E02.mkv");
+    let mut rows = show("river", "River", 10, 1, 1);
+    rows[2] = disk_item(rows[2].clone(), &owned);
+    w.stand.add(rows);
+    let video = include_bytes!("../../strimi-acquire/tests/data/video.mkv");
+    fs::write(&owned, video).unwrap();
+    fs::write(&legacy, video).unwrap();
+    w.stand.answer("GET /tmdb/tv/10",200,json!({"id":10,"name":"River","first_air_date":"2020-01-01","seasons":[{"season_number":1,"episode_count":3,"air_date":"2020-01-01"}]}));
+    let episodes: Vec<_> = (1..=3)
+        .map(|ep| json!({"id":100+ep,"episode_number":ep,"air_date":"2020-01-01"}))
+        .collect();
+    w.stand.answer(
+        "GET /tmdb/tv/10/season/1",
+        200,
+        json!({"episodes":episodes}),
+    );
+    assert_eq!(
+        ada.post(
+            "/api/requests",
+            json!({"mediaType":"tv","tmdbId":10,"seasons":[1]})
+        )
+        .await
+        .0,
+        201
+    );
+    assert_eq!(
+        owner.post("/api/admin/acquire/tick", json!({})).await.0,
+        200
+    );
+    let db = Connection::open(w.app.config.data_dir.join("acquire.db")).unwrap();
+    assert_eq!(
+        db.query_row("SELECT ready_episodes FROM acquire_seasons", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+    assert!(table_rows(&db, "acquire_files").is_empty());
+    refuses_mixed_files(&w, &owner, "tv", &[&owned, &legacy]).await;
+    let unnumbered = folder.join("Unknown.mkv");
+    fs::rename(legacy, &unnumbered).unwrap();
+    refuses_mixed_files(&w, &owner, "tv", &[&owned, &unnumbered]).await;
+}
+
+#[tokio::test]
+async fn playable_on_disk_before_rescan() {
+    let dir = tempfile::tempdir().unwrap();
+    let w = native(dir.path()).await;
+    let [owner, _, _] = w.people().await;
+    let folder = dir.path().join("tv/River [tmdbid-10]/Season 01");
+    let owned = folder.join("River [tmdbid-10] - S01E01.mkv");
+    let legacy = dir.path().join("tv/Old River/Season 01/River.S01E02.mkv");
+    let mut rows = show("river", "River", 10, 1, 1);
+    rows[2] = disk_item(rows[2].clone(), &owned);
+    w.stand.add(rows);
+    fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+    fs::write(&legacy, b"film").unwrap();
+    w.asked("Ada", "tv", 10, 10);
+    let db = Connection::open(w.app.config.data_dir.join("acquire.db")).unwrap();
+    db.execute_batch("INSERT INTO acquire_titles(media_type,tmdb_id,title,quality_profile,status,requested_by,created_at,updated_at)
+        VALUES('tv',10,'River','default','ready','Ada',1,1);
+        INSERT INTO acquire_seasons(tmdb_id,season_number,status,total_episodes,aired_episodes,ready_episodes,updated_at) VALUES(10,1,'active',3,3,2,1);
+        INSERT INTO acquire_transfers(media_type,tmdb_id,season_number,release_guid,release_title,feed_id,backend,remote_id,status,created_at,updated_at,episodes)
+        VALUES('tv',10,1,'job','River','a','sabnzbd','remote','queued',unixepoch(),unixepoch(),'[3]')").unwrap();
+    db.execute(
+        "INSERT INTO acquire_files VALUES('tv',10,1,1,?1,4),('tv',10,1,2,?2,4)",
+        params![owned.to_str(), legacy.to_str()],
+    )
+    .unwrap();
+    refuses_mixed_files(&w, &owner, "tv", &[&owned, &legacy]).await;
+}
+
+#[tokio::test]
+async fn mixed_movie_ownership() {
+    let dir = tempfile::tempdir().unwrap();
+    let w = native(dir.path()).await;
+    let [owner, _, _] = w.people().await;
+    let owned = dir
+        .path()
+        .join("movies/River [tmdbid-10]/River [tmdbid-10].mkv");
+    let legacy = dir.path().join("movies/Legacy/River.mkv");
+    w.stand.add([
+        disk_item(film("river", "River", 10, 1), &owned),
+        disk_item(film("old", "River", 10, 2), &legacy),
+    ]);
+    w.asked("Ada", "movie", 10, 10);
+    refuses_mixed_files(&w, &owner, "movie", &[&owned, &legacy]).await;
+    w.stand
+        .items
+        .lock()
+        .unwrap()
+        .retain(|row| row["Id"] != "old");
+    let versions = |sources: Value| {
+        let mut items = w.stand.items.lock().unwrap();
+        let film = items.iter_mut().find(|row| row["Id"] == "river").unwrap();
+        film["MediaSources"] = sources;
+    };
+    versions(json!([{"Path":owned},{"Path":legacy}]));
+    refuses_mixed_files(&w, &owner, "movie", &[&owned, &legacy]).await;
+    versions(json!([{"Path":owned}]));
+    let second = owned.with_file_name("River.mkv");
+    fs::rename(&legacy, &second).unwrap();
+    refuses_mixed_files(&w, &owner, "movie", &[&owned, &second]).await;
+    fs::remove_file(second).unwrap();
+    let (status, body) = owner.post(REMOVE, movie(10)).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(!owned.exists());
+}
