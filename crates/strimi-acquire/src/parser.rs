@@ -135,17 +135,6 @@ impl Word {
         }
     }
 
-    fn language(&self) -> Option<&'static str> {
-        // Short words in episode names (Let It Be) are not ISO tags.
-        if self.text.len() <= 3 && !self.uppercase && !self.gap.ends_with('[') {
-            return None;
-        }
-        if is_technical_in_company(&self.text) || is_technical(&self.text) {
-            return None;
-        }
-        language(&self.text)
-    }
-
     fn number(&self) -> Option<u32> {
         digits(&self.text)
     }
@@ -282,9 +271,92 @@ fn resolution(word: &str) -> Option<Resolution> {
     })
 }
 
-/// Use the same ISO names and codes for release tags and feed attributes.
-/// The release format also permits a compact Brazilian locale (PTBR).
-fn language(tag: &str) -> Option<&'static str> {
+/// Explicit scene release language tags. Deliberately excludes generic
+/// audio words such as `dublado`, bare two-letter codes that collide with
+/// Roman numerals, editions, or group names, and obscure prose words.
+fn release_language_tag(tag: &str) -> Option<&'static str> {
+    Some(match tag {
+        "english" | "eng" => "en",
+        "japanese" | "jpn" | "jap" => "ja",
+        "german" | "ger" | "deu" | "deutsch" => "de",
+        "french" | "fre" | "fra" | "truefrench" | "vff" | "vfq" | "vostfr" | "subfrench" => "fr",
+        "italian" | "ita" => "it",
+        "spanish" | "spa" | "esp" | "castellano" | "latino" => "es",
+        "swedish" | "swe" => "sv",
+        "danish" => "da",
+        "norwegian" => "no",
+        "finnish" => "fi",
+        "dutch" | "dut" | "nld" | "flemish" => "nl",
+        "polish" => "pl",
+        "czech" | "cze" | "ces" => "cs",
+        "hungarian" => "hu",
+        "turkish" => "tr",
+        "russian" | "rus" => "ru",
+        "ukrainian" | "ukr" => "uk",
+        "portuguese" | "portugues" | "por" | "ptbr" | "brazilian" => "pt",
+        "korean" | "kor" => "ko",
+        "chinese" | "chi" | "zho" | "mandarin" | "cantonese" => "zh",
+        "hindi" | "hin" => "hi",
+        "tamil" => "ta",
+        "telugu" => "te",
+        "arabic" | "ara" => "ar",
+        "hebrew" | "heb" => "he",
+        "greek" | "gre" | "ell" => "el",
+        "romanian" => "ro",
+        "thai" => "th",
+        "vietnamese" | "vie" => "vi",
+        "indonesian" => "id",
+        _ => return None,
+    })
+}
+
+fn is_audio_qualifier(word: &str) -> bool {
+    matches!(
+        word,
+        "dub" | "dubbed" | "dublado" | "dublada" | "audio" | "dl"
+    )
+}
+
+/// Language at `index` inside a release name, excluding the trailing release
+/// group (`index >= end`) and technical markers. Two-letter ISO-639-1 codes
+/// only count when bracketed (`[en]`), paired with a hyphenated region
+/// (`PT-BR`), or adjacent to an explicit audio marker (`DUBLADO.PT`).
+fn release_language(words: &[Word], index: usize, end: usize) -> Option<&'static str> {
+    if index >= end {
+        return None;
+    }
+    let word = &words[index];
+    if is_technical_in_company(&word.text) || is_technical(&word.text) {
+        return None;
+    }
+    if let Some(code) = release_language_tag(&word.text) {
+        return Some(code);
+    }
+    if word.text.len() != 2 {
+        return None;
+    }
+    let next = words.get(index + 1).filter(|_| index + 1 < end);
+    let bracketed = word.gap.ends_with('[') && next.is_none_or(|next| next.gap.starts_with(']'));
+    let locale_pair = next.is_some_and(|next| {
+        next.gap == "-"
+            && next.text.len() == 2
+            && next.text.bytes().all(|b| b.is_ascii_alphabetic())
+            && !is_technical(&next.text)
+            && !is_technical_in_company(&next.text)
+    });
+    let next_to_audio = word.uppercase
+        && (index
+            .checked_sub(1)
+            .is_some_and(|prev| is_audio_qualifier(&words[prev].text))
+            || next.is_some_and(|next| is_audio_qualifier(&next.text)));
+    if bracketed || locale_pair || next_to_audio {
+        return Language::from_639_1(&word.text).and_then(|language| language.to_639_1());
+    }
+    None
+}
+
+/// Structured ISO names and codes for feed metadata attributes.
+pub(crate) fn feed_language(value: &str) -> Option<&'static str> {
     static NAMES: LazyLock<HashMap<String, &'static str>> = LazyLock::new(|| {
         let mut names = HashMap::new();
         for language in isolang::languages() {
@@ -297,14 +369,6 @@ fn language(tag: &str) -> Option<&'static str> {
         }
         names
     });
-    let tag = if tag == "ptbr" { &tag[..2] } else { tag };
-    Language::from_639_1(tag)
-        .or_else(|| Language::from_639_3(tag))
-        .and_then(|language| language.to_639_1())
-        .or_else(|| NAMES.get(tag.strip_prefix("true").unwrap_or(tag)).copied())
-}
-
-pub(crate) fn feed_language(value: &str) -> Option<&'static str> {
     let tag = fold(value.trim());
     if let Some((code, region)) = tag.split_once(['-', '_'])
         && region.len() == 2
@@ -312,7 +376,11 @@ pub(crate) fn feed_language(value: &str) -> Option<&'static str> {
     {
         return Language::from_639_1(code)?.to_639_1();
     }
-    language(&tag)
+    Language::from_639_1(&tag)
+        .or_else(|| Language::from_639_3(&tag))
+        .and_then(|language| language.to_639_1())
+        .or_else(|| NAMES.get(&tag).copied())
+        .or_else(|| release_language_tag(&tag))
 }
 
 /// Words that are never part of a title.
@@ -448,11 +516,20 @@ fn technical(words: &[Word], end: usize) -> Vec<bool> {
                 ("h" | "x", "264" | "265") | ("web", "dl" | "rip") | ("blu", "ray")
             )
         });
+        let locale_region = index > 0
+            && index < end
+            && words[index].gap == "-"
+            && words[index].text.len() == 2
+            && words[index].text.bytes().all(|b| b.is_ascii_alphabetic())
+            && release_language(words, index - 1, end).is_some();
         let company = index + 1 >= end || marks.get(index + 1).copied().unwrap_or(false);
         marks[index] = is_technical(word)
             || provider_id(words, index).is_some()
             || pair
-            || (company && (is_technical_in_company(word) || words[index].language().is_some()));
+            || (company
+                && (is_technical_in_company(word)
+                    || locale_region
+                    || release_language(words, index, end).is_some()));
     }
     marks
 }
@@ -925,7 +1002,8 @@ fn parse_words(name: &str, leading: Option<&str>, rest: &str) -> ParsedRelease {
         episode_spec: marker.map(|marker| marker.spec).unwrap_or_default(),
         ..ParsedRelease::default()
     };
-    read_technical(&mut parsed, &words, &technical, tail_start);
+    let end = words.len() - group_words;
+    read_technical(&mut parsed, &words, &technical, tail_start, end);
     // Only a standalone label or technical marker is evidence about tracks.
     let explicit_raw = parsed
         .release_group
@@ -946,7 +1024,13 @@ fn parse_words(name: &str, leading: Option<&str>, rest: &str) -> ParsedRelease {
     parsed
 }
 
-fn read_technical(parsed: &mut ParsedRelease, words: &[Word], technical: &[bool], from: usize) {
+fn read_technical(
+    parsed: &mut ParsedRelease,
+    words: &[Word],
+    technical: &[bool],
+    from: usize,
+    end: usize,
+) {
     let mut wide = false;
     let mut joined = false;
     for index in 0..words.len() {
@@ -965,7 +1049,7 @@ fn read_technical(parsed: &mut ParsedRelease, words: &[Word], technical: &[bool]
             None => {}
         }
     }
-    for index in from..words.len() {
+    for index in from..end {
         if !technical[index] {
             continue;
         }
@@ -1006,7 +1090,7 @@ fn read_technical(parsed: &mut ParsedRelease, words: &[Word], technical: &[bool]
             && Language::from_639_1(&words[index - 1].text).is_some()
             && word.len() == 2;
         if !region
-            && let Some(language) = words[index].language()
+            && let Some(language) = release_language(words, index, end)
             && !parsed.languages.contains(&language)
         {
             parsed.languages.push(language);
@@ -1253,7 +1337,7 @@ mod tests {
 
     #[test]
     fn only_explicit_language_tags_select_portuguese() {
-        for tag in ["DUBLADO", "BRAZILIAN", "DUBBED", "DV", "TS"] {
+        for tag in ["DUBLADO", "DUBBED", "DV", "TS"] {
             let parsed = parse(&format!("Movie.2019.{tag}.1080p.WEB-DL"));
             assert!(
                 parsed.languages.is_empty() && !parsed.foreign_first_dl,
@@ -1268,6 +1352,7 @@ mod tests {
             "PORTUGUESE",
             "PORTUGUES",
             "Português",
+            "BRAZILIAN",
         ] {
             let parsed = parse(&format!("Movie.2019.DUBLADO.{tag}.1080p.WEB-DL"));
             assert_eq!(parsed.languages, ["pt"], "{tag}");
@@ -1280,8 +1365,69 @@ mod tests {
         );
         assert_eq!(parse("Movie.2019.[en].1080p").languages, ["en"]);
         assert_eq!(feed_language("pt-BR"), Some("pt"));
+        assert_eq!(feed_language("ger"), Some("de"));
+        assert_eq!(feed_language("fre"), Some("fr"));
+        assert_eq!(feed_language("Greek"), Some("el"));
         assert_eq!(feed_language("DUBLADO"), None);
         assert_eq!(feed_language("The French Connection"), None);
+    }
+
+    #[test]
+    fn release_languages_do_not_misread_roman_numerals_groups_editions_or_prose() {
+        for name in [
+            "Black.Sails.S01E02.II.1080p.BluRay.x264-GRP",
+            "Black.Sails.S01E03.III.1080p.BluRay.x264-GRP",
+            "Black.Sails.S01E06.VI.1080p.BluRay.x264-GRP",
+            "Show.S01E01.The.Irish.1080p.WEB-DL-GRP",
+            "Show.S01E01.Latin.1080p.WEB-DL-GRP",
+            "Show.S01E01.Welsh.1080p.WEB-DL-GRP",
+            "Show.S01E01.Zulu.1080p.WEB-DL-GRP",
+            "Show.S01E01.1080p.WEB-DL-CAT",
+            "Show.S01E01.1080p.WEB-DL-SAN",
+            "Show.S01E01.1080p.WEB-DL-TR",
+            "Show.S01E01.1080p.WEB-DL-HI",
+            "Movie.2024.1080p.BluRay.YTS.AM",
+            "Movie.2024.1080p.BluRay.YTS.LT",
+            "Movie.2024.SE.1080p.BluRay-GRP",
+            "Movie.2024.CE.1080p.BluRay-GRP",
+            "Movie.2024.UK.1080p.BluRay-GRP",
+            "Movie.2024.SD.1080p.BluRay-GRP",
+        ] {
+            let parsed = parse(name);
+            assert!(
+                parsed.languages.is_empty() && !parsed.foreign_first_dl,
+                "{name}: got {:?}",
+                parsed.languages
+            );
+        }
+        let rocky = parse("Rocky.II.1080p.BluRay.x264-GRP");
+        assert_eq!(rocky.title_tokens, ["rocky", "ii"]);
+        assert!(rocky.languages.is_empty());
+
+        for (tag, expected) in [
+            ("iTA", "it"),
+            ("Ita.Eng", "it"),
+            ("GREEK", "el"),
+            ("GER", "de"),
+            ("FRE", "fr"),
+            ("LATINO", "es"),
+            ("CASTELLANO", "es"),
+            ("VFF", "fr"),
+            ("VOSTFR", "fr"),
+            ("FLEMISH", "nl"),
+            ("MANDARIN", "zh"),
+            ("CANTONESE", "zh"),
+            ("BRAZILIAN", "pt"),
+        ] {
+            let parsed = parse(&format!("Movie.2024.{tag}.1080p.WEB-DL-GRP"));
+            assert_eq!(
+                parsed.languages.first().copied(),
+                Some(expected),
+                "{tag}: got {:?}",
+                parsed.languages
+            );
+            assert!(parsed.foreign_first_dl, "{tag}");
+        }
     }
 
     #[test]

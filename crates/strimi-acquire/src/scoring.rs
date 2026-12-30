@@ -576,9 +576,18 @@ pub fn score_release(
 
 fn language_points(release: &Release, parsed: &ParsedRelease, target: &Target) -> i32 {
     let original = target.original_language.as_deref();
-    let first = release
-        .language
-        .or_else(|| parsed.languages.first().copied());
+    let title_foreign_only = !parsed.languages.is_empty()
+        && !parsed
+            .languages
+            .iter()
+            .any(|lang| *lang == "en" || Some(*lang) == original);
+    let first = if title_foreign_only {
+        parsed.languages.first().copied()
+    } else {
+        release
+            .language
+            .or_else(|| parsed.languages.first().copied())
+    };
     // Both voices, which is what most people want of anime.
     let is_anime_dual = parsed.is_dual_audio
         && (target.is_anime || original == Some("ja"))
@@ -1240,5 +1249,28 @@ mod tests {
             r.size_bytes = None;
             assert_eq!(evaluate(&r, &tv).is_ok(), ok);
         }
+    }
+
+    #[test]
+    fn explicit_foreign_title_tag_beats_default_english_feed_language() {
+        let target = film("Movie", 2019);
+        let plain = release("Movie.2019.1080p.BluRay.x264-GRP");
+        let mut german_dl = release("Movie.2019.GERMAN.DL.1080p.BluRay.x264-GRP");
+        german_dl.language = Some("en");
+        let mut german_only = release("Movie.2019.GERMAN.1080p.BluRay.x264-GRP");
+        german_only.language = Some("en");
+        let plain_pts = evaluate(&plain, &target).unwrap().points;
+        let german_dl_pts = evaluate(&german_dl, &target).unwrap().points;
+        let german_only_pts = evaluate(&german_only, &target).unwrap().points;
+        assert_eq!(
+            plain_pts - german_dl_pts,
+            700,
+            "{german_dl_pts} vs {plain_pts}"
+        );
+        assert!(german_only_pts < 0, "{german_only_pts}");
+
+        let sails = show("Black Sails", Wanted::Episode((1, 2)));
+        let ep2 = release("Black.Sails.S01E02.II.1080p.BluRay.x264-GRP");
+        assert_eq!(evaluate(&ep2, &sails).unwrap().points, plain_pts);
     }
 }
