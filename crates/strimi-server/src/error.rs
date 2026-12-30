@@ -21,6 +21,8 @@ pub enum Error {
     Http(StatusCode),
     #[error("upstream connection failed")]
     Connect,
+    #[error("upstream request timed out")]
+    Timeout,
     #[error("internal: {0}")]
     Internal(String),
 }
@@ -51,7 +53,9 @@ impl Error {
     pub fn status(&self) -> StatusCode {
         match self {
             Self::Refused { status, .. } => *status,
-            Self::Upstream(_) | Self::Http(_) | Self::Connect => StatusCode::BAD_GATEWAY,
+            Self::Upstream(_) | Self::Http(_) | Self::Connect | Self::Timeout => {
+                StatusCode::BAD_GATEWAY
+            }
             Self::Database(_) | Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -62,7 +66,9 @@ impl From<reqwest::Error> for Error {
         // A URL can carry identifiers that do not belong in a log.
         if let Some(status) = error.status() {
             Self::Http(status)
-        } else if error.is_connect() || error.is_timeout() {
+        } else if error.is_timeout() {
+            Self::Timeout
+        } else if error.is_connect() {
             Self::Connect
         } else {
             Self::Upstream(error.without_url().to_string())
@@ -74,7 +80,7 @@ impl IntoResponse for Error {
     fn into_response(self) -> Response {
         let (code, message) = match &self {
             Self::Refused { code, message, .. } => (*code, *message),
-            Self::Upstream(_) | Self::Http(_) | Self::Connect => (
+            Self::Upstream(_) | Self::Http(_) | Self::Connect | Self::Timeout => (
                 "media_unavailable",
                 "The media server did not answer as expected.",
             ),

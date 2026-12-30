@@ -43,10 +43,12 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 impl Error {
     pub(crate) fn unreachable(service: &'static str, error: reqwest::Error) -> Self {
-        Self::Unreachable {
-            service,
-            detail: error.without_url().to_string(),
-        }
+        let detail = if error.is_timeout() {
+            "timeout".into()
+        } else {
+            error.without_url().to_string()
+        };
+        Self::Unreachable { service, detail }
     }
 
     pub(crate) fn unexpected(service: &'static str, detail: impl Into<String>) -> Self {

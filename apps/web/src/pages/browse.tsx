@@ -54,7 +54,10 @@ function Found(props: { words: string }): JSX.Element {
       {(list) => (
         <>
           <Show when={found.value?.degraded}>
-            <p class="dim" role="status">Catalog search is temporarily unavailable. Try again in a moment.</p>
+            <div class="empty">
+              <p class="dim" role="status">Catalog search is temporarily unavailable. Try again in a moment.</p>
+              <button class="button" type="button" onClick={() => found.refresh()}>Try again</button>
+            </div>
           </Show>
           <Show when={list().length > 0} fallback={!found.value?.degraded && <p class="dim">Nothing is called “{props.words}”.</p>}>
             <div class="grid"><For each={list()}>{(card) => <TitleCard card={card} />}</For></div>

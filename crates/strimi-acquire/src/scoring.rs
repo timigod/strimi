@@ -594,11 +594,9 @@ pub fn score_release(
 
 fn language_points(release: &Release, parsed: &ParsedRelease, target: &Target) -> i32 {
     let original = target.original_language.as_deref();
-    let title_foreign_only = !parsed.languages.is_empty()
-        && !parsed
-            .languages
-            .iter()
-            .any(|lang| *lang == "en" || Some(*lang) == original);
+    let wanted = |lang: &str| lang == "en" || Some(lang) == original;
+    let title_foreign_only =
+        !parsed.languages.is_empty() && !parsed.languages.iter().any(|lang| wanted(lang));
     let first = if title_foreign_only {
         parsed.languages.first().copied()
     } else {
@@ -613,13 +611,16 @@ fn language_points(release: &Release, parsed: &ParsedRelease, target: &Target) -
     if is_anime_dual {
         return 150;
     }
+    // Two or more explicitly named foreign tracks (such as GERMAN.FRENCH) never
+    // include English or the original language, even though is_dual_audio is set.
+    let foreign_last_resort =
+        parsed.is_dual_audio && !(title_foreign_only && parsed.languages.len() > 1);
     match first {
         // Nothing is said, so it is most likely the original.
         None if original == Some("en") => 200,
         None => 100,
-        Some("en") => 200,
-        Some(first) if Some(first) == original => 200,
-        Some(_) if parsed.is_dual_audio => -500,
+        Some(first) if wanted(first) => 200,
+        Some(_) if foreign_last_resort => -500,
         Some(_) => -1000,
     }
 }
@@ -1321,6 +1322,10 @@ mod tests {
                 "Example.S01E01.The.German.1080p.BluRay.x264-GRP",
             ),
             (
+                "The German",
+                "Example.S01E01.REPACK.The.German.1080p.BluRay.x264-GRP",
+            ),
+            (
                 "Double Dutch",
                 "Example.S01E01.Double.Dutch.1080p.BluRay.x264-GRP",
             ),
@@ -1334,5 +1339,56 @@ mod tests {
                 "{rel_title}"
             );
         }
+
+        // Foreign dub beside 5.1 or GER after episode title must be rejected even if feed says en.
+        let mut river = show("River", Wanted::Episode((1, 1)));
+        river.episode_map =
+            EpisodeMap::new([(1, 1)]).with_episode_titles([((1, 1), "The German".into())]);
+        for name in [
+            "River.S01E01.The.German.GERMAN.5.1.1080p.WEB-DL.x264-GRP",
+            "River.S01E01.The.German.GER.1080p.WEB-DL.x264-GRP",
+        ] {
+            let mut rel = release(name);
+            rel.language = Some("en");
+            assert!(
+                evaluate(&rel, &river).unwrap().points < 0,
+                "{name} should be negative"
+            );
+        }
+
+        // Two explicitly foreign tracks with neither English nor original must never be eligible.
+        let english_show = show("Example", Wanted::Episode((1, 1)));
+        for name in [
+            "Example.S01E01.GERMAN.FRENCH.1080p.WEB-DL.x264-GRP",
+            "Example.S01E01.GERMAN.FRENCH.DUAL.1080p.WEB-DL.x264-GRP",
+        ] {
+            let mut rel = release(name);
+            rel.language = Some("en");
+            assert!(
+                evaluate(&rel, &english_show).unwrap().points < 0,
+                "{name} should be negative"
+            );
+        }
+        // Explicit English or original language remains eligible.
+        let mut french_show = show("Example", Wanted::Episode((1, 1)));
+        french_show.original_language = Some("fr".into());
+        assert!(
+            evaluate(
+                &release("Example.S01E01.GERMAN.FRENCH.1080p.WEB-DL.x264-GRP"),
+                &french_show
+            )
+            .unwrap()
+            .points
+                > 0
+        );
+        assert!(
+            evaluate(
+                &release("Example.S01E01.ENGLISH.GERMAN.1080p.WEB-DL.x264-GRP"),
+                &english_show
+            )
+            .unwrap()
+            .points
+                > 0
+        );
     }
 }

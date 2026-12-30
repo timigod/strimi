@@ -973,15 +973,15 @@ pub async fn browse(
             let remaining = until.saturating_duration_since(Instant::now());
             let (scores, complete) = app.rating_page(asks, remaining).await;
             ratings.extend(scores);
+            good.extend(found.items.into_iter().filter(|item| {
+                let rating: Option<&Rating> = ratings.get(&item.title);
+                rating.and_then(|rating| rating.score) >= Some(min_score)
+            }));
             if !complete {
                 // Do not consume a page whose filter could not be evaluated.
                 retry_page = Some(last);
                 break;
             }
-            good.extend(found.items.into_iter().filter(|item| {
-                let rating: Option<&Rating> = ratings.get(&item.title);
-                rating.and_then(|rating| rating.score) >= Some(min_score)
-            }));
             let more = last < total && last < page + GOOD_PAGES - 1;
             if good.len() >= GOOD_ENOUGH || !more || Instant::now() >= until {
                 break;

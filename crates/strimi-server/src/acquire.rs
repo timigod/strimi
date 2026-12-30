@@ -668,6 +668,7 @@ pub async fn probe(config: Config) -> Value {
         use strimi_acquire::Error::*;
         match error {
             Status { status, .. } => http(status),
+            Unreachable { detail, .. } if detail == "timeout" => "timeout".into(),
             Unreachable { .. } => "connect_failed".into(),
             Refused { .. } => "request_refused".into(),
             Unexpected { detail, .. }
@@ -684,6 +685,7 @@ pub async fn probe(config: Config) -> Value {
     fn upstream(error: Error) -> String {
         match error {
             Error::Http(code) => http(code.as_u16()),
+            Error::Timeout => "timeout".into(),
             Error::Connect => "connect_failed".into(),
             Error::Upstream(_) => "incomplete_listing".into(),
             _ => "invalid_response".into(),
