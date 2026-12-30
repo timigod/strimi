@@ -433,7 +433,13 @@ impl TorBoxClient {
         Ok(cached)
     }
     pub async fn add_magnet_or_torrent(&self, input: Torrent<'_>, name: &str) -> Result<u64> {
-        let form = Form::new().text("name", name.to_owned());
+        self.submit(input, name, false).await
+    }
+    pub(crate) async fn submit(&self, input: Torrent<'_>, name: &str, cached: bool) -> Result<u64> {
+        let mut form = Form::new().text("name", name.to_owned());
+        if cached {
+            form = form.text("add_only_if_cached", "true");
+        }
         let form = match input {
             Torrent::Magnet(m) if m.starts_with("magnet:") => form.text("magnet", m.to_owned()),
             Torrent::Bytes(bytes) if !bytes.is_empty() => form.part(

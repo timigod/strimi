@@ -690,6 +690,9 @@ fn is_other_media(release: &Release) -> bool {
 /// A release that passed the fence, with its score.
 #[derive(Debug, Clone)]
 pub struct Candidate {
+    pub resolution: Resolution,
+    pub cached: bool,
+    pub(crate) fallback_audio: bool,
     pub release: Release,
     pub episodes: Vec<EpisodeKey>,
     pub points: i32,
@@ -711,6 +714,9 @@ pub fn evaluate(release: &Release, target: &Target) -> Result<Candidate, RejectR
         return Err(reason);
     }
     Ok(Candidate {
+        resolution: parsed.resolution,
+        cached: false,
+        fallback_audio: language_points(release, &parsed, target) < 0,
         release: release.clone(),
         episodes: identity.episodes,
         points: score.points,
@@ -718,22 +724,39 @@ pub fn evaluate(release: &Release, target: &Target) -> Result<Candidate, RejectR
 }
 
 /// Adjust only candidates which passed identity, quality and health checks.
-pub(crate) fn prefer_alternatives(candidates: &mut [Candidate], cached: &BTreeSet<String>) {
+pub(crate) fn prefer_alternatives(
+    candidates: &mut [Candidate],
+    cached: &BTreeSet<String>,
+    usenet_failed: bool,
+    movie: bool,
+) {
     for c in candidates.iter_mut() {
-        match c.release.protocol {
-            FeedProtocol::Newznab => c.points -= 250,
-            FeedProtocol::Torznab
-                if c.release
-                    .infohash
-                    .as_ref()
-                    .is_some_and(|h| cached.contains(h)) =>
-            {
-                c.points += 200
-            }
-            _ => {}
+        c.cached = c.release.protocol == FeedProtocol::Torznab
+            && c.release
+                .infohash
+                .as_ref()
+                .is_some_and(|h| cached.contains(h));
+        if c.cached {
+            c.points += 200;
+        } else if usenet_failed && c.release.protocol == FeedProtocol::Newznab {
+            c.points -= 250;
         }
     }
-    candidates.sort_by_key(|c| std::cmp::Reverse(c.points));
+    // Source, codec and feed bonuses can exceed the gap between resolutions.
+    // Rank movie tiers first, keeping last-resort audio behind usable audio.
+    candidates.sort_by_key(|c| {
+        let uhd = movie && c.resolution == Resolution::Uhd2160;
+        let protocol = if !uhd {
+            0
+        } else if c.cached {
+            2
+        } else if (c.release.protocol == FeedProtocol::Newznab) != usenet_failed {
+            1
+        } else {
+            0
+        };
+        std::cmp::Reverse((!movie || !c.fallback_audio, uhd, protocol, c.points))
+    });
 }
 
 /// Everything worth taking, best first.
@@ -798,6 +821,45 @@ mod tests {
             categories: Vec::new(),
             language: None,
         }
+    }
+
+    #[test]
+    fn verified_cache_precedes_usenet_only_within_the_movie_quality_tier() {
+        let target = film("River", 2020);
+        let make = |name, hash: Option<&str>| {
+            let mut r = release(name);
+            if let Some(hash) = hash {
+                r.protocol = FeedProtocol::Torznab;
+                r.infohash = Some(hash.into());
+                r.feed_priority = 0;
+                r.seeders = Some(100);
+            }
+            evaluate(&r, &target).unwrap()
+        };
+        let plain = make("River.2020.2160p", None);
+        let hd = make("River.2020.1080p.BluRay.HDR.x265", Some("hd"));
+        let uhd = make("River.2020.2160p", Some("uhd"));
+        let other = make("River.2020.2160p.BluRay.HDR.x265", Some("other"));
+        let cached = BTreeSet::from(["hd".into(), "uhd".into()]);
+        let mut choices = [hd.clone(), other.clone(), plain.clone(), uhd.clone()];
+        prefer_alternatives(&mut choices, &cached, false, true);
+        assert_eq!(
+            choices.each_ref().map(|c| c.release.infohash.as_deref()),
+            [Some("uhd"), None, Some("other"), Some("hd")]
+        );
+        assert_eq!(
+            choices.each_ref().map(|c| c.points),
+            [
+                uhd.points + 200,
+                plain.points,
+                other.points,
+                hd.points + 200
+            ]
+        );
+        let mut retry = [plain.clone(), other];
+        prefer_alternatives(&mut retry, &cached, true, true);
+        assert_eq!(retry[1].points, plain.points - 250);
+        assert_eq!(retry[0].release.protocol, FeedProtocol::Torznab);
     }
 
     fn check(name: &str, target: &Target) -> Result<Vec<EpisodeKey>, RejectReason> {

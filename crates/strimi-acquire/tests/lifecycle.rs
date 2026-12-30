@@ -34,6 +34,8 @@ struct Mock {
     delayed: Arc<AtomicBool>,
     indexed: Arc<AtomicBool>,
     label: Arc<Mutex<String>>,
+    refusal: Arc<AtomicI64>,
+    cached: Arc<AtomicBool>,
     fail_cache: Arc<AtomicBool>,
     fail_delete: Arc<AtomicBool>,
     fail_language: Arc<AtomicBool>,
@@ -52,6 +54,8 @@ impl Mock {
             delayed: Default::default(),
             indexed: Arc::new(AtomicBool::new(true)),
             label: Default::default(),
+            refusal: Default::default(),
+            cached: Default::default(),
             fail_cache: Default::default(),
             fail_delete: Default::default(),
             fail_language: Default::default(),
@@ -111,6 +115,16 @@ impl Mock {
                         let code=match uri.path(){"/auth"=>100,"/limit"=>500,_=>900};
                         format!("<error code='{code}'/>")
                     }
+                    "/cinema"|"/magnets"=>{
+                        let mut xml=String::from("<rss xmlns:x='urn:attr'><channel>");
+                        let torrent=uri.path()=="/magnets";
+                        for (p, gib) in [(2160,20),(1080,8)] {
+                            if torrent && p==1080 {continue}
+                            let link=if torrent {format!("magnet:?xt=urn:btih:{HASH}")}else{format!("{url}/nzb{}",if p==2160 {3}else{2})};
+                            xml+=&format!("<item><title>River.2020.{p}p.WEB-DL.x264</title><guid>movie{p}</guid><enclosure url='{link}' length='{}'/><x:attr name='seeders' value='7'/></item>",gib*GIB);
+                        }
+                        xml+"</channel></rss>"
+                    }
                     "/alternatives"=>{
                         let mut text=String::from("<rss><channel>");
                         for id in ["bad","good"]{
@@ -167,16 +181,26 @@ impl Mock {
                         _=>json!({"status":true}).to_string()
                     },
                     "/torrents/checkcached" if state.fail_cache.load(Ordering::SeqCst)=>{status=StatusCode::SERVICE_UNAVAILABLE;String::new()}
+                    "/torrents/checkcached" if !state.cached.load(Ordering::SeqCst)=>success(json!({})),
                     "/torrents/checkcached"=>success(json!({(HASH):{"name":"River"}})),
                     "/torrents/mylist" if state.frontier.load(Ordering::SeqCst)=>{
                         let ready=state.cloud_ready.load(Ordering::SeqCst);
                         success(json!([{"id":7,"download_finished":ready,"download_present":ready,
                             "files":[{"id":9,"name":"River.S01E03.mkv","size":VIDEO.len()}]}]))
                     },
+                    "/torrents/createtorrent" if state.hits("/magnets")>0=>{
+                        assert!(String::from_utf8_lossy(&body).contains("add_only_if_cached"));
+                        match state.refusal.load(Ordering::SeqCst) {
+                            0=>success(json!({"torrent_id":7})),
+                            429=>{status=StatusCode::TOO_MANY_REQUESTS;String::new()}
+                            n=>json!({"success":false,"error":if n==1 {"ACTIVE_LIMIT"}else{"NOT_CACHED"}}).to_string()
+                        }
+                    }
+                    "/torrents/mylist" if state.hits("/magnets")>0=>success(json!([{"id":7,"download_finished":true,"download_present":true,"files":[{"id":9,"name":"River.2020.2160p.mkv","size":VIDEO.len()}]}])),
                     "/torrents/createtorrent"=>{
                         if state.frontier.load(Ordering::SeqCst) {
                             let first = "a".repeat(40);
-                            let expected = if state.fail_cache.load(Ordering::SeqCst) { &first } else { HASH };
+                            let expected = if state.cached.load(Ordering::SeqCst) { HASH } else { &first };
                             assert!(String::from_utf8_lossy(&body).contains(expected),"prefer the cached hash or keep the original ranking on failure");
                         }
                         assert!(String::from_utf8_lossy(&body).contains("magnet:")||String::from_utf8_lossy(&body).contains("release.torrent"));
@@ -348,6 +372,7 @@ async fn partial_answers_cooldowns_and_search_parameters() {
 async fn clients_normalize_control_and_download_without_credentials() {
     let d = tempdir().unwrap();
     let m = Mock::new(d.path()).await;
+    m.cached.store(true, Ordering::SeqCst);
     let c = m.config(d.path());
     let sab = SabnzbdClient::new(c.sabnzbd.unwrap()).unwrap();
     assert!(matches!(
@@ -505,7 +530,7 @@ async fn restart_encrypted_failure_cloud_fallback_and_ready_while_remainder_down
         "holding"
     );
     assert!(second.wake);
-    assert_eq!(m.hits("/torrents/checkcached"), 1);
+    assert_eq!(m.hits("/torrents/checkcached"), 2);
     drop(engine);
     let mut engine = open();
     let third = engine.tick().await.unwrap();
@@ -1849,6 +1874,7 @@ async fn out_of_order(root: &Path, m: &Mock, clock: &Arc<AtomicI64>) -> AcquireE
         episode_number,release_guid,release_title,feed_id,backend,remote_id,status,created_at,updated_at,episodes,budget)
         VALUES('tv',10,1,12,'legacy','River.S01E12.1080p.WEB-DL','a','sabnzbd','12','queued',1,1,'[12]',1073741824)").unwrap();
     drop(engine);
+    m.cached.store(true, Ordering::SeqCst);
     let mut engine = frontier_engine(root, m, clock);
     let second = engine.tick().await.unwrap();
     assert!(second.wake && second.errors.is_empty(), "{second:?}");
@@ -1856,7 +1882,7 @@ async fn out_of_order(root: &Path, m: &Mock, clock: &Arc<AtomicI64>) -> AcquireE
         (second.failed, second.submitted, second.imported),
         (1, 1, 0)
     );
-    assert_eq!(m.hits("checkcached"), 1);
+    assert_eq!(m.hits("checkcached"), 3);
     assert_eq!(m.hits("/torrents/createtorrent"), 1);
     assert_eq!(m.hits("mode=addurl"), 2);
     let db = engine.connection();
@@ -1911,7 +1937,7 @@ async fn the_alternate_preference_expires_after_six_hours_and_is_episode_specifi
         };
         assert_eq!(backend(3), preferred);
         assert_eq!(backend(4), "sabnzbd");
-        assert_eq!(m.hits("checkcached"), usize::from(age < 21_600));
+        assert_eq!(m.hits("checkcached"), 2);
     }
 }
 
@@ -2029,13 +2055,81 @@ async fn cache_check_failure_is_reported_even_when_an_alternative_can_be_submitt
         )
         .unwrap();
     let report = engine.tick().await.unwrap();
-    assert_eq!(m.hits("checkcached"), 1);
+    assert_eq!(m.hits("checkcached"), 2);
     assert_eq!(report.submitted, 2);
     assert!(matches!(
         report.errors.as_slice(),
-        [strimi_acquire::Error::Status {
-            service: "TorBox",
-            status: 503
-        }]
+        [
+            strimi_acquire::Error::Status {
+                service: "TorBox",
+                status: 503
+            },
+            strimi_acquire::Error::Status {
+                service: "TorBox",
+                status: 503
+            }
+        ]
     ));
+}
+
+fn cinema(root: &Path, m: &Mock) -> AcquireConfig {
+    let mut cfg = m.config(root);
+    cfg.feeds[0].url = format!("{}/cinema", m.base).parse().unwrap();
+    cfg.feeds[1].url = format!("{}/magnets", m.base).parse().unwrap();
+    cfg.subtitles = Default::default();
+    cfg
+}
+
+#[tokio::test]
+async fn cached_movie_goes_straight_to_uhd_or_falls_through_on_refusal() {
+    for refusal in [0, 1, 2, 429] {
+        let dir = tempdir().unwrap();
+        let m = Mock::new(dir.path()).await;
+        m.cached.store(true, Ordering::SeqCst);
+        m.refusal.store(refusal, Ordering::SeqCst);
+        let cfg = cinema(dir.path(), &m);
+        let mut engine = AcquireEngine::new(
+            Connection::open_in_memory().unwrap(),
+            cfg,
+            Catalogue,
+            m.clone(),
+        )
+        .unwrap();
+        engine.request_movie(10, "viewer").await.unwrap();
+        let tick = engine.tick().await.unwrap();
+        assert_eq!(tick.submitted, 1, "{tick:?}");
+        assert_eq!(m.hits("checkcached"), 1);
+        assert_eq!(m.hits("createtorrent"), 1);
+        assert_eq!(m.hits("mode=addurl"), usize::from(refusal != 0));
+        let db = engine.connection();
+        assert_eq!(
+            scalar::<i64>(
+                db,
+                "SELECT count(*) FROM acquire_transfers WHERE status='queued' AND release_title LIKE '%2160p%'"
+            ),
+            1
+        );
+        if refusal == 0 {
+            assert!(tick.errors.is_empty());
+            let done = engine.tick().await.unwrap();
+            assert_eq!(done.imported, 1, "{done:?}");
+            assert_eq!(
+                scalar::<String>(engine.connection(), "SELECT status FROM acquire_titles"),
+                "ready"
+            );
+        } else {
+            assert_eq!(tick.errors.len(), 1);
+            assert_eq!(
+                scalar::<String>(
+                    db,
+                    "SELECT backend FROM acquire_transfers WHERE status='queued'"
+                ),
+                "sabnzbd"
+            );
+            assert_eq!(
+                scalar::<i64>(db, "SELECT count(*) FROM acquire_reservations"),
+                1
+            );
+        }
+    }
 }

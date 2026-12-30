@@ -249,14 +249,9 @@ struct Dispatch {
 }
 
 fn budget(c: &Candidate, target: &Target) -> u64 {
-    c.release.size_bytes.unwrap_or_else(|| {
-        crate::scoring::size_bounds(
-            target,
-            crate::parser::parse(&c.release.title).resolution,
-            c.episodes.len(),
-        )
-        .1
-    })
+    c.release
+        .size_bytes
+        .unwrap_or_else(|| crate::scoring::size_bounds(target, c.resolution, c.episodes.len()).1)
 }
 
 impl Dispatch {
@@ -1201,24 +1196,29 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
             _ => s.ep(),
         }
         .unwrap_or_default();
-        if db::get(&self.db, &format!("usenet_failed:{}:{}:{ep}", s.id, s.sn))?
+        let usenet_failed = db::get(&self.db, &format!("usenet_failed:{}:{}:{ep}", s.id, s.sn))?
             .and_then(|v| v.parse::<i64>().ok())
-            .is_some_and(|at| (0..6 * 3600).contains(&now.saturating_sub(at)))
-        {
-            let hashes: Vec<_> = ranked
-                .iter()
-                .filter(|c| c.release.protocol == FeedProtocol::Torznab)
-                .filter_map(|c| c.release.infohash.clone())
-                .collect();
-            let cached = match &self.cloud {
-                Some(cloud) => cloud.check_cached(&hashes).await.unwrap_or_else(|error| {
+            .is_some_and(|at| (0..6 * 3600).contains(&now.saturating_sub(at)));
+        let hashes: Vec<_> = ranked
+            .iter()
+            .filter(|c| c.release.protocol == FeedProtocol::Torznab)
+            .filter_map(|c| c.release.infohash.clone())
+            .collect();
+        let cached = match &self.cloud {
+            Some(cloud) if !hashes.is_empty() => {
+                cloud.check_cached(&hashes).await.unwrap_or_else(|error| {
                     cache_error = Some(error);
                     BTreeSet::new()
-                }),
-                None => BTreeSet::new(),
-            };
-            crate::scoring::prefer_alternatives(&mut ranked, &cached);
-        }
+                })
+            }
+            _ => BTreeSet::new(),
+        };
+        crate::scoring::prefer_alternatives(
+            &mut ranked,
+            &cached,
+            usenet_failed,
+            s.kind == MediaType::Movie,
+        );
         Ok((ranked, outcome, cache_error))
     }
     async fn dispatch(
@@ -1273,12 +1273,15 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
                     }
                     Err(e) => {
                         let rejected = definite_rejection(&e);
+                        let fallback = c.release.protocol == FeedProtocol::Torznab && declined(&e);
                         if !rejected {
                             retry_at = now + 60;
                         }
                         report.errors.push(e);
                         if rejected {
                             report.failed += 1;
+                        }
+                        if rejected || fallback {
                             continue;
                         }
                         break;
@@ -1396,18 +1399,7 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
                 if definite_rejection(&e) {
                     self.finish(&j, "failed", Some("release refused"), now)?;
                     self.cleaned(&j)?;
-                } else if matches!(
-                    e,
-                    Error::Refused { .. }
-                        | Error::Status {
-                            status: 400..=499,
-                            ..
-                        }
-                        | Error::Unreachable {
-                            service: "torrent file",
-                            ..
-                        }
-                ) {
+                } else if declined(&e) {
                     self.finish(&j, "deferred", None, now)?;
                     self.cleaned(&j)?;
                 }
@@ -1445,13 +1437,14 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
                 let cloud = self.cloud.as_ref().expect("eligible");
                 let id = if let Some(m) = &r.magnet {
                     cloud
-                        .add_magnet_or_torrent(Torrent::Magnet(m.expose()), name)
+                        .submit(Torrent::Magnet(m.expose()), name, c.cached)
                         .await?
                 } else if let Some(hash) = &r.infohash {
                     cloud
-                        .add_magnet_or_torrent(
+                        .submit(
                             Torrent::Magnet(&format!("magnet:?xt=urn:btih:{hash}")),
                             name,
+                            c.cached,
                         )
                         .await?
                 } else {
@@ -1804,5 +1797,20 @@ fn definite_rejection(e: &Error) -> bool {
             status: 404 | 410 | 422,
             ..
         } | Error::NotImportable(_)
+    )
+}
+
+fn declined(e: &Error) -> bool {
+    matches!(
+        e,
+        Error::Refused { .. }
+            | Error::Status {
+                status: 400..=499,
+                ..
+            }
+            | Error::Unreachable {
+                service: "torrent file",
+                ..
+            }
     )
 }

@@ -315,7 +315,7 @@ async fn transfers(root: &Path) -> (String, Arc<Mutex<Vec<String>>>) {
                     "history"=>json!({"history":{"noofslots":1,"slots":[{"nzo_id":"2","status":"Completed","storage":storage}]}}).to_string().into_bytes(),
                     _=>json!({"status":true}).to_string().into_bytes()
                 },
-                "/torrents/checkcached"=>ok(json!({(HASH):{"name":"River"}})).into_bytes(),
+                "/torrents/checkcached"=>ok(json!({})).into_bytes(),
                 "/torrents/createtorrent"=>ok(json!({"torrent_id":7})).into_bytes(),
                 "/torrents/controltorrent"=>ok(json!(null)).into_bytes(),
                 "/torrents/mylist"=>ok(json!([{"id":7,"download_finished":true,"download_present":true,"files":[{"id":9,"name":"River.S01E01.mkv","size":VIDEO.len()}]}])).into_bytes(),
