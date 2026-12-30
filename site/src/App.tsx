@@ -2,7 +2,7 @@ import { useEffect, useState } from 'preact/hooks'
 import { BINARY_MIB, REPO, SHELL_KIB } from './config.ts'
 import { Install } from './Install.tsx'
 import { Hero } from './scenes/Hero.tsx'
-import { Icon } from './scenes/parts.tsx'
+import { Icon, Mark } from './scenes/parts.tsx'
 import type { IconName } from './scenes/parts.tsx'
 import { Request } from './scenes/Request.tsx'
 import { Share } from './scenes/Share.tsx'
@@ -57,7 +57,7 @@ export function App() {
   return (
     <>
       <header class="bounds bar">
-        <a href="/" class="wordmark">Strimi</a>
+        <a href="/" class="wordmark"><Mark />Strimi</a>
         <nav aria-label="On this page">{PLACES.map(([to, name]) => <a key={to} href={to}>{name}</a>)}</nav>
         <Themes />
         <a class="source" href={REPO}>GitHub</a>

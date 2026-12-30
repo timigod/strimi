@@ -134,10 +134,16 @@ export const TabBar = () => (
   <div class="tabbar" aria-hidden="true">{TABS.map(([icon, name], at) => <span key={name} data-on={at === 0 || undefined}><Icon name={icon} />{name}</span>)}</div>
 )
 
+export const Mark = () => (
+  <svg class="mark" viewBox="0 0 32 26" fill="currentColor" aria-hidden="true">
+    <path d="M1 11.7V5.6C1 2.7 3 1 6 1h25c-4.7 2.8-13.5 4.9-26.2 7-2.5.4-3.8 1.5-3.8 3.7ZM1 14.3v6.1c0 2.9 2 4.6 5 4.6h25c-4.7-2.8-13.5-4.9-26.2-7-2.5-.4-3.8-1.5-3.8-3.7Z" />
+  </svg>
+)
+
 export const Window = ({ on, children }: { on: string; children: ComponentChildren }) => (
   <div class="window dark-room">
     <div class="window-bar" aria-hidden="true">
-      <span class="wordmark">Strimi</span>
+      <span class="wordmark"><Mark />Strimi</span>
       {TABS.map(([, name]) => <span key={name} data-on={name === on || undefined}>{name}</span>)}
     </div>
     {children}

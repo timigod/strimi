@@ -1,6 +1,6 @@
 import { useState } from 'preact/hooks'
 import { WIDE } from './titles.ts'
-import { Choice, Icon, Phone, Picture, Poster, TabBar, useStory, Window } from './parts.tsx'
+import { Choice, Icon, Mark, Phone, Picture, Poster, TabBar, useStory, Window } from './parts.tsx'
 
 /** Nobody yet, the link is made, Hannah is in, Hannah is out. */
 type Step = 'before' | 'invited' | 'in' | 'out'
@@ -74,7 +74,7 @@ export function Share() {
               </>
             ) : (
               <div class="entry">
-                <p class="wordmark">Strimi</p>
+                <p class="wordmark"><Mark />Strimi</p>
                 <h3>{step === 'invited' ? 'You are invited' : 'Sign in'}</h3>
                 {step === 'invited'
                   ? <button class="button primary" type="button" onClick={() => go('in', 'friend')}><Icon name="key" />Join with a passkey</button>

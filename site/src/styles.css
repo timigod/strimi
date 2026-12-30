@@ -89,7 +89,8 @@ button.button:active, a.button:active { transform: scale(0.97); }
 
 /* The top. */
 .bar { position: relative; z-index: 2; display: flex; flex-wrap: wrap; align-items: center; gap: 0 28px; min-height: 76px; }
-.wordmark { display: flex; align-items: center; min-height: 44px; font-size: 1.5rem; font-weight: 800; font-stretch: 112%; letter-spacing: -0.045em; text-decoration: none; }
+.wordmark { display: flex; align-items: center; gap: 0.38em; min-height: 44px; font-size: 1.5rem; font-weight: 800; font-stretch: 112%; letter-spacing: -0.045em; text-decoration: none; }
+.wordmark .mark { width: 1.02em; height: auto; flex: none; color: var(--accent); }
 .bar nav { display: flex; gap: 4px; margin-left: auto; }
 .bar nav a, .source { display: grid; place-items: center; min-width: 44px; min-height: 44px; padding: 0 10px; font-size: 0.9375rem; font-weight: 650; text-decoration: none; }
 .bar nav a { color: var(--dim); }
