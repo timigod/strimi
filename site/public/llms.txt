@@ -1,0 +1,22 @@
+# Strimi
+
+> A self-hosted web app for watching your own films and shows with friends. One Rust program serves the app, the API and the streams. It plays from a media server that speaks the Jellyfin API. Free, under MIT or Apache 2.0.
+
+- Friends join with an invite that works once, and sign in with a passkey.
+- Everybody keeps their place on every screen, TV apps included.
+- Subtitles are plain in four sizes, or styled the way the file asks.
+- Requests, downloads and disk cleanup are built in and optional. Strimi comes with no sources.
+- Video goes from the media server to the browser after Strimi has approved each request.
+- Strimi does not replace the media server. TVs use an app that connects to the media server.
+
+## Docs
+
+- [Installation]({{SITE}}/install.md): Docker Compose, Caddy, TVs, requests, disk cleanup, backup and restore
+- [README]({{REPO}}/blob/main/README.md): every setting and how the parts fit together
+- [Caddyfile]({{REPO}}/blob/main/deploy/caddy/Caddyfile): the proxy that asks Strimi before it sends video
+
+## Source
+
+- [Repository]({{REPO}})
+- [Measurements]({{REPO}}/blob/main/bench/baselines/scorecard.json): size, memory and speed, written by the project's own benchmark
+- Image: {{IMAGE}}:latest
