@@ -1,5 +1,5 @@
 /**
- * Builds the page and looks at it the way people will: Chromium and WebKit, a desk and three phones, dark
+ * Builds the page and looks at it the way people will: Chromium and WebKit, a desk and four phones, dark
  * and light. Every scene is worked by hand, and pictures of all of it go to out/screenshots.
  *
  * `npm run verify -- webkit` looks with one of them only.
@@ -106,7 +106,7 @@ for (const [where, text] of Object.entries({ title: /<title>[^<]+/.exec(html)?.[
 
 // What people see.
 const site = await serve(dist)
-const VIEWS = { desktop: { width: 1440, height: 900 }, 'mobile-320': { width: 320, height: 568 }, 'mobile-390': { width: 390, height: 844 }, 'mobile-430': { width: 430, height: 932 } }
+const VIEWS = { desktop: { width: 1440, height: 900 }, 'mobile-320': { width: 320, height: 568 }, 'mobile-360': { width: 360, height: 800 }, 'mobile-390': { width: 390, height: 844 }, 'mobile-430': { width: 430, height: 932 } }
 const SCENES = ['hero', 'share', 'request', 'tv']
 
 /** Text that is too faint for its background, on plain surfaces. Words on a picture are looked at by eye. */
@@ -405,4 +405,4 @@ if (wrong.length) {
   console.error(`\n${wrong.map((line) => `FAIL  ${line}`).join('\n')}`)
   process.exit(1)
 }
-console.log(`Passed in ${ENGINES.map(([name]) => name).join(' and ')}, on a desk and three phones, dark and light.\n${readdirSync(shots).length} pictures are in site/out/screenshots`)
+console.log(`Passed in ${ENGINES.map(([name]) => name).join(' and ')}, on a desk and four phones, dark and light.\n${readdirSync(shots).length} pictures are in site/out/screenshots`)

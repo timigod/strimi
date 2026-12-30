@@ -31,6 +31,22 @@ jobs:
       # Types, unit tests with coverage, build, bundle budget, licences, copy, attribution and dashes.
       - run: npm run verify
 
+  site:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: site/package-lock.json
+      - run: npm ci --prefix site
+      - run: npm run build --prefix site
+      - run: npx playwright install --with-deps chromium webkit
+        working-directory: site
+      - run: npm run verify --prefix site
+
   rust:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
