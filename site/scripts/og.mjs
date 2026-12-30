@@ -21,7 +21,7 @@ body { position: relative; width: 1200px; height: 630px; overflow: hidden; backg
 .shade { position: absolute; inset: 440px 0 0; background: linear-gradient(transparent 45%, rgb(0 0 0 / 0.72)); }
 .words { position: absolute; inset: 52px auto 50px 60px; display: flex; flex-direction: column; width: 540px; }
 .wordmark { font-size: 40px; font-weight: 800; font-stretch: 112%; letter-spacing: -0.045em; line-height: 1; }
-h1 { margin: auto 0 26px; font-size: 78px; font-weight: 800; font-stretch: 112%; letter-spacing: -0.05em; line-height: 0.94; }
+h1 { margin: auto 0 26px; font-size: 66px; font-weight: 800; font-stretch: 112%; letter-spacing: -0.05em; line-height: 0.94; }
 h1 span { white-space: nowrap; }
 .words > p { color: #c9c2b8; font-size: 26px; font-weight: 500; letter-spacing: -0.01em; line-height: 1.3; }
 </style>
@@ -31,7 +31,7 @@ h1 span { white-space: nowrap; }
 <div class="shade"></div>
 <div class="words">
   <div class="wordmark">Strimi</div>
-  <h1>Your own streaming service, <span>for friends</span> and family.</h1>
+  <h1>Your own streaming service, <span>in one</span> lightweight binary.</h1>
   <p>Free and open source.</p>
 </div>`
 

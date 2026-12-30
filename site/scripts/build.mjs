@@ -17,6 +17,10 @@ const REPO = setting('VITE_REPO_URL', 'https://github.com/timigod/strimi')
 const IMAGE = setting('VITE_IMAGE', 'ghcr.io/timigod/strimi')
 const fill = (text) => text.replaceAll('{{SITE}}', SITE).replaceAll('{{REPO}}', REPO).replaceAll('{{IMAGE}}', IMAGE)
 
+const { shellGzipBytes, server: measured } = JSON.parse(read('../bench/baselines/scorecard.json'))
+const SHELL_KIB = (shellGzipBytes.total / 1024).toFixed(1)
+const BINARY_MIB = measured.binaryMiB.toFixed(1)
+
 const installation = guide(fill(read('public', 'install.md')))
 const shared = {
   absWorkingDir: root,
@@ -27,7 +31,7 @@ const shared = {
   publicPath: '/assets',
   assetNames: '[name]-[hash]',
   loader: { '.webp': 'file', '.woff2': 'file' },
-  define: { __SETUP__: JSON.stringify(installation.commands), __SITE__: JSON.stringify(SITE), __REPO__: JSON.stringify(REPO), __IMAGE__: JSON.stringify(IMAGE) },
+  define: { __SETUP__: JSON.stringify(installation.commands), __SITE__: JSON.stringify(SITE), __REPO__: JSON.stringify(REPO), __IMAGE__: JSON.stringify(IMAGE), __SHELL_KIB__: JSON.stringify(SHELL_KIB), __BINARY_MIB__: JSON.stringify(BINARY_MIB) },
   logLevel: 'warning',
 }
 

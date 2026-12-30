@@ -1,6 +1,6 @@
 # Strimi
 
-> Strimi is a self-hosted streaming app for movies and shows. One Rust binary serves the web app and API. It uses a media server that supports the Jellyfin API and is dual-licensed under MIT and Apache 2.0.
+> Strimi is a self-hosted streaming app for movies and shows. One Rust binary serves the web app and API, with optional built-in requests, downloads, subtitles, and disk cleanup. It uses a media server that supports the Jellyfin API and is dual-licensed under MIT and Apache 2.0.
 
 - Friends join through one-time invites and sign in with passkeys. Each invite works once. Choose 1, 7, or 30 days in the app. The API accepts any whole number from 1 to 30 days.
 - Remove a friend to end their Strimi sessions immediately. To cut off direct TV access, remove manually linked accounts and TV logins on the media server. If Strimi created the account, direct access can continue until removal finishes.

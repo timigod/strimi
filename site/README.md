@@ -42,5 +42,4 @@ Any static host that reads `_headers` works. On Cloudflare Pages, the build comm
 
 - The typeface is [Archivo](https://github.com/Omnibus-Type/Archivo), under the SIL Open Font
   License 1.1. Its license is in `src/fonts` and goes out with the page in `licenses.txt`.
-- The films are made up. `scripts/art.mjs` draws their pictures from nothing. The Japanese sign
-  on the pier is lettered with IPAGothic. The font itself is not part of the page.
+- The films are made up. `scripts/art.mjs` draws their pictures from nothing.

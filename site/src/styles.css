@@ -1,8 +1,6 @@
 /* The page around the scenes. Colors are the app's own: a dark room, or paper by daylight. */
 
 @font-face { font-family: Archivo; src: url('./fonts/archivo.woff2') format('woff2'); font-weight: 100 900; font-stretch: 62% 125%; font-display: swap; }
-/* The same file at its narrowest, for the sign in the subtitles scene. A canvas cannot ask for a width in every browser. */
-@font-face { font-family: 'Archivo Sign'; src: url('./fonts/archivo.woff2') format('woff2'); font-weight: 100 900; font-stretch: 75%; font-display: swap; }
 
 /* A picture is always in a dark room, on a light page too. */
 :root, .dark-room {
@@ -50,7 +48,6 @@ ul, ol { list-style: none; }
 a { color: inherit; text-decoration-color: var(--accent); text-decoration-thickness: 1.5px; text-underline-offset: 4px; }
 button, input { font: inherit; color: inherit; }
 button { padding: 0; border: 0; background: none; cursor: pointer; }
-button:disabled { cursor: default; }
 img, svg { display: block; }
 small { font-size: inherit; font-weight: inherit; }
 [hidden] { display: none !important; }
@@ -62,7 +59,7 @@ small { font-size: inherit; font-weight: inherit; }
 .icon { flex: none; width: 1.4em; height: 1.4em; }
 
 h1, h2 { font-weight: 800; font-stretch: 112%; text-wrap: balance; }
-h1 { max-width: 12em; font-size: clamp(2.75rem, 7.7vw, 6.25rem); line-height: 0.96; letter-spacing: -0.05em; }
+h1 { font-size: clamp(3.25rem, 5.95vw, 5.375rem); line-height: 0.98; letter-spacing: -0.05em; }
 h2 { max-width: 15em; font-size: clamp(2rem, 4.5vw, 3.625rem); line-height: 1; letter-spacing: -0.042em; }
 @media (max-width: 899px) {
   h1, h2 { font-stretch: 104%; }
@@ -87,10 +84,8 @@ button.button:active, a.button:active { transform: scale(0.97); }
 .choice button { flex: 1 1 auto; min-width: 44px; min-height: 44px; padding: 0 14px; border-radius: 10px; color: var(--dim); font-size: 0.9375rem; font-weight: 700; white-space: nowrap; transition: background 0.2s, color 0.2s; }
 .choice button { position: relative; }
 .choice [data-marked]::after { content: ''; position: absolute; top: 9px; right: 9px; width: 8px; height: 8px; border-radius: 50%; background: var(--accent); }
-/* Nothing to press: an outline, with words that can still be read. */
-.choice:has(button:disabled) { background: none; box-shadow: inset 0 0 0 1px var(--line); }
 .choice :is([aria-pressed='true'], [aria-selected='true']) { background: var(--bg); color: var(--text); }
-@media (hover: hover) { .choice button:hover:enabled { color: var(--text); } }
+@media (hover: hover) { .choice button:hover { color: var(--text); } }
 
 /* The top. */
 .bar { position: relative; z-index: 2; display: flex; flex-wrap: wrap; align-items: center; gap: 0 28px; min-height: 76px; }
@@ -178,7 +173,8 @@ section[id] { scroll-margin-top: calc(48px - var(--between)); }
   .sets li { gap: 10px; min-height: 44px; border: 0; font-size: 0.9375rem; text-wrap: balance; }
   .sets .icon { width: 22px; height: 22px; }
 }
-@media (min-width: 900px) { .sets { grid-template-columns: repeat(5, minmax(0, 1fr)); } }
+/* The last row has no line: the cards under it start with their own. */
+@media (min-width: 900px) { .sets { grid-template-columns: repeat(5, minmax(0, 1fr)); } .sets li:nth-child(n + 6) { border: 0; } }
 
 /* Putting it on a machine. */
 #install { padding-bottom: clamp(64px, 11vw, 160px); }

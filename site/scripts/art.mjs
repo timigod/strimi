@@ -385,33 +385,6 @@ vec3 scene(vec2 p) {
   vec2 o = p - vec2(.27, .5); c = over(c, vec3(.03, .06, .075), max(cut(box(o, vec2(.028, .018))), cut(max(abs(o.x) - .034 + (o.y - .018) * 1.4, abs(o.y - .028) - .012)))); c = over(c, vec3(1.7, 1.1, .5), max(cut(box(o - vec2(-.012, 0), vec2(.005, .006))), cut(box(o - vec2(.011, 0), vec2(.005, .006)))));
   return c;
 }`,
-  pier: `
-float bulbs(vec2 p) { return exp(-length(vec2((fract(p.x * 9.) - .5) / 9., p.y - .845 + .028 * sin(fract(p.x * 1.8) * 3.14159))) * 120.); }
-vec3 above(vec2 p) {
-  vec3 c = ramp(vec3(.12, .25, .29), vec3(.045, .13, .18), vec3(.016, .055, .095), vec3(.008, .02, .045), (p.y - .34) / .66); float fog = fbm(vec2(p.x * 1.3 + 2., p.y * 3.6) + fbm(p * 2.4) * .8);
-  c = mix(c, vec3(.13, .25, .28), smoothstep(.35, .8, fog) * .55);
-  vec2 q = p - vec2(.47, .43); vec3 hull = vec3(.02, .035, .05);
-  c = over(c, hull, cut(max(max(-q.x - .36 + q.y * .55, -.12 - q.y), q.y - .045))); c = over(c, vec3(.2, .05, .035), cut(max(max(-q.x - .36 + q.y * .55, -.12 - q.y), q.y + .062)));
-  for (int k = 0; k < 5; k++) { float f = float(k); vec2 b = q - vec2(.12 + f * .055, .075 + f * .06); float w = .42 - f * .012; c = over(c, vec3(.06, .085, .105) + f * .008, cut(box(b, vec2(w, .029)))); float n = 21.; float cell = floor(b.x * n), r = hash(vec2(cell, f + 5.)); float win = cut(box(vec2((fract(b.x * n) - .5) / n, b.y), vec2(.0145, .0115)) - .002) * step(abs(b.x), w - .02); c = over(c, r > .22 ? vec3(1.6, .98, .46) * (.65 + .5 * r) : vec3(.05, .07, .09), win); c += vec3(1., .55, .22) * exp(-abs(b.y) * 40.) * step(abs(b.x), w) * .1; }
-  c = mix(c, vec3(.16, .27, .29), smoothstep(.5, .85, fog) * .42);
-  c += vec3(1., .58, .25) * exp(-length((p - vec2(.6, .56)) * vec2(1., 1.6)) * 3.2) * .26;
-  for (int k = -1; k < 2; k += 2) c = over(c, vec3(.018, .024, .032), cut(box(p - vec2(-.42 + float(k) * .225, .5), vec2(.0065, .26))));
-  vec2 s = p - vec2(-.42, .665); c += vec3(.9, .5, .2) * exp(-max(0., box(s, vec2(.25, .088))) * 8.) * .5; c = over(c, vec3(.02, .022, .028), cut(box(s, vec2(.268, .104)) - .006)); c = over(c, vec3(1.5, 1.18, .74) * (.88 + .16 * noise(p * 5.)) * (1. - .24 * length(s * vec2(2.6, 5.))), cut(box(s, vec2(.253, .09)) - .003));
-  c += vec3(1.5, .85, .36) * bulbs(p) * .9; return c;
-}
-vec3 scene(vec2 p) {
-  float h = .235; vec3 c;
-  if (p.y > h) c = above(p); else {
-    float d = (h - p.y) / h; vec2 g = vec2(p.x / (.35 + d), 1. / (d + .12)); float plank = fract(g.y * 2.4), n = fbm(vec2(p.x * 5. / (.35 + d), g.y * 3.)), wet = smoothstep(.34, .62, n);
-    vec3 deck = vec3(.04, .046, .052) * (.5 + .7 * noise(vec2(g.x * 3., floor(g.y * 2.4)))) * smoothstep(0., .09, plank);
-    c = deck + above(vec2(p.x + (n - .5) * .07, h + (h - p.y) * 1.75 + (noise(p * vec2(60., 160.)) - .5) * .02)) * mix(.16, .62, wet) * (1. - d * .35);
-  }
-  vec2 m = p - vec2(-.045, .165); vec3 k0 = vec3(.012, .015, .02); float sway = m.y * .02;
-  float coat = max(abs(m.x) - mix(.047, .027, smoothstep(.05, .27, m.y)), max(.06 - m.y, m.y - .278)); float legs = max(abs(abs(m.x) - .015) - .01, max(-m.y, m.y - .08)); float head = length((m - vec2(.003, .298)) * vec2(1.12, 1)) - .025, hat = min(box(m - vec2(.003, .315), vec2(.036, .003)) - .001, box(m - vec2(.003, .329), vec2(.021, .013)) - .003);
-  float bag = min(box(m - vec2(.074, .035), vec2(.026, .034)) - .004, abs(length(m - vec2(.074, .075)) - .012) - .0018); float who = min(min(min(coat, legs), min(head, hat)), bag);
-  c = over(c, k0 + vec3(1.3, .78, .36) * smoothstep(-.012, 0., who) * smoothstep(.0, -.03, m.x) * .42, cut(who));
-  c = mix(c, vec3(.012, .015, .02), (1. - smoothstep(.0, .055, abs(p.x + .045))) * smoothstep(.165, .15, p.y) * .55 * step(p.y, .165)); return c;
-}`,
 }
 
 const FRAME = `
@@ -443,15 +416,14 @@ const TITLES = {
   'a-map-of-tuesday': { scene: 'city', at: [0.03, 0], ink: '#ffe9dc', words: [['A MAP OF', 26, 700, 'condensed', 0.075, 4], ['TUESDAY', 72, 900, 'condensed', 0.175]] },
   'the-glass-meadow': { scene: 'meadow', at: [0.06, 0], ink: '#14402f', words: [['The Glass', 48, 400, 'normal', 0.09], ['Meadow', 48, 800, 'normal', 0.165]] },
   'salt-and-signal': { scene: 'island', at: [0.13, 0], ink: '#f7efe0', words: [['SALT AND', 38, 800, 'expanded', 0.87], ['SIGNAL', 53, 800, 'expanded', 0.95]] },
-  'the-pier': { scene: 'pier', only: 'wide' },
 }
 
 /** --draft is quick and rough: a third of the size, for trying things out. */
 const draft = process.argv.includes('--draft')
 const only = process.argv.slice(2).filter((word) => word !== '--draft')
 const jobs = Object.entries(TITLES).filter(([name]) => !only.length || only.includes(name)).flatMap(([name, title]) => [
-  { name, kind: 'wide', w: name === 'the-pier' || name === 'harbor-lights' || name === 'night-ferry' ? 1600 : 1120, ...title },
-  ...(title.only ? [] : [{ name, kind: 'poster', w: 400, h: 600, ...title }]),
+  { name, kind: 'wide', w: name === 'harbor-lights' || name === 'night-ferry' ? 1600 : 1120, ...title },
+  { name, kind: 'poster', w: 400, h: 600, ...title },
 ]).map((job) => ({ h: Math.round(job.w * 9 / 16), ...job, draft, code: TOOLS + SCENES[job.scene] + FRAME }))
 
 const browser = await chromium.launch({ args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'] })
@@ -518,18 +490,6 @@ async function draw({ name, kind, w, h, code, at, ink, words, draft }) {
       pen.fillText(text, 0, 0)
       pen.restore()
     }
-  }
-  if (name === 'the-pier') {
-    // The sign in the picture. What the styled subtitle beside it translates.
-    const [x, y] = [w / 2 - 0.42 * h, (1 - 0.665) * h]
-    pen.fillStyle = '#1b2a2f'
-    pen.textAlign = 'center'
-    pen.textBaseline = 'middle'
-    pen.font = `${0.082 * h}px IPAGothic`
-    for (const nudge of [-1, 0, 1]) pen.fillText('夜行フェリー', x + nudge, y - 0.026 * h)
-    pen.font = `${0.045 * h}px IPAGothic`
-    pen.letterSpacing = `${0.012 * h}px`
-    for (const nudge of [-0.5, 0.5]) pen.fillText('のりば', x + nudge, y + 0.046 * h)
   }
   return paper.toDataURL('image/webp', kind === 'poster' ? 0.8 : 0.78)
 }

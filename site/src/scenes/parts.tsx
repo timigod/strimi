@@ -45,18 +45,17 @@ export const Picture = ({ src, eager }: { src: string; eager?: boolean }) => (
 export const Poster = ({ of, eager }: { of: Title; eager?: boolean }) => <span class="poster"><Picture src={POSTER[of]} eager={eager ?? false} /></span>
 
 /** A few choices side by side, one of them on. A dot marks one where something has changed. */
-export function Choice<T extends string>({ label, options, value, onChange, disabled = false, marked }: {
+export function Choice<T extends string>({ label, options, value, onChange, marked }: {
   label: string
   options: readonly (readonly [T, string])[]
   value: T
   onChange: (value: T) => void
-  disabled?: boolean
   marked?: T | undefined
 }) {
   return (
     <div class="choice" role="group" aria-label={label}>
       {options.map(([id, name]) => (
-        <button key={id} type="button" aria-pressed={!disabled && value === id} data-marked={marked === id || undefined} disabled={disabled} onClick={() => onChange(id)}>{name}</button>
+        <button key={id} type="button" aria-pressed={value === id} data-marked={marked === id || undefined} onClick={() => onChange(id)}>{name}</button>
       ))}
     </div>
   )

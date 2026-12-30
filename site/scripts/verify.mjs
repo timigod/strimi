@@ -35,11 +35,14 @@ for (const file of ['install/index.html', 'install.md', '_headers', 'llms.txt', 
 const files = (folder) => readdirSync(folder, { withFileTypes: true }).flatMap((entry) =>
   ['node_modules', 'out'].includes(entry.name) ? [] : entry.isDirectory() ? files(join(folder, entry.name)) : [join(folder, entry.name)])
 const PRIVATE = ['strimi', 'cc'].join('.')
+// Put together here, so that this file passes too.
+const OLD_NAMES = new RegExp(`\\b(${['Ke' + 'mi', 'A' + 'da'].join('|')})\\b`, 'i')
 for (const file of files(root).filter((file) => ['', '.css', '.html', '.js', '.json', '.md', '.mjs', '.svg', '.ts', '.tsx', '.txt', '.xml'].includes(extname(file)))) {
   const text = readFileSync(file, 'utf8')
   const name = file.slice(root.length + 1)
   check(!/[\u2013\u2014]|&[mn]dash;/.test(text), `${name} has a long dash`)
   check(!text.includes(PRIVATE), `${name} names a private address`)
+  check(!OLD_NAMES.test(text), `${name} has an old sample name`)
   if (name.startsWith('dist/')) check(!/\{\{[A-Z]+\}\}|<!--\w+-->/.test(text), `${name} has a place that was not filled in`)
 }
 
@@ -55,6 +58,7 @@ check(headers['/install.md']?.['Content-Type']?.startsWith('text/markdown'), 'in
 const html = read('dist/index.html')
 const markdown = read('public/install.md').replaceAll('{{REPO}}', 'https://github.com/timigod/strimi')
 const readme = read('../README.md')
+check(!OLD_NAMES.test(readme), 'README has an old sample name')
 const { commands } = guide(markdown)
 for (const [step, command] of Object.entries(commands))
   check(readme.includes(command), `README setup differs at ${step}`)
@@ -72,10 +76,27 @@ for (const part of ['<link rel="canonical"', 'type="text/markdown" href="/instal
 
 // The home page sells. The fine print is in the guide, and stays there.
 const HOME = html.replace(/<(script|style)[^>]*>.*?<\/\1>/gs, ' ').replace(/<[^>]+>/g, ' ')
-for (const caveat of ['before 2021', '2021 or later', 'TMDB ID', 'post-credits', 'five-slot', 'device slot', 'admin API', 'KiB', 'manually linked', 'Tell me', 'cannot identify'])
+for (const caveat of ['before 2021', '2021 or later', 'TMDB ID', 'post-credits', 'five-slot', 'device slot', 'admin API', 'gzip', 'RFC', 'manually linked', 'Tell me', 'cannot identify'])
   check(!HOME.includes(caveat), `The home page has fine print: "${caveat}"`)
 for (const [caveat, where] of Object.entries({ 'made before 2021': markdown, 'five counted device slots': markdown, 'private admin API': markdown, 'cannot identify the audio language': markdown, 'short post-credits scenes': readme, 'TMDB ID': readme }))
   check(where.includes(caveat), `The guide or README lost "${caveat}"`)
+check(!/\bin (\w+ )?minutes\b/i.test(HOME), 'The home page promises a time')
+// Four sections, one headline each, and numbers that come from the benchmarks.
+const HEADLINES = {
+  share: 'Share your library, not a password.',
+  requests: 'One binary instead of five services.',
+  watch: 'Fast in any browser. Guided setup on every TV.',
+  install: 'Deploy with Docker or a coding agent.',
+}
+const sections = [...html.matchAll(/<section id="([^"]+)".*?<h2>(.+?)<\/h2>/gs)].map(([, id, text]) => [id, text.replace(/<[^>]+>/g, '')])
+check(JSON.stringify(sections) === JSON.stringify(Object.entries(HEADLINES)), `The sections are ${JSON.stringify(sections)}`)
+check((html.match(/<h2>/g) ?? []).length === 4, 'There is a headline too many')
+const places = [...(/<nav aria-label="On this page">(.*?)<\/nav>/s.exec(html)?.[1] ?? '').matchAll(/href="#([^"]+)"/g)].map(([, id]) => id)
+check(places.join() === Object.keys(HEADLINES).join(), `The header leads to ${places.join()}`)
+const { shellGzipBytes, server: measured } = JSON.parse(read('../bench/baselines/scorecard.json'))
+for (const fact of [`${(shellGzipBytes.total / 1024).toFixed(1)} KiB web app shell`, `${measured.binaryMiB.toFixed(1)} MiB Rust binary`])
+  check(HOME.includes(fact), `The home page does not say "${fact}"`)
+for (const id of ['disk-cleanup', 'find-your-user-id']) check(html.includes(`href="/install#${id}"`) || read('src/Install.tsx').includes(`href="/install#${id}"`), `Nothing leads to /install#${id}`)
 const anchors = [...read('dist/install/index.html').matchAll(/id="([^"]+)"/g)].map(([, id]) => id)
 for (const [, id] of html.matchAll(/href="\/install#([^"]+)"/g)) check(anchors.includes(id), `/install has no #${id}`)
 const bare = (text) => text?.replace(/<\/?span[^>]*>/g, '')
@@ -86,7 +107,7 @@ for (const [where, text] of Object.entries({ title: /<title>[^<]+/.exec(html)?.[
 // What people see.
 const site = await serve(dist)
 const VIEWS = { desktop: { width: 1440, height: 900 }, 'mobile-320': { width: 320, height: 568 }, 'mobile-390': { width: 390, height: 844 }, 'mobile-430': { width: 430, height: 932 } }
-const SCENES = ['hero', 'watch', 'share', 'request', 'tv']
+const SCENES = ['hero', 'share', 'request', 'tv']
 
 /** Text that is too faint for its background, on plain surfaces. Words on a picture are looked at by eye. */
 const faint = () => {
@@ -95,7 +116,7 @@ const faint = () => {
   const found = []
   for (const element of document.querySelectorAll('body *')) {
     if (![...element.childNodes].some((node) => node.nodeType === 3 && node.data.trim()) || !element.checkVisibility({ opacityProperty: true, visibilityProperty: true })) continue
-    if (element.closest('.picture, .player, .request-head, .themes')) continue
+    if (element.closest('.player, .request-head, .themes')) continue
     let behind = element
     while (behind && (channels(getComputedStyle(behind).backgroundColor)[3] ?? 1) < 0.9) behind = behind.parentElement
     const style = getComputedStyle(element)
@@ -195,12 +216,16 @@ async function visit(browser, engine, view, theme) {
       const cut = phone ? await page.evaluate(cramped) : []
       say(!cut.length, `${when}, cramped: ${cut.join(', ')}`)
     }
-    say((await page.locator('.friends li > i:visible').allTextContents()).join('') === 'KAB', 'missing avatar initials')
+    say((await page.locator('.friends li > i:visible').allTextContents()).join('') === 'HCS', 'missing avatar initials')
     say(await page.locator('.command pre').evaluateAll((blocks) => blocks.every((block) =>
       getComputedStyle(block).whiteSpace === 'pre' && getComputedStyle(block).overflowX === 'auto'
       && parseFloat(getComputedStyle(block.querySelector('code')).fontSize) >= 12)), 'setup commands wrap or are too small')
     say(await page.locator('.tabbar span').evaluateAll((labels) => labels.every((label) =>
       !label.checkVisibility() || parseFloat(getComputedStyle(label).fontSize) >= 12)), 'small phone tab labels')
+    say((await page.locator('#watch .facts h3').allTextContents()).join() === 'Smart subtitles,Resume and Up Next,Watch diary,Private streaming', 'the playback cards are not under the TV')
+    say((await page.locator('#watch .sets li').count()) === 10, 'a screen is missing from the list')
+    say((await page.locator('#requests .facts h3').allTextContents()).join() === 'All-in-one,Existing services,Playback only', 'the three ways to run it are missing')
+    say((await page.locator('#share .facts').count()) === 0, 'there are tiles under Share')
     await clear('at first')
     if (phone) {
       const high = await page.locator('header').evaluate((element) => element.getBoundingClientRect().height)
@@ -210,7 +235,7 @@ async function visit(browser, engine, view, theme) {
     await shot('top')
     await page.screenshot({ path: join(shots, `${view}-${theme}-${engine}-page.png`), fullPage: true })
     await shot('hero', page.locator('[data-scene="hero"]'))
-    for (const part of ['watch', 'share', 'request', 'tv', 'install']) await shot(part, page.locator(`#${part}`))
+    for (const part of Object.keys(HEADLINES)) await shot(part, page.locator(`#${part}`))
 
     const scene = (name) => page.locator(`[data-scene="${name}"]`)
     const press = (name, label) => scene(name).getByRole('button', { name: label, exact: true }).click()
@@ -236,28 +261,6 @@ async function visit(browser, engine, view, theme) {
     await shot('hero-other', hero)
     await hero.locator('.player').getByRole('button', { name: 'Pause', exact: true }).click()
 
-    await press('watch', 'Plain')
-    const words = scene('watch').locator('.stage')
-    const sizes = []
-    for (const size of ['S', 'M', 'L', 'XL']) {
-      await press('watch', size)
-      sizes.push(await words.evaluate((element) => parseFloat(getComputedStyle(element).fontSize)))
-    }
-    say(sizes.every((size, at) => !at || size > sizes[at - 1]), `the sizes do not grow: ${sizes.join(', ')}`)
-    await clear('with large subtitles')
-    await shot('watch-plain', scene('watch'))
-    await press('watch', 'English')
-    say((await words.locator('p').count()) === 1, 'English sound keeps the spoken lines on')
-    await press('watch', 'Styled')
-    say((await scene('watch').getByRole('img').getAttribute('aria-label')) === 'Night ferry. Boarding here', 'the sign is not kept with English sound')
-    const drawn = await page.waitForFunction((canvas) => {
-      if (!canvas || !canvas.width || !canvas.height) return false
-      return canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height).data.some((value) => value)
-    }, await scene('watch').locator('canvas').elementHandle(), { timeout: 2000 }).then(() => true, () => false)
-    say(drawn, 'the styled subtitles are not drawn')
-    await shot('watch-english', scene('watch'))
-    await press('watch', 'Japanese')
-
     // A phone shows one of the two screens at a time.
     const turn = async (to, name) => {
       if (!phone) return
@@ -265,20 +268,20 @@ async function visit(browser, engine, view, theme) {
       await clear(name)
       await shot(name, scene('share'))
     }
-    await turn("Kemi's phone", 'share-kemi')
+    await turn("Hannah's phone", 'share-hannah')
     await turn('Your screen', 'share-you')
     await press('share', 'Remove')
-    await sees('share', 'Kemi is signed out of Strimi')
+    await sees('share', 'Hannah is signed out of Strimi')
     await step('share', 'out')
     await clear('access revoked')
     await shot('share-revoked', scene('share'))
-    await turn("Kemi's phone", 'share-kemi-out')
+    await turn("Hannah's phone", 'share-hannah-out')
     await turn('Your screen', 'share-you-out')
-    await press('share', 'Invite Kemi again')
+    await press('share', 'Invite Hannah again')
     await sees('share', 'one-time link')
     await clear('invited')
     await shot('share-invited', scene('share'))
-    await turn("Kemi's phone", 'share-kemi-invited')
+    await turn("Hannah's phone", 'share-hannah-invited')
     await press('share', 'Join with a passkey')
     await step('share', 'in')
     await turn('Your screen', 'share-you-in')
@@ -375,7 +378,7 @@ async function watchStories(browser, engine, view) {
     check((await scene.getAttribute('data-step')) === first, `${where}: ${name} does not start at the beginning`)
     await scene.scrollIntoViewIfNeeded()
     await scene.evaluate((element) => element.scrollIntoView({ block: 'center', behavior: 'instant' }))
-    if (view !== 'desktop' && name === 'share') await until(() => document.querySelector('[data-scene="share"]').dataset.side === 'kemi', 'share never shows the other screen')
+    if (view !== 'desktop' && name === 'share') await until(() => document.querySelector('[data-scene="share"]').dataset.side === 'friend', 'share never shows the other screen')
     await page.waitForFunction(([id, step]) => document.querySelector(`[data-scene="${id}"]`).dataset.step === step, [name, last], { timeout: 40_000 })
       .catch(() => check(false, `${where}: ${name} never gets to the end`))
   }

@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'preact/hooks'
-import { REPO } from './config.ts'
+import { BINARY_MIB, REPO, SHELL_KIB } from './config.ts'
 import { Install } from './Install.tsx'
 import { Hero } from './scenes/Hero.tsx'
 import { Icon } from './scenes/parts.tsx'
@@ -7,7 +7,6 @@ import type { IconName } from './scenes/parts.tsx'
 import { Request } from './scenes/Request.tsx'
 import { Share } from './scenes/Share.tsx'
 import { Tv } from './scenes/Tv.tsx'
-import { Watch } from './scenes/Watch.tsx'
 
 type Theme = 'dark' | 'light'
 declare global {
@@ -34,19 +33,19 @@ function Themes() {
   )
 }
 
-const PLACES = [['#watch', 'Watch'], ['#share', 'Share'], ['#request', 'Requests'], ['#tv', 'TV'], ['#install', 'Install']] as const
-
-const WATCHING: [IconName, string, string][] = [
-  ['again', 'Resume anywhere', 'Pick up where you left off across browser, phone, and TV.'],
-  ['film', 'Built for series', 'Adaptive streaming, preview frames as you scrub, and an Up Next prompt between episodes.'],
-  ['diary', 'Watch diary', 'Keep track of the movies you finish, with Letterboxd CSV import and export.'],
-  ['lock', 'Private streaming', "Short-lived signed links keep your media server's credentials out of the browser."],
-]
+const PLACES = [['#share', 'Share'], ['#requests', 'All-in-one'], ['#watch', 'Every screen'], ['#install', 'Install']] as const
 
 const WAYS: [string, string][] = [
-  ['All-in-one', 'Replace separate request, download, subtitle, and cleanup tools with one binary.'],
-  ['Existing services', 'Keep Seerr, Radarr, and Sonarr, and follow every request from Strimi.'],
-  ['Playback only', 'Leave requests off and stream the library you already have.'],
+  ['All-in-one', 'Handle requests, downloads, subtitles, and cleanup in one binary.'],
+  ['Existing services', 'Keep Seerr, Radarr, and Sonarr, and track every request from Strimi.'],
+  ['Playback only', 'Leave requests off and stream the Jellyfin library you already have.'],
+]
+
+const PLAYBACK: [IconName, string, string][] = [
+  ['captions', 'Smart subtitles', 'Subtitles follow the audio language automatically. Styled anime subtitles in ASS and SSA keep their original fonts, layout, and colors, and plain subtitles scale across four sizes.'],
+  ['again', 'Resume and Up Next', 'Pick up where you left off across phone, browser, and TV, with preview frames as you scrub and Up Next between episodes.'],
+  ['diary', 'Watch diary', 'Keep track of the movies you finish, with Letterboxd CSV import and export.'],
+  ['lock', 'Private streaming', 'Short-lived signed links keep your media server credentials off the browser.'],
 ]
 
 const TVS: [IconName, string][] = [
@@ -66,9 +65,9 @@ export function App() {
       <main>
         <section class="opening">
           <div class="bounds intro">
-            <h1>Your own <span class="whole">streaming service,</span> <span class="whole">for friends and family.</span></h1>
+            <h1>Your own streaming service, in one <span class="whole">lightweight binary.</span></h1>
             <div>
-              <p>Strimi turns your Jellyfin media server into a private cinema for the people you invite, with requests built in. One lightweight open source binary, zero tracking.</p>
+              <p>Strimi sits in front of Jellyfin with passkey sign-in for friends, a fast browser player, guided TV setup, and optional built-in requests, downloads, subtitles, and disk cleanup. <span class="whole">Free and open source.</span></p>
               <div class="actions">
                 <a class="button primary" href="#install">Host it yourself</a>
                 <a class="button" href={REPO}>Read the source</a>
@@ -78,37 +77,23 @@ export function App() {
           <Hero />
         </section>
 
-        <section id="watch">
-          <div class="bounds lead">
-            <h2>Press play. <span class="whole">The subtitles follow.</span></h2>
-            <div>
-              <p>They change with the audio track on their own, so you can leave the settings alone.</p>
-              <p>Styled anime subtitles in ASS and SSA keep their exact fonts, layout, and colors.</p>
-            </div>
-          </div>
-          <Watch />
-          <ul class="bounds facts four">
-            {WATCHING.map(([icon, name, text]) => <li key={name}><Icon name={icon} /><h3>{name}</h3><p>{text}</p></li>)}
-          </ul>
-        </section>
-
         <section id="share" class="bounds">
           <div class="lead">
             <h2>Share your library, not a password.</h2>
             <div>
-              <p>Send a friend a link that works once. They sign in with Face ID, Touch ID, or their device lock, with no password or server address to explain.</p>
+              <p>Send a friend a one-time invite link. They sign in with Face ID, Touch ID, or their device lock, with no password or server address to explain.</p>
               <p>Everyone gets their own Continue Watching and device limit. You can end their Strimi access anytime.</p>
             </div>
           </div>
           <Share />
         </section>
 
-        <section id="request" class="bounds">
+        <section id="requests" class="bounds">
           <div class="split">
             <div class="lead stacked">
-              <h2>Request a show. Watch episode one while the rest arrives.</h2>
-              <p>Friends find a movie or show in Strimi, add it, and start watching as soon as the first episode lands.</p>
-              <p>Optional automation fetches missing subtitles and <a href="/install#disk-cleanup">previews disk cleanup</a> when storage runs low. It uses only the sources you connect. Strimi includes none.</p>
+              <h2>One binary instead of five services.</h2>
+              <p>Replace separate request, TV, movie, subtitle, and disk cleanup apps with a single lightweight Rust binary. Friends request a show right in Strimi and start watching episode one while the rest of the season downloads behind it.</p>
+              <p>Optional automation grabs missing subtitles and <a href="/install#disk-cleanup">previews disk cleanup</a> when space runs low, using only the sources you connect. Strimi includes none.</p>
             </div>
             <Request />
           </div>
@@ -117,25 +102,28 @@ export function App() {
           </ul>
         </section>
 
-        <section id="tv" class="bounds">
+        <section id="watch" class="bounds">
           <div class="lead">
-            <h2>Put it on the big screen.</h2>
+            <h2><span class="whole">Fast in any browser.</span> <span class="whole">Guided setup</span> <span class="whole">on every TV.</span></h2>
             <div>
-              <p>Friends pick their TV or phone, and Strimi walks them through setup one step at a time.</p>
-              <p>Pair a compatible app with a six-digit Quick Connect code, or connect Infuse.</p>
+              <p>A {SHELL_KIB} KiB web app shell for phones and laptops, plus step-by-step setup for Apple TV, LG, Samsung, Google TV, Fire TV, Roku, and Xbox.</p>
+              <p>Pair compatible TV apps with a six-digit Quick Connect code, or connect Infuse.</p>
             </div>
           </div>
           <Tv />
           <ul class="sets" aria-label="Step-by-step setup guides">
             {TVS.map(([icon, name]) => <li key={name}><Icon name={icon} />{name}</li>)}
           </ul>
+          <ul class="facts four">
+            {PLAYBACK.map(([icon, name, text]) => <li key={name}><Icon name={icon} /><h3>{name}</h3><p>{text}</p></li>)}
+          </ul>
         </section>
 
         <section id="install" class="bounds">
           <div class="lead">
-            <h2>Run Strimi on your own server.</h2>
+            <h2>Deploy with Docker <span class="whole">or a coding agent.</span></h2>
             <div>
-              <p>You need a Linux machine with Docker, a Jellyfin media server, and a domain name.</p>
+              <p>One {BINARY_MIB} MiB Rust binary in a Docker container. You need Docker, a Jellyfin media server, and a domain name.</p>
             </div>
           </div>
           <Install />

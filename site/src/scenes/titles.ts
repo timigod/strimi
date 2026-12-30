@@ -6,9 +6,7 @@ import harborWide from '../art/harbor-lights-wide.webp'
 import copper from '../art/copper-weather-poster.webp'
 import lanterns from '../art/lanterns-over-osei-poster.webp'
 import northbound from '../art/northbound-slowly-poster.webp'
-import northboundWide from '../art/northbound-slowly-wide.webp'
 import orbit from '../art/orbit-of-small-things-poster.webp'
-import pier from '../art/the-pier-wide.webp'
 import rooms from '../art/nine-quiet-rooms-poster.webp'
 import salt from '../art/salt-and-signal-poster.webp'
 import satellites from '../art/paper-satellites-poster.webp'
@@ -25,5 +23,5 @@ export const POSTER = {
 export type Title = keyof typeof POSTER
 
 export const WIDE = {
-  'Night Ferry': ferryWide, 'Harbor Lights': harborWide, 'Paper Satellites': satellitesWide, 'Northbound, Slowly': northboundWide, 'Winter Frequency': winterWide, pier,
+  'Night Ferry': ferryWide, 'Harbor Lights': harborWide, 'Paper Satellites': satellitesWide, 'Winter Frequency': winterWide,
 }
