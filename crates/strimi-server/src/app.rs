@@ -349,7 +349,23 @@ pub fn router(app: Arc<App>) -> Router {
         .fallback(get(web::serve))
         .layer(CompressionLayer::new())
         // Added after compression: media must keep its exact bytes and ranges.
-        .route("/healthz", get(|| async { Json(json!({ "ok": true })) }))
+        .route(
+            "/healthz",
+            get(|State(app): State<Arc<App>>| async move {
+                let ok = app
+                    .acquire
+                    .as_ref()
+                    .is_none_or(acquire::AcquireHandle::alive);
+                (
+                    if ok {
+                        StatusCode::OK
+                    } else {
+                        StatusCode::SERVICE_UNAVAILABLE
+                    },
+                    Json(json!({"ok":ok})),
+                )
+            }),
+        )
         .route("/stream/{*path}", get(stream::serve))
         .layer(middleware::from_fn(security_headers))
         .with_state(app)

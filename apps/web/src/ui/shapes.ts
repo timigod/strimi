@@ -82,6 +82,7 @@ export interface Rating {
 
 /** A title in a list, from the library or from the catalog. */
 export interface Card {
+  aliases?: string[]
   itemId?: string | null
   mediaType: Kind | null
   tmdbId: number | null

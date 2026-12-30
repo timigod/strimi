@@ -1,0 +1,77 @@
+{
+  "history": {
+    "noofslots": 20,
+    "slots": [
+      {
+        "nzo_id": "SABnzbd_nzo_test0",
+        "name": "strimi-00000000000000000000000000000000 Attack on Titan",
+        "status": "Completed",
+        "storage": "/done/Attack on Titan S01E02.mkv",
+        "fail_message": ""
+      },
+      {
+        "nzo_id": "SABnzbd_nzo_test1",
+        "name": "strimi-00000000000000000000000000000001 Attack on Titan",
+        "status": "Completed",
+        "storage": "/done/Attack on Titan S01E01.mkv",
+        "fail_message": ""
+      },
+      {
+        "nzo_id": "SABnzbd_nzo_test2",
+        "name": "Archive 2",
+        "status": "Completed",
+        "storage": "/done/Archive 2.mkv",
+        "fail_message": ""
+      },
+      {
+        "nzo_id": "SABnzbd_nzo_test3",
+        "name": "Archive 3",
+        "status": "Completed",
+        "storage": "/done/Archive 3.mkv",
+        "fail_message": ""
+      },
+      {
+        "nzo_id": "SABnzbd_nzo_test4",
+        "name": "Archive 4",
+        "status": "Completed",
+        "storage": "/done/Archive 4.mkv",
+        "fail_message": ""
+      },
+      {
+        "nzo_id": "SABnzbd_nzo_test5",
+        "name": "Archive 5",
+        "status": "Completed",
+        "storage": "/done/Archive 5.mkv",
+        "fail_message": ""
+      },
+      {
+        "nzo_id": "SABnzbd_nzo_test6",
+        "name": "Archive 6",
+        "status": "Completed",
+        "storage": "/done/Archive 6.mkv",
+        "fail_message": ""
+      },
+      {
+        "nzo_id": "SABnzbd_nzo_test7",
+        "name": "Archive 7",
+        "status": "Completed",
+        "storage": "/done/Archive 7.mkv",
+        "fail_message": ""
+      },
+      {
+        "nzo_id": "SABnzbd_nzo_test8",
+        "name": "Archive 8",
+        "status": "Completed",
+        "storage": "/done/Archive 8.mkv",
+        "fail_message": ""
+      },
+      {
+        "nzo_id": "SABnzbd_nzo_test9",
+        "name": "Archive 9",
+        "status": "Completed",
+        "storage": "/done/Archive 9.mkv",
+        "fail_message": ""
+      }
+    ]
+  }
+}

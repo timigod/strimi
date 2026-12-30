@@ -71,7 +71,7 @@ async fn stalled_status_keeps_the_last_poll_failure_until_recovery() {
         let q: HashMap<_, _> =
             url::form_urlencoded::parse(uri.query().unwrap().as_bytes()).collect();
         match q["mode"].as_ref() {
-            "queue" => json!({"queue":{"slots":[]}}),
+            "queue" => json!({"queue":{"noofslots":0,"slots":[]}}),
             "history" => json!({"history":{"noofslots":20,"slots":[]}}),
             _ => json!({"status":true}),
         }
@@ -101,6 +101,15 @@ async fn stalled_status_keeps_the_last_poll_failure_until_recovery() {
     tick(&owner).await;
     let status = owner.ok(STATUS).await;
     assert_eq!(status["stalledJobs"], 1);
+    assert_eq!(status["ok"], false);
+    assert_eq!(status["consecutiveFailures"], 2);
+    db.execute_batch("UPDATE acquire_transfers SET status='mismatch',retry_at=9223372036854775807")
+        .unwrap();
+    tick(&owner).await;
+    let idle = owner.ok(STATUS).await;
+    assert_eq!(idle["ok"], false);
+    assert_eq!(idle["lastSuccessAt"], status["lastSuccessAt"]);
+    assert_eq!(idle["consecutiveFailures"], 3);
     assert_eq!(status["lastTick"]["errors"], 0);
     assert_eq!(status["lastTick"]["lastErrors"], failed["lastErrors"]);
     db.execute_batch("UPDATE acquire_transfers SET status='completed'")
@@ -302,8 +311,8 @@ async fn transfers(root: &Path) -> (String, Arc<Mutex<Vec<String>>>) {
                 }
                 "/api"=>match q["mode"].as_str(){
                     "addurl"=>json!({"status":true,"nzo_ids":[q["name"].chars().last().unwrap().to_string()]}).to_string().into_bytes(),
-                    "queue" if !q.contains_key("name")=>json!({"queue":{"slots":[{"nzo_id":"1","status":"Paused","labels":["ENCRYPTED"]},{"nzo_id":"3","status":"Downloading","percentage":"50","timeleft":"00:04:00"}]}}).to_string().into_bytes(),
-                    "history"=>json!({"history":{"slots":[{"nzo_id":"2","status":"Completed","storage":storage}]}}).to_string().into_bytes(),
+                    "queue" if !q.contains_key("name")=>json!({"queue":{"noofslots":2,"slots":[{"nzo_id":"1","status":"Paused","labels":["ENCRYPTED"]},{"nzo_id":"3","status":"Downloading","percentage":"50","timeleft":"00:04:00"}]}}).to_string().into_bytes(),
+                    "history"=>json!({"history":{"noofslots":1,"slots":[{"nzo_id":"2","status":"Completed","storage":storage}]}}).to_string().into_bytes(),
                     _=>json!({"status":true}).to_string().into_bytes()
                 },
                 "/torrents/checkcached"=>ok(json!({(HASH):{"name":"River"}})).into_bytes(),

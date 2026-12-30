@@ -47,3 +47,21 @@ server in `crates/strimi-server/tests`, and the app in `bench/browser`.
 One change each, with a message that says what is different and why. Name the
 people responsible as authors. Commits carry no credit lines for tools.
 `git config core.hooksPath .githooks` turns on the check for that.
+
+## Surfaces parity table
+
+Before shipping a change, record evidence for each affected row. Add a row for
+a new surface. Report the wiring, fixture sizes and screens covered by a check
+count. Say which walks were skipped and why.
+
+| Surface | Automated Checks | Copy Pass | Real-Device iMac Simulator Walk | Blind 2-Family Panel |
+| --- | --- | --- | --- | --- |
+| App | Root verification, Rust tests, wire fixtures, native and legacy browser journeys, bundle budget | Read every changed screen and empty or error state | Sign in, search with the keyboard, request, retry, play and resume in Safari and from the Home Screen | Independent code and viewer checks |
+| Public Site (`site/`) | Site verification, wrapping, clipping, spacing, contrast and tap targets at 320, 360, 390 and 430 px | Read the page on a phone against the source | Walk the public address with Safari toolbars visible | Independent layout and first-visit checks |
+| Install Guide & README | Run the documented commands in a clean environment through the health check and probe | Compare the page, Markdown, flags and defaults | Follow setup from a phone and open the installed app | Independent install and documentation checks |
+| TV Bridge | Bridge tests for delivery, playback events, next up and restore | Read prompts and failures on TV | Verify phone handoff on the simulator and playback on the TV | Independent contract and viewer checks |
+| Ops Scripts | Run script tests, read-only probe and injected failures | Check diagnostics and recovery instructions for clarity and secrets | Verify the affected viewer flow after recovery, or record why it has no phone effect | Independent failure and recovery checks |
+
+Run the hardware check before a device walk. Keep a screenshot for each changed
+state. Background errors must identify the failed operation in stderr and private
+status without exposing keys, addresses or response bodies.

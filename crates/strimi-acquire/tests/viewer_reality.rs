@@ -68,6 +68,7 @@ struct State {
     refuse_cleanup: AtomicBool,
     first_downloads: AtomicUsize,
     retry_file: AtomicBool,
+    queued: std::sync::Mutex<std::collections::BTreeSet<String>>,
 }
 struct Shelf(Arc<State>);
 impl Library for Shelf {
@@ -145,6 +146,7 @@ impl Rig {
                     return format!("<rss><channel><item><title>{title}.1080p.WEB-DL.x264</title><guid>{title}</guid><enclosure url='{url}/nzb' length='1073741824'/></item></channel></rss>");
                 }
                 if q.get("name").is_some_and(|s| s == "delete") {
+                    state.queued.lock().unwrap().remove(&q["value"]);
                     if q["mode"] == "history" && q["value"] == "pack" && q["del_files"] == "1" {
                         if state.refuse_cleanup.load(SeqCst) {
                             return json!({"status":false,"error":"busy"}).to_string();
@@ -178,10 +180,18 @@ impl Rig {
                     }
                 }
                 match q["mode"].as_str() {
-                    "queue" => json!({"queue":{"slots":[{"nzo_id":"pack","status":"Downloading","percentage":state.percent.load(SeqCst)},{"nzo_id":"fresh","status":"Downloading"}]}}),
-                    "history" if done => json!({"history":{"slots":[{"nzo_id":"pack","status":"Completed","storage":job}]}}),
-                    "history" => json!({"history":{"slots":[]}}),
-                    "addurl" => json!({"status":true,"nzo_ids":["fresh"]}),
+                    "queue" => {
+                        let mut slots = vec![json!({"nzo_id":"pack","status":"Downloading","percentage":state.percent.load(SeqCst)})];
+                        slots.extend(state.queued.lock().unwrap().iter().map(|id| json!({"nzo_id":id,"status":"Downloading"})));
+                        json!({"queue":{"noofslots":slots.len(),"slots":slots}})
+                    },
+                    "history" if done => json!({"history":{"noofslots":1,"slots":[{"nzo_id":"pack","status":"Completed","storage":job}]}}),
+                    "history" => json!({"history":{"noofslots":0,"slots":[]}}),
+                    "addurl" => {
+                        let id = format!("job-{}", q["nzbname"].split_whitespace().next().unwrap());
+                        state.queued.lock().unwrap().insert(id.clone());
+                        json!({"status":true,"nzo_ids":[id]})
+                    },
                     _ => json!({"status":true}),
                 }.to_string()
             }
@@ -213,6 +223,19 @@ impl Rig {
     }
     fn job(&self) -> PathBuf {
         self.dir.path().join("done/job")
+    }
+    // The scheduler deliberately leaves file work running after 100 ms.
+    // Observe the first outcome, advancing only to the next eligible poll.
+    async fn import_outcome(&self, engine: &mut Engine) -> strimi_acquire::engine::TickReport {
+        for _ in 0..10 {
+            let report = engine.tick().await.unwrap();
+            if report.imported != 0 || report.failed != 0 || !report.errors.is_empty() {
+                return report;
+            }
+            let due = scalar::<i64>(engine, "SELECT retry_at FROM acquire_transfers WHERE id=1");
+            self.now.fetch_max(due, SeqCst);
+        }
+        panic!("the import did not finish");
     }
     async fn pack(&self) -> Engine {
         let mut engine = self.open();
@@ -541,7 +564,9 @@ async fn v10_replace_one_bad_episode_blocklists_guid_and_preserves_other_episode
     }
     r.state.complete.store(true, SeqCst);
     r.state.indexed.store(true, SeqCst);
-    assert_eq!(engine.tick().await.unwrap().imported, 1);
+    let report = r.import_outcome(&mut engine).await;
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert_eq!(report.imported, 1);
     let path: String = scalar(
         &engine,
         "SELECT path FROM acquire_files WHERE episode_number=2",
@@ -705,7 +730,7 @@ async fn v19_poisoned_bundle_with_exe_lnk_ps1_or_rar_quarantined_and_cleaned() {
         }
         fs::write(nested.join(format!("install.{ext}")), b"").unwrap();
         r.state.complete.store(true, SeqCst);
-        let report = engine.tick().await.unwrap();
+        let report = r.import_outcome(&mut engine).await;
         assert_eq!(report.failed, 1, "{ext}: {report:?}");
         assert_eq!(
             scalar::<String>(
@@ -723,7 +748,17 @@ async fn v19_poisoned_bundle_with_exe_lnk_ps1_or_rar_quarantined_and_cleaned() {
             ),
             0
         );
-        assert_eq!(report.submitted, 1);
+        // Both the replacement and its lookahead now have distinct queue IDs.
+        assert!(report.errors.is_empty(), "{ext}: {report:?}");
+        assert_eq!(report.submitted, 2);
+        assert_eq!(
+            scalar::<i64>(
+                &engine,
+                "SELECT count(DISTINCT remote_id) FROM acquire_transfers
+             WHERE status='queued' AND episode_number IN (1,2)"
+            ),
+            2
+        );
     }
 }
 
@@ -887,7 +922,7 @@ async fn stalled_cloud_pack_resumes_from_verified_receipts_after_restart() {
     drop(engine);
     let mut engine = r.open();
     r.state.retry_file.store(true, SeqCst);
-    let first = engine.tick().await.unwrap();
+    let first = r.import_outcome(&mut engine).await;
     assert!(!first.errors.is_empty(), "{first:?}");
     assert!(folder.join("1/.sha256").exists());
     r.now.fetch_add(901, SeqCst);
@@ -902,7 +937,8 @@ async fn stalled_cloud_pack_resumes_from_verified_receipts_after_restart() {
     r.state.retry_file.store(false, SeqCst);
     r.state.indexed.store(true, SeqCst);
     r.now.fetch_add(31, SeqCst);
-    let report = engine.tick().await.unwrap();
+    let report = r.import_outcome(&mut engine).await;
+    assert!(report.errors.is_empty(), "{report:?}");
     assert_eq!(report.imported, 1, "{report:?}");
     assert_eq!(r.state.first_downloads.load(SeqCst), 1);
     assert_eq!(

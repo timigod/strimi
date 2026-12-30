@@ -1,0 +1,10 @@
+{
+  "success": true,
+  "data": {
+    "0123456789abcdef0123456789abcdef01234567": {
+      "hash": "0123456789abcdef0123456789abcdef01234567",
+      "name": "Example",
+      "size": 591890354
+    }
+  }
+}

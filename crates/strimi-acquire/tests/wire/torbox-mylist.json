@@ -1,0 +1,46 @@
+{
+  "success": true,
+  "data": [
+    {
+      "id": 1,
+      "name": "Example",
+      "eta": 0,
+      "download_state": "checking",
+      "progress": 0,
+      "download_finished": false,
+      "download_present": false,
+      "files": null
+    },
+    {
+      "id": 2,
+      "name": "Example",
+      "eta": 0,
+      "download_state": "stalled (no seeds)",
+      "progress": 0,
+      "download_finished": false,
+      "download_present": false,
+      "files": null
+    },
+    {
+      "id": 3,
+      "name": "Example",
+      "eta": 0,
+      "download_state": "cached",
+      "progress": 1,
+      "download_finished": true,
+      "download_present": true,
+      "files": [
+        {
+          "id": 5,
+          "name": "Example/Example.mkv",
+          "size": 591890295
+        },
+        {
+          "id": 6,
+          "name": "Example/Readme.txt",
+          "size": 59
+        }
+      ]
+    }
+  ]
+}

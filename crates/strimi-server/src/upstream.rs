@@ -1,6 +1,6 @@
 //! The media server behind Strimi. Its address and token never leave this side.
 
-use std::time::Duration;
+use std::{collections::BTreeMap, time::Duration};
 
 use axum::http::{HeaderMap, HeaderName, Method, StatusCode, header};
 use reqwest::{Client, RequestBuilder, Response, redirect::Policy};
@@ -234,11 +234,15 @@ impl Upstream {
             ("includeItemTypes", "Movie,Episode"),
             ("fields", "Overview"),
             ("sortBy", "SortName"),
-            ("limit", "500"),
+            ("enableTotalRecordCount", "true"),
         ];
-        let request = self.request(viewer, Method::GET, "Items", &query)?;
-        let page: Page<Item> = Self::send(request).await?.json().await?;
-        Ok(page.items)
+        let (items, complete) = self
+            .snapshot(viewer, "Items", &query, |row: &Item| (&row.id, &row.kind))
+            .await?;
+        if !complete {
+            return Err(Error::Upstream("incomplete title list".into()));
+        }
+        Ok(items)
     }
 
     /// One title, with this viewer's own place in it.
@@ -305,6 +309,19 @@ impl Upstream {
         path: &str,
         query: &[(&str, &str)],
     ) -> Result<(Vec<LibraryItem>, bool)> {
+        self.snapshot(viewer, path, query, |row: &LibraryItem| {
+            (&row.id, &row.kind)
+        })
+        .await
+    }
+
+    async fn snapshot<T: serde::de::DeserializeOwned>(
+        &self,
+        viewer: &Viewer,
+        path: &str,
+        query: &[(&str, &str)],
+        identity: fn(&T) -> (&str, &str),
+    ) -> Result<(Vec<T>, bool)> {
         const SIZE: usize = 500;
         let mut items = Vec::new();
         let mut ids = std::collections::HashSet::new();
@@ -315,15 +332,23 @@ impl Upstream {
             let mut params = query.to_vec();
             params.extend([("startIndex", start.as_str()), ("limit", limit.as_str())]);
             let request = self.request(viewer, Method::GET, path, &params)?;
-            let page =
-                async { Ok::<Page<LibraryItem>, Error>(Self::send(request).await?.json().await?) }
-                    .await;
+            let page = async {
+                let response = Self::send(request).await?;
+                if response.status() != StatusCode::OK
+                    || response.headers().contains_key(header::CONTENT_RANGE)
+                {
+                    return Err(Error::Upstream("partial listing".into()));
+                }
+                Ok::<Page<T>, Error>(response.json().await?)
+            }
+            .await;
             let page = match page {
                 Ok(page) => page,
                 Err(e) if items.is_empty() => return Err(e),
                 Err(_) => break,
             };
-            if page.start.is_some_and(|v| v != items.len())
+            if (page.total.is_none() && query.contains(&("enableTotalRecordCount", "true")))
+                || page.start.is_some_and(|v| v != items.len())
                 || (!items.is_empty() && total != page.total)
             {
                 break;
@@ -332,7 +357,8 @@ impl Upstream {
             let count = page.items.len();
             let before = items.len();
             items.extend(page.items.into_iter().filter(|row| {
-                !row.id.is_empty() && !row.kind.is_empty() && ids.insert(row.id.clone())
+                let (id, kind) = identity(row);
+                !id.is_empty() && !kind.is_empty() && ids.insert(id.to_owned())
             }));
             if items.len() != before + count || total.is_some_and(|n| items.len() > n) {
                 break;
@@ -345,6 +371,36 @@ impl Upstream {
             }
         }
         Ok((items, false))
+    }
+
+    /// AutomaticSeriesGrouping hides secondary Series rows from viewers but
+    /// leaves their IDs on episodes. Only use this index to resolve identity.
+    pub(crate) async fn series_parents(&self) -> Result<BTreeMap<String, i64>> {
+        let viewer = Viewer {
+            user_id: None,
+            device_id: "strimi".into(),
+        };
+        let query = [
+            ("recursive", "true"),
+            ("includeItemTypes", "Series"),
+            ("fields", "ProviderIds"),
+            ("enableImages", "false"),
+            ("enableTotalRecordCount", "true"),
+        ];
+        let (series, complete) = self.library_snapshot(&viewer, "Items", &query).await?;
+        if !complete {
+            return Err(Error::Upstream("incomplete series list".into()));
+        }
+        let mut parents = BTreeMap::new();
+        for row in series {
+            if row.kind != "Series" || !crate::util::is_url_safe(&row.id, 64) {
+                return Err(Error::Upstream("invalid series row".into()));
+            }
+            if let Some(title) = row.title() {
+                parents.insert(row.id, title.tmdb_id);
+            }
+        }
+        Ok(parents)
     }
 
     pub async fn resume_snapshot(&self, viewer: &Viewer) -> Result<(Vec<LibraryItem>, bool)> {
@@ -604,7 +660,11 @@ impl Upstream {
             .manage(Method::GET, &format!("Users/{id}"), &[])?
             .send()
             .await?;
-        Ok(response.status() == StatusCode::NOT_FOUND)
+        match response.status() {
+            StatusCode::NOT_FOUND => Ok(true),
+            StatusCode::OK => Ok(false),
+            _ => Err(NO_ACCOUNT),
+        }
     }
 
     pub async fn set_auto_play_next(&self, user: &str, enabled: bool) -> Result<()> {

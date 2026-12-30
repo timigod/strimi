@@ -164,7 +164,7 @@ impl ServerMetadata {
         let mut target = Target {
             ids: ids.clone(),
             title: brief.name.clone(),
-            aliases: detail.original.into_iter().collect(),
+            aliases: brief.aliases,
             year: brief.year.and_then(|y| y.parse().ok()),
             country: detail.country,
             original_language: detail.language,
@@ -210,6 +210,52 @@ impl Metadata for ServerMetadata {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn verified_catalog_aliases_pass_the_release_identity_check_but_never_override_ids() {
+        use crate::remote::{self, Key, Remote};
+        use axum::{Json, Router, http::Uri};
+        use strimi_acquire::{
+            parser::parse,
+            scoring::{RejectReason, matches_target},
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/", listener.local_addr().unwrap());
+        let app = Router::new().fallback(|uri:Uri| async move {
+            match uri.path() {
+                "/tv/1429" => {
+                    assert!(uri.query().unwrap().contains("alternative_titles"));
+                    Json(json!({"id":1429,"name":"Attack on Titan",
+                        "alternative_titles":{"results":[{"title":"Shingeki no Kyojin"},{"title":"AOT"}]},
+                        "seasons":[{"season_number":3,"episode_count":1}]}))
+                }
+                "/tv/1429/season/3" => Json(json!({"episodes":[{"episode_number":4,"name":"Test","id":4}]})),
+                _ => panic!(),
+            }
+        });
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let remote = Remote::new(
+            "test",
+            &remote::client().unwrap(),
+            base.parse().unwrap(),
+            Key::None,
+        );
+        let meta = ServerMetadata::new(Some(Catalog::new(remote, false)));
+        let mut target = meta.load(MediaType::Tv, 1429).await.unwrap().target;
+        target.wanted = Wanted::Episode((3, 4));
+        assert_eq!(target.aliases, ["Shingeki no Kyojin", "AOT"]);
+        let release = parse("Shingeki.no.Kyojin.S03E04.1080p.WEB-DL.x264");
+        assert!(matches_target(&release, &ProviderIds::default(), &target).is_ok());
+        let other = ProviderIds {
+            tmdb: Some(999),
+            ..Default::default()
+        };
+        assert_eq!(
+            matches_target(&release, &other, &target),
+            Err(RejectReason::ConflictingId)
+        );
+    }
 
     #[test]
     fn display_order_requires_a_complete_unambiguous_match_by_episode_id() {

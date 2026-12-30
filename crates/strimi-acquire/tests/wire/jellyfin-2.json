@@ -1,0 +1,18 @@
+{
+  "Items": [
+    {
+      "Id": "ep6",
+      "Name": "Episode 6",
+      "Type": "Episode",
+      "Path": "/media/Attack on Titan (2013) [tvdbid-267440]/Season 03/6.mkv",
+      "SeriesId": "legacy",
+      "ParentIndexNumber": 3,
+      "IndexNumber": 6,
+      "RunTimeTicks": 120000,
+      "LocationType": "FileSystem",
+      "IndexNumberEnd": 7
+    }
+  ],
+  "StartIndex": 2,
+  "TotalRecordCount": 3
+}

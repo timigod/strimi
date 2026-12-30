@@ -1,0 +1,14 @@
+{
+  "history": {
+    "noofslots": 1,
+    "slots": [
+      {
+        "nzo_id": "failed",
+        "name": "strimi-test",
+        "status": "Failed",
+        "storage": "",
+        "fail_message": "Aborted, cannot be completed - https://sabnzbd.org/not-complete"
+      }
+    ]
+  }
+}

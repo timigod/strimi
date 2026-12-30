@@ -82,6 +82,7 @@ pub struct SearchOutcome {
     pub cooling_down: usize,
     pub malformed: usize,
     pub truncated: usize,
+    pub budget_exhausted: usize,
     pub retry_at: Option<i64>,
 }
 
@@ -93,6 +94,7 @@ impl SearchOutcome {
         self.cooling_down += other.cooling_down;
         self.malformed += other.malformed;
         self.truncated += other.truncated;
+        self.budget_exhausted += other.budget_exhausted;
         self.retry_at = self.retry_at.into_iter().chain(other.retry_at).min();
     }
     pub fn degraded(&self) -> bool {
@@ -114,7 +116,7 @@ struct Rest {
 struct Feed {
     config: FeedConfig,
     rest: Mutex<Rest>,
-    gate: tokio::sync::Mutex<()>,
+    gate: tokio::sync::Mutex<Option<(i64, Capabilities)>>,
 }
 
 #[derive(Clone)]
@@ -135,7 +137,7 @@ impl FeedSet {
                 Arc::new(Feed {
                     config: config.clone(),
                     rest: Mutex::default(),
-                    gate: tokio::sync::Mutex::default(),
+                    gate: Default::default(),
                 })
             })
             .collect();
@@ -158,47 +160,81 @@ impl FeedSet {
     }
 
     pub async fn search_movie(&self, query: &MovieQuery) -> SearchOutcome {
-        let mut wanted = vec![("t", "movie".to_owned())];
-        if !push_ids(&mut wanted, &query.ids) {
-            wanted.push(("q", with_year(&query.title, query.year)));
-        }
-        self.search(Some(MediaType::Movie), wanted).await
-    }
-
-    pub async fn search_tv(&self, query: &TvQuery) -> SearchOutcome {
-        let mut wanted = vec![("t", "tvsearch".to_owned())];
-        if !push_ids(&mut wanted, &query.ids) {
-            wanted.push(("q", query.title.clone()));
-        }
-        if let Some(season) = query.season {
-            wanted.push(("season", season.to_string()));
-        }
-        if let Some(episode) = query.episode {
-            wanted.push(("ep", episode.to_string()));
-        }
-        self.search(Some(MediaType::Tv), wanted).await
-    }
-
-    /// Searches by words. Some feeds know no ids, and some titles have none.
-    pub async fn search_raw(&self, media: Option<MediaType>, words: &str) -> SearchOutcome {
+        let mut params = Vec::new();
+        push_ids(&mut params, &query.ids);
         self.search(
-            media,
-            vec![("t", "search".to_owned()), ("q", words.to_owned())],
+            Some(MediaType::Movie),
+            params,
+            with_year(&query.title, query.year),
+            false,
         )
         .await
     }
 
-    async fn search(&self, media: Option<MediaType>, wanted: Parameters) -> SearchOutcome {
+    pub async fn search_tv(&self, query: &TvQuery) -> SearchOutcome {
+        let mut params = Vec::new();
+        push_ids(&mut params, &query.ids);
+        if let Some(season) = query.season {
+            params.push(("season", season.to_string()));
+        }
+        if let Some(episode) = query.episode {
+            params.push(("ep", episode.to_string()));
+        }
+        self.search(Some(MediaType::Tv), params, query.title.clone(), false)
+            .await
+    }
+
+    pub async fn search_raw(&self, media: Option<MediaType>, words: &str) -> SearchOutcome {
+        self.search(media, vec![], words.into(), true).await
+    }
+
+    /// Check each enabled endpoint without running a search or exposing its URL.
+    pub async fn probe(&self) -> Vec<bool> {
+        let mut results = vec![];
+        for feed in &self.feeds {
+            results.push(feed.capabilities(&self.http).await.is_ok());
+        }
+        results
+    }
+
+    async fn search(
+        &self,
+        media: Option<MediaType>,
+        wanted: Parameters,
+        words: String,
+        raw: bool,
+    ) -> SearchOutcome {
         let mut running = JoinSet::new();
         for (index, feed) in self.feeds.iter().enumerate() {
             let (feed, http, clock) = (feed.clone(), self.http.clone(), self.clock.clone());
             let wanted = wanted.clone();
+            let words = words.clone();
             running.spawn(async move {
-                let _guard = feed.gate.lock().await;
+                let mut guard = feed.gate.lock().await;
                 let answer = if feed.is_resting(clock()) {
                     None
                 } else {
-                    Some(feed.ask(&http, &clock, media, &wanted).await)
+                    let queries = if raw {
+                        vec![vec![("t", "search".into()), ("q", words)]]
+                    } else {
+                        if guard.as_ref().is_none_or(|(until, _)| *until <= clock()) {
+                            let (ttl, caps) = match feed.capabilities(&http).await {
+                                Ok(caps) => (3600, caps),
+                                // Some endpoints only implement searches. Try words and retry caps later.
+                                Err(_) => (300, Capabilities::text_only()),
+                            };
+                            *guard = Some((clock().saturating_add(ttl), caps));
+                        }
+                        guard.as_ref().unwrap().1.queries(media, wanted, words)
+                    };
+                    let mut result = SearchOutcome::default();
+                    for query in queries {
+                        result = feed.ask(&http, &clock, media, &query).await;
+                        if result.degraded() || !result.releases.is_empty() {
+                            break;
+                        }
+                    }
+                    Some(result)
                 };
                 (index, answer)
             });
@@ -230,7 +266,7 @@ fn with_year(title: &str, year: Option<u16>) -> String {
     year.map_or_else(|| title.to_owned(), |year| format!("{title} {year}"))
 }
 
-fn push_ids(wanted: &mut Parameters, ids: &ProviderIds) -> bool {
+fn push_ids(wanted: &mut Parameters, ids: &ProviderIds) {
     if let Some(imdb) = ids.imdb_number() {
         wanted.push(("imdbid", format!("{imdb:07}")));
     }
@@ -240,10 +276,109 @@ fn push_ids(wanted: &mut Parameters, ids: &ProviderIds) -> bool {
     if let Some(tvdb) = ids.tvdb {
         wanted.push(("tvdbid", tvdb.to_string()));
     }
-    !ids.is_empty()
+}
+
+struct Capabilities {
+    movie: Vec<String>,
+    tv: Vec<String>,
+    general: bool,
+}
+
+impl Capabilities {
+    fn text_only() -> Self {
+        Self {
+            movie: vec!["q".into()],
+            tv: vec!["q".into(), "season".into(), "ep".into()],
+            general: true,
+        }
+    }
+
+    fn queries(
+        &self,
+        media: Option<MediaType>,
+        wanted: Parameters,
+        words: String,
+    ) -> Vec<Parameters> {
+        let (mode, supported) = if media == Some(MediaType::Movie) {
+            ("movie", &self.movie)
+        } else {
+            ("tvsearch", &self.tv)
+        };
+        let allows = |key: &str| supported.iter().any(|k| k == key);
+        let mut queries = Vec::new();
+        let mut ids = vec![("t", mode.to_owned())];
+        ids.extend(wanted.iter().filter(|(k, _)| allows(k)).cloned());
+        if ids.iter().any(|(k, _)| k.ends_with("id")) {
+            queries.push(ids);
+        }
+        let typed = allows("q");
+        if !words.is_empty() && (typed || self.general) {
+            let mut params = vec![("t", if typed { mode } else { "search" }.to_owned())];
+            let mut text = words;
+            for (key, value) in wanted {
+                if matches!(key, "season" | "ep") {
+                    if typed && allows(key) {
+                        params.push((key, value));
+                    } else if key == "season" {
+                        text.push_str(&format!(" S{value:0>2}"));
+                    } else {
+                        text.push_str(&format!("E{value:0>2}"));
+                    }
+                }
+            }
+            params.push(("q", text));
+            queries.push(params);
+        }
+        queries
+    }
 }
 
 impl Feed {
+    async fn capabilities(&self, client: &Client) -> Result<Capabilities> {
+        let mut url = self.config.url.url().clone();
+        url.query_pairs_mut().append_pair("t", "caps");
+        if !self.config.api_key.is_empty() {
+            url.query_pairs_mut()
+                .append_pair("apikey", self.config.api_key.expose());
+        }
+        let body = http::bytes(SERVICE, http::send(SERVICE, client.get(url)).await?).await?;
+        let xml = String::from_utf8_lossy(&body);
+        let invalid = || Error::unexpected(SERVICE, "invalid capabilities");
+        let doc =
+            Document::parse(xml.trim_start_matches('\u{feff}').trim()).map_err(|_| invalid())?;
+        let root = doc.root_element();
+        let searching = root
+            .children()
+            .find(|n| n.has_tag_name("searching"))
+            .ok_or_else(invalid)?;
+        let params = |name: &str| -> Vec<String> {
+            searching
+                .children()
+                .find(|n| n.has_tag_name(name))
+                .filter(|n| {
+                    n.attribute("available").is_none_or(|v| {
+                        matches!(v.to_ascii_lowercase().as_str(), "yes" | "1" | "true")
+                    })
+                })
+                .and_then(|n| n.attribute("supportedParams"))
+                .into_iter()
+                .flat_map(|s| s.split(','))
+                .map(|s| s.trim().to_ascii_lowercase())
+                .collect()
+        };
+        let caps = Capabilities {
+            tv: params("tv-search"),
+            movie: params("movie-search"),
+            general: params("search").iter().any(|p| p == "q"),
+        };
+        if !root.has_tag_name("caps")
+            || (!caps.general && caps.movie.is_empty() && caps.tv.is_empty())
+        {
+            return Err(invalid());
+        }
+        Ok(caps)
+    }
+
     fn is_resting(&self, now: i64) -> bool {
         self.rest
             .lock()
@@ -261,6 +396,7 @@ impl Feed {
     ) -> SearchOutcome {
         let mut out = SearchOutcome::default();
         let mut offset = 0;
+        let mut total = None;
         for _ in 0..5 {
             let mut params = wanted.clone();
             params.push(("offset", offset.to_string()));
@@ -270,9 +406,15 @@ impl Feed {
                 Ok(page) => {
                     *rest = Rest::default();
                     out.answered = 1;
-                    if page.offset.is_some_and(|v| v != offset) {
-                        break;
+                    if page.offset.is_some_and(|v| v != offset)
+                        || (offset > 0 && total != page.total)
+                        || page.total.is_some_and(|n| n < offset + page.count)
+                        || page.count > 100
+                    {
+                        out.truncated = 1;
+                        return out;
                     }
+                    total = page.total;
                     out.malformed += page.count - page.releases.len();
                     out.releases.extend(page.releases);
                     offset += page.count;
@@ -280,7 +422,8 @@ impl Feed {
                         return out;
                     }
                     if page.count == 0 {
-                        break;
+                        out.truncated = 1;
+                        return out;
                     }
                 }
                 Err((error, pause)) => {
@@ -302,7 +445,7 @@ impl Feed {
                 }
             }
         }
-        out.truncated = 1;
+        out.budget_exhausted = 1;
         out
     }
 
@@ -707,7 +850,7 @@ mod tests {
         let feed = Feed {
             config: feed("newznab"),
             rest: Mutex::default(),
-            gate: tokio::sync::Mutex::default(),
+            gate: Default::default(),
         };
         assert_eq!(feed.categories(Some(MediaType::Movie)), "2040,100123");
         assert_eq!(feed.categories(Some(MediaType::Tv)), "5040,100123");

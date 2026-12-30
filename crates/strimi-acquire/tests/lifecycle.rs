@@ -34,6 +34,7 @@ struct Mock {
     delayed: Arc<AtomicBool>,
     indexed: Arc<AtomicBool>,
     label: Arc<Mutex<String>>,
+    fail_cache: Arc<AtomicBool>,
     fail_delete: Arc<AtomicBool>,
     fail_language: Arc<AtomicBool>,
     frontier: Arc<AtomicBool>,
@@ -51,6 +52,7 @@ impl Mock {
             delayed: Default::default(),
             indexed: Arc::new(AtomicBool::new(true)),
             label: Default::default(),
+            fail_cache: Default::default(),
             fail_delete: Default::default(),
             fail_language: Default::default(),
             frontier: Default::default(),
@@ -79,6 +81,9 @@ impl Mock {
         headers: HeaderMap,
         body: Bytes,
     ) -> (StatusCode, HeaderMap, Vec<u8>) {
+        if uri.query().is_some_and(|q| q.starts_with("t=caps")) {
+            return (StatusCode::OK, HeaderMap::new(), b"<caps><searching><tv-search supportedParams='q,imdbid,tmdbid,tvdbid,season,ep'/><movie-search supportedParams='q,imdbid,tmdbid'/></searching></caps>".to_vec());
+        }
         state.seen.lock().unwrap().push(uri.to_string());
         let url = &state.base;
         let q: BTreeMap<_, _> = url::form_urlencoded::parse(uri.query().unwrap_or("").as_bytes())
@@ -139,8 +144,8 @@ impl Mock {
                     }
                     "/api" if state.frontier.load(Ordering::SeqCst)=>match q["mode"].as_str(){
                         "addurl"=>json!({"status":true,"nzo_ids":[q["name"].chars().last().unwrap().to_string()]}).to_string(),
-                        "queue" if !q.contains_key("name")=>json!({"queue":{"slots":[{"nzo_id":"3","status":"Failed","incomplete":true}]}}).to_string(),
-                        "history" if !q.contains_key("name")=>json!({"history":{"slots":[
+                        "queue" if !q.contains_key("name")=>json!({"queue":{"noofslots":1,"slots":[{"nzo_id":"3","status":"Failed","fail_message":"Aborted, cannot be completed - https://sabnzbd.org/not-complete"}]}}).to_string(),
+                        "history" if !q.contains_key("name")=>json!({"history":{"noofslots":2,"slots":[
                             {"nzo_id":"4","status":"Completed","storage":root.join("done/four")},
                             {"nzo_id":"12","status":"Completed","storage":root.join("done/twelve")}
                         ]}}).to_string(),
@@ -150,11 +155,12 @@ impl Mock {
                         "addurl" if q["name"].ends_with("/bad")=>{status=StatusCode::GONE;String::new()}
                         "addurl"=>{*state.label.lock().unwrap()=q["nzbname"].clone();json!({"status":true,"nzo_ids":[if q["name"].ends_with('2'){"two"}else if q["name"].ends_with('3'){"three"}else if q["name"].ends_with('4'){"four"}else if q["name"].ends_with('5'){"five"}else{"one"}]}).to_string()},
                         _ if q.get("name").is_some_and(|name|name=="delete") && state.fail_delete.load(Ordering::SeqCst)=>{status=StatusCode::SERVICE_UNAVAILABLE;String::new()}
-                        "queue" if !q.contains_key("name")=>json!({"queue":{"slots":[{"nzo_id":"one","filename":state.label.lock().unwrap().clone(),"status":"Paused","labels":["ENCRYPTED"]},{"nzo_id":"two","status":"Downloading"},{"nzo_id":"stale","status":"Paused","fail_message":"Aborted, cannot be completed"}]}}).to_string(),
-                        "history" if state.completed.load(Ordering::SeqCst)=>json!({"history":{"slots":[{"nzo_id":"two","status":"Completed","storage":root.join("done/job")}]}}).to_string(),
-                        "history"=>json!({"history":{"slots":[]}}).to_string(),
+                        "queue" if !q.contains_key("name")=>json!({"queue":{"noofslots":3,"slots":[{"nzo_id":"one","filename":state.label.lock().unwrap().clone(),"status":"Paused","labels":["ENCRYPTED"]},{"nzo_id":"two","status":"Downloading"},{"nzo_id":"stale","status":"Paused","fail_message":"Aborted, cannot be completed - https://sabnzbd.org/not-complete"}]}}).to_string(),
+                        "history" if state.completed.load(Ordering::SeqCst)=>json!({"history":{"noofslots":1,"slots":[{"nzo_id":"two","status":"Completed","storage":root.join("done/job")}]}}).to_string(),
+                        "history"=>json!({"history":{"noofslots":0,"slots":[]}}).to_string(),
                         _=>json!({"status":true}).to_string()
                     },
+                    "/torrents/checkcached" if state.fail_cache.load(Ordering::SeqCst)=>{status=StatusCode::SERVICE_UNAVAILABLE;String::new()}
                     "/torrents/checkcached"=>success(json!({(HASH):{"name":"River"}})),
                     "/torrents/mylist" if state.frontier.load(Ordering::SeqCst)=>{
                         let ready=state.cloud_ready.load(Ordering::SeqCst);
@@ -163,7 +169,9 @@ impl Mock {
                     },
                     "/torrents/createtorrent"=>{
                         if state.frontier.load(Ordering::SeqCst) {
-                            assert!(String::from_utf8_lossy(&body).contains(HASH),"must prefer the cached hash");
+                            let first = "a".repeat(40);
+                            let expected = if state.fail_cache.load(Ordering::SeqCst) { &first } else { HASH };
+                            assert!(String::from_utf8_lossy(&body).contains(expected),"prefer the cached hash or keep the original ranking on failure");
                         }
                         assert!(String::from_utf8_lossy(&body).contains("magnet:")||String::from_utf8_lossy(&body).contains("release.torrent"));
                         success(json!({"torrent_id":7}))
@@ -1107,8 +1115,12 @@ async fn outage_pagination_and_runner_up_have_distinct_outcomes() {
                         report.feeds.failed,
                         report.feeds.cooling_down
                     ),
-                    (0, 1, 1)
+                    (0, 1, 0)
                 );
+                // An HTTP error starts cooldown. It is not an empty result
+                // and must not trigger another search in the same tick.
+                assert_eq!(m.hits("/broken"), 1);
+                assert_eq!(engine.feed_health()[0]["resting"], true);
                 assert!(!report.errors.is_empty());
                 assert_eq!(
                     scalar::<i64>(
@@ -1881,4 +1893,32 @@ async fn holds_end_at_fifteen_minutes_or_on_exhaustion_and_cancel_cleans_private
             assert_eq!(visible(root), [1, 2, 4, 12]);
         }
     }
+}
+
+#[tokio::test]
+async fn cache_check_failure_is_reported_even_when_an_alternative_can_be_submitted() {
+    let dir = tempdir().unwrap();
+    let m = Mock::new(dir.path()).await;
+    m.fail_cache.store(true, Ordering::SeqCst);
+    let mut engine = frontier_engine(dir.path(), &m, &Arc::new(AtomicI64::new(1001)));
+    engine.request_tv(10, &[1], "viewer").await.unwrap();
+    engine
+        .connection()
+        .execute_batch(
+            "
+        INSERT INTO acquire_files VALUES ('tv',10,1,1,'first',1),('tv',10,1,2,'second',1);
+        INSERT INTO acquire_meta VALUES ('usenet_failed:10:1:3','1000',1000);
+    ",
+        )
+        .unwrap();
+    let report = engine.tick().await.unwrap();
+    assert_eq!(m.hits("checkcached"), 1);
+    assert_eq!(report.submitted, 2);
+    assert!(matches!(
+        report.errors.as_slice(),
+        [strimi_acquire::Error::Status {
+            service: "TorBox",
+            status: 503
+        }]
+    ));
 }

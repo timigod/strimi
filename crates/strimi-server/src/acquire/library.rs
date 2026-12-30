@@ -34,7 +34,7 @@ pub(super) struct ServerLibrary {
     pub unmatched_count: Arc<AtomicUsize>,
 }
 fn missing() -> Error {
-    Error::Internal("incomplete library information".into())
+    Error::Internal("incomplete Jellyfin library information".into())
 }
 
 async fn page(up: &Upstream, path: &str, query: &[(&str, &str)]) -> Option<Value> {
@@ -95,7 +95,7 @@ async fn pages(up: &Upstream, path: &str, users: bool) -> Option<Vec<Value>> {
         }
     }
 }
-async fn viewers(up: &Upstream) -> Option<BTreeSet<String>> {
+pub(super) async fn viewers(up: &Upstream) -> Option<BTreeSet<String>> {
     let ids: BTreeSet<_> = pages(up, "Users", true)
         .await?
         .iter()
@@ -165,29 +165,16 @@ impl Library for ServerLibrary {
                 user_id: None,
                 device_id: "strimi".into(),
             };
-            let query = [
-                ("recursive", "true"),
-                ("includeItemTypes", "Series"),
-                ("fields", "ProviderIds"),
-                ("enableImages", "false"),
-            ];
-            let (series, complete) = up
-                .library_snapshot(&viewer, "Items", &query)
-                .await
-                .map_err(|_| missing())?;
-            if !complete {
-                return Err(missing());
-            }
-            for show in series
-                .iter()
-                .filter(|r| r.kind == "Series" && r.tmdb_id() == Some(id))
-            {
-                let sid = upstream_id(&show.id).ok_or_else(missing)?;
+            let parents = up.series_parents().await.map_err(|_| missing())?;
+            for (sid, _) in parents.iter().filter(|(_, tmdb)| **tmdb == id) {
                 let episodes = up
-                    .episodes(&viewer, &sid, None)
+                    .episodes(&viewer, sid, None)
                     .await
                     .map_err(|_| missing())?;
-                for item in episodes.iter().filter(|e| e.playable_in(&sid)) {
+                for item in episodes.iter().filter(|e| {
+                    let parent = e.series_id.as_ref().unwrap_or(sid);
+                    parents.get(parent) == Some(&id) && e.playable_in(parent)
+                }) {
                     if let (Some(sn), Some(first), Some(last)) =
                         (item.season, item.number, item.end_number())
                         && (1..=9999).contains(&sn)
@@ -228,7 +215,7 @@ impl Library for ServerLibrary {
             let Some(up) = &self.upstream else {
                 return Ok(false);
             };
-            Ok(up.viewer_absent(id).await.unwrap_or(false))
+            up.viewer_absent(id).await.map_err(|_| missing())
         })
     }
     fn refresh(&self, _: MediaType, _: i64) -> BoxFuture<'_, Result<()>> {
@@ -249,7 +236,7 @@ impl Library for ServerLibrary {
         sn: u32,
         files: &'a [strimi_acquire::importer::ImportedFile],
     ) -> BoxFuture<'a, Result<bool>> {
-        Box::pin(async move { Ok(self.is_indexed(kind, id, sn, files).await) })
+        Box::pin(async move { self.is_indexed(kind, id, sn, files).await })
     }
 }
 
@@ -508,16 +495,14 @@ impl ServerLibrary {
         id: i64,
         sn: u32,
         files: &[strimi_acquire::importer::ImportedFile],
-    ) -> bool {
+    ) -> Result<bool> {
         if files.is_empty() {
-            return false;
+            return Ok(false);
         }
         let Some(up) = self.upstream.as_ref() else {
-            return false;
+            return Ok(false);
         };
-        let Some(rows) = pages(up, "Items", false).await else {
-            return false;
-        };
+        let rows = pages(up, "Items", false).await.ok_or_else(missing)?;
         let mut series = BTreeMap::new();
         for row in rows.iter().filter(|v| v["Type"] == "Series") {
             if let Some(tid) = tmdb(row)
@@ -552,7 +537,7 @@ impl ServerLibrary {
                 _ => {}
             }
         }
-        files.iter().all(|file| match indexed.get(&file.path) {
+        Ok(files.iter().all(|file| match indexed.get(&file.path) {
             Some(None) => kind == MediaType::Movie,
             Some(Some((first, end))) => {
                 kind == MediaType::Tv
@@ -563,7 +548,7 @@ impl ServerLibrary {
                         .eq((*first..=*end).map(|ep| (sn, ep)))
             }
             None => false,
-        })
+        }))
     }
     async fn scan(&self) -> Option<Inventory> {
         let up = self.upstream.as_ref()?;
@@ -582,11 +567,12 @@ impl ServerLibrary {
         let mut favorites = BTreeSet::new();
 
         let mut known = BTreeMap::new();
-        let mut all_series = BTreeMap::new();
+        let parents = up.series_parents().await.ok()?;
+        let mut all_series = parents.clone();
         let mut unmatched = BTreeSet::new();
         for (index, user) in roster.iter().enumerate() {
             let rows = pages(up, &format!("Users/{user}/Items"), false).await?;
-            let mut series = BTreeMap::new();
+            let mut series = parents.clone();
             let mut matched = BTreeSet::new();
             let mut watched = BTreeMap::<(i64, u32), BTreeSet<u32>>::new();
             for row in rows.iter().filter(|v| v["Type"] == "Series") {
@@ -768,8 +754,12 @@ impl ServerLibrary {
             }
         }
         for item in playing(up).await? {
-            if let Some(key) = item["Id"].as_str().and_then(|id| ids.get(id)) {
-                records.get_mut(key)?.playing = true;
+            if let Some(&(kind, id, _)) = item["Id"].as_str().and_then(|id| ids.get(id)) {
+                for (&(k, t, _), record) in &mut records {
+                    if k == kind && t == id {
+                        record.playing = true;
+                    }
+                }
                 continue;
             }
             let series = item["SeriesId"]

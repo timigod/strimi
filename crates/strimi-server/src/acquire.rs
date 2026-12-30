@@ -108,6 +108,7 @@ fn report(r: &TickReport) -> Value {
     json!({
         "wake":r.wake,"submitted":r.submitted,"failed":r.failed,"imported":r.imported,
         "prefetched":r.prefetched,"freedBytes":r.freed_bytes,
+        "budgetExhausted":r.feeds.budget_exhausted,
         "errors":r.errors.len(),"lastErrors":errors
     })
 }
@@ -171,13 +172,14 @@ impl Worker {
             DELETE FROM server_file_releases WHERE path=OLD.path;
           END;")?;
         let (tx, rx) = mpsc::channel(64);
-        let initial = Snapshot::read(
+        let mut initial = Snapshot::read(
             engine.connection(),
             cfg,
             engine.feed_health(),
             &Value::Null,
             &Value::Null,
         )?;
+        initial.status["ok"] = json!(false);
         let (snapshots, read) = watch::channel(initial);
         Ok((
             Self {
@@ -211,7 +213,7 @@ impl Worker {
             .map_err(internal)?;
         Ok(())
     }
-    fn publish(&self) -> Result<()> {
+    fn publish(&mut self, tick: bool) -> Result<()> {
         let mut snapshot = Snapshot::read(
             self.engine.connection(),
             &self.cfg,
@@ -220,6 +222,16 @@ impl Worker {
             &self.plan,
         )?;
         retain_stall_errors(&mut snapshot.status, &self.snapshots.borrow().status);
+        let ok = snapshot.status["stalledJobs"] == 0 && self.last_tick["errors"] == 0;
+        if tick {
+            if ok {
+                self.last_success = Some(now());
+                self.failures = 0;
+            } else {
+                self.failures = self.failures.saturating_add(1);
+            }
+        }
+        snapshot.status["ok"] = json!(ok && self.failures == 0);
         snapshot.status["lastSuccessAt"] = json!(self.last_success);
         snapshot.status["consecutiveFailures"] = json!(self.failures);
         snapshot.status["unmatchedFiles"] = json!(
@@ -262,26 +274,7 @@ impl Worker {
             );
             let tick = matches!(cmd, Command::TickNow);
             let mut answer = self.apply(cmd).await;
-            if tick {
-                if answer.is_ok() && self.last_tick["errors"] == 0 {
-                    self.last_success = Some(now());
-                    self.failures = 0;
-                } else {
-                    self.failures = self.failures.saturating_add(1);
-                }
-            }
-            if let Err(error) = self.publish() {
-                answer = Err(error);
-            }
-            if tick {
-                due = if answer.is_ok() && self.last_tick["wake"] == true {
-                    tokio::time::Instant::now()
-                } else {
-                    self.deadline()
-                };
-            } else if wake && answer.is_ok() {
-                due = tokio::time::Instant::now();
-            }
+            let mut tell_arrivals = None;
             if self
                 .library
                 .refresh_pending
@@ -294,16 +287,43 @@ impl Worker {
                         && tick
                         && self.last_tick["imported"].as_u64().is_some_and(|n| n > 0)
                     {
-                        tokio::spawn(async move {
-                            if requests::tell_arrivals(&app).await.is_err() {
-                                eprintln!("arrival check failed")
-                            }
-                        });
+                        tell_arrivals = Some(app);
                     }
                 }
                 if refreshed.is_err() {
-                    eprintln!("the library refresh will be retried")
+                    let message = "Jellyfin library refresh failed";
+                    eprintln!("acquisition error: {message}");
+                    self.last_tick["errors"] =
+                        json!(self.last_tick["errors"].as_u64().unwrap_or(0) + 1);
+                    if let Some(errors) = self.last_tick["lastErrors"].as_array_mut() {
+                        errors.push(json!(message));
+                        if errors.len() > 10 {
+                            errors.remove(0);
+                        }
+                    }
+                    if tick && answer.is_ok() {
+                        answer = Ok(self.last_tick.clone());
+                    }
                 }
+            }
+            if let Err(error) = self.publish(tick) {
+                eprintln!("acquisition error: snapshot failed");
+                answer = Err(error);
+            } else if let Some(app) = tell_arrivals {
+                tokio::spawn(async move {
+                    if requests::tell_arrivals(&app).await.is_err() {
+                        eprintln!("arrival check failed")
+                    }
+                });
+            }
+            if tick {
+                due = if answer.is_ok() && self.last_tick["wake"] == true {
+                    tokio::time::Instant::now()
+                } else {
+                    self.deadline()
+                };
+            } else if wake && answer.is_ok() {
+                due = tokio::time::Instant::now();
             }
             if let Some(reply) = reply {
                 let _ = reply.send(answer);
@@ -407,7 +427,7 @@ impl Worker {
                 return Ok(self.plan.clone());
             }
             Command::StatusSnapshot => {
-                self.publish()?;
+                self.publish(false)?;
                 return Ok(self.snapshots.borrow().status.clone());
             }
         }
@@ -576,8 +596,15 @@ impl AcquireHandle {
         self.tx.send((cmd, tx)).await.map_err(|_| stopped())?;
         rx.await.map_err(|_| stopped())?
     }
+    pub(crate) fn alive(&self) -> bool {
+        !self.tx.is_closed()
+    }
     pub fn status_snapshot(&self) -> Value {
-        self.snapshots.borrow().status.clone()
+        let mut status = self.snapshots.borrow().status.clone();
+        if !self.alive() {
+            status["ok"] = json!(false);
+        }
+        status
     }
     pub fn board_state(&self) -> Arc<Board> {
         self.snapshots.borrow().board.clone()
@@ -616,6 +643,85 @@ impl AcquireHandle {
         .await
     }
 }
+/// Only GET adapters are used here. No application, worker, database or media
+/// directories are opened. Check names are fixed, never taken from configuration.
+pub async fn probe(config: Config) -> Value {
+    use strimi_acquire::{
+        feeds::FeedSet,
+        transfers::{SabnzbdClient, TorBoxClient},
+        types::system_clock,
+    };
+    let mut checks = vec![];
+    let mut record = |name: &str, ok: bool| {
+        if !ok {
+            eprintln!("probe failed: {name}");
+        }
+        checks.push(json!({"name":name,"ok":ok}));
+    };
+    if let Some(cfg) = config.acquire {
+        // SABnzbd actions are GETs too. Never inherit commands from a base URL.
+        let has_query = |url: &strimi_acquire::types::ServiceUrl| url.url().query().is_some();
+        if cfg.sabnzbd.as_ref().is_some_and(|s| has_query(&s.url))
+            || cfg.debrid.as_ref().is_some_and(|s| has_query(&s.url))
+            || cfg.feeds.iter().any(|f| f.enabled && has_query(&f.url))
+        {
+            record("service base URL contains a query", false);
+            return json!({"ok":false,"checks":checks});
+        }
+        if let Some(sab) = cfg.sabnzbd {
+            match SabnzbdClient::new(sab) {
+                Ok(client) => {
+                    record("SABnzbd queue", client.queue().await.is_ok());
+                    record("SABnzbd history", client.history().await.is_ok());
+                }
+                Err(_) => record("SABnzbd", false),
+            }
+        }
+        if let Some(cloud) = cfg.debrid {
+            let ok = match TorBoxClient::new(cloud) {
+                Ok(client) => client.list_transfers().await.is_ok(),
+                Err(_) => false,
+            };
+            record("TorBox mylist", ok);
+        }
+        match FeedSet::new(&cfg.feeds, system_clock()) {
+            Ok(feeds) => {
+                for (i, ok) in feeds.probe().await.into_iter().enumerate() {
+                    record(&format!("feed {} caps", i + 1), ok);
+                }
+            }
+            Err(_) => record("feeds", false),
+        }
+    }
+    if let Some(cfg) = config.upstream {
+        let viewer = crate::upstream::Viewer {
+            user_id: cfg.user_id.clone(),
+            device_id: "strimi-probe".into(),
+        };
+        match Upstream::new(cfg) {
+            Ok(up) => {
+                record("Jellyfin Users", library::viewers(&up).await.is_some());
+                record("Jellyfin Items", up.items(&viewer).await.is_ok());
+            }
+            Err(_) => record("Jellyfin", false),
+        }
+    }
+    if config.services.tmdb_key.is_some() {
+        let catalog = crate::remote::client()
+            .ok()
+            .and_then(|client| crate::app::find_catalog(&config.services, &client, true));
+        let ok = match catalog {
+            Some(catalog) => catalog
+                .search_page("The Matrix", None, 1)
+                .await
+                .is_ok_and(|r| !r.items.is_empty()),
+            None => false,
+        };
+        record("TMDB search", ok);
+    }
+    json!({"ok": !checks.is_empty() && checks.iter().all(|c| c["ok"]==true), "checks":checks})
+}
+
 pub async fn cli(config: Config, execute: Option<bool>) -> Result<Value> {
     let cfg = config
         .acquire
@@ -681,4 +787,21 @@ fn tick_errors_are_bounded_and_survive_idle_ticks_only_while_stalled() {
         );
         previous = status;
     }
+}
+
+#[tokio::test]
+async fn worker_liveness_needs_no_network_and_ends_when_its_receiver_drops() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cfg = serde_json::from_value(json!({"roots":{
+        "movies_dir":root.join("movies"),"tv_dir":root.join("tv"),
+        "staging_dir":root.join("stage")
+    }}))
+    .unwrap();
+    let db = db::Db::open(root).unwrap();
+    let (worker, handle) = Worker::open(root, db, Default::default(), &cfg, None, None).unwrap();
+    assert!(handle.alive());
+    drop(worker);
+    assert!(!handle.alive());
+    assert_eq!(handle.status_snapshot()["ok"], false);
 }

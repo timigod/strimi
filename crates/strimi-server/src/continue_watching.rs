@@ -118,6 +118,16 @@ impl App {
             let taken_off = dismissed.get(&unfinished.item.id);
             taken_off.is_none_or(|at| unfinished.played_at_ms > *at)
         });
+        if all.iter().any(|place| place.item.series_id.is_some()) {
+            let shelf = self.shelf(viewer, false).await?;
+            for place in &mut all {
+                if let Some(id) = &mut place.item.series_id
+                    && let Some(series) = shelf.by_id(id)
+                {
+                    id.clone_from(&series.id);
+                }
+            }
+        }
         all.sort_by_key(|unfinished| -unfinished.played_at_ms);
         Ok(all)
     }
@@ -230,6 +240,13 @@ impl App {
             .await?;
         if let (Some(upstream), Some(account)) = (&self.upstream, &session.upstream_user_id) {
             playing.extend(upstream.now_playing(account).await?);
+        }
+        if !playing.is_empty() {
+            let shelf = self.shelf(&self.viewer(session)?, false).await?;
+            playing = playing
+                .into_iter()
+                .map(|id| shelf.visible_id(&id).to_owned())
+                .collect();
         }
         Ok(playing)
     }

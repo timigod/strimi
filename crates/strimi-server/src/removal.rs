@@ -159,6 +159,24 @@ async fn ensure_idle(
     kind: MediaType,
 ) -> Result<()> {
     let mut ids = std::collections::HashSet::new();
+    if let Some(show) = title.filter(|t| !t.is_movie()) {
+        let parents = app
+            .require_upstream()?
+            .series_parents()
+            .await
+            .map_err(|_| NO_COPY)?;
+        if item
+            .and_then(|id| parents.get(id))
+            .is_some_and(|&id| id != show.tmdb_id)
+        {
+            return Err(NO_COPY);
+        }
+        ids.extend(
+            parents
+                .into_iter()
+                .filter_map(|(id, tmdb)| (tmdb == show.tmdb_id).then_some(id)),
+        );
+    }
     if let Some(id) = item {
         ids.insert(id.to_owned());
         if kind == MediaType::Tv {

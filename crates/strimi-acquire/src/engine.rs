@@ -175,6 +175,7 @@ pub struct FeedCounts {
     pub cooling_down: usize,
     pub malformed: usize,
     pub truncated: usize,
+    pub budget_exhausted: usize,
 }
 pub struct AcquireEngine<M, L> {
     workers: BTreeMap<i64, storage::Worker>,
@@ -497,9 +498,15 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
         let result = self.run_tick().await;
         let now = (self.clock)();
         let tx = self.db.transaction()?;
-        let success = result
-            .as_ref()
-            .is_ok_and(|r| r.errors.is_empty() && r.failed == 0);
+        let parked: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM acquire_transfers WHERE status IN ('stalled','mismatch'))",
+            [],
+            |row| row.get(0),
+        )?;
+        let success = !parked
+            && result
+                .as_ref()
+                .is_ok_and(|r| r.errors.is_empty() && r.failed == 0);
         if success {
             db::put(&tx, "last_success_at", &now.to_string(), now)?;
             db::put(&tx, "consecutive_errors", "0", now)?;
@@ -580,13 +587,19 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
             WHERE status IN ('queued','downloading','extracting','submitting','reconciling','verifying')
             AND coalesce(last_progress_at,created_at)<=?", [now.saturating_sub(STALL_SECONDS)])?;
         let mut jobs = self.jobs()?;
+        // A renamed transfer is still ours while parked or awaiting publication.
+        let owned = jobs
+            .iter()
+            .filter(|j| j.backend == "sabnzbd")
+            .map(|j| j.remote.clone())
+            .collect();
         jobs.retain(|j| j.status != "holding" && (!j.parked() || j.retry_at <= now));
         let mut remote = BTreeMap::new();
         let mut observed = BTreeSet::new();
         if jobs.iter().any(|j| j.backend == "sabnzbd")
             && let Some(sab) = &self.sab
         {
-            let (queue, history) = tokio::join!(sab.queue(), sab.history());
+            let (queue, history) = tokio::join!(sab.queue(), sab.history_for(&owned));
             if queue.is_ok() && history.is_ok() {
                 observed.insert("sabnzbd");
             }
@@ -989,7 +1002,12 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
             ELSE 'scheduled' END WHERE media_type='tv' AND tmdb_id=?1 AND status IN ('pending','ready','scheduled')",[id])?;
         Ok(())
     }
-    async fn find(&self, s: &Search, now: i64) -> Result<(Vec<Candidate>, SearchOutcome)> {
+    async fn find(
+        &self,
+        s: &Search,
+        now: i64,
+    ) -> Result<(Vec<Candidate>, SearchOutcome, Option<Error>)> {
+        let mut cache_error = None;
         let t = &s.target;
         let mut outcome = if s.kind == MediaType::Movie {
             self.feeds
@@ -1033,17 +1051,6 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
             ranked
         };
         let mut ranked = candidates(&outcome, t);
-        if ranked.is_empty() && !s.lead {
-            let words = if s.sn == 0 {
-                t.title.clone()
-            } else {
-                format!("{} S{:02}", t.title, s.sn)
-            };
-            let raw = self.feeds.search_raw(Some(s.kind), &words).await;
-            outcome.merge(raw);
-            outcome.releases.retain(eligible);
-            ranked = candidates(&outcome, t);
-        }
         if ranked.is_empty()
             && let Wanted::Season { episodes, .. } = &t.wanted
         {
@@ -1079,12 +1086,15 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
                 .filter_map(|c| c.release.infohash.clone())
                 .collect();
             let cached = match &self.cloud {
-                Some(cloud) => cloud.check_cached(&hashes).await.unwrap_or_default(),
+                Some(cloud) => cloud.check_cached(&hashes).await.unwrap_or_else(|error| {
+                    cache_error = Some(error);
+                    BTreeSet::new()
+                }),
                 None => BTreeSet::new(),
             };
             crate::scoring::prefer_alternatives(&mut ranked, &cached);
         }
-        Ok((ranked, outcome))
+        Ok((ranked, outcome, cache_error))
     }
     async fn dispatch(
         &mut self,
@@ -1105,7 +1115,8 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
         let mut pending: std::collections::VecDeque<_> =
             searches.into_iter().zip(results).collect();
         let mut spare = pending.len() == 1;
-        while let Some((s, (ranked, outcome))) = pending.pop_front() {
+        while let Some((s, (ranked, outcome, cache_error))) = pending.pop_front() {
+            report.errors.extend(cache_error);
             let degraded = outcome.degraded();
             let mut retry_at = if degraded {
                 outcome.retry_at.unwrap_or(now + 60)
@@ -1119,6 +1130,7 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
             report.feeds.malformed += outcome.malformed;
             report.feeds.cooling_down += outcome.cooling_down;
             report.feeds.truncated += outcome.truncated;
+            report.feeds.budget_exhausted += outcome.budget_exhausted;
             if degraded && outcome.failures.is_empty() {
                 report
                     .errors
@@ -1467,8 +1479,15 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
             let prior: BTreeSet<String> = serde_json::from_str(&value)
                 .map_err(|_| Error::Internal("invalid viewer roster".into()))?;
             for missing in prior.difference(&inv.viewers) {
-                if !self.library.viewer_removed(missing).await? {
-                    return Ok(());
+                match self.library.viewer_removed(missing).await {
+                    Ok(true) => {}
+                    Ok(false) => return Ok(()),
+                    Err(error) => {
+                        // Keep an incomplete plan and the prior roster. Only a
+                        // confirmed removal permits an eviction on this pass.
+                        report.errors.push(error);
+                        return Ok(());
+                    }
                 }
             }
         }

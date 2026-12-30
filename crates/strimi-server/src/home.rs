@@ -72,10 +72,18 @@ fn key(item: &LibraryItem) -> String {
 }
 
 /// What every card about something new says.
-fn new_card(item: &LibraryItem, session: &Session, desk: &Desk, ratings: &Ratings) -> Value {
+fn new_card(
+    item: &LibraryItem,
+    session: &Session,
+    desk: &Desk,
+    ratings: &Ratings,
+    shelf: &crate::shelf::Shelf,
+) -> Value {
     let is_show = item.kind == "Series";
     let title = item.title();
-    let ready = item.recursive_item_count.unwrap_or(0);
+    let ready = shelf
+        .by_id(&item.id)
+        .map_or_else(|| item.recursive_item_count.unwrap_or(0), |i| i.episodes);
     let mut card = json!({
         "itemId": item.id,
         "kind": if is_show { MediaType::Tv } else { MediaType::Movie },
@@ -185,7 +193,7 @@ pub async fn home(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Jso
     let hero: Vec<Value> = heroes
         .iter()
         .map(|item| {
-            let mut card = new_card(item, &session, &desk, &ratings);
+            let mut card = new_card(item, &session, &desk, &ratings, &shelf);
             card["overview"] = json!(item.overview);
             card["backdropUrl"] = json!(image(item, "Backdrop", 1920));
             card
@@ -194,7 +202,7 @@ pub async fn home(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Jso
     let recently: Vec<Value> = recent
         .iter()
         .take(NEWEST)
-        .map(|item| new_card(item, &session, &desk, &ratings))
+        .map(|item| new_card(item, &session, &desk, &ratings, &shelf))
         .collect();
     let series = Series {
         app: &app,
@@ -207,6 +215,7 @@ pub async fn home(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Jso
     let mut ids = next
         .iter()
         .filter_map(|hint| hint.series_id.as_deref())
+        .map(|id| shelf.visible_id(id))
         .filter(|id| seen.insert(*id) && !resume.iter().any(|card| card["seriesId"] == *id));
     let mut next = vec![];
     // NextUp supplies only the order of the shows. Bound the extra reads and
@@ -249,7 +258,11 @@ pub async fn library(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<
             "ProviderIds,DateCreated,DateLastMediaAdded,RecursiveItemCount",
         ),
     ];
-    let (mut items, desk) = tokio::try_join!(upstream.library(&viewer, &query), app.desk(false))?;
+    let ((mut items, _), desk, shelf) = tokio::try_join!(
+        upstream.library_snapshot(&viewer, "Items", &query),
+        app.desk(false),
+        app.shelf(&viewer, false)
+    )?;
     items.retain(|item| item.kind != "Series" || item.recursive_item_count != Some(0));
     let asks = items.iter().filter_map(|item| {
         Some(Ask {
@@ -258,10 +271,19 @@ pub async fn library(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<
             ended: false,
         })
     });
-    let ratings = app.ratings(asks.collect(), PATIENCE).await;
+    let (ratings, ()) = tokio::join!(
+        app.ratings(asks.collect(), PATIENCE),
+        app.library_aliases(items.iter().filter_map(LibraryItem::title).collect())
+    );
     let items: Vec<Value> = items
         .iter()
-        .map(|item| new_card(item, &session, &desk, &ratings))
+        .map(|item| {
+            let mut card = new_card(item, &session, &desk, &ratings, &shelf);
+            if let Some(brief) = item.title().and_then(|t| app.caches.briefs.get(&t)) {
+                card["aliases"] = json!(brief.aliases);
+            }
+            card
+        })
         .collect();
     Ok(Json(json!({ "items": items })))
 }
@@ -285,15 +307,20 @@ pub async fn seasons(
         .iter()
         .filter_map(|season| {
             let number = season.number?;
-            let here = season
+            let file_count = season
                 .recursive_item_count
                 .or(season.child_count)
                 .unwrap_or(0);
-            let unseen = season.seen().unplayed.unwrap_or(here);
+            let unseen = season.seen().unplayed.unwrap_or(file_count);
+            let (here, played) = shelf
+                .by_id(&series_id)
+                .and_then(|item| item.seasons.get(&number))
+                .copied()
+                .unwrap_or((file_count, file_count - unseen));
             let out = title.and_then(|title| desk.season_out(title, number));
             // The shared user's watching is nobody's.
             let watched = if session.upstream_user_id.is_some() {
-                here - unseen
+                played
             } else {
                 0
             };
@@ -352,11 +379,12 @@ pub async fn episodes(
     let mut episodes = upstream
         .episodes(&viewer, &series_id, Some(&number.to_string()))
         .await?;
+    let (shelf, desk) = tokio::try_join!(app.shelf(&viewer, false), app.desk(false))?;
     // Specials can be listed between the episodes they belong to.
     episodes.retain(|episode| {
-        episode.playable_in(&series_id) && episode.season.is_none_or(|season| season == number)
+        shelf.playable_in(episode, &series_id)
+            && episode.season.is_none_or(|season| season == number)
     });
-    let (shelf, desk) = tokio::try_join!(app.shelf(&viewer, false), app.desk(false))?;
     let missing = Series {
         app: &app,
         session: &session,

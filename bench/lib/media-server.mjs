@@ -148,7 +148,10 @@ export async function startMediaServer({ port = 0 } = {}) {
         const found = library.filter((item) => (!ids || ids.includes(item.Id)) && (!kinds || kinds.includes(item.Type)))
         const by = query.get('sortBy') ?? ''
         if (by.startsWith('Date')) found.sort((one, other) => other.DateCreated.localeCompare(one.DateCreated))
-        return json(seenBy(viewer, found))
+        const result = seenBy(viewer, found)
+        const start = Number(query.get('startIndex') ?? 0)
+        const limit = Number(query.get('limit') ?? result.TotalRecordCount)
+        return json({ ...result, StartIndex: start, Items: result.Items.slice(start, start + limit) })
       }
       if (request.method === 'DELETE' && parts[0] === 'Items') {
         const before = library.length
@@ -173,7 +176,7 @@ export async function startMediaServer({ port = 0 } = {}) {
         const theirs = library.filter((item) => item.Type === kind && item.SeriesId === parts[1])
         return json(seenBy(viewer, theirs.filter((item) => !season || item.ParentIndexNumber === Number(season))))
       }
-      if (url.pathname === '/Sessions' && request.method === 'GET') return json([])
+      if (url.pathname === '/Sessions' && request.method === 'GET') return settings.sessionsDown ? send(503, '') : json([])
       if (url.pathname === '/Devices') {
         if (request.method === 'DELETE') devices = devices.filter((device) => device.Id !== query.get('id'))
         return request.method === 'DELETE' ? send(204, '') : json({ Items: devices, TotalRecordCount: devices.length })
@@ -278,6 +281,7 @@ export async function startMediaServer({ port = 0 } = {}) {
     /** The play sessions one viewer was given, oldest first. */
     playsOf: (viewer) => requests.filter((one) => one.play && one.viewer === viewer).map((one) => one.play),
     settings,
+    addItems: (...rows) => { library = [...library, ...rows] },
     close: () => {
       server.closeAllConnections()
       return new Promise((done) => server.close(done))

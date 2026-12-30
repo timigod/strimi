@@ -88,6 +88,12 @@ The image runs as `65532:65532`. Give that user read access to the config and wr
 docker compose exec strimi /usr/local/bin/strimi-server acquire status
 ```
 
+To check the configured media server, catalog, feeds and transfer clients while Strimi runs, use the read-only probe. It prints JSON and exits with a failure if any check fails or no service is configured. Feed numbers follow the enabled feeds in configuration order. The probe never opens the database or starts a transfer.
+
+```sh
+docker compose exec strimi /usr/local/bin/strimi-server probe --json
+```
+
 For a one-off preview, stop the server so only one process writes to `/data/acquire.db`. The image runs `strimi-server` for you.
 
 ```sh

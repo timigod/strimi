@@ -44,8 +44,8 @@ const GOOD_PAGES: i64 = 4;
 const GOOD_ENOUGH: usize = 20;
 const GOOD_TIME: Duration = Duration::from_millis(2_500);
 /// What a page about a title needs beyond the title itself, in one question.
-const FILM_EXTRAS: &str = "credits,videos,external_ids";
-const SHOW_EXTRAS: &str = "credits,videos,external_ids,episode_groups";
+const FILM_EXTRAS: &str = "credits,videos,external_ids,alternative_titles";
+const SHOW_EXTRAS: &str = "credits,videos,external_ids,episode_groups,alternative_titles";
 const PICTURE_SIZES: &[&str] = &["w185", "w342", "w500", "w780", "w1280"];
 
 const NO_CATALOG: Error = Error::new(
@@ -103,6 +103,8 @@ struct RawDetail {
     origin_country: Option<Vec<String>>,
     #[serde(alias = "original_title", alias = "original_name")]
     original: Option<String>,
+    #[serde(alias = "alternative_titles")]
+    alternative_titles: Value,
     #[serde(flatten)]
     brief: Raw,
     tagline: Option<String>,
@@ -230,6 +232,7 @@ pub struct RequestInfo {
 /// Enough to draw a title in a list.
 #[derive(Clone, Debug)]
 pub struct Brief {
+    pub aliases: Vec<String>,
     pub title: Title,
     pub name: String,
     pub year: Option<String>,
@@ -289,7 +292,6 @@ pub struct ExternalIds {
 pub struct Detail {
     pub language: Option<String>,
     pub country: Option<String>,
-    pub original: Option<String>,
     pub brief: Brief,
     pub runtime: Option<i64>,
     pub genres: Vec<String>,
@@ -335,6 +337,7 @@ impl Raw {
         let released = day(self.release_date.as_deref()).or(day(self.first_air_date.as_deref()));
         let genres = self.genre_ids.unwrap_or_default();
         Some(Brief {
+            aliases: Vec::new(),
             title,
             name: words(self.title, 200).or(words(self.name, 200))?,
             year: released.as_deref().map(|day| day[..4].to_owned()),
@@ -404,17 +407,35 @@ impl RawEpisode {
 impl RawDetail {
     fn detail(self, title: Title) -> Option<Detail> {
         let trailer_key = self.trailer_key();
-        let brief = self.brief.brief(Some(title.media_type))?;
+        let mut brief = self.brief.brief(Some(title.media_type))?;
         if brief.title != title {
             return None;
         }
+        let field = if title.is_movie() {
+            "titles"
+        } else {
+            "results"
+        };
+        let alternatives = self.alternative_titles[field]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|row| row["title"].as_str())
+            .map(str::to_owned);
+        let mut seen = HashSet::from([brief.name.clone()]);
+        brief.aliases = self
+            .original
+            .into_iter()
+            .chain(alternatives)
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty() && s.chars().count() <= 200 && seen.insert(s.clone()))
+            .collect();
         let minutes = |length: &i64| *length > 0;
         let cast = self.credits.and_then(|credits| credits.cast);
         let seasons = self.seasons.unwrap_or_default().into_iter();
         Some(Detail {
             language: self.original_language,
             country: self.origin_country.and_then(|v| v.into_iter().next()),
-            original: self.original,
             runtime: self.runtime.filter(minutes).or_else(|| {
                 let lengths = self.episode_run_time?;
                 lengths.into_iter().find(|length| minutes(length))
@@ -551,7 +572,12 @@ impl Catalog {
         Ok(listing)
     }
 
-    async fn search_page(&self, text: &str, year: Option<&str>, page: i64) -> Result<Listing> {
+    pub(crate) async fn search_page(
+        &self,
+        text: &str,
+        year: Option<&str>,
+        page: i64,
+    ) -> Result<Listing> {
         let movie = !self.is_requests && year.is_some();
         let path = if self.is_requests {
             "search"
@@ -696,19 +722,22 @@ impl App {
         let (Some(upstream), Some(item)) = (&self.upstream, shelf.find(title)) else {
             return HashMap::new();
         };
-        match upstream.seasons(viewer, &item.id).await {
-            Ok(seasons) => seasons
-                .iter()
-                .filter_map(|season| {
-                    let count = season.recursive_item_count.or(season.child_count)?;
-                    Some((season.number?, count))
-                })
-                .collect(),
-            Err(error) => {
-                eprintln!("the seasons of a show were not counted: {error}");
-                HashMap::new()
+        let mut counts: HashMap<_, _> = item
+            .seasons
+            .iter()
+            .map(|(&sn, &(count, _))| (sn, count))
+            .collect();
+        if let Ok(seasons) = upstream.seasons(viewer, &item.id).await {
+            for season in seasons {
+                if let (Some(number), Some(count)) = (
+                    season.number,
+                    season.recursive_item_count.or(season.child_count),
+                ) {
+                    counts.entry(number).or_insert(count);
+                }
             }
         }
+        counts
     }
 
     /// The few words about each of these titles that a list needs. One the
@@ -741,6 +770,14 @@ impl App {
                 Some(_) => {}
                 None => return known,
             }
+        }
+    }
+
+    // Warm only viewer-visible titles, with the existing brief cache and
+    // concurrency limit. Catalog latency must never block the local shelf.
+    pub async fn library_aliases(self: &Arc<Self>, titles: Vec<Title>) {
+        if self.catalog.as_ref().is_some_and(Catalog::is_direct) {
+            let _ = tokio::time::timeout(Duration::from_millis(1200), self.briefs(titles)).await;
         }
     }
 
@@ -997,6 +1034,11 @@ fn search_text(text: &str) -> String {
         .filter(|c| !is_combining_mark(*c))
         .collect::<String>()
         .to_lowercase()
+        .replace('’', "'")
+        .split_whitespace()
+        .map(|word| if word == "&" { "and" } else { word })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Keep local search in step with ShelfGrid when the catalog is unavailable.
@@ -1010,6 +1052,10 @@ fn title_search(query: &str) -> impl Fn(&str) -> bool {
         .collect();
     move |title| {
         let name = search_text(title);
+        let parts: Vec<String> = name
+            .split_whitespace()
+            .map(|word| word.chars().filter(|c| c.is_alphanumeric()).collect())
+            .collect();
         let initials: String = name
             .split(|c: char| !c.is_alphanumeric())
             .filter_map(|part| part.chars().next())
@@ -1017,7 +1063,8 @@ fn title_search(query: &str) -> impl Fn(&str) -> bool {
         words.iter().all(|(word, length, token)| {
             name.contains(word)
                 || (*length >= 2 && initials == *token)
-                || (*length >= 3 && initials.contains(token))
+                || (*length >= 3
+                    && (initials.contains(token) || parts.iter().any(|p| p.contains(token))))
         })
     }
 }
@@ -1049,10 +1096,21 @@ pub async fn search(
     };
     let desk = app.desk_within(Duration::from_millis(1200)).await?;
     let matches = title_search(text);
+    if page == 1 && !degraded && found.is_empty() {
+        app.library_aliases(shelf.items().iter().filter_map(|i| i.title).collect())
+            .await;
+    }
     let mut seen: HashSet<Title> = found.iter().map(|item| item.title).collect();
     let mut here: Vec<Value> = Vec::new();
     for item in shelf.items() {
-        if page > 1 || here.len() >= 20 || !matches(&item.name) {
+        if page > 1
+            || here.len() >= 20
+            || !(matches(&item.name)
+                || item
+                    .title
+                    .and_then(|t| app.caches.briefs.get(&t))
+                    .is_some_and(|b| b.aliases.iter().any(|a| matches(a))))
+        {
             continue;
         }
         if let Some(title) = item.title
@@ -1235,6 +1293,11 @@ mod tests {
             ("LOTR", "The Lord of the Rings"),
             ("GoT", "Game of Thrones"),
             ("SM", "Spider-Man"),
+            ("spiderman", "Spider-Man"),
+            ("ocean’s", "Ocean's Eleven"),
+            ("oceans eleven", "Ocean’s Eleven"),
+            ("Fast and Furious", "Fast & Furious"),
+            ("Fast & Furious", "Fast and Furious"),
             ("e:2", "Été: 2020"),
             ("  tIt   ÁTT  ", "Attack on Titan"),
             ("a", "Game of Thrones"),

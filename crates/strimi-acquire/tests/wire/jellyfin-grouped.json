@@ -1,0 +1,120 @@
+{
+  "series": {
+    "Items": [
+      {
+        "Type": "Series",
+        "Id": "legacy-parent",
+        "Name": "Attack on Titan",
+        "Path": "tv/Attack on Titan (2013) [tvdbid-267440]",
+        "ProviderIds": {
+          "Tmdb": "1429",
+          "Tvdb": "267440"
+        }
+      },
+      {
+        "Type": "Series",
+        "Id": "native-parent",
+        "Name": "Attack on Titan",
+        "Path": "tv/Attack on Titan (2013) [tmdbid-1429]",
+        "ProviderIds": {
+          "Tmdb": "1429",
+          "Tvdb": "267440"
+        }
+      }
+    ],
+    "StartIndex": 0,
+    "TotalRecordCount": 2
+  },
+  "viewer": {
+    "Items": [
+      {
+        "Type": "Series",
+        "Id": "legacy-parent",
+        "Name": "Attack on Titan",
+        "Path": "tv/Attack on Titan (2013) [tvdbid-267440]",
+        "ProviderIds": {
+          "Tmdb": "1429",
+          "Tvdb": "267440"
+        },
+        "UserData": {
+          "IsFavorite": false
+        },
+        "RecursiveItemCount": 4
+      },
+      {
+        "Id": "s1e1",
+        "Type": "Episode",
+        "Name": "Episode 1",
+        "SeriesId": "native-parent",
+        "ParentIndexNumber": 1,
+        "IndexNumber": 1,
+        "RunTimeTicks": 1200000000,
+        "Path": "tv/Attack on Titan (2013) [tmdbid-1429]/Season 01/Attack on Titan (2013) [tmdbid-1429] - S01E01.mkv",
+        "DateCreated": "2021-03-01T00:00:00Z",
+        "UserData": {
+          "IsFavorite": false,
+          "Played": true,
+          "PlayCount": 1,
+          "PlaybackPositionTicks": 0,
+          "LastPlayedDate": "2022-05-10T00:00:00Z"
+        }
+      },
+      {
+        "Id": "s1e2",
+        "Type": "Episode",
+        "Name": "Episode 2",
+        "SeriesId": "native-parent",
+        "ParentIndexNumber": 1,
+        "IndexNumber": 2,
+        "RunTimeTicks": 1200000000,
+        "Path": "tv/Attack on Titan (2013) [tmdbid-1429]/Season 01/Attack on Titan (2013) [tmdbid-1429] - S01E02.mkv",
+        "DateCreated": "2021-03-01T00:00:00Z",
+        "UserData": {
+          "IsFavorite": false,
+          "Played": true,
+          "PlayCount": 1,
+          "PlaybackPositionTicks": 0,
+          "LastPlayedDate": "2022-05-10T00:00:00Z"
+        }
+      },
+      {
+        "Id": "s2e1",
+        "Type": "Episode",
+        "Name": "Episode 1",
+        "SeriesId": "legacy-parent",
+        "ParentIndexNumber": 2,
+        "IndexNumber": 1,
+        "RunTimeTicks": 1200000000,
+        "Path": "tv/Attack on Titan (2013) [tvdbid-267440]/Season 02/Attack on Titan (2013) [tvdbid-267440] - S02E01.mkv",
+        "DateCreated": "2021-03-01T00:00:00Z",
+        "UserData": {
+          "IsFavorite": false,
+          "Played": true,
+          "PlayCount": 1,
+          "PlaybackPositionTicks": 0,
+          "LastPlayedDate": "2022-05-10T00:00:00Z"
+        }
+      },
+      {
+        "Id": "s3e1",
+        "Type": "Episode",
+        "Name": "Episode 1",
+        "SeriesId": "legacy-parent",
+        "ParentIndexNumber": 3,
+        "IndexNumber": 1,
+        "RunTimeTicks": 1200000000,
+        "Path": "tv/Attack on Titan (2013) [tvdbid-267440]/Season 03/Attack on Titan (2013) [tvdbid-267440] - S03E01.mkv",
+        "DateCreated": "2021-03-01T00:00:00Z",
+        "UserData": {
+          "IsFavorite": false,
+          "Played": true,
+          "PlayCount": 1,
+          "PlaybackPositionTicks": 0,
+          "LastPlayedDate": "2022-05-10T00:00:00Z"
+        }
+      }
+    ],
+    "StartIndex": 0,
+    "TotalRecordCount": 5
+  }
+}

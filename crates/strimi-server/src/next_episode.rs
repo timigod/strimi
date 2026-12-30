@@ -371,7 +371,7 @@ impl Series<'_> {
     pub async fn play(&self, id: &str, detail: Option<&Detail>) -> Result<Next> {
         let resume = self
             .app
-            .begun_episode(self.session, self.viewer, id)
+            .begun_episode(self.session, self.viewer, self.shelf.visible_id(id))
             .await
             .ok()
             .flatten();
@@ -387,13 +387,14 @@ impl Series<'_> {
         detail: Option<&Detail>,
         resume: Option<&str>,
     ) -> Result<Next> {
+        let id = self.shelf.visible_id(id);
         require_item_id(id)?;
         let mut files = self
             .app
             .require_upstream()?
             .episodes(self.viewer, id, None)
             .await?;
-        files.retain(|f| f.playable_in(id) && f.season > Some(0) && f.number > Some(0));
+        files.retain(|f| self.shelf.playable_in(f, id) && f.season > Some(0) && f.number > Some(0));
         files.sort_by_key(|f| (f.season, f.number));
         let mut guide = self.guide(id);
         let (sn, end) = if let Some(item) = current {

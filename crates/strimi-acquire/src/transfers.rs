@@ -138,11 +138,11 @@ impl SabnzbdClient {
             .await?;
         v["nzo_ids"][0]
             .as_str()
-            .filter(|id| !id.is_empty())
+            .filter(|id| !id.trim().is_empty())
             .map(str::to_owned)
             .ok_or_else(|| Error::unexpected(SAB, "missing job id"))
     }
-    async fn slots(&self, mode: &str) -> Result<Vec<Transfer>> {
+    async fn slots(&self, mode: &str, owned: &BTreeSet<String>) -> Result<Vec<Transfer>> {
         const PAGE_LIMIT: usize = 500;
         const MAX_SLOTS: usize = 100_000;
         let incomplete = || Error::unexpected(SAB, "incomplete listing");
@@ -164,28 +164,41 @@ impl SabnzbdClient {
             let page = listing["slots"]
                 .as_array()
                 .ok_or_else(|| Error::unexpected(SAB, "missing slots"))?;
-            total = total.max(slot_count(&listing["noofslots"]));
-            if mode == "queue" {
-                total = total.max(slot_count(&listing["noofslots_total"]));
-            }
-            if total > Some(MAX_SLOTS) || page.len() > MAX_SLOTS - start {
+            let count = slot_count(&listing["noofslots"]).ok_or_else(incomplete)?;
+            if total.is_some_and(|n| n != count)
+                || count > MAX_SLOTS
+                || start + page.len() > count
+                || listing
+                    .get("start")
+                    .is_some_and(|n| slot_count(n) != Some(start))
+                || (page.is_empty() && start < count)
+            {
                 return Err(incomplete());
             }
-            let before = transfers.len();
+            total = Some(count);
             for entry in page {
                 let id = sab_id(entry)?;
-                if seen.insert(id.to_owned()) {
-                    transfers.push(sab_slot(entry, id)?);
+                if !seen.insert(id.to_owned()) {
+                    return Err(incomplete());
+                }
+                match sab_slot(entry, id) {
+                    Ok(slot) => transfers.push(slot),
+                    // The row still counts towards coverage. A renamed job can
+                    // belong to us by remote id even without its original label.
+                    Err(_)
+                        if mode == "history"
+                            && !owned.contains(id)
+                            && sab_name(entry).is_some_and(|name| !name.trim().is_empty())
+                            && ["name", "filename"].iter().all(|key| {
+                                !entry[key]
+                                    .as_str()
+                                    .is_some_and(|name| name.trim_start().starts_with("strimi-"))
+                            }) => {}
+                    Err(e) => return Err(e),
                 }
             }
-            // A new job at the front can move the previous page's last job
-            // onto this one. Count positions for the cursor, unique jobs for progress.
             start += page.len();
-            let covered = total.map_or(page.len() < PAGE_LIMIT, |n| start >= n);
-            if transfers.len() == before && (!page.is_empty() || !covered) {
-                return Err(incomplete());
-            }
-            if covered {
+            if seen.len() == count {
                 return Ok(transfers);
             }
             if start == MAX_SLOTS {
@@ -194,10 +207,13 @@ impl SabnzbdClient {
         }
     }
     pub async fn queue(&self) -> Result<Vec<Transfer>> {
-        self.slots("queue").await
+        self.slots("queue", &BTreeSet::new()).await
     }
     pub async fn history(&self) -> Result<Vec<Transfer>> {
-        self.slots("history").await
+        self.history_for(&BTreeSet::new()).await
+    }
+    pub async fn history_for(&self, owned: &BTreeSet<String>) -> Result<Vec<Transfer>> {
+        self.slots("history", owned).await
     }
     pub async fn delete_job(&self, id: &str, delete_files: bool) -> Result<()> {
         self.delete_from("queue", id, delete_files).await
@@ -252,13 +268,20 @@ fn clock_seconds(value: &str) -> Option<i64> {
 fn sab_id(v: &Value) -> Result<&str> {
     v["nzo_id"]
         .as_str()
-        .filter(|id| !id.is_empty())
+        .filter(|id| !id.trim().is_empty())
         .ok_or_else(|| Error::unexpected(SAB, "missing id"))
+}
+fn sab_name(v: &Value) -> Option<&str> {
+    v["filename"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| v["name"].as_str())
 }
 fn sab_slot(v: &Value, id: &str) -> Result<Transfer> {
     let state = v["status"]
         .as_str()
-        .unwrap_or_default()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| Error::unexpected(SAB, "missing status"))?
         .to_ascii_lowercase();
     let labels = &v["labels"];
     let has = |token: &str| {
@@ -277,9 +300,13 @@ fn sab_slot(v: &Value, id: &str) -> Result<Transfer> {
         || matches!(state.as_str(), "incomplete" | "not-complete")
         || has("not-complete")
         || has("incomplete")
-        || v["fail_message"]
-            .as_str()
-            .is_some_and(|s| s.eq_ignore_ascii_case("Aborted, cannot be completed"));
+        || v["fail_message"].as_str().is_some_and(|s| {
+            s.trim()
+                .to_ascii_lowercase()
+                .starts_with("aborted, cannot be completed")
+                || s.split_whitespace()
+                    .any(|word| word == "https://sabnzbd.org/not-complete")
+        });
     let status = if encrypted || incomplete || state == "failed" {
         let reason = if encrypted {
             "encrypted"
@@ -302,7 +329,7 @@ fn sab_slot(v: &Value, id: &str) -> Result<Transfer> {
             "completed" => TransferStatus::Completed {
                 path: v["storage"]
                     .as_str()
-                    .filter(|s| !s.is_empty())
+                    .filter(|s| !s.trim().is_empty())
                     .ok_or_else(|| Error::unexpected(SAB, "missing storage"))?
                     .into(),
             },
@@ -310,11 +337,7 @@ fn sab_slot(v: &Value, id: &str) -> Result<Transfer> {
         }
     };
     Ok(Transfer {
-        name: v["filename"]
-            .as_str()
-            .or_else(|| v["name"].as_str())
-            .unwrap_or_default()
-            .to_owned(),
+        name: sab_name(v).unwrap_or_default().to_owned(),
         id: id.to_owned(),
         status,
         fraction: number(&v["percentage"]).map(|n| n / 100.0),
@@ -634,63 +657,38 @@ mod sab_tests {
     }
 
     #[tokio::test]
-    async fn a_new_completion_shifts_the_boundary_but_keeps_the_first_observation() {
-        let sab = client(|_, start| match start {
-            0 => json!({"noofslots":4, "slots":[{"nzo_id":"a"},{"nzo_id":"b","name":"first"}]}),
-            2 => json!({"noofslots":5, "slots":[{"nzo_id":"b","name":"later"},{"nzo_id":"c"}]}),
-            4 => json!({"noofslots":5, "slots":[{"nzo_id":"d"}]}),
-            _ => panic!("unexpected offset {start}"),
-        })
-        .await;
-        let slots = sab.history().await.unwrap();
-        assert_eq!(
-            slots.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
-            ["a", "b", "c", "d"]
-        );
-        assert_eq!(slots[1].name, "first");
+    async fn unstable_or_unverifiable_listing_cannot_prove_absence() {
+        for sab in [
+            client(|_,start| match start {
+                0 => json!({"noofslots":4,"slots":[{"nzo_id":"a","status":"Queued"},{"nzo_id":"b","status":"Queued"}]}),
+                _ => json!({"noofslots":5,"slots":[{"nzo_id":"b","status":"Queued"},{"nzo_id":"c","status":"Queued"}]}),
+            }).await,
+            client(|_,_| json!({"noofslots":1.5,"slots":[]})).await,
+            client(|_,_| json!({"slots":[]})).await,
+            client(|_,_| json!({"noofslots":2,"slots":[{"nzo_id":"a","status":"Queued"},{"nzo_id":"a","status":"Queued"}]})).await,
+        ] {
+            assert!(sab.history().await.is_err());
+        }
     }
 
     #[tokio::test]
-    async fn queue_uses_the_larger_count_and_history_ignores_queue_totals() {
-        let sab = client(|mode, start| match (mode, start) {
-            (_, 0) => json!({"noofslots":1,"noofslots_total":"2","slots":[{"nzo_id":"a"}]}),
-            ("queue", 1) => json!({"noofslots":3,"noofslots_total":2,"slots":[{"nzo_id":"b"}]}),
-            ("queue", 2) => json!({"slots":[{"nzo_id":"c"}]}),
-            _ => panic!("unexpected offset {start}"),
-        })
-        .await;
-        assert_eq!(sab.queue().await.unwrap().len(), 3);
-        assert_eq!(sab.history().await.unwrap().len(), 1);
-    }
-
-    #[tokio::test]
-    async fn short_answers_without_valid_counts_need_only_one_request() {
-        let sab = client(|mode, start| {
-            assert_eq!(start, 0);
-            match mode {
-                "queue" => {
-                    json!({"noofslots":1.5,"noofslots_total":"NaN","slots":[{"nzo_id":"a"}]})
-                }
-                _ => json!({"slots":[]}),
-            }
-        })
-        .await;
-        assert_eq!(sab.queue().await.unwrap().len(), 1);
-        assert!(sab.history().await.unwrap().is_empty());
+    async fn paused_jobs_count_even_when_the_active_queue_is_smaller() {
+        let sab = client(|_,start| json!({"noofslots":"2","noofslots_total":1,"slots":[{"nzo_id":start.to_string(),"status":"Paused"}]})).await;
+        assert_eq!(sab.queue().await.unwrap().len(), 2);
     }
 
     #[tokio::test]
     async fn premature_end_repeated_pages_and_excessive_totals_are_incomplete() {
         for sab in [
             client(|_, start| match start {
-                0 => json!({"noofslots":2,"slots":[{"nzo_id":"a"}]}),
+                0 => json!({"noofslots":2,"slots":[{"nzo_id":"a","status":"Queued"}]}),
                 _ => json!({"slots":[]}),
             })
             .await,
-            client(|_, _| json!({"noofslots":2,"slots":[{"nzo_id":"a"}]})).await,
+            client(|_, _| json!({"noofslots":2,"slots":[{"nzo_id":"a","status":"Queued"}]})).await,
             client(|_, start| {
                 assert_eq!(start, 0);
-                json!({"noofslots":100001,"slots":[{"nzo_id":"a"}]})
+                json!({"noofslots":100001,"slots":[{"nzo_id":"a","status":"Queued"}]})
             })
             .await,
         ] {

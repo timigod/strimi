@@ -1,0 +1,29 @@
+{
+  "Items": [
+    {
+      "Id": "ep1",
+      "Name": "Episode 1",
+      "Type": "Episode",
+      "Path": "/media/Attack on Titan (2013) [tvdbid-267440]/Season 03/1.mkv",
+      "SeriesId": "legacy",
+      "ParentIndexNumber": 3,
+      "IndexNumber": 1,
+      "RunTimeTicks": 120000,
+      "LocationType": "FileSystem",
+      "IndexNumberEnd": 3
+    },
+    {
+      "Id": "ep3",
+      "Name": "Episode 3",
+      "Type": "Episode",
+      "Path": "/media/Attack on Titan (2013) [tvdbid-267440]/Season 03/3.mkv",
+      "SeriesId": "legacy",
+      "ParentIndexNumber": 3,
+      "IndexNumber": 3,
+      "RunTimeTicks": 120000,
+      "LocationType": "FileSystem"
+    }
+  ],
+  "StartIndex": 0,
+  "TotalRecordCount": 3
+}

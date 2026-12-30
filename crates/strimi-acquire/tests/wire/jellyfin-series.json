@@ -1,0 +1,11 @@
+{
+  "Id": "legacy",
+  "Name": "Attack on Titan",
+  "Type": "Series",
+  "Path": "/media/Attack on Titan (2013) [tvdbid-267440]",
+  "ProviderIds": {
+    "Tmdb": "1429",
+    "Tvdb": "267440"
+  },
+  "RecursiveItemCount": 3
+}

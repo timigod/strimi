@@ -1652,11 +1652,11 @@ async fn refill(indexed: bool, downloading: bool) {
                 "addurl" => {
                     json!({"status":true,"nzo_ids":[q["name"].split('/').next_back().unwrap()]})
                 }
-                "queue" => json!({"queue":{"slots":[
+                "queue" => json!({"queue":{"noofslots":2,"slots":[
                     {"nzo_id":"4","status":"Downloading"},
                     {"nzo_id":"5","status":"Downloading"}
                 ]}}),
-                "history" => json!({"history":{"slots":[]}}),
+                "history" => json!({"history":{"noofslots":0,"slots":[]}}),
                 _ => json!({"status":true}),
             }
             .to_string()
@@ -2221,4 +2221,125 @@ async fn refill_unions_library_ranges_tagged_files_and_native_rows() {
         2
     );
     assert_eq!(fs::read(path).unwrap(), b"pair");
+}
+
+#[tokio::test]
+async fn grouped_folders_preserve_viewer_progress_and_block_removal_for_both_parents() {
+    let dir = tempfile::tempdir().unwrap();
+    let w = native(dir.path()).await;
+    let [owner, _, _] = w.people().await;
+    let mut fixture: Value = serde_json::from_str(include_str!(
+        "../../strimi-acquire/tests/wire/jellyfin-grouped.json"
+    ))
+    .unwrap();
+    let parents = fixture["series"].clone();
+    let rows = fixture["viewer"]["Items"].as_array_mut().unwrap();
+    for row in rows.iter_mut().skip(1) {
+        let file = dir.path().join(row["Path"].as_str().unwrap());
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, b"film").unwrap();
+        row["Path"] = json!(file);
+    }
+    inventory(&w, &[ADA], rows);
+    let series = "GET /jf/Items?includeItemTypes=Series";
+    w.stand.answer(series, 200, parents.clone());
+    w.stand.add(rows.clone());
+    let episodes = "GET /jf/Shows/legacy-parent/Episodes";
+    // The owner has not watched Ada's episodes. A different show's episode
+    // must stay out even if it appears in the grouped episode response.
+    let mut files = rows[1..].to_vec();
+    for file in &mut files {
+        file["UserData"] = json!({"Played":false});
+    }
+    files.push(
+        json!({"Id":"unrelated","Type":"Episode","SeriesId":"another-show",
+        "ParentIndexNumber":1,"IndexNumber":3}),
+    );
+    w.stand.answer(
+        episodes,
+        200,
+        json!({"Items":files,"TotalRecordCount":files.len()}),
+    );
+    let plan = owner.ok(PLAN).await;
+    assert_eq!(plan["complete"], true, "{plan}");
+    assert_eq!(owner.ok(STATUS).await["unmatchedFiles"], 0);
+    // Only watched, fully matched seasons qualify for the finished tier.
+    let mut finished: Vec<_> = plan["evictions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["tier"] == 1 && e["tmdbId"] == 1429)
+        .map(|e| e["seasonNumber"].as_u64().unwrap())
+        .collect();
+    finished.sort();
+    assert_eq!(finished, [1, 2, 3], "{plan}");
+    assert!(w.stand.calls_to("GET /jf/Items").iter().any(|call| {
+        call.query
+            .get("includeItemTypes")
+            .is_some_and(|v| v == "Series")
+            && !call.query.contains_key("userId")
+    }));
+    let cards = owner.ok("/api/library/items").await;
+    assert_eq!(cards["items"].as_array().unwrap().len(), 1);
+    assert_eq!(cards["items"][0]["readyEpisodes"], 4);
+    let parts = owner.ok("/api/library/shows/legacy-parent/seasons/1").await;
+    assert_eq!(parts["episodes"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        owner.ok("/api/library/shows/legacy-parent/next").await["itemId"],
+        "s1e1"
+    );
+    for id in ["s1e2", "s2e1"] {
+        w.stand.place(
+            world::TIMI,
+            id,
+            world::Place {
+                ticks: 300_000_000,
+                ..Default::default()
+            },
+        );
+    }
+    let preview = "/api/me/continue-watching/clear-preview";
+    assert_eq!(owner.ok(preview).await["total"], 1);
+    assert_eq!(
+        owner.ok("/api/library/shows/legacy-parent/next").await["itemId"],
+        "s1e2"
+    );
+    let title = json!({"mediaType":"tv","tmdbId":1429});
+    for parent in ["legacy-parent", "native-parent"] {
+        *w.stand.sessions.lock().unwrap() = vec![
+            json!({"UserId":world::TIMI,"NowPlayingItem":{"Id":"external-player-episode","SeriesId":parent,"Type":"Episode"}}),
+        ];
+        assert_eq!(owner.ok(PLAN).await["evictions"], json!([]));
+        assert_eq!(owner.ok(preview).await["activePlaying"], 1);
+        let target = json!({"mediaType":"tv","tmdbId":1429,"seasonNumber":1,"episodeNumber":1});
+        assert_eq!(
+            owner.post(REPLACE, target).await.1["error"]["code"],
+            "currently_playing"
+        );
+        let (http, reply) = owner.post(REMOVE, title.clone()).await;
+        assert_eq!(http, 409, "{reply}");
+        assert_eq!(reply["error"]["code"], "currently_playing");
+        w.stand.sessions.lock().unwrap().clear();
+        w.watching("Ada", "other-episode");
+        w.db()
+            .execute(
+                "UPDATE watch_leases SET series_id=?1, item_kind='Episode'",
+                [parent],
+            )
+            .unwrap();
+        let (http, reply) = owner.post(REMOVE, title.clone()).await;
+        assert_eq!(http, 409, "{reply}");
+        assert_eq!(reply["error"]["code"], "currently_playing");
+        w.run("UPDATE watch_leases SET live_until=0");
+    }
+    let mut conflict = parents.clone();
+    conflict["Items"][0]["ProviderIds"]["Tmdb"] = json!("999");
+    w.stand.answer(series, 200, conflict);
+    assert_eq!(owner.ok(PLAN).await["complete"], false);
+    assert_eq!(owner.post(REMOVE, title.clone()).await.0, 409);
+    w.stand
+        .answer(series, 200, json!({"Items":[],"TotalRecordCount":2}));
+    assert_eq!(owner.ok(PLAN).await["complete"], false);
+    assert_eq!(owner.post(REMOVE, title).await.0, 409);
+    assert!(Path::new(rows[1]["Path"].as_str().unwrap()).is_file());
 }

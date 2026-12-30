@@ -23,6 +23,7 @@ export async function withRefill(mediaOrigin, run) {
       episodes: Array.from({ length: 8 }, (_, i) => ({ id: i + 1, episode_number: i + 1, name: 'Part ' + (i + 1), air_date: '2020-01-01' })),
     })
     if (pathname === '/feed') {
+      if (q.get('t') === 'caps') return res.end('<caps><searching><tv-search supportedParams="q,season,ep"/><movie-search supportedParams="q"/></searching></caps>')
       const ep = q.get('ep')
       if (ep) feed.searches.push(ep)
       const item = ep && feed.downloading
@@ -35,8 +36,8 @@ export async function withRefill(mediaOrigin, run) {
         const ep = q.get('name').split('/').at(-1)
         queue.add(ep)
         return json({ status: true, nzo_ids: [ep] })
-      } else if (q.get('mode') === 'queue') return json({ queue: { slots: [...queue].map((nzo_id) => ({ nzo_id, status: 'Downloading' })) } })
-      else if (q.get('mode') === 'history') return json({ history: { slots: [] } })
+      } else if (q.get('mode') === 'queue') return json({ queue: { noofslots: queue.size, slots: [...queue].map((nzo_id) => ({ nzo_id, status: 'Downloading' })) } })
+      else if (q.get('mode') === 'history') return json({ history: { noofslots: 0, slots: [] } })
       return json({ status: true })
     }
     return json({ results: [] })

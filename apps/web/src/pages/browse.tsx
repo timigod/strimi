@@ -34,7 +34,7 @@ export default function Browse(): JSX.Element {
     <div class="page browse">
       <h1 class="visually-hidden">Browse</h1>
       <input
-        class="input search" type="search" enterkeyhint="search" autocomplete="off" autocapitalize="off" spellcheck={false} maxlength="100"
+        class="input search" type="search" enterkeyhint="search" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck={false} maxlength="100"
         aria-label="Search films and shows" placeholder="Search films and shows" value={text()}
         onInput={(event) => setText(event.currentTarget.value)} onKeyDown={(event) => event.key === 'Enter' && event.currentTarget.blur()}
       />
@@ -46,13 +46,13 @@ export default function Browse(): JSX.Element {
 }
 
 function Found(props: { words: string }): JSX.Element {
-  const found = useApi<{ items: Card[] }>(() => `/catalog/search?q=${encodeURIComponent(props.words)}`)
+  const found = useApi<{ items: Card[]; degraded: boolean }>(() => `/catalog/search?q=${encodeURIComponent(props.words)}`)
   // The last answer stays up while the next one is on its way.
   const items = createMemo<Card[] | undefined>((before) => found.value?.items ?? (found.error ? undefined : before))
   return (
     <Show when={items()} fallback={found.error ? <Failed text={found.error} retry={found.refresh} /> : <Waiting shape="grid" />}>
       {(list) => (
-        <Show when={list().length > 0} fallback={<p class="dim">Nothing is called “{props.words}”.</p>}>
+        <Show when={list().length > 0} fallback={<p class="dim">{found.value?.degraded ? 'Catalog search is temporarily unavailable. Try again in a moment.' : `Nothing is called “${props.words}”.`}</p>}>
           <div class="grid"><For each={list()}>{(card) => <TitleCard card={card} />}</For></div>
         </Show>
       )}

@@ -260,7 +260,7 @@ async fn start_media() -> (Arc<Media>, String) {
     let app = Router::new()
         .route(
             "/jf/Items",
-            get(|| async { Json(json!({ "Items": [title(ITEM)] })) }),
+            get(|| async { Json(json!({ "Items": [title(ITEM)], "TotalRecordCount": 1 })) }),
         )
         .route(
             "/jf/Shows/patrol/Episodes",

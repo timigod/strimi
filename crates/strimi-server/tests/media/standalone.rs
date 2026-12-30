@@ -210,7 +210,10 @@ async fn a_film_has_a_whole_page() {
     assert_eq!(hub["library"]["available"], true);
     assert_eq!(hub["request"]["canRequest"], false, "nobody takes any");
     let asked = &world.stand.calls_to("GET /tmdb/movie/1")[0].query;
-    assert_eq!(asked["append_to_response"], "credits,videos,external_ids");
+    assert_eq!(
+        asked["append_to_response"],
+        "credits,videos,external_ids,alternative_titles"
+    );
     let (status, answer) = ada.get("/api/catalog/movie/2").await;
     assert_eq!((status, code(&answer)), (404, "title_not_found"));
 }
@@ -246,7 +249,7 @@ async fn a_show_has_a_whole_page_with_the_seasons_that_are_here() {
     assert_eq!(each(seasons, "availableCount"), counts.each_ref());
     assert_eq!(each(seasons, "released"), [true, true, false]);
     let asked = &world.stand.calls_to("GET /tmdb/tv/4")[0].query;
-    let extras = "credits,videos,external_ids,episode_groups";
+    let extras = "credits,videos,external_ids,episode_groups,alternative_titles";
     assert_eq!(asked["append_to_response"], extras);
     // Without the media server's count, the page is still there.
     world
@@ -254,7 +257,7 @@ async fn a_show_has_a_whole_page_with_the_seasons_that_are_here() {
         .answer("GET /jf/Shows/road/Seasons", 500, json!({}));
     let hub = ada.ok("/api/catalog/tv/4").await;
     let seasons = &hub["library"]["seasons"];
-    assert_eq!(each(seasons, "status"), ["none", "none", "none"]);
+    assert_eq!(each(seasons, "status"), ["available", "none", "none"]);
 }
 
 #[tokio::test]
@@ -372,4 +375,42 @@ async fn a_request_still_goes_where_requests_are_taken() {
         (&sent["mediaId"], &sent["seasons"]),
         (&json!(4), &json!([2]))
     );
+}
+
+#[tokio::test]
+async fn legacy_library_uses_distinct_episode_ranges_and_verified_aliases() {
+    let world = world().await;
+    let stand = &world.stand;
+    let series: Value = serde_json::from_str(include_str!(
+        "../../../strimi-acquire/tests/wire/jellyfin-series.json"
+    ))
+    .unwrap();
+    stand.add([series,json!({"Id":"legacy-s3","Name":"Season 3","Type":"Season","SeriesId":"legacy","IndexNumber":3,"RecursiveItemCount":3})]);
+    for page in [
+        include_str!("../../../strimi-acquire/tests/wire/jellyfin-0.json"),
+        include_str!("../../../strimi-acquire/tests/wire/jellyfin-2.json"),
+    ] {
+        let rows: Value = serde_json::from_str(page).unwrap();
+        stand.add(rows["Items"].as_array().unwrap().clone());
+    }
+    stand.add([film("ocean", "Ocean's Eleven", 11, 1)]);
+    stand.answer("GET /tmdb/tv/1429",200,json!({"id":1429,"name":"Attack on Titan","original_name":"進撃の巨人","alternative_titles":{"results":[{"title":"Shingeki no Kyojin"},{"title":"AOT"}]},"seasons":[{"season_number":3,"episode_count":7,"air_date":"2020-01-01"}]}));
+    stand.answer("GET /tmdb/movie/11",200,json!({"id":11,"title":"Ocean's Eleven","alternative_titles":{"titles":[{"title":"Ocean Eleven"}]}}));
+    stand.answer("GET /tmdb/search/multi", 503, json!({}));
+    let [_, ada, _] = world.people().await;
+    let cards = ada.ok("/api/library/items").await;
+    assert_eq!(cards["items"][0]["readyEpisodes"], 5);
+    assert_eq!(
+        cards["items"][0]["aliases"],
+        json!(["進撃の巨人", "Shingeki no Kyojin", "AOT"])
+    );
+    assert_eq!(cards["items"][1]["aliases"], json!(["Ocean Eleven"]));
+    let found = ada.ok("/api/catalog/search?q=shingeki").await;
+    assert_eq!(found["items"][0]["tmdbId"], 1429);
+    assert_eq!(found["degraded"], true);
+    let hub = ada.ok("/api/catalog/tv/1429").await;
+    assert_eq!(hub["library"]["readyEpisodes"], 5);
+    assert_eq!(hub["library"]["seasons"][0]["availableCount"], 5);
+    let seasons = ada.ok("/api/library/shows/legacy/seasons").await;
+    assert_eq!(seasons["seasons"][0]["availableCount"], 5);
 }

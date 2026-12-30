@@ -1,0 +1,8 @@
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+<channel>
+  <item><title>Shingeki.no.Kyojin.S03E04.1080p.WEB-DL.x264</title>
+    <guid>nyaa-1</guid><link>https://example.invalid/release</link>
+    <enclosure url="https://example.invalid/release" length="1181111006"/>
+    <torznab:attr name="seeders" value="9"/><torznab:attr name="infohash" value="0123456789abcdef0123456789abcdef01234567"/>
+  </item>
+</channel></rss>

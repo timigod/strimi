@@ -34,6 +34,7 @@ strimi-server migrate-v1 --source FILE Bring people over from the first Strimi
 strimi-server acquire status           Show requests, transfers and disk space
 strimi-server retention [--dry-run | --execute]
                                        Plan or run library cleanup
+strimi-server probe [--json]           Check configured services with reads only
 strimi-server healthcheck              Ask a running server whether it is well
 
 Options (or the environment):
@@ -101,6 +102,21 @@ async fn run() -> Result<(), Failure> {
         return Ok(());
     }
     match command.as_str() {
+        "probe" => {
+            args.retain(|arg| arg != "--json");
+            let result = match Config::load(&args) {
+                Ok(config) => strimi_server::acquire::probe(config).await,
+                Err(_) => {
+                    serde_json::json!({"ok":false,"checks":[{"name":"configuration","ok":false}]})
+                }
+            };
+            println!("{result}");
+            if result["ok"] == true {
+                Ok(())
+            } else {
+                Err("service probe failed".into())
+            }
+        }
         "serve" => serve(Config::load(&args)?).await,
         "acquire" | "retention" => {
             let execute = if command == "acquire" {
