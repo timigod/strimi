@@ -1616,7 +1616,7 @@ mod tests {
             media_type: MediaType::Movie,
             tmdb_id: 1,
         };
-        blank("ada", title, "Harbour Lights".into(), "2026-01-02".into())
+        blank("ada", title, "Harbor Lights".into(), "2026-01-02".into())
     }
 
     fn changed(entry: &mut Entry, change: Value) -> Result<()> {
@@ -1683,7 +1683,7 @@ mod tests {
     #[test]
     fn tables_from_other_diaries_are_read() {
         let table = "Date,Name,Year,Letterboxd URI,Rating,Rewatch,Tags,Watched Date\n\
-            2026-01-05,Harbour Lights,2019,https://x,4.5,Yes,,2026-01-02\n\
+            2026-01-05,Harbor Lights,2019,https://x,4.5,Yes,,2026-01-02\n\
             2026-01-05,,2019,,,,,\n\
             2999-01-05,Tomorrow,2019,,,,,\n\
             2026-01-06,Night Ferry,19,,9,,,\n";

@@ -66,7 +66,7 @@ async fn ask(at: &Browser, path: &str) -> Value {
 fn finished(play: &str) -> Value {
     json!({
         "jellyfinUserId": ADA, "jellyfinItemId": "0000000000000000000000000000f11a",
-        "tmdbId": 603, "title": "Harbour Lights", "year": 2024, "deviceName": "Living Room TV",
+        "tmdbId": 603, "title": "Harbor Lights", "year": 2024, "deviceName": "Living Room TV",
         "playSessionId": play, "positionTicks": 9_000, "runtimeTicks": 10_000,
         "playedTicks": 6_000,
         "preState": { "played": true, "playCount": 2,
@@ -123,7 +123,7 @@ async fn a_film_finished_on_a_tv_is_written_down_once() {
     assert_eq!(answer["id"], entry["id"]);
     for (name, expected) in [
         ("tmdbId", json!(603)),
-        ("title", json!("Harbour Lights")),
+        ("title", json!("Harbor Lights")),
         ("year", json!("2024")),
         ("deviceName", json!("Living Room TV")),
         ("watchedDate", json!("2026-12-10")),

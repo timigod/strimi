@@ -124,9 +124,9 @@ async fn record(State(media): State<Arc<Media>>, request: Request, next: Next) -
 /// The one title in the list, or one that the list does not reach.
 fn title(id: &str) -> Option<Value> {
     let mut item = json!({
-        "Id": id, "Name": "Harbour Lights", "Type": "Movie", "RunTimeTicks": 240_000_000,
-        "MediaSources": [{ "Id": "src", "Name": "Harbour Lights", "Container": "mkv",
-            "Path": "/srv/films/Harbour Lights.mkv", "RunTimeTicks": 240_000_000,
+        "Id": id, "Name": "Harbor Lights", "Type": "Movie", "RunTimeTicks": 240_000_000,
+        "MediaSources": [{ "Id": "src", "Name": "Harbor Lights", "Container": "mkv",
+            "Path": "/srv/films/Harbor Lights.mkv", "RunTimeTicks": 240_000_000,
             "Bitrate": 8_000_000, "Size": 24_000_000 }],
         "Trickplay": { "src": { "160": {
             "Width": 160, "Height": 90, "TileWidth": 2, "TileHeight": 2,
@@ -565,7 +565,7 @@ impl Person {
         body["progress"] = json!({
             "leaseId": lease["leaseId"],
             "generation": lease["generation"],
-            "title": "Harbour Lights",
+            "title": "Harbor Lights",
             "positionMs": position_ms,
             "durationMs": 24_000,
             "paused": paused,
@@ -600,7 +600,7 @@ fn reference(lease: &Value) -> Value {
 
 fn place(lease: &Value, position_ms: i64, paused: bool) -> Value {
     let mut body = reference(lease);
-    body["title"] = json!("Harbour Lights");
+    body["title"] = json!("Harbor Lights");
     body["positionMs"] = json!(position_ms);
     body["durationMs"] = json!(24_000);
     body["paused"] = json!(paused);
@@ -1046,7 +1046,7 @@ async fn progress_belongs_to_the_open_lease() {
     let grace = server.sign_in("Grace").await;
     let lease = ada.lease(json!({})).await;
     let mut body = reference(&lease);
-    body["title"] = json!("Harbour Lights");
+    body["title"] = json!("Harbor Lights");
     body["positionMs"] = json!(9000);
     body["durationMs"] = json!(24_000);
     let path = "/api/watch/progress";
@@ -1090,7 +1090,7 @@ async fn a_stream_lives_only_while_its_player_is_heard_from() {
     let start = expires_at - LEASE_SECONDS;
     let place = move |ms: i64| {
         let mut body = reference(&lease);
-        body["title"] = json!("Harbour Lights");
+        body["title"] = json!("Harbor Lights");
         body["positionMs"] = json!(ms);
         body["durationMs"] = json!(24_000);
         serde_json::from_value(body).unwrap()
@@ -1446,7 +1446,7 @@ async fn a_title_past_the_end_of_the_list_opens_by_its_id() {
             "seriesName": "Harbour Patrol", "seasonNumber": 9, "episodeNumber": 14,
             "year": 2026, "overview": null, "runtimeMs": 24_000, "resumeMs": 9_123,
             "played": false, "hasPrimaryArt": true, "hasBackdropArt": false,
-            "mediaSources": [{ "id": "src", "name": "Harbour Lights", "container": "mkv",
+            "mediaSources": [{ "id": "src", "name": "Harbor Lights", "container": "mkv",
                 "runtimeMs": 24_000, "bitrate": 8_000_000, "size": 24_000_000 }],
         })
     );

@@ -24,7 +24,7 @@ export async function serve(folder, port = 0) {
     const path = normalize(decodeURIComponent(new URL(request.url, 'http://x').pathname))
     try {
       if (path === '/_headers') throw new Error('Not a page')
-      const file = join(folder, path.endsWith('/') ? `${path}index.html` : path)
+      const file = join(folder, path === '/install' ? 'install/index.html' : path.endsWith('/') ? `${path}index.html` : path)
       const body = await readFile(file)
       response.setHeader('Content-Type', TYPES[extname(file)] ?? 'application/octet-stream')
       for (const rule of known) {

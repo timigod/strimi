@@ -1,15 +1,74 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
   <defs>
-    <linearGradient id="s" x1="0" y1="96" x2="0" y2="414" gradientUnits="userSpaceOnUse">
-      <stop stop-color="#fff0dc" />
-      <stop offset="1" stop-color="#ffaa3e" />
-    </linearGradient>
-    <radialGradient id="pool" cx="256" cy="520" r="300" gradientTransform="matrix(1 0 0 .5 0 260)" gradientUnits="userSpaceOnUse">
-      <stop stop-color="#ffb04a" stop-opacity=".45" />
-      <stop offset="1" stop-color="#ffb04a" stop-opacity="0" />
+    <radialGradient id="bg" cx="44%" cy="50%" r="68%">
+      <stop offset="0%" stop-color="#141418" />
+      <stop offset="68%" stop-color="#0b0b0e" />
+      <stop offset="100%" stop-color="#070709" />
     </radialGradient>
+    <radialGradient id="bloomTop" cx="312" cy="160" r="142" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f5b354" stop-opacity="0.32" />
+      <stop offset="50%" stop-color="#bd6e22" stop-opacity="0.10" />
+      <stop offset="100%" stop-color="#0b0b0e" stop-opacity="0" />
+    </radialGradient>
+    <radialGradient id="bloomBot" cx="312" cy="352" r="142" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f5b354" stop-opacity="0.32" />
+      <stop offset="50%" stop-color="#bd6e22" stop-opacity="0.10" />
+      <stop offset="100%" stop-color="#0b0b0e" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="wingTop" x1="150" y1="138" x2="294" y2="232" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#8b4e1a" />
+      <stop offset="38%" stop-color="#cb7e32" />
+      <stop offset="76%" stop-color="#f4b55c" />
+      <stop offset="96%" stop-color="#ffe7b2" />
+      <stop offset="100%" stop-color="#fff0cc" />
+    </linearGradient>
+    <linearGradient id="wingBot" x1="150" y1="374" x2="294" y2="280" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#8b4e1a" />
+      <stop offset="38%" stop-color="#cb7e32" />
+      <stop offset="76%" stop-color="#f4b55c" />
+      <stop offset="96%" stop-color="#ffe7b2" />
+      <stop offset="100%" stop-color="#fff0cc" />
+    </linearGradient>
+    <radialGradient id="hotspotTop" cx="294" cy="184" r="118" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fff2ce" stop-opacity="0.72" />
+      <stop offset="52%" stop-color="#f5b55a" stop-opacity="0.22" />
+      <stop offset="100%" stop-color="#b4661f" stop-opacity="0" />
+    </radialGradient>
+    <radialGradient id="hotspotBot" cx="294" cy="328" r="118" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fff2ce" stop-opacity="0.72" />
+      <stop offset="52%" stop-color="#f5b55a" stop-opacity="0.22" />
+      <stop offset="100%" stop-color="#b4661f" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="warmTip" x1="90" y1="0" x2="416" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#b4641e" stop-opacity="0" />
+      <stop offset="74%" stop-color="#b4641e" stop-opacity="0" />
+      <stop offset="92%" stop-color="#a85715" stop-opacity="0.65" />
+      <stop offset="100%" stop-color="#3b1d07" stop-opacity="0.95" />
+    </linearGradient>
+    <linearGradient id="fadeHoriz" x1="88" y1="0" x2="418" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fff" stop-opacity="0.98" />
+      <stop offset="66%" stop-color="#fff" stop-opacity="1" />
+      <stop offset="84%" stop-color="#fff" stop-opacity="0.58" />
+      <stop offset="95%" stop-color="#fff" stop-opacity="0.10" />
+      <stop offset="100%" stop-color="#fff" stop-opacity="0" />
+    </linearGradient>
+    <mask id="fadeRight">
+      <rect width="512" height="512" fill="url(#fadeHoriz)" />
+    </mask>
+    <path id="topWing" d="M90 241 V182 C90 152 110 138 140 138 H420 C372 164 280 185 132 208 C104 213 90 223 90 241 Z" />
+    <path id="botWing" d="M90 271 V330 C90 360 110 374 140 374 H420 C372 348 280 327 132 304 C104 299 90 289 90 271 Z" />
   </defs>
-  <rect width="512" height="512" rx="112" fill="#08090c" />
-  <rect width="512" height="512" rx="112" fill="url(#pool)" />
-  <path d="M354 153c-24-25-58-30-90-30-54 0-94 27-94 64 0 38 35 51 92 62 53 13 92 31 92 73 0 40-44 65-100 65-39 0-74-9-99-36" fill="none" stroke="url(#s)" stroke-width="54" stroke-linecap="round" />
+  <rect width="512" height="512" rx="112" fill="url(#bg)" />
+  <g>
+    <circle cx="312" cy="160" r="142" fill="url(#bloomTop)" />
+    <circle cx="312" cy="352" r="142" fill="url(#bloomBot)" />
+    <g mask="url(#fadeRight)">
+      <use href="#topWing" fill="url(#wingTop)" />
+      <use href="#topWing" fill="url(#hotspotTop)" />
+      <use href="#topWing" fill="url(#warmTip)" />
+      <use href="#botWing" fill="url(#wingBot)" />
+      <use href="#botWing" fill="url(#hotspotBot)" />
+      <use href="#botWing" fill="url(#warmTip)" />
+    </g>
+  </g>
 </svg>

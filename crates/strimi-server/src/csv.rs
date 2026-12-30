@@ -81,7 +81,7 @@ mod tests {
     #[test]
     fn nothing_in_a_field_runs() {
         for (text, expected) in [
-            ("Harbour Lights", "Harbour Lights"),
+            ("Harbor Lights", "Harbor Lights"),
             ("=1+1", "'=1+1"),
             ("@SUM(A1)", "'@SUM(A1)"),
             ("-2", "'-2"),

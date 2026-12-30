@@ -148,7 +148,7 @@ export async function wholeTitle(run) {
   check('and not be wanted any more', await until(async () => await row.count() === 0))
 
   // A link that only works for people who have a place here.
-  const shared = (await api('POST', '/api/share', { mediaType: 'movie', tmdbId: 9001, title: 'Harbour Lights', year: '2024' })).body
+  const shared = (await api('POST', '/api/share', { mediaType: 'movie', tmdbId: 9001, title: 'Harbor Lights', year: '2024' })).body
   await page.goto(origin + new URL(shared.url).pathname)
   check('a shared link opens the title', await until(async () => new URL(page.url()).pathname === '/app/title/movie/9001'), page.url())
   await page.locator('.title-page h1').waitFor()
@@ -158,13 +158,13 @@ export async function wholeTitle(run) {
     await door.goto(origin + new URL(shared.url).pathname)
     await heading(door, 'Sign in').waitFor()
     const words = await door.locator('body').textContent()
-    check('and tells a stranger nothing', !words.includes('Harbour') && !(await door.title()).includes('Harbour'), words)
+    check('and tells a stranger nothing', !words.includes('Harbor') && !(await door.title()).includes('Harbor'), words)
     const code = await run.server.code(run.person)
     const instead = button(door, 'Use a code instead')
     if (await instead.count()) await instead.click()
     await door.locator('input[name=code]').fill(code)
     await button(door, 'Sign in').click()
-    await door.locator('.title-page h1', { hasText: 'Harbour Lights' }).waitFor()
+    await door.locator('.title-page h1', { hasText: 'Harbor Lights' }).waitFor()
     check('until they sign in, and then it is there', new URL(door.url()).pathname === '/app/title/movie/9001', door.url())
   } finally {
     await stranger.close()
@@ -258,7 +258,7 @@ export async function whatWasWatched(run) {
   await page.locator('.toast button', { hasText: 'Undo' }).last().click()
   check('and put back', await until(async () => await line.count() === 1))
 
-  await page.locator('input[type=file]').setInputFiles({ name: 'diary.csv', mimeType: 'text/csv', buffer: Buffer.from('Date,Name,Year,Rating\n2026-11-02,Harbour Lights,2024,4\n2026-11-03,No Such Film At All,1999,2\n') })
+  await page.locator('input[type=file]').setInputFiles({ name: 'diary.csv', mimeType: 'text/csv', buffer: Buffer.from('Date,Name,Year,Rating\n2026-11-02,Harbor Lights,2024,4\n2026-11-03,No Such Film At All,1999,2\n') })
   await dialog(page).getByText('No Such Film At All').waitFor()
   check('a file from elsewhere comes in, and says what was not found', await heading(page, '1 film came in').count() === 1, await dialog(page).textContent())
   await shot('dark-diary-import')
@@ -615,7 +615,7 @@ export async function onItsOwn(run) {
   await page.locator('.title-card').first().waitFor()
   check('Browse is the library', await button(page, 'Trending').count() === 0 && await page.getByText('Scored 70+').count() === 0)
   await sound(run, 'Browse without a catalog')
-  await openTitle(page, 'Harbour Lights')
+  await openTitle(page, 'Harbor Lights')
   await page.locator('.title-do .main').waitFor()
   check('a title has no dead controls', await button(page, 'Add to Strimi').count() === 0 && await page.locator('.source').count() === 0)
   await shot('dark-solo-title')

@@ -36,7 +36,7 @@ const NIGHT_FERRY = ['Cast Off', 'Second Bell', 'Dead Reckoning', 'Ballast', 'Th
 const SMALL_HOURS = ['The Night Shift', 'Vending', 'A Taxi for Nobody', 'Lost Property', 'First Bus']
 
 export const FILMS = [
-  film(9001, 'Harbour Lights', 2024, 112, [DRAMA, MYSTERY], [84, 93], 'A lighthouse keeper logs a ship that sank forty years ago.', { by: 'ada', here: 1, tagline: 'Some ships still answer.' }),
+  film(9001, 'Harbor Lights', 2024, 112, [DRAMA, MYSTERY], [84, 93], 'A lighthouse keeper logs a ship that sank forty years ago.', { by: 'ada', here: 1, tagline: 'Some ships still answer.' }),
   film(9002, 'Paper Satellites', 2023, 97, [DRAMA, SCIFI], [77, 88], 'Two sisters build a radio and hear their own street.', { by: 'ada', here: 9 }),
   film(9003, 'The Long Orchard', 2021, 128, [DRAMA, FAMILY], [71, 79], 'One harvest, one farm, four versions of the same day.', { here: 4 }),
   film(9004, 'Nine Quiet Rooms', 2025, 104, [MYSTERY, THRILLER], [68, 81], 'A hotel clerk notices that room nine is always booked.', { here: 2 }),

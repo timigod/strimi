@@ -1,14 +1,14 @@
 import { useEffect, useState } from 'preact/hooks'
-import { WIDE } from './films.ts'
+import { WIDE } from './titles.ts'
 import { Icon, Picture, Poster, useStory } from './parts.tsx'
 
-/** When each episode starts to arrive and when it is here, in tenths of a second. The third never makes it. */
+/** Download timing in tenths of a second. They arrive in order, and the last three are still on their way at the end. */
 const EPISODES = [
   { name: 'Static', from: 6, to: 22 },
   { name: 'Whiteout', from: 14, to: 42 },
-  { name: 'The Long Wave', from: 24, to: 160 },
-  { name: 'Call Sign', from: 26, to: 58 },
-  { name: 'Thaw', from: 34, to: 70 },
+  { name: 'The Long Wave', from: 24, to: 96 },
+  { name: 'Call Sign', from: 34, to: 150 },
+  { name: 'Thaw', from: 44, to: 260 },
 ]
 const LAST = 72
 
@@ -46,8 +46,8 @@ export function Request() {
           {!asked
             ? <button class="button primary" type="button" onClick={start}><Icon name="plus" />Add to Strimi</button>
             : ready
-              ? <span class="button primary" aria-hidden="true"><Icon name="play" />Watch S1 E1</span>
-              : <span class="button" aria-hidden="true">Getting it</span>}
+              ? <span class="preview-status"><Icon name="check" />S1 E1 ready</span>
+              : <span class="preview-status">Downloading</span>}
         </div>
       </div>
       <ol class="episodes">
@@ -57,17 +57,18 @@ export function Request() {
             <li key={episode.name} data-ready={part === 1 || undefined}>
               <Icon name={part === 1 ? 'play' : 'film'} />
               <b>{at + 1}. {episode.name}</b>
-              <small>{part === 1 ? 'Ready' : asked ? 'Getting it' : 'Not here yet'}</small>
+              <small>{part === 1 ? 'Ready' : asked ? 'Downloading' : 'Not in library'}</small>
               <i class="done" style={{ '--done': part }} />
             </li>
           )
         })}
       </ol>
-      <p class="request-foot" role="status">
-        <Icon name={asked && !running ? 'lock' : 'film'} />
-        {!asked ? 'Nothing is here yet.' : running ? (ready ? `${ready} ready. Start now, the rest is on its way.` : 'Looking for it.') : 'After episode 2, Strimi waits for episode 3. It does not play 4 first.'}
-      </p>
-      {asked && !running && <button class="replay" type="button" onClick={start}><Icon name="again" />Again</button>}
+      <div class="request-foot">
+        <Icon name="film" />
+        <p role="status">{!asked ? 'Not in your library yet.' : ready ? 'Start watching. The rest is on its way.' : 'Finding the first episode.'}</p>
+        {/* It keeps its room while the episodes arrive, so the card never changes size. */}
+        <button class="replay" type="button" data-on={(asked && !running) || undefined} onClick={start}><Icon name="again" /><span>Replay</span></button>
+      </div>
     </div>
   )
 }

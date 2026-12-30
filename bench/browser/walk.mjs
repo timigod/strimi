@@ -618,7 +618,7 @@ async function bothThemes(run) {
     }
     if (theme === 'Light') {
       await openPage(run, 'Browse')
-      await openTitle(page, 'Harbour Lights')
+      await openTitle(page, 'Harbor Lights')
       await run.shot('light-title')
     }
   }

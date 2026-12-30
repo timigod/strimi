@@ -6,7 +6,7 @@ import { join, resolve } from 'node:path'
 const root = resolve(import.meta.dirname, '..')
 const data = (type, path) => `data:${type};base64,${readFileSync(join(root, path)).toString('base64')}`
 const art = (name) => data('image/webp', `src/art/${name}.webp`)
-const POSTERS = ['harbour-lights', 'winter-frequency', 'copper-weather', 'the-glass-meadow', 'paper-satellites', 'lanterns-over-osei']
+const POSTERS = ['harbor-lights', 'winter-frequency', 'copper-weather', 'the-glass-meadow', 'paper-satellites', 'lanterns-over-osei']
 
 const page = `<!doctype html><meta charset="utf-8"><style>
 @font-face { font-family: Archivo; src: url(${data('font/woff2', 'src/fonts/archivo.woff2')}); font-weight: 100 900; font-stretch: 62% 125%; }
@@ -20,9 +20,10 @@ body { position: relative; width: 1200px; height: 630px; overflow: hidden; backg
 .row i { flex: none; width: 128px; height: 192px; border-radius: 8px; background-size: cover; box-shadow: 0 0 0 1px rgb(255 255 255 / 0.12), 0 -14px 40px rgb(0 0 0 / 0.5); }
 .shade { position: absolute; inset: 440px 0 0; background: linear-gradient(transparent 45%, rgb(0 0 0 / 0.72)); }
 .words { position: absolute; inset: 52px auto 50px 60px; display: flex; flex-direction: column; width: 540px; }
-.mark { display: flex; align-items: center; gap: 13px; font-size: 40px; font-weight: 800; font-stretch: 112%; letter-spacing: -0.045em; line-height: 1; }
-.mark svg { width: 33px; color: #f2a65a; }
-h1 { margin: auto 0 26px; font-size: 78px; font-weight: 800; font-stretch: 112%; letter-spacing: -0.05em; line-height: 0.94; }
+.wordmark { display: flex; align-items: center; gap: 14px; font-size: 40px; font-weight: 800; font-stretch: 112%; letter-spacing: -0.045em; line-height: 1; }
+.wordmark .mark { width: 42px; height: auto; flex: none; color: #f2a65a; }
+h1 { margin: auto 0 26px; font-size: 66px; font-weight: 800; font-stretch: 112%; letter-spacing: -0.05em; line-height: 0.94; }
+h1 span { white-space: nowrap; }
 .words > p { color: #c9c2b8; font-size: 26px; font-weight: 500; letter-spacing: -0.01em; line-height: 1.3; }
 </style>
 <div class="spill"></div>
@@ -30,8 +31,8 @@ h1 { margin: auto 0 26px; font-size: 78px; font-weight: 800; font-stretch: 112%;
 <div class="row">${POSTERS.map((name) => `<i style="background-image:url(${art(`${name}-poster`)})"></i>`).join('')}</div></div>
 <div class="shade"></div>
 <div class="words">
-  <div class="mark"><svg viewBox="112 80 288 352" fill="none" stroke="currentColor" stroke-width="56" stroke-linecap="round"><path d="M354 153c-24-25-58-30-90-30-54 0-94 27-94 64 0 38 35 51 92 62 53 13 92 31 92 73 0 40-44 65-100 65-39 0-74-9-99-36"/></svg>Strimi</div>
-  <h1>Movie night, from your own server.</h1>
+  <div class="wordmark"><svg class="mark" viewBox="0 0 32 26" fill="currentColor" aria-hidden="true"><path d="M1 11.7V5.6C1 2.7 3 1 6 1h25c-4.7 2.8-13.5 4.9-26.2 7-2.5.4-3.8 1.5-3.8 3.7ZM1 14.3v6.1c0 2.9 2 4.6 5 4.6h25c-4.7-2.8-13.5-4.9-26.2-7-2.5-.4-3.8-1.5-3.8-3.7Z"/></svg>Strimi</div>
+  <h1>Your own streaming service, <span>in one</span> lightweight binary.</h1>
   <p>Free and open source.</p>
 </div>`
 

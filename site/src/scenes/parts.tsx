@@ -1,7 +1,7 @@
 import type { ComponentChildren, JSX } from 'preact'
 import { useEffect, useRef, useState } from 'preact/hooks'
-import { POSTER } from './films.ts'
-import type { Title } from './films.ts'
+import { POSTER } from './titles.ts'
+import type { Title } from './titles.ts'
 
 const PATHS = {
   home: <path d="M4 10.5 12 4l8 6.5V19a1 1 0 0 1-1 1h-4.5v-5.5h-5V20H5a1 1 0 0 1-1-1z" />,
@@ -19,10 +19,7 @@ const PATHS = {
   check: <path d="m5 12.5 4.6 4.7L19 7.5" stroke-width="2.4" />,
   plus: <path d="M12 5v14M5 12h14" />,
   diary: <><path d="M6 3.5h11.5a1 1 0 0 1 1 1v15a1 1 0 0 1-1 1H6z" /><path d="M9 3.5v17M12.3 8.5h3M12.3 12h3" /></>,
-  bin: <path d="M5 7h14M9.5 7V4.5h5V7M7 7l.8 12.5h8.4L17 7M10.5 10.5v5.5M13.5 10.5v5.5" />,
   again: <><path d="M19 12a7 7 0 1 1-2-4.9" /><path d="M17.4 3.4v4h-4" /></>,
-  heart: <path d="M12 19.5S4 14.8 4 9.3A4.2 4.2 0 0 1 12 7.4a4.2 4.2 0 0 1 8 1.9c0 5.5-8 10.2-8 10.2z" />,
-  pin: <path d="M9 4h6l-.8 6.2 3.3 3.3h-11l3.3-3.3zM12 13.5V20" />,
   phone: <><rect x="7" y="3" width="10" height="18" rx="2.2" /><path d="M11 18h2" /></>,
   laptop: <><rect x="4.5" y="5" width="15" height="10.5" rx="1.5" /><path d="M2.5 19h19" /></>,
   box: <><rect x="4" y="8" width="16" height="9" rx="2.5" /><path d="M16.5 12.5v.01" stroke-width="2.4" /></>,
@@ -41,33 +38,24 @@ export const Icon = ({ name }: { name: IconName }) => (
   </svg>
 )
 
-/** The S that a projector throws on the wall. */
-export const Mark = () => (
-  <svg class="mark" viewBox="112 80 288 352" fill="none" stroke="currentColor" stroke-width="56" stroke-linecap="round" aria-hidden="true">
-    <path d="M354 153c-24-25-58-30-90-30-54 0-94 27-94 64 0 38 35 51 92 62 53 13 92 31 92 73 0 40-44 65-100 65-39 0-74-9-99-36" />
-  </svg>
-)
-
-export const Wordmark = () => <><Mark />Strimi</>
-
 /** Every picture here is part of a scene that has its own words, so none needs any. */
 export const Picture = ({ src, eager }: { src: string; eager?: boolean }) => (
   <img src={src} alt="" decoding="async" loading={eager ? 'eager' : 'lazy'} draggable={false} />
 )
 export const Poster = ({ of, eager }: { of: Title; eager?: boolean }) => <span class="poster"><Picture src={POSTER[of]} eager={eager ?? false} /></span>
 
-/** A few choices side by side, one of them on. */
-export function Choice<T extends string>({ label, options, value, onChange, disabled = false }: {
+/** A few choices side by side, one of them on. A dot marks one where something has changed. */
+export function Choice<T extends string>({ label, options, value, onChange, marked }: {
   label: string
   options: readonly (readonly [T, string])[]
   value: T
   onChange: (value: T) => void
-  disabled?: boolean
+  marked?: T | undefined
 }) {
   return (
     <div class="choice" role="group" aria-label={label}>
       {options.map(([id, name]) => (
-        <button key={id} type="button" aria-pressed={!disabled && value === id} disabled={disabled} onClick={() => onChange(id)}>{name}</button>
+        <button key={id} type="button" aria-pressed={value === id} data-marked={marked === id || undefined} onClick={() => onChange(id)}>{name}</button>
       ))}
     </div>
   )
@@ -83,7 +71,9 @@ export function useSeen<T extends Element>(share = 0.4) {
   useEffect(() => {
     const element = ref.current
     if (!element) return
-    const watcher = new IntersectionObserver(([entry]) => {
+    const watcher = new IntersectionObserver((entries) => {
+      // A busy browser hands over several at once, oldest first. Only the last one is still true.
+      const entry = entries.at(-1)
       // A scene taller than the screen counts by how much of the screen it fills.
       if (entry) setSeen(entry.intersectionRatio >= share || entry.intersectionRect.height >= innerHeight * share)
     }, { threshold: [0, 0.1, 0.2, 0.3, share, 0.6, 0.8] })
@@ -144,10 +134,16 @@ export const TabBar = () => (
   <div class="tabbar" aria-hidden="true">{TABS.map(([icon, name], at) => <span key={name} data-on={at === 0 || undefined}><Icon name={icon} />{name}</span>)}</div>
 )
 
+export const Mark = () => (
+  <svg class="mark" viewBox="0 0 32 26" fill="currentColor" aria-hidden="true">
+    <path d="M1 11.7V5.6C1 2.7 3 1 6 1h25c-4.7 2.8-13.5 4.9-26.2 7-2.5.4-3.8 1.5-3.8 3.7ZM1 14.3v6.1c0 2.9 2 4.6 5 4.6h25c-4.7-2.8-13.5-4.9-26.2-7-2.5-.4-3.8-1.5-3.8-3.7Z" />
+  </svg>
+)
+
 export const Window = ({ on, children }: { on: string; children: ComponentChildren }) => (
   <div class="window dark-room">
     <div class="window-bar" aria-hidden="true">
-      <span class="wordmark"><Wordmark /></span>
+      <span class="wordmark"><Mark />Strimi</span>
       {TABS.map(([, name]) => <span key={name} data-on={name === on || undefined}>{name}</span>)}
     </div>
     {children}

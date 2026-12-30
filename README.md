@@ -1,48 +1,56 @@
-<p align="center"><a href="https://strimi.org"><img src="site/public/og.png" alt="Strimi. Watch your own media library with friends and family." width="840"></a></p>
+<p align="center"><a href="https://strimi.org"><img src="site/public/og.png" alt="Strimi. Your own streaming service, in one lightweight binary." width="840"></a></p>
 
 # Strimi
 
-A self-hosted cinema companion for watching your own media library with friends and family. One Rust binary serves the API, SolidJS web app, adaptive browser player, and optional native request and disk manager.
+Strimi runs in front of your Jellyfin media server. One Rust binary serves the API, embedded web app, adaptive browser player, and optional request and disk management tools. Watch in a browser or a compatible TV app.
 
-[See what Strimi does](https://strimi.org). An agent can set this up for you: give it [strimi.org/install.md](https://strimi.org/install.md).
+[See what Strimi does](https://strimi.org). A coding agent can install it for you. Give the agent [strimi.org/install.md](https://strimi.org/install.md).
 
-## 60-second quickstart
+## Quickstart
 
-You need Docker Compose, a domain pointing at your server with ports 80 and 443 open, and a media server that speaks the Jellyfin API. [Starting without a media server?](#start-with-jellyfin)
+You need Docker Compose, curl, OpenSSL, a domain pointing at your server with ports 80 and 443 open, and a media server that speaks the Jellyfin API. [Starting without a media server?](#start-with-jellyfin)
 
-1. Get the [Compose file](deploy/compose.example.yml) and [Caddyfile](deploy/caddy/Caddyfile). Compose pulls `ghcr.io/timigod/strimi:latest` for Linux on AMD64 or ARM64, and `caddy:2` for HTTPS.
+### 1. Download the config files
 
-   ```sh
-   mkdir strimi && cd strimi && mkdir caddy
-   base=https://raw.githubusercontent.com/timigod/strimi/main/deploy
-   curl -fsSL "$base/compose.example.yml" -o compose.yaml
-   curl -fsSL "$base/caddy/Caddyfile" -o caddy/Caddyfile
-   ```
+Start in a fresh folder. These commands download the [Compose file](https://github.com/timigod/strimi/blob/main/deploy/compose.example.yml) and [Caddyfile](https://github.com/timigod/strimi/blob/main/deploy/caddy/Caddyfile).
 
-2. Create a private settings file. OpenSSL generates the secret Strimi shares with Caddy.
+```sh
+mkdir -m 700 strimi && cd strimi && mkdir caddy &&
+base=https://github.com/timigod/strimi/raw/main/deploy &&
+curl -fsSL "$base/compose.example.yml" -o compose.yaml &&
+curl -fsSL "$base/caddy/Caddyfile" -o caddy/Caddyfile
+```
 
-   ```sh
-   install -m 600 /dev/null .env
-   cat > .env <<EOF_ENV
-   STRIMI_PUBLIC_URL=https://watch.example.com
-   STRIMI_MEDIA_UPSTREAM_URL=http://media.example:8096
-   STRIMI_MEDIA_UPSTREAM_TOKEN=REPLACE_ME
-   STRIMI_GATE_SECRET=$(openssl rand -hex 32)
-   EOF_ENV
-   ```
+The image runs as `65532:65532` and owns the private `strimi-data` volume mounted at `/data` (mode `0700`). Docker creates it for you.
 
-3. Edit `.env`. Use your public HTTPS address and a media server URL both containers can reach. Give each URL without a path or trailing slash. Replace `REPLACE_ME` with a server API key. In Jellyfin, create one under **Dashboard**, **API Keys**.
+### 2. Create a private settings file
 
-4. Start Strimi and make the owner's code. Replace `USER_ID` with your media server user ID. In Jellyfin, select your account under **Dashboard**, **Users** and copy the ID from the address bar.
+Run this once. OpenSSL generates the secret Strimi shares with Caddy.
 
-   ```sh
-   docker compose up -d --wait
-   docker compose exec strimi /usr/local/bin/strimi-server sign-in-code Owner --upstream-user USER_ID
-   ```
+```sh
+test ! -e .env && install -m 600 /dev/null .env && cat > .env <<EOF_ENV
+STRIMI_PUBLIC_URL=https://watch.example.com
+STRIMI_MEDIA_UPSTREAM_URL=http://192.168.1.20:8096
+STRIMI_MEDIA_UPSTREAM_TOKEN=REPLACE_ME
+STRIMI_GATE_SECRET=$(openssl rand -hex 32)
+EOF_ENV
+```
 
-Open your public address, choose **Use a code instead** and enter the code. It works once, for 15 minutes. The first code belongs to the owner. Add a passkey under **You**, **Devices** and invite people under **You**, **Friends**.
+Edit `.env`. Set your public HTTPS address and a media server URL that both containers can reach. Use URLs without a path or trailing slash. Replace `REPLACE_ME` with a server API key. In Jellyfin, create one under **Dashboard**, **API Keys**.
 
-**Keep the domain.** Passkeys belong to that host. Back up the private `/data` volume and `.env` along with your media. Stop Strimi before copying the volume so the databases and keys stay together.
+### 3. Start Strimi and create the owner account
+
+Replace `USER_ID` with your media server user ID. In Jellyfin, select your account under **Dashboard**, **Users**, then copy the ID from the address bar.
+
+```sh
+docker compose up -d --wait &&
+docker compose exec strimi /usr/local/bin/strimi-server \
+  sign-in-code Owner --upstream-user USER_ID
+```
+
+Open your public address, choose **Use a code instead**, and enter the code. It works once and expires after 15 minutes. The first code creates the owner account. Add a passkey under **You**, then **Devices**.
+
+**Keep the same domain.** Passkeys are tied to that host. Stop Strimi and back up the private `strimi-data` volume (`/data`) and `.env`. Back up your media separately. [Backup and restore commands](https://strimi.org/install#back-up-and-restore).
 
 ### Start with Jellyfin
 
@@ -56,33 +64,40 @@ docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$(
 
 On a Linux Docker host, open the printed container address on port 8096 over HTTP. From another computer, forward that port over SSH to the container address. Jellyfin has no public port in this setup.
 
-Add `/media/movies` and `/media/tv` as libraries, then continue with step 3. Jellyfin reads `./media` but cannot change it. Strimi needs no access to that folder for playback.
+Add `/media/movies` and `/media/tv` as libraries, then enter your server API key in `.env` and continue with step 3. Jellyfin reads `./media` but cannot change it. Strimi needs no access to that folder for playback.
 
 ## Watch with friends
 
-- **Your library.** Strimi uses each person's media server account for their library, watch history and place in a title. Pause in one app and pick up in another. Use a server API key so playback is reported for the right person.
-- **Invites.** Each works once, for 1 to 30 days. Joining creates a passkey and a media server account. Revoking access ends sessions and streams. Strimi removes accounts it created and leaves manually linked accounts in place.
-- **Devices.** Friends can sign in on five devices at once, counting browsers and TVs together. The owner has no limit and can change a friend's limit. A signed-in device can give another one a code to add its own passkey.
-- **Connect a TV.** Enter the six digits shown on the TV. For apps that need a username and password, making the first app login changes that person's media server password. Other apps may need to sign in again. Set `STRIMI_TV_HOST` to the HTTPS host the TV can reach, such as `tv.example.com`. TV apps need their own route to the media server. The supplied Caddyfile serves Strimi only.
-- **Playback.** Quality adjusts as you watch. Choose audio, plain subtitles, styled ASS or SSA subtitles with embedded fonts, or subtitles the media server burns into the picture.
-- **Diary.** Strimi records films you finish. Import or export a Letterboxd CSV under **You**, **Diary**. The routes are `POST /api/diary/import.csv` and `GET /api/diary/export.csv`. Importing the same file twice adds no duplicates.
-- **Reviews and alerts.** Friends can review titles. Turn on alerts to hear when something you asked for arrives. Only the owner can see who asked for a title.
+- **Library and playback sync.** Each viewer uses their own media server account, library, watch history, and playback position. Resume reads progress saved on the media server, so TV resume depends on the TV app saving progress back to the media server. The optional playback plugin reports finished movies to your diary rather than moving resume positions. Use a server API key so playback is reported for the correct account.
+- **Invites.** Open **You**, then **Friends**. Each invite works once. Choose 1, 7, or 30 days in the app. The API accepts any whole number from 1 to 30 days. Joining creates a passkey and a media server account.
+- **Access.** Remove a friend to end their Strimi sessions immediately. To cut off direct TV access, remove manually linked accounts and TV logins on the media server. If Strimi created the account, direct access can continue until removal finishes.
+- **Devices.** Friends can use up to five counted device slots at once across browsers and TVs (synced Infuse registrations under a saved app login share one slot). Adding another counted device requires removing one first. The owner has no device limit and can change or remove each friend's limit. A signed-in device can authorize another device to add its own passkey with a code.
+- **TV connections.** Compatible apps show a six-digit Quick Connect code. For Samsung TVs made before 2021 or TVs without a compatible app, use a streaming stick. Infuse uses a username and password. Generating or resetting credentials in Connect changes the media server password immediately, even before TV sign-in. Strimi uses the existing username. Viewing saved credentials leaves the password unchanged. Set `STRIMI_TV_HOST` to an HTTPS host the TV can reach, such as `tv.example.com`. TV apps need their own route to the media server. The supplied Caddyfile serves Strimi only.
+- **Playback.** Up Next uses credit markers to time the next episode prompt. It can miss short post-credits scenes. Streaming quality adapts during playback. Choose the audio track, plain subtitles, styled ASS or SSA subtitles with embedded fonts, or subtitles burned into the video by the media server.
+- **Automatic subtitles.** For audio in another language, Strimi turns on English subtitles when available. For English audio, only forced signs appear. If Strimi cannot identify the audio language, subtitles stay off.
+- **Diary.** Strimi logs finished movies it can match to a TMDB ID. Import or export a Letterboxd CSV under **You**, **Diary**. The routes are `POST /api/diary/import.csv` and `GET /api/diary/export.csv`. Importing the same file twice does not create duplicates.
+- **Reviews and alerts.** Friends can review titles and enable alerts for requested titles that become available. Only the owner can see who requested each title.
+- **Title links.** Signed-in friends open a shared title directly. Chat previews can show its public details (year, poster, and synopsis), while signed-out browsers go straight to sign-in. Neither reveals who shared it or whether it is in your library.
 
 ## Requests and disk space
 
-You can watch your library without a catalog key, a download service or a writable media folder. Strimi can keep a wish until the title appears. `GET /api/capabilities` shows what is available.
+You can watch your library without a catalog key, download service, or writable media folder. In playback-only mode, use **Tell me** on missing catalog titles for arrival alerts. **Add to Strimi** requires Seerr or built-in requests. A TMDB key alone enables catalog search. Requests submitted directly through the API can stay pending until the title arrives. `GET /api/capabilities` reports which features are available.
 
-### Let Strimi manage requests
+Friends can queue up to five unwatched requests at a time by default. Change this with `STRIMI_UNWATCHED_REQUEST_LIMIT`. With built-in downloads enabled, Strimi prepares the next season after someone watches most of the current one.
 
-1. Set `STRIMI_TMDB_API_KEY` in `.env` for the catalog. Save [acquire.example.json](deploy/acquire.example.json) as `acquire.json` beside `compose.yaml`. Keep it private.
-2. Replace the example URLs and keys. Keep only the services you use. A `newznab` feed goes with `sabnzbd`. For cloud transfers, use a `torznab` feed and the optional `debrid` section. Set `subtitles` to fetch missing subtitles in your preferred languages. Strimi comes with no sources of media.
-3. Create the folders in the example and check their permissions below. Uncomment `STRIMI_ACQUIRE_CONFIG` and both mounts under `strimi` in the Compose file. Run `docker compose up -d`.
+### Use Strimi's built-in request manager
 
-**This gives Strimi write access to your files.** Use separate folders on one filesystem so Strimi can hard-link finished downloads into the library. The media server must see the same library paths. The download client's finished folder must match `complete_dir` as Strimi sees it.
+1. Set `STRIMI_TMDB_API_KEY` in `.env` to enable the catalog. Save [acquire.example.json](deploy/acquire.example.json) as `acquire.json` beside `compose.yaml`, and keep the file private.
+2. Replace the example URLs and keys, and keep only the services you use. Pair a `newznab` feed with `sabnzbd`. For cloud transfers, use a `torznab` feed and the optional `debrid` section. Configure `subtitles` to fetch missing subtitles in your preferred languages. Strimi does not include media sources.
+3. Create the folders from the example and check the permissions below. Uncomment `STRIMI_ACQUIRE_CONFIG` and both mounts under `strimi` in the Compose file, then run `docker compose up -d`.
 
-The image runs as `65532:65532`. Give that user read access to the config and write access to the media folders. To run as your own user, follow the `user` and `/data` comments in the Compose file. If you change the mount after setup, stop Strimi and copy the existing data into the new folder first.
+**This configuration gives Strimi write access to your media files.** Use separate folders on one filesystem so Strimi can hard-link finished downloads into the library. The media server must use the same library paths. The download client's finished folder must match `complete_dir` as seen by Strimi.
 
-**Automatic cleanup starts in preview mode.** Above 80% disk use, Strimi plans what it could remove to get back to 70%. Favorites, titles marked **Keep** and active playback are protected. An incomplete inventory stops cleanup. See [all settings and defaults](crates/strimi-acquire/src/config.rs).
+Give `65532:65532` read access to the config and write access to the media folders. To use your own user ID, follow the `user` and `/data` comments in the Compose file. If you change the mount after setup, stop Strimi and copy the existing data into the new folder first.
+
+**Disk cleanup starts in preview mode.** Above 80% disk usage, Strimi plans deletions to get back to 70% if possible. After the grace period, Strimi can remove finished and unwatched movies and seasons. A season counts as finished when everyone who started it has finished it, even if someone else never started. Favorites, pinned titles, and active playback are protected.
+
+Pin titles through the private admin API. The app has no Pin button. An incomplete library inventory prevents cleanup. [Grace periods and pin commands](https://strimi.org/install#disk-cleanup).
 
 ```sh
 docker compose exec strimi /usr/local/bin/strimi-server acquire status
@@ -94,7 +109,7 @@ To check the configured media server, catalog, feeds and transfer clients while 
 docker compose exec strimi /usr/local/bin/strimi-server probe --json
 ```
 
-For a one-off preview, stop the server so only one process writes to `/data/acquire.db`. The image runs `strimi-server` for you.
+To preview cleanup manually, stop the server so only one process writes to `/data/acquire.db`. The image already provides the `strimi-server` executable.
 
 ```sh
 docker compose stop strimi
@@ -102,13 +117,13 @@ docker compose run --rm --no-deps strimi retention --dry-run
 docker compose up -d strimi
 ```
 
-`retention` alone also previews the plan. Neither preview nor `retention --execute` starts downloads. **Setting `retention.execute` to `true` allows both permanent deletion with `--execute` and automatic cleanup while the server runs.** Keep a backup of anything you cannot replace.
+Running `retention` without flags also previews the plan. Neither a preview nor `retention --execute` starts downloads. **Setting `retention.execute` to `true` enables permanent deletion with `--execute` and automatic cleanup while the server runs.** Keep a backup of anything you cannot replace.
 
-**Remove from Strimi** on a title is separate. When the owner confirms it, Strimi can delete the files for everyone even with automatic cleanup off.
+**Remove from Strimi** is a separate action. When the owner confirms it, Strimi can delete a title's files for everyone even when automatic cleanup is disabled.
 
-### Use existing services
+### Connect existing request services
 
-Leave `STRIMI_ACQUIRE_CONFIG` and `STRIMI_ACQUIRE_CONFIG_JSON` unset to use Seerr for requests and its catalog. Add Radarr for films or Sonarr for shows to see progress, retry, cancel and remove titles with their files. Add each URL and API key together under `strimi.environment` in the Compose file.
+Leave `STRIMI_ACQUIRE_CONFIG` and `STRIMI_ACQUIRE_CONFIG_JSON` unset to use Seerr for requests and its catalog. Connect Radarr for movies or Sonarr for shows to see progress, retry or cancel requests, and remove titles with their files. Add each URL under `strimi.environment` and reference its key from the private `.env` file, as in the [installation guide](https://strimi.org/install#connect-existing-request-services).
 
 | Service | Settings |
 | --- | --- |
@@ -116,20 +131,20 @@ Leave `STRIMI_ACQUIRE_CONFIG` and `STRIMI_ACQUIRE_CONFIG_JSON` unset to use Seer
 | Radarr | `STRIMI_RADARR_URL`, `STRIMI_RADARR_API_KEY` |
 | Sonarr | `STRIMI_SONARR_URL`, `STRIMI_SONARR_API_KEY` |
 
-## How it fits together
+## How it works
 
 | Folder | What it does |
 | --- | --- |
-| [`crates/strimi-server`](crates/strimi-server) | Serves the app and API with Axum. Keeps accounts, passkeys, sessions, stream leases and diaries in SQLite. Rewrites playlists. |
+| [`crates/strimi-server`](crates/strimi-server) | Serves the app and API with Axum, stores accounts, passkeys, sessions, stream leases, and diaries in SQLite, and rewrites playlists. |
 | [`crates/strimi-acquire`](crates/strimi-acquire) | Searches feeds, tracks transfers, imports files, fetches subtitles and plans disk cleanup. |
 | [`apps/web`](apps/web) | The SolidJS app and adaptive browser player. |
 | [`packages/core`](packages/core) | Rules for quality changes, subtitles and preferences, independent of the browser. |
 | [`deploy`](deploy) | Compose, Caddy and optional request settings. |
-| [`bench`](bench) | Synthetic media, stand-ins for other services and checks in real browsers. |
+| [`bench`](bench) | Synthetic media, service test doubles, and checks in real browsers. |
 
-**Streaming.** Strimi signs short-lived URLs for each playback lease. Caddy checks each segment, preview and font with Strimi before fetching it directly. Playlists and subtitles go through Strimi. The browser never sees the media server address or API key. [How access is checked](SECURITY.md).
+**Streaming.** Strimi signs short-lived URLs for each playback lease. Caddy checks every segment, preview, and font request with Strimi before fetching the content directly. Playlists and subtitles go through Strimi. The browser never receives the internal media server address or API key. If you add the optional TV host block for direct TV apps, that hostname exposes the media server directly under its own authentication. [How access is checked](SECURITY.md).
 
-**In the browser.** The first visit has a 25 KiB gzip budget for HTML, CSS and code. The font is separate. Pages and the player load as needed. One video element stays in place as quality and subtitles change. Posters and backdrops come through Strimi.
+**In the browser.** The first visit has a 25 KiB gzip budget for HTML, CSS, and JavaScript, excluding the font. Pages and the player load on demand. One video element stays in place when quality or subtitles change. Posters and backdrops are served through Strimi.
 
 ## Server reference
 
@@ -140,28 +155,28 @@ Add extra settings to the `strimi` service's `environment` section. Compose only
 
 | Setting | What it controls |
 | --- | --- |
-| `STRIMI_BIND` | Listens on loopback port 8640 by default, on all interfaces in the image. |
-| `STRIMI_DATA_DIR` | Private databases and keys. Defaults to `./data`, or `/data` in the image. |
-| `STRIMI_WEB_DIR` | Serve another build in place of the embedded app. |
-| `STRIMI_PUBLIC_URL` | Public HTTPS origin for passkeys, links and secure cookies. |
-| `STRIMI_MEDIA_UPSTREAM_URL`, `STRIMI_MEDIA_UPSTREAM_TOKEN` | Media server and its API key. |
-| `STRIMI_REQUIRE_VIEWER_BINDING` | `1` requires a linked account for library access. The example sets it. |
-| `STRIMI_MEDIA_UPSTREAM_USER_ID` | Shared library for unlinked viewers when binding is optional. Their places stay in Strimi. |
-| `STRIMI_TV_HOST` | TV host, optionally with a port. Defaults to the public host. |
-| `STRIMI_GATE_SECRET` | Shared with Caddy and trusted viewer handoff clients. |
-| `STRIMI_PLAYBACK_SECRET` | Shared with a media server plugin for TV playback, scores and request information. |
-| `STRIMI_ADMIN_SECRET` | Optional owner access for a private admin service. |
-| `STRIMI_CREDENTIAL_KEY` | 32 bytes in hex or base64 to encrypt app logins. Generated and stored if omitted. |
-| `STRIMI_VAPID_PUBLIC_KEY`, `STRIMI_VAPID_PRIVATE_KEY` | Push signing keys. Set both or let Strimi make and keep them. |
-| `STRIMI_VAPID_SUBJECT` | Push contact starting with `mailto:` or `https:`. Defaults to the public HTTPS origin or the project repository. |
-| `STRIMI_RATE_LIMIT` | Writes per minute per address and route group. Defaults to 240. TV sign-ins and title removal get a quarter. `0` disables it. |
-| `STRIMI_DEMO` | `1` allows anyone to start a guest session. Local demos only. |
-| `STRIMI_ACQUIRE_CONFIG`, `STRIMI_ACQUIRE_CONFIG_JSON` | Path to the private JSON file or the JSON itself. Set only one. |
-| `STRIMI_TMDB_API_KEY` | Direct catalog and TMDB reviews. Native requests use the direct catalog. |
-| `STRIMI_CATALOG_PREFER_TMDB` | `1` prefers the direct catalog when Seerr is also configured. |
-| `STRIMI_TMDB_URL`, `STRIMI_PICTURES_URL` | Override the catalog and artwork addresses for a mirror. |
-| `STRIMI_MDBLIST_API_KEY` | Scores weighted 65% Metacritic and 35% Rotten Tomatoes. |
-| `STRIMI_UNWATCHED_REQUEST_LIMIT` | Unstarted requests per friend, 1 to 1000. Defaults to 5. The owner has no limit. |
+| `STRIMI_BIND` | The listening address, defaulting to loopback port 8640 or all interfaces in the image. |
+| `STRIMI_DATA_DIR` | The location of private databases and keys, defaulting to `./data` or `/data` in the image. |
+| `STRIMI_WEB_DIR` | An alternative web build to serve instead of the embedded app. |
+| `STRIMI_PUBLIC_URL` | The public HTTPS origin used for passkeys, links, and secure cookies. |
+| `STRIMI_MEDIA_UPSTREAM_URL`, `STRIMI_MEDIA_UPSTREAM_TOKEN` | The media server address and its API key. |
+| `STRIMI_REQUIRE_VIEWER_BINDING` | Set to `1` to require a linked account for library access, as in the example. |
+| `STRIMI_MEDIA_UPSTREAM_USER_ID` | The shared library for unlinked viewers when binding is optional, with their playback positions kept in Strimi. |
+| `STRIMI_TV_HOST` | The TV host with an optional port, defaulting to the public host. |
+| `STRIMI_GATE_SECRET` | The secret shared with Caddy and trusted viewer handoff clients. |
+| `STRIMI_PLAYBACK_SECRET` | The secret shared with a media server plugin for TV playback, scores, and request information. |
+| `STRIMI_ADMIN_SECRET` | An optional secret that gives a private admin service owner access. |
+| `STRIMI_CREDENTIAL_KEY` | A 32-byte hex or base64 key used to encrypt app logins, generated and stored when omitted. |
+| `STRIMI_VAPID_PUBLIC_KEY`, `STRIMI_VAPID_PRIVATE_KEY` | Push signing keys, which you can set together or let Strimi generate and store. |
+| `STRIMI_VAPID_SUBJECT` | A push contact starting with `mailto:` or `https:`, defaulting to the public HTTPS origin or project repository. |
+| `STRIMI_RATE_LIMIT` | Writes per minute per address and route group, defaulting to 240, with a quarter of that limit for TV sign-ins and title removal; `0` disables rate limiting. |
+| `STRIMI_DEMO` | Set to `1` to allow guest sessions in local demos only. |
+| `STRIMI_ACQUIRE_CONFIG`, `STRIMI_ACQUIRE_CONFIG_JSON` | The path to a private JSON file or the JSON itself; set only one. |
+| `STRIMI_TMDB_API_KEY` | The key for the direct catalog and TMDB reviews, with native requests using the direct catalog. |
+| `STRIMI_CATALOG_PREFER_TMDB` | Set to `1` to prefer the direct catalog when Seerr is also configured. |
+| `STRIMI_TMDB_URL`, `STRIMI_PICTURES_URL` | Alternative catalog and artwork addresses for a mirror. |
+| `STRIMI_MDBLIST_API_KEY` | The key for scores weighted 65% Metacritic and 35% Rotten Tomatoes. |
+| `STRIMI_UNWATCHED_REQUEST_LIMIT` | Unstarted requests per friend, from 1 to 1000, defaulting to 5 with no owner limit. |
 
 The [Compose file](deploy/compose.example.yml) sets Caddy's `STRIMI_SITE`, `STRIMI_APP` and `STRIMI_MEDIA` to the public origin, Strimi service and media server respectively. See [server configuration](crates/strimi-server/src/config.rs) for the full rules.
 
@@ -234,9 +249,9 @@ Running it again reapplies names, limits and roles and closes invites used or de
 
 </details>
 
-## Try it locally with synthetic test video
+## Run a local demo
 
-You need Node 22.12 or newer, the Rust toolchain in `rust-toolchain.toml`, FFmpeg, Fontconfig and DejaVu Sans. Run these commands from the repository root.
+You need Node 22.13 or newer, the Rust toolchain in `rust-toolchain.toml`, FFmpeg, Fontconfig, and DejaVu Sans. Run these commands from the repository root.
 
 ```sh
 npm ci
@@ -245,17 +260,17 @@ cargo build --release --locked
 npm run demo
 ```
 
-Open the address it prints. The demo makes short test videos and uses a temporary library. Stop it with Ctrl+C.
+Open the printed address. The demo generates short test videos and uses a temporary library. Stop it with Ctrl+C.
 
-## What is not here yet
+## Current limitations
 
-- A built-in Cast receiver. **Connect a TV** guides you through signing in to a TV app.
-- Alerts for every library addition. Alerts cover titles you asked for.
-- Animated ASS effects, karaoke and vector drawings in the browser renderer. Moving text stays at its starting position.
-- Automatic location lookup for sign-ins. Strimi can display location headers supplied by a trusted proxy. The example strips them.
+- No built-in Cast receiver. **Connect a TV** guides you through signing in to a TV app.
+- Arrival alerts cover titles you follow or request.
+- The browser subtitle renderer does not support animated ASS effects, karaoke, or vector drawings. Moving text stays at its starting position.
+- Sign-in locations are not looked up automatically. Strimi can display location headers supplied by a trusted proxy. The example configuration strips them.
 
 [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Third-party notices](THIRD_PARTY_NOTICES.md)
 
-## Licence
+## License
 
-[MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE), whichever you prefer.
+Dual-licensed under [MIT](LICENSE-MIT) and [Apache 2.0](LICENSE-APACHE).

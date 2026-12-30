@@ -2,7 +2,7 @@
 import { UNLISTED } from '../lib/media-server.mjs'
 import { openPage, openSettings, playTitle, time, tooLow, videoIs } from './walk.mjs'
 
-const FILM = 'Harbour Lights'
+const FILM = 'Harbor Lights'
 
 async function open(run, title = FILM) {
   const { page, origin } = run

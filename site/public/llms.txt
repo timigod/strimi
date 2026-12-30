@@ -1,22 +1,25 @@
 # Strimi
 
-> A self-hosted web app for watching your own films and shows with friends. One Rust program serves the app, the API and the streams. It plays from a media server that speaks the Jellyfin API. Free, under MIT or Apache 2.0.
+> Strimi is a self-hosted streaming app for movies and shows. One Rust binary serves the web app and API, with optional built-in requests, downloads, subtitles, and disk cleanup. It uses a media server that supports the Jellyfin API and is dual-licensed under MIT and Apache 2.0.
 
-- Friends join with an invite that works once, and sign in with a passkey.
-- Everybody keeps their place on every screen, TV apps included.
-- Subtitles are plain in four sizes, or styled the way the file asks.
-- Requests, downloads and disk cleanup are built in and optional. Strimi comes with no sources.
-- Video goes from the media server to the browser after Strimi has approved each request.
-- Strimi does not replace the media server. TVs use an app that connects to the media server.
+- Friends join through one-time invites and sign in with passkeys. Each invite works once. Choose 1, 7, or 30 days in the app. The API accepts any whole number from 1 to 30 days.
+- Remove a friend to end their Strimi sessions immediately. To cut off direct TV access, remove manually linked accounts and TV logins on the media server. If Strimi created the account, direct access can continue until removal finishes.
+- Resume reads progress saved on the media server. TV resume depends on the TV app saving progress back to the media server; the optional playback plugin logs completed movies to the diary rather than moving resume positions.
+- For audio in another language, Strimi turns on English subtitles when available. For English audio, only forced signs appear. If Strimi cannot identify the audio language, subtitles stay off.
+- In playback-only mode, use **Tell me** on missing catalog titles for arrival alerts. **Add to Strimi** requires Seerr or built-in requests. A TMDB key alone enables catalog search.
+- Disk cleanup starts in preview mode. After the grace period, Strimi can remove finished and unwatched movies and seasons. A season counts as finished when everyone who started it has finished it, even if someone else never started. Favorites, pinned titles, and active playback are protected. Pin titles through the private admin API. The app has no Pin button.
+- Caddy checks each browser media request with Strimi before sending content, keeping the internal media server address and API key private. Optional direct TV access uses a separate public TV host protected by media server authentication.
+- TV apps connect directly to the media server. Compatible apps support Quick Connect. For a Samsung TV made before 2021 or an unsupported TV, use a streaming stick.
+- Generating or resetting credentials in Connect changes the media server password immediately, even before TV sign-in.
 
 ## Docs
 
-- [Installation]({{SITE}}/install.md): Docker Compose, Caddy, TVs, requests, disk cleanup, backup and restore
-- [README]({{REPO}}/blob/main/README.md): every setting and how the parts fit together
-- [Caddyfile]({{REPO}}/blob/main/deploy/caddy/Caddyfile): the proxy that asks Strimi before it sends video
+- [Installation]({{SITE}}/install.md): Docker Compose, Caddy, TV connections, requests, disk cleanup, backup, and restore
+- [README]({{REPO}}/blob/main/README.md): configuration reference and architecture
+- [Caddyfile]({{REPO}}/blob/main/deploy/caddy/Caddyfile): HTTPS and authorized media delivery
 
 ## Source
 
 - [Repository]({{REPO}})
-- [Measurements]({{REPO}}/blob/main/bench/baselines/scorecard.json): size, memory and speed, written by the project's own benchmark
+- [Benchmarks]({{REPO}}/blob/main/bench/baselines/scorecard.json): binary size, memory usage, startup, and request handling from the project's benchmark suite
 - Image: {{IMAGE}}:latest

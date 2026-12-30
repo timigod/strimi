@@ -36,7 +36,7 @@ struct Title {
     overview: Option<String>,
 }
 
-/// `Harbour Lights`, or `Night Ferry, S1 E2` for an episode. The last space
+/// `Harbor Lights`, or `Night Ferry, S1 E2` for an episode. The last space
 /// does not break, so the episode stays with its season.
 pub fn title(item: &Item) -> String {
     match (&item.series_name, item.season, item.episode) {

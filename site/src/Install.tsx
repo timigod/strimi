@@ -1,41 +1,7 @@
-import { useState } from 'preact/hooks'
-import { IMAGE, REPO, SITE } from './config.ts'
+import { useEffect, useRef, useState } from 'preact/hooks'
+import { SITE } from './config.ts'
 
 export const PROMPT = `Read ${SITE}/install.md and set up Strimi for me. Ask where my media server is, which address people will use, and whether Strimi should also handle requests and disk cleanup. Then install it, check that it works, and give me my sign-in code.`
-
-const FETCH = `mkdir -p strimi/data && cd strimi
-curl -fsSLO ${REPO}/raw/main/deploy/caddy/Caddyfile
-printf 'MEDIA_KEY=\\nGATE_SECRET=%s\\n' "$(openssl rand -hex 32)" > .env
-chmod 600 .env`
-const COMPOSE = `services:
-  strimi:
-    image: ${IMAGE}:latest
-    user: "1000:1000"
-    environment:
-      STRIMI_PUBLIC_URL: https://watch.example.com
-      STRIMI_MEDIA_UPSTREAM_URL: http://192.168.1.20:8096
-      STRIMI_MEDIA_UPSTREAM_TOKEN: \${MEDIA_KEY:?}
-      STRIMI_GATE_SECRET: \${GATE_SECRET:?}
-      STRIMI_REQUIRE_VIEWER_BINDING: "1"
-    volumes: ["./data:/data"]
-    restart: unless-stopped
-  caddy:
-    image: caddy:2
-    environment:
-      STRIMI_SITE: watch.example.com
-      STRIMI_APP: strimi:8640
-      STRIMI_MEDIA: 192.168.1.20:8096
-      STRIMI_GATE_SECRET: \${GATE_SECRET:?}
-    ports: ["80:80", "443:443"]
-    volumes:
-      - ./Caddyfile:/etc/caddy/Caddyfile:ro
-      - caddy:/data
-    restart: unless-stopped
-volumes:
-  caddy:`
-const OWNER = `docker compose up -d
-docker compose exec strimi /usr/local/bin/strimi-server \\
-  sign-in-code "Your name" --upstream-user YOUR_USER_ID`
 
 async function put(text: string): Promise<void> {
   try {
@@ -66,18 +32,31 @@ function Copy({ text, what, primary = false }: { text: string; what: string; pri
   )
 }
 
-const Command = ({ text, name, exact }: { text: string; name: string; exact?: boolean }) => (
-  <div class="command">
-    <pre tabIndex={exact ? 0 : undefined} role={exact ? 'group' : undefined} aria-label={exact ? name : undefined}><code>{text}</code></pre>
-    <Copy text={text} what="Copy" />
-  </div>
-)
+function Command({ text, name }: { text: string; name: string }) {
+  const pre = useRef<HTMLPreElement>(null)
+  const [more, setMore] = useState(false)
+  const look = (): void => {
+    const element = pre.current
+    if (element) setMore(element.scrollLeft + element.clientWidth < element.scrollWidth - 2)
+  }
+  useEffect(() => {
+    const watcher = new ResizeObserver(look)
+    if (pre.current) watcher.observe(pre.current)
+    return () => watcher.disconnect()
+  }, [])
+  return (
+    <div class="command" data-more={more || undefined}>
+      <pre ref={pre} tabIndex={0} role="group" aria-label={name} onScroll={look}><code>{text}</code></pre>
+      <Copy text={text} what="Copy" />
+    </div>
+  )
+}
 
-const VIEWS = [['self', 'Do it yourself'], ['agent', 'Hand it to an agent']] as const
+const VIEWS = [['agent', 'Use a coding agent'], ['self', 'Manual setup']] as const
 type View = (typeof VIEWS)[number][0]
 
 export function Install() {
-  const [view, setView] = useState<View>('self')
+  const [view, setView] = useState<View>('agent')
   const move = (event: KeyboardEvent): void => {
     if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return
     const next = view === 'agent' ? 'self' : 'agent'
@@ -91,31 +70,32 @@ export function Install() {
           <button key={id} type="button" role="tab" id={`tab-${id}`} aria-controls={`panel-${id}`} aria-selected={view === id} tabIndex={view === id ? 0 : -1} onClick={() => setView(id)}>{name}</button>
         ))}
       </div>
+      <div role="tabpanel" id="panel-agent" aria-labelledby="tab-agent" hidden={view !== 'agent'}>
+        <p>Paste this prompt into a coding agent that has access to your server.</p>
+        <blockquote>{PROMPT}</blockquote>
+        <Copy text={PROMPT} what="Copy prompt" primary />
+        <p class="more">The agent will follow the <a href="/install">full installation guide</a> and ask for any details it needs.</p>
+      </div>
       <div role="tabpanel" id="panel-self" aria-labelledby="tab-self" hidden={view !== 'self'}>
         <ol class="steps">
           <li>
-            <h3>Make a folder</h3>
-            <p>This gets the settings for Caddy, which handles HTTPS and sends the video. Then put an API key from your media server after <code>MEDIA_KEY=</code> in <code>.env</code>.</p>
-            <Command name="Make a folder" text={FETCH} />
+            <h3>Download the config files</h3>
+            <p>Start in a fresh folder. You need Docker Compose, curl, and OpenSSL, with ports 80 and 443 open.</p>
+            <Command name="Download config files" text={__SETUP__.download} />
           </li>
           <li>
-            <h3>Save this as <code>compose.yaml</code></h3>
-            <p>Use your own address in place of <code>watch.example.com</code>, and your media server in place of <code>192.168.1.20:8096</code>.</p>
-            <Command name="compose.yaml" text={COMPOSE} exact />
+            <h3>Create a private settings file</h3>
+            <p>Run this once, then edit <code>.env</code>. Set both addresses and replace <code>REPLACE_ME</code> with a key from <strong>Dashboard</strong>, <strong>API Keys</strong> in Jellyfin.</p>
+            <Command name="Create settings" text={__SETUP__.settings} />
           </li>
           <li>
-            <h3>Start it and sign in</h3>
-            <p>The code works once, for 15 minutes. The first one makes you the owner. <a href="/install.md#find-your-user-id">Find your user ID</a></p>
-            <Command name="Start Strimi" text={OWNER} />
+            <h3>Start Strimi and create the owner account</h3>
+            <p>Replace <code>USER_ID</code> with your Jellyfin user ID. <a href="/install#find-your-user-id">Find your user ID</a></p>
+            <p>Open your public address, choose <strong>Use a code instead</strong>, and enter the code within 15 minutes. Then add a passkey under <strong>You</strong>, <strong>Devices</strong>.</p>
+            <Command name="Start Strimi" text={__SETUP__.owner} />
           </li>
         </ol>
-        <p class="more">Connecting TVs, requests, disk cleanup and backups are in <a href="/install.md">the full steps</a>.</p>
-      </div>
-      <div role="tabpanel" id="panel-agent" aria-labelledby="tab-agent" hidden={view !== 'agent'}>
-        <p>Paste this into the coding agent on your server.</p>
-        <blockquote>{PROMPT}</blockquote>
-        <Copy text={PROMPT} what="Copy prompt" primary />
-        <p class="more">It follows <a href="/install.md">these steps</a>. You can read them first.</p>
+        <p class="more">The <a href="/install">full installation guide</a> covers TV connections, requests, disk cleanup, backups, and restores.</p>
       </div>
     </div>
   )

@@ -79,7 +79,7 @@ fn write_media(db: &Connection) {
         "INSERT INTO diary_entries (id, friend, tmdb_id, title, year, poster, jellyfin_item_id,
            play_session_id, watched_date, rating, liked, review_ciphertext, review_iv, review_tag,
            review_published, remote_entry_id, remote_status, created_at, updated_at)
-         VALUES ('reviewed', ?1, 603, 'Harbour Lights', '1999',
+         VALUES ('reviewed', ?1, 603, 'Harbor Lights', '1999',
            'https://image.tmdb.org/t/p/w342/abc.jpg', 'item', 'play', '2026-12-01', 4.5, 1, ?2, ?3,
            ?4, 1, 'far', 'published', 1764547200123, 1764547200123)",
         params![ada, text, &nonce[..], tag],
@@ -427,7 +427,7 @@ async fn somebody_who_was_here_already_keeps_what_they_have() {
              INSERT INTO sessions (id, token_hash, user_id, user_epoch, created_at, expires_at)
                VALUES ('session', x'01', 'made-here', 0, 5, {});
              INSERT INTO watch_progress (user_id, item_id, title, position_ms, duration_ms,
-               updated_at) VALUES ('made-here', 'item', 'Harbour Lights', 7, 9, 5);
+               updated_at) VALUES ('made-here', 'item', 'Harbor Lights', 7, 9, 5);
              INSERT INTO user_preferences VALUES ('made-here', '{{\"theme\":\"light\"}}', 5);",
             now() + 1000
         ))?;
