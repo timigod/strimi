@@ -1,13 +1,11 @@
-import scorecard from '../../bench/baselines/scorecard.json'
 import { useEffect, useState } from 'preact/hooks'
 import { REPO } from './config.ts'
 import { Install } from './Install.tsx'
-import { Disk } from './scenes/Disk.tsx'
 import { Hero } from './scenes/Hero.tsx'
 import { Icon } from './scenes/parts.tsx'
 import type { IconName } from './scenes/parts.tsx'
 import { Request } from './scenes/Request.tsx'
-import { AddedBy, FiveDevices, QuietLink, Share } from './scenes/Share.tsx'
+import { Share } from './scenes/Share.tsx'
 import { Tv } from './scenes/Tv.tsx'
 import { Watch } from './scenes/Watch.tsx'
 
@@ -36,42 +34,31 @@ function Themes() {
   )
 }
 
-const PLACES = [['#watch', 'Watch'], ['#share', 'Share'], ['#request', 'Request'], ['#tv', 'TV'], ['#install', 'Install']] as const
+const PLACES = [['#watch', 'Watch'], ['#share', 'Share'], ['#request', 'Requests'], ['#tv', 'TV'], ['#install', 'Install']] as const
 
 const WATCHING: [IconName, string, string][] = [
-  ['again', 'Resume watching', 'Pick up from saved progress on your media account. TV resume depends on the app saving progress to your media server.'],
-  ['film', 'Up Next', 'Strimi uses credit markers to time the next episode prompt. It can miss short post-credits scenes.'],
-  ['diary', 'Watch diary', 'Strimi logs finished movies it can match to a TMDB ID. Import and export your diary as a Letterboxd CSV.'],
-  ['lock', 'Browser streams stay private', 'Browsers receive short-lived signed URLs; your internal media address and API key stay on the server. Optional TV sign-in uses its own public host.'],
+  ['again', 'Resume anywhere', 'Pick up where you left off across browser, phone, and TV.'],
+  ['film', 'Built for series', 'Adaptive streaming, preview frames as you scrub, and an Up Next prompt between episodes.'],
+  ['diary', 'Watch diary', 'Keep track of the movies you finish, with Letterboxd CSV import and export.'],
+  ['lock', 'Private streaming', "Short-lived signed links keep your media server's credentials out of the browser."],
 ]
 
 const WAYS: [string, string][] = [
-  ['Built-in requests and downloads', 'Strimi can handle requests, downloads, subtitles, and disk cleanup in one installation. Connect your own sources. Strimi includes none.'],
-  ['Use your existing services', 'Connect your current request and download services. Strimi shows progress, retries, cancellations, and removals in one place.'],
-  ['Playback only', 'Use Tell me on missing catalog titles for arrival alerts. Add to Strimi requires Seerr or built-in requests.'],
+  ['All-in-one', 'Replace separate request, download, subtitle, and cleanup tools with one binary.'],
+  ['Existing services', 'Keep Seerr, Radarr, and Sonarr, and follow every request from Strimi.'],
+  ['Playback only', 'Leave requests off and stream the library you already have.'],
 ]
 
 const TVS: [IconName, string][] = [
-  ['box', 'Apple TV'], ['connect', 'LG TV'], ['connect', 'Samsung TV'], ['stick', 'Chromecast or Google TV'], ['stick', 'Fire TV'],
-  ['box', 'Roku'], ['console', 'Xbox'], ['phone', 'iPhone or iPad'], ['phone', 'Android phone'], ['laptop', 'Computer'],
+  ['box', 'Apple TV'], ['connect', 'LG TV'], ['connect', 'Samsung TV'], ['stick', 'Google TV'], ['stick', 'Fire TV'],
+  ['box', 'Roku'], ['console', 'Xbox'], ['phone', 'iPhone and iPad'], ['phone', 'Android phone'], ['laptop', 'Computer'],
 ]
-
-/** The project's benchmark writes every number shown here. */
-const { measuredOn, server, shellGzipBytes } = scorecard
-const NUMBERS: [string, string][] = [
-  [`${(shellGzipBytes.total / 1024).toFixed(1)} KiB`, 'Signed-out app shell (gzipped, excluding fonts)'],
-  [`${server.binaryMiB} MiB`, 'Single binary (with web app)'],
-  [`${server.idleRssMiB} MiB`, 'Idle memory'],
-  [`${Math.round(server.coldStartMs.median)} ms`, 'Median cold start'],
-  [`${server.revokeToRefusalMs} ms`, 'Access revocation to first refused segment request'],
-]
-const MEASURED = new Date(measuredOn.date).toLocaleDateString('en-US', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' })
 
 export function App() {
   return (
     <>
       <header class="bounds bar">
-        <a href="/" class="wordmark" >Strimi</a>
+        <a href="/" class="wordmark">Strimi</a>
         <nav aria-label="On this page">{PLACES.map(([to, name]) => <a key={to} href={to}>{name}</a>)}</nav>
         <Themes />
         <a class="source" href={REPO}>GitHub</a>
@@ -79,9 +66,9 @@ export function App() {
       <main>
         <section class="opening">
           <div class="bounds intro">
-            <h1>Stream your movies and shows from your own server.</h1>
+            <h1>Your own <span class="whole">streaming service,</span> <span class="whole">for friends and family.</span></h1>
             <div>
-              <p>Strimi runs in front of your existing Jellyfin media server. Watch in a browser or a TV app, and invite friends to your library. Free and open source.</p>
+              <p>Strimi turns your Jellyfin media server into a private cinema for the people you invite, with requests built in. One lightweight open source binary, zero tracking.</p>
               <div class="actions">
                 <a class="button primary" href="#install">Host it yourself</a>
                 <a class="button" href={REPO}>Read the source</a>
@@ -93,10 +80,10 @@ export function App() {
 
         <section id="watch">
           <div class="bounds lead">
-            <h2>Automatic subtitles that match your audio.</h2>
+            <h2>Press play. <span class="whole">The subtitles follow.</span></h2>
             <div>
-              <p>For audio in another language, Strimi turns on English subtitles when available. For English audio, only forced signs appear. If Strimi cannot identify the audio language, subtitles stay off.</p>
-              <p>Styled subtitles preserve their fonts, positioning, and colors.</p>
+              <p>They change with the audio track on their own, so you can leave the settings alone.</p>
+              <p>Styled anime subtitles in ASS and SSA keep their exact fonts, layout, and colors.</p>
             </div>
           </div>
           <Watch />
@@ -107,38 +94,23 @@ export function App() {
 
         <section id="share" class="bounds">
           <div class="lead">
-            <h2>Invite friends with a one-time link.</h2>
+            <h2>Share your library, not a password.</h2>
             <div>
-              <p>Choose 1, 7, or 30 days for the invite. Friends sign in with a passkey using their face, fingerprint, or screen lock.</p>
-              <p>Remove a friend to end their Strimi sessions immediately. To cut off direct TV access, remove manually linked accounts and TV logins on the media server. If Strimi created the account, direct access can continue until removal finishes.</p>
+              <p>Send a friend a link that works once. They sign in with Face ID, Touch ID, or their device lock, with no password or server address to explain.</p>
+              <p>Everyone gets their own Continue Watching and device limit. You can end their Strimi access anytime.</p>
             </div>
           </div>
           <Share />
-          <ul class="tiles">
-            <AddedBy />
-            <QuietLink />
-            <FiveDevices />
-          </ul>
         </section>
 
         <section id="request" class="bounds">
           <div class="split">
             <div class="lead stacked">
-              <h2>Request a title and watch episodes as they arrive.</h2>
-              <p>With requests enabled, search for a movie or show and add it to your library. Start watching each episode as soon as it is ready.</p>
-              <p>With built-in downloads enabled, Strimi prepares the next season after you watch most of the current one.</p>
-              <p>Friends can queue up to five unwatched requests at a time by default.</p>
+              <h2>Request a show. Watch episode one while the rest arrives.</h2>
+              <p>Friends find a movie or show in Strimi, add it, and start watching as soon as the first episode lands.</p>
+              <p>Optional automation fetches missing subtitles and <a href="/install#disk-cleanup">previews disk cleanup</a> when storage runs low. It uses only the sources you connect. Strimi includes none.</p>
             </div>
             <Request />
-          </div>
-          <div class="split turned" id="disk">
-            <div class="lead stacked">
-              <h2>Automatic disk cleanup.</h2>
-              <p>Cleanup starts in preview mode. Above 80% disk usage, Strimi plans deletions to get back to 70% if possible.</p>
-              <p>After the grace period, Strimi can remove finished and unwatched movies and seasons. A season counts as finished when everyone who started it has finished it, even if someone else never started. Favorites, pinned titles, and active playback are protected.</p>
-              <p>Try pinning a title in the demo. In Strimi, <a href="/install#pin-a-title">pin titles through the private admin API</a>.</p>
-            </div>
-            <Disk />
           </div>
           <ul class="facts three">
             {WAYS.map(([name, text]) => <li key={name}><h3>{name}</h3><p>{text}</p></li>)}
@@ -147,14 +119,14 @@ export function App() {
 
         <section id="tv" class="bounds">
           <div class="lead">
-            <h2>Connect a TV.</h2>
+            <h2>Put it on the big screen.</h2>
             <div>
-              <p>Strimi helps you choose an app. Compatible apps show a six-digit Quick Connect code. Enter it in Strimi. Apps like Infuse use a username and password instead.</p>
-              <p>For Samsung TVs made before 2021 or TVs without a compatible app, use a streaming stick.</p>
+              <p>Friends pick their TV or phone, and Strimi walks them through setup one step at a time.</p>
+              <p>Pair a compatible app with a six-digit Quick Connect code, or connect Infuse.</p>
             </div>
           </div>
           <Tv />
-          <ul class="sets" aria-label="Step-by-step TV guides">
+          <ul class="sets" aria-label="Step-by-step setup guides">
             {TVS.map(([icon, name]) => <li key={name}><Icon name={icon} />{name}</li>)}
           </ul>
         </section>
@@ -163,15 +135,10 @@ export function App() {
           <div class="lead">
             <h2>Run Strimi on your own server.</h2>
             <div>
-              <p>You need Docker Compose, curl, OpenSSL, a running Jellyfin server, and a domain pointing to your host. Open ports 80 and 443 for Caddy.</p>
+              <p>You need a Linux machine with Docker, a Jellyfin media server, and a domain name.</p>
             </div>
           </div>
           <Install />
-          <div class="receipt" id="measured">
-            <h3>Benchmarks</h3>
-            <dl>{NUMBERS.map(([number, text]) => <div key={text}><dt>{number}</dt><dd>{text}</dd></div>)}</dl>
-            <p>Benchmarked on {MEASURED} on a Linux server with {measuredOn.threads} threads. <a href={`${REPO}/blob/main/bench/baselines/scorecard.json`}>See the full scorecard</a></p>
-          </div>
         </section>
       </main>
       <footer>
@@ -179,13 +146,13 @@ export function App() {
           <p class="wordmark">Strimi</p>
           <nav aria-label="Strimi elsewhere">
             <a href="/install">Installation guide</a>
-            <a href={REPO}>Source code</a>
-            <a href={`${REPO}/issues`}>Report a problem</a>
-            <a href="/licenses.txt">Licenses</a>
+            <a href={REPO}>GitHub</a>
+            <a href={`${REPO}/blob/main/bench/baselines/scorecard.json`}>Benchmarks</a>
+            <a href={`${REPO}/blob/main/SECURITY.md`}>Security</a>
           </nav>
           <div class="legal">
-            <p>Dual-licensed under MIT and Apache 2.0.</p>
-            <p>Sample titles shown for demonstration. Zero <span class="whole">third-party</span> scripts or tracking.</p>
+            <p><a href="/licenses.txt">MIT and Apache 2.0</a></p>
+            <p>Sample titles shown for demonstration. Zero tracking.</p>
           </div>
         </div>
       </footer>

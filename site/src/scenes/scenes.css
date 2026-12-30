@@ -80,7 +80,6 @@
 .scrub::-webkit-slider-thumb { appearance: none; width: 14px; height: 14px; border-radius: 50%; background: #f2a65a; }
 .scrub::-moz-range-thumb { width: 14px; height: 14px; border: 0; border-radius: 50%; background: #f2a65a; }
 @media (hover: hover) { .hero[data-playing] .big-play { opacity: 0; } .player:hover .big-play, .big-play:focus-visible { opacity: 1 !important; } .big-play:hover { background: rgb(0 0 0 / 0.66); } }
-.hero figcaption { position: relative; width: min(var(--wide), 100% - 2 * var(--gutter)); margin: 24px auto 0; color: var(--dim); font-size: 1rem; text-wrap: balance; }
 .strip { display: none; }
 @media (max-width: 899px) {
   /* A phone is one of the three screens already. It gets the player, and under it the row that follows along. */
@@ -112,7 +111,6 @@
   .strip b { margin-top: 9px; font-size: 0.8125rem; font-weight: 700; }
   .strip small { margin-top: 2px; color: var(--dim); font-size: 0.75rem; }
   .strip small span { display: none; }
-  .hero figcaption { margin-top: 16px; font-size: 0.9375rem; }
 }
 
 /* Sound and subtitles. */
@@ -213,43 +211,6 @@
   .entry p { max-width: 24em; font-size: 1.5em; }
 }
 
-.tiles { display: grid; gap: 40px 32px; margin-top: 40px; }
-.tile { display: grid; grid-template-rows: auto auto; align-content: start; gap: 6px; }
-.tile > h3 { margin-top: 14px; }
-.tile > p { color: var(--dim); font-size: 1rem; line-height: 1.45; text-wrap: pretty; }
-.tile-art { display: grid; align-content: center; height: 264px; padding: 24px; overflow: hidden; border-radius: 24px; background: var(--surface); box-shadow: inset 0 0 0 1px var(--line); }
-.added { grid-template-columns: 116px minmax(0, 1fr); align-items: center; gap: 20px; height: 204px; }
-.added .poster { border-radius: 10px; }
-.added b, .added small { display: block; line-height: 1.3; }
-.added b { font-size: 1.1875rem; font-weight: 750; }
-.added small { margin-top: 4px; font-size: 0.9375rem; }
-.added .ready { color: var(--accent); font-weight: 650; }
-.added .by { color: var(--dim); opacity: 0; transition: opacity 0.3s; }
-.added .by[data-on] { opacity: 1; }
-.tile .choice { margin-top: 4px; }
-.chat { gap: 10px; justify-items: end; }
-.chat > * { border-radius: 20px; }
-.chat p { padding: 9px 16px; background: var(--surface-2); }
-.chat > div { display: grid; grid-template-columns: 82px minmax(0, 1fr); overflow: hidden; width: min(100%, 340px); background: var(--surface-2); }
-.chat span:not(.poster) { display: grid; align-content: center; gap: 4px; padding: 12px 14px; }
-.chat b { font-size: 0.9375rem; line-height: 1.25; }
-.chat small { color: var(--dim); font-size: 0.8125rem; line-height: 1.35; }
-.chat .address { overflow: hidden; color: var(--accent); text-overflow: ellipsis; white-space: nowrap; }
-.devices { gap: 0; padding-block: 12px; }
-.devices li { display: grid; grid-template-columns: 24px 1fr 8px; align-items: center; gap: 14px; height: 47px; font-weight: 650; }
-.devices li + li { border-top: 1px solid var(--line); }
-.devices .icon { width: 24px; height: 24px; color: var(--dim); }
-.devices i { width: 8px; height: 8px; border-radius: 50%; background: var(--good); }
-@media (max-width: 899px) {
-  .tiles { gap: 36px; margin-top: 36px; }
-  .tile-art { height: auto; padding: 18px; border-radius: 20px; }
-  .added { grid-template-columns: 92px minmax(0, 1fr); }
-  .devices { padding-block: 6px; }
-  .devices li { height: 44px; }
-}
-@media (max-width: 359px) { .chat > div { grid-template-columns: 64px minmax(0, 1fr); } .chat span:not(.poster) { padding: 10px; } }
-@media (min-width: 900px) { .tiles { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
-
 /* A show on its way. */
 .request { position: relative; overflow: hidden; border-radius: 28px; background: #0c0b0e; box-shadow: 0 0 0 1px var(--line); }
 .request-head { position: relative; display: grid; grid-template-columns: 118px minmax(0, 1fr); align-items: end; gap: 20px; padding: clamp(110px, 16vw, 190px) clamp(18px, 3vw, 32px) 22px; }
@@ -293,53 +254,6 @@
 @media (max-width: 359px) {
   .request-head { grid-template-columns: 84px minmax(0, 1fr); gap: 14px; }
   .request-head .button { padding: 0 14px; }
-}
-
-/* The disk, and what goes. */
-.disk { padding: clamp(18px, 3vw, 32px); border-radius: 28px; background: var(--surface); box-shadow: inset 0 0 0 1px var(--line); }
-.gauge p { font-weight: 600; }
-.gauge b { margin-right: 6px; font-size: clamp(2.5rem, 4vw, 3.25rem); font-weight: 800; font-stretch: 112%; font-variant-numeric: tabular-nums; letter-spacing: -0.05em; line-height: 1; }
-.bar[aria-hidden] { position: relative; display: block; height: 14px; min-height: 0; margin: 14px 0 30px; border-radius: 7px; background: var(--surface-2); }
-.gauge i { position: absolute; inset: 0 auto 0 0; width: calc(var(--done) * 100%); border-radius: inherit; background: var(--dim); transition: width 0.9s var(--ease), background 0.4s; }
-.gauge i[data-over] { background: var(--accent); }
-.gauge span { position: absolute; left: calc(var(--at) * 100%); top: -4px; height: 22px; padding-top: 24px; border-left: 2px solid var(--text); font-size: 0.8125rem; font-weight: 650; line-height: 1; text-indent: -8px; }
-.shelf { display: grid; }
-.shelf li { display: grid; grid-template-columns: 36px minmax(0, 1fr) auto 44px; align-items: center; gap: 14px; min-height: 66px; border-top: 1px solid var(--line); }
-.shelf .poster { border-radius: 5px; transition: opacity 0.4s, scale 0.4s; }
-.shelf b, .shelf small { display: block; line-height: 1.3; }
-.shelf b { font-weight: 700; }
-.shelf small { color: var(--dim); font-size: 0.875rem; }
-.shelf em { color: var(--dim); font-size: 0.9375rem; font-style: normal; font-variant-numeric: tabular-nums; white-space: nowrap; }
-.shelf [data-gone] .poster { opacity: 0.4; filter: grayscale(1); scale: 0.86; }
-.shelf [data-gone] :is(b, em) { color: var(--dim); }
-.shelf [data-gone] b { text-decoration: line-through; text-decoration-color: color-mix(in srgb, var(--danger) 65%, transparent); text-decoration-thickness: 1.5px; }
-.shelf [data-gone] small { color: var(--danger); font-weight: 600; }
-.safe, .pin { display: grid; place-items: center; width: 44px; height: 44px; }
-.safe { color: var(--good); }
-.pin { border-radius: 50%; color: var(--dim); }
-.pin[aria-pressed='true'] { background: var(--accent); color: var(--on-accent); }
-.pin .icon, .safe .icon { width: 22px; height: 22px; }
-@media (hover: hover) { .pin[aria-pressed='false']:hover { background: var(--surface-2); color: var(--text); } }
-.disk-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 18px; padding-top: 20px; border-top: 1px solid var(--line); }
-.disk-foot .button { min-width: 152px; }
-.disk-foot p { flex: 1 1 200px; font-size: 0.9375rem; font-weight: 600; line-height: 1.35; }
-
-@media (max-width: 899px) {
-  .disk { padding: 16px; border-radius: 20px; }
-  .bar[aria-hidden] { margin-bottom: 32px; padding: 0; }
-  .disk-foot { gap: 12px; padding-top: 16px; }
-  .disk-foot .button { width: 100%; }
-  .disk-foot p { flex-basis: 100%; text-wrap: balance; }
-}
-@media (max-width: 599px) {
-  /* The reason takes the whole width under the title and the size, so it stays on one line. */
-  .shelf li { grid-template-columns: 38px minmax(0, 1fr) auto 44px; gap: 0 12px; min-height: 72px; padding: 7px 0; }
-  .shelf li > :is(.poster, .safe, .pin) { grid-row: 1 / 3; }
-  .shelf li > :is(.safe, .pin) { grid-column: 4; }
-  .shelf li > span:not(.poster, .safe) { display: contents; }
-  .shelf b { grid-area: 1 / 2; align-self: end; font-size: 1rem; }
-  .shelf em { grid-area: 1 / 3; align-self: end; line-height: 1.38; }
-  .shelf small { grid-area: 2 / 2 / 3 / 4; align-self: start; }
 }
 
 /* The TV. */

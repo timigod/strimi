@@ -52,11 +52,11 @@ function Command({ text, name }: { text: string; name: string }) {
   )
 }
 
-const VIEWS = [['self', 'Manual setup'], ['agent', 'Use a coding agent']] as const
+const VIEWS = [['agent', 'Use a coding agent'], ['self', 'Manual setup']] as const
 type View = (typeof VIEWS)[number][0]
 
 export function Install() {
-  const [view, setView] = useState<View>('self')
+  const [view, setView] = useState<View>('agent')
   const move = (event: KeyboardEvent): void => {
     if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return
     const next = view === 'agent' ? 'self' : 'agent'
@@ -70,32 +70,32 @@ export function Install() {
           <button key={id} type="button" role="tab" id={`tab-${id}`} aria-controls={`panel-${id}`} aria-selected={view === id} tabIndex={view === id ? 0 : -1} onClick={() => setView(id)}>{name}</button>
         ))}
       </div>
-      <div role="tabpanel" id="panel-self" aria-labelledby="tab-self" hidden={view !== 'self'}>
-        <ol class="steps">
-          <li>
-            <h3>Download the config files</h3>
-            <p>Start in a fresh folder. Save <code>compose.yaml</code> beside <code>caddy/Caddyfile</code>. Docker creates the private <code>strimi-data</code> volume at <code>/data</code> for the image user <code>65532:65532</code>.</p>
-            <Command name="Download config files" text={__SETUP__.download} />
-          </li>
-          <li>
-            <h3>Create a private settings file</h3>
-            <p>Run this once, then edit <code>.env</code>. Set both URLs and replace <code>REPLACE_ME</code> with a Jellyfin server key from <strong>Dashboard</strong>, then <strong>API Keys</strong>. Keep the generated gate secret private.</p>
-            <Command name="Create settings" text={__SETUP__.settings} />
-          </li>
-          <li>
-            <h3>Start Strimi and create the owner account</h3>
-            <p>Replace <code>USER_ID</code> with your Jellyfin user ID. <a href="/install#find-your-user-id">Find your user ID</a></p>
-            <p>Open your public address, choose <strong>Use a code instead</strong>, and enter the code. It works once and expires after 15 minutes. The first code creates the owner account. Add a passkey under <strong>You</strong>, then <strong>Devices</strong>.</p>
-            <Command name="Start Strimi" text={__SETUP__.owner} />
-          </li>
-        </ol>
-        <p class="more">The <a href="/install">full installation guide</a> covers TV connections, requests, disk cleanup, backups, and restores.</p>
-      </div>
       <div role="tabpanel" id="panel-agent" aria-labelledby="tab-agent" hidden={view !== 'agent'}>
         <p>Paste this prompt into a coding agent that has access to your server.</p>
         <blockquote>{PROMPT}</blockquote>
         <Copy text={PROMPT} what="Copy prompt" primary />
         <p class="more">The agent will follow the <a href="/install">full installation guide</a> and ask for any details it needs.</p>
+      </div>
+      <div role="tabpanel" id="panel-self" aria-labelledby="tab-self" hidden={view !== 'self'}>
+        <ol class="steps">
+          <li>
+            <h3>Download the config files</h3>
+            <p>Start in a fresh folder. You need Docker Compose, curl, and OpenSSL, with ports 80 and 443 open.</p>
+            <Command name="Download config files" text={__SETUP__.download} />
+          </li>
+          <li>
+            <h3>Create a private settings file</h3>
+            <p>Run this once, then edit <code>.env</code>. Set both addresses and replace <code>REPLACE_ME</code> with a key from <strong>Dashboard</strong>, <strong>API Keys</strong> in Jellyfin.</p>
+            <Command name="Create settings" text={__SETUP__.settings} />
+          </li>
+          <li>
+            <h3>Start Strimi and create the owner account</h3>
+            <p>Replace <code>USER_ID</code> with your Jellyfin user ID. <a href="/install#find-your-user-id">Find your user ID</a></p>
+            <p>Open your public address, choose <strong>Use a code instead</strong>, and enter the code within 15 minutes. Then add a passkey under <strong>You</strong>, <strong>Devices</strong>.</p>
+            <Command name="Start Strimi" text={__SETUP__.owner} />
+          </li>
+        </ol>
+        <p class="more">The <a href="/install">full installation guide</a> covers TV connections, requests, disk cleanup, backups, and restores.</p>
       </div>
     </div>
   )

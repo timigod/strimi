@@ -62,16 +62,29 @@ check(commands.settings.includes('install -m 600 /dev/null .env && cat > .env'),
 check(!markdown.includes('./data:/data') && markdown.includes('strimi-data:/data'), 'setup must keep the image-owned volume')
 for (const paragraph of ['After the grace period,', 'Remove a friend to end']) {
   const warning = markdown.split('\n').find((line) => line.startsWith(paragraph))
-  for (const [where, source] of Object.entries({ readme, html, guide: read('dist/install/index.html'), summary: read('dist/llms.txt') }))
+  for (const [where, source] of Object.entries({ readme, guide: read('dist/install/index.html'), summary: read('dist/llms.txt') }))
     check(warning && source.includes(warning), `${where} differs from the guide on "${paragraph}"`)
 }
 for (const part of ['<link rel="canonical"', 'type="text/markdown" href="/install.md"', 'property="og:image"', 'name="twitter:card" content="summary_large_image"', '<h1>'])
   check(html.includes(part), `index.html has no ${part}`)
 
+// The home page sells. The fine print is in the guide, and stays there.
+const HOME = html.replace(/<(script|style)[^>]*>.*?<\/\1>/gs, ' ').replace(/<[^>]+>/g, ' ')
+for (const caveat of ['before 2021', '2021 or later', 'TMDB ID', 'post-credits', 'five-slot', 'device slot', 'admin API', 'KiB', 'manually linked', 'Tell me', 'cannot identify'])
+  check(!HOME.includes(caveat), `The home page has fine print: "${caveat}"`)
+for (const [caveat, where] of Object.entries({ 'made before 2021': markdown, 'five counted device slots': markdown, 'private admin API': markdown, 'cannot identify the audio language': markdown, 'short post-credits scenes': readme, 'TMDB ID': readme }))
+  check(where.includes(caveat), `The guide or README lost "${caveat}"`)
+const anchors = [...read('dist/install/index.html').matchAll(/id="([^"]+)"/g)].map(([, id]) => id)
+for (const [, id] of html.matchAll(/href="\/install#([^"]+)"/g)) check(anchors.includes(id), `/install has no #${id}`)
+const bare = (text) => text?.replace(/<\/?span[^>]*>/g, '')
+const headline = bare(/<h1>(.+?)<\/h1>/.exec(html)?.[1])?.replace(/\.$/, '')
+for (const [where, text] of Object.entries({ title: /<title>[^<]+/.exec(html)?.[0], 'og.mjs': bare(read('scripts/og.mjs')), readme }))
+  check(headline && text?.includes(headline), `${where} has another headline`)
+
 // What people see.
 const site = await serve(dist)
 const VIEWS = { desktop: { width: 1440, height: 900 }, 'mobile-320': { width: 320, height: 568 }, 'mobile-390': { width: 390, height: 844 }, 'mobile-430': { width: 430, height: 932 } }
-const SCENES = ['hero', 'watch', 'share', 'request', 'disk', 'tv']
+const SCENES = ['hero', 'watch', 'share', 'request', 'tv']
 
 /** Text that is too faint for its background, on plain surfaces. Words on a picture are looked at by eye. */
 const faint = () => {
@@ -163,10 +176,13 @@ async function visit(browser, engine, view, theme) {
     const wide = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)
     say(wide <= 0, `${wide} px too wide`)
     say((await page.locator('[data-scene]').count()) === SCENES.length, 'a scene is missing')
-    const small = await page.evaluate(() => [...document.querySelectorAll('button, input, .bar a, .button, footer nav a')]
-      .filter((element) => element.checkVisibility()).map((element) => [element.getBoundingClientRect(), element.textContent || element.getAttribute('aria-label')])
-      .filter(([box]) => box.height < 43.9 || box.width < 43.9).map(([box, name]) => `${name} ${Math.round(box.width)}x${Math.round(box.height)}`))
-    say(!small.length, `too small to tap: ${small.join(', ')}`)
+    const taps = async (when) => {
+      const small = await page.evaluate(() => [...document.querySelectorAll('button, input, .bar a, .button, footer nav a')]
+        .filter((element) => element.checkVisibility()).map((element) => [element.getBoundingClientRect(), element.textContent || element.getAttribute('aria-label')])
+        .filter(([box]) => box.height < 43.9 || box.width < 43.9).map(([box, name]) => `${name} ${Math.round(box.width)}x${Math.round(box.height)}`))
+      say(!small.length, `${when}, too small to tap: ${small.join(', ')}`)
+    }
+    await taps('at first')
     const clear = async (when) => {
       const dim = await page.evaluate(faint)
       say(!dim.length, `${when}, too faint: ${dim.join(', ')}`)
@@ -187,13 +203,12 @@ async function visit(browser, engine, view, theme) {
     if (phone) {
       const high = await page.locator('header').evaluate((element) => element.getBoundingClientRect().height)
       say(high <= 60, `the header is ${high} px high`)
-      const under = await page.locator('.command').evaluateAll((all) => all.filter((one) => one.checkVisibility() && one.querySelector('pre').getBoundingClientRect().bottom > one.querySelector('button').getBoundingClientRect().top + 0.5).length)
-      say(!under, 'a Copy button lies on the code')
     }
 
     await shot('top')
+    await page.screenshot({ path: join(shots, `${view}-${theme}-${engine}-page.png`), fullPage: true })
     await shot('hero', page.locator('[data-scene="hero"]'))
-    for (const part of ['watch', 'share', 'request', 'disk', 'tv', 'install', 'measured']) await shot(part, page.locator(`#${part}`))
+    for (const part of ['watch', 'share', 'request', 'tv', 'install']) await shot(part, page.locator(`#${part}`))
 
     const scene = (name) => page.locator(`[data-scene="${name}"]`)
     const press = (name, label) => scene(name).getByRole('button', { name: label, exact: true }).click()
@@ -265,28 +280,16 @@ async function visit(browser, engine, view, theme) {
     await press('share', 'Join with a passkey')
     await step('share', 'in')
     await turn('Your screen', 'share-you-in')
-    await page.getByRole('button', { name: 'Friend view' }).click()
-    say((await page.getByText('Added by Kemi').getAttribute('aria-hidden')) === 'true', 'friends see who asked')
+    await clear('joined again')
 
     await press('request', 'Replay')
     await sees('request', 'Downloading')
     await clear('downloading')
     await shot('request-downloading', scene('request'))
-    await press('disk', 'Reset')
-    await shot('disk-full', scene('disk'))
-    const row = (name) => scene('disk').locator('li').filter({ hasText: name })
-    say((await row('Copper Weather').innerText()).includes('Unwatched after 1 month'), 'missing unwatched example')
-    await press('disk', 'Pin Copper Weather')
-    await press('disk', 'Clean up')
-    say((await row('Copper Weather').innerText()).includes('Pinned by you'), 'cleanup removed a pinned title')
-    await press('disk', 'Pin Copper Weather')
-    await press('disk', 'Clean up')
-    await scene('disk').getByRole('button', { name: 'Reset' }).waitFor()
+    await sees('request', 'S1 E1 ready')
+    say((await scene('request').locator('.episodes [data-ready]').count()) < 5, 'every episode arrives at once')
+    await sees('request', 'Start watching')
 
-    for (const name of ['Night Ferry', 'Copper Weather']) say(await row(name).getAttribute('data-gone'), `cleanup missed ${name}`)
-    for (const name of ['Harbor Lights', 'Winter Frequency', 'Paper Satellites']) say(!await row(name).getAttribute('data-gone'), `cleanup removed ${name}`)
-
-    await sees('tv', 'use a streaming stick')
     await press('tv', 'Connect this TV')
     await step('tv', 'on')
     await clear('TV connected')
@@ -295,6 +298,7 @@ async function visit(browser, engine, view, theme) {
     await clear('TV store')
     await shot('tv-store', scene('tv'))
     await press('tv', 'No, it is not listed')
+    await sees('tv', 'Use a streaming stick')
     await clear('TV platform')
     await shot('tv-which', scene('tv'))
     await press('tv', 'Roku')
@@ -308,14 +312,20 @@ async function visit(browser, engine, view, theme) {
     await press('tv', 'Back')
     await step('tv', 'store')
 
-    await page.getByRole('tab', { name: 'Use a coding agent' }).click()
-    say(await page.locator('blockquote').isVisible(), 'the prompt does not show')
+    const tabs = page.getByRole('tab')
+    say((await tabs.allTextContents()).join() === 'Use a coding agent,Manual setup' && (await tabs.first().getAttribute('aria-selected')) === 'true', 'the coding agent is not the first choice')
+    say(await page.locator('blockquote').isVisible() && !await page.locator('.steps').isVisible(), 'the prompt does not show first')
     await shot('install-agent', page.locator('.install'))
     await page.getByRole('button', { name: 'Copy prompt' }).click()
     await page.locator('#panel-agent [data-on]', { hasText: 'Copied' }).waitFor()
     say((await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)) <= 0, 'too wide after everything was pressed')
 
     await page.getByRole('tab', { name: 'Manual setup' }).click()
+    await clear('manual setup')
+    await taps('manual setup')
+    const under = await page.locator('.command').evaluateAll((all) => all.filter((one) => one.checkVisibility() && one.querySelector('pre').getBoundingClientRect().bottom > one.querySelector('button').getBoundingClientRect().top + 0.5).length)
+    say(!under, 'a Copy button lies on the code')
+    await shot('install-manual', page.locator('.install'))
     const setup = await page.locator('.steps pre code').allTextContents()
     say((await page.locator('a[href="/install"]').count()) === 3, 'missing HTML installation links')
     await page.getByRole('link', { name: 'Find your user ID' }).click()

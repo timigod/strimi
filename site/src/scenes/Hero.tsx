@@ -71,7 +71,7 @@ export function Hero() {
   })
 
   return (
-    <figure class="hero" data-scene="hero" data-playing={playing || undefined}>
+    <div class="hero" data-scene="hero" data-playing={playing || undefined}>
       <div class="hero-light" aria-hidden="true">
         {TITLES.map((one, index) => <img key={one.title} src={WIDE[one.title]} alt="" data-on={index === on || undefined} />)}
       </div>
@@ -112,7 +112,6 @@ export function Hero() {
           <TabBar />
         </Phone>
       </div>
-      <figcaption>Pick up where you left off across browser, phone, and TV apps that save progress to your media server.</figcaption>
-    </figure>
+    </div>
   )
 }

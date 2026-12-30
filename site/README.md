@@ -25,7 +25,6 @@ pictures of every scene in `out/screenshots`. Look at them after changing anythi
 | `public/og.png` | The picture for shared links. `npm run og` draws it |
 | `scripts/build.mjs` | Makes `dist/` |
 
-The numbers under Install come from `bench/baselines/scorecard.json` when the page is built.
 `scripts/guide.mjs` renders `public/install.md` and supplies its setup commands to `src/Install.tsx`.
 
 ## Put it online

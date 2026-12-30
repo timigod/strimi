@@ -19,7 +19,7 @@ type Step = 'store' | 'which' | 'code' | 'on'
 
 export function Tv() {
   const [step, setStep] = useState<Step>('code')
-  const [kind, setKind] = useState<Kind>('samsung')
+  const [kind, setKind] = useState<Kind>('lg')
   const story = useStory([[2600, () => setStep('which')], [2600, () => setStep('code')]], () => setStep('store'))
   const set = SETS[kind]
   const pick = (next: Kind): void => {
@@ -71,7 +71,6 @@ export function Tv() {
             <button class="back" type="button" onClick={() => setStep(kind === 'google' ? 'store' : 'which')}>Back</button>
             <p class="step">{set.name}</p>
             <h3>Install {set.app}</h3>
-            {kind === 'samsung' && <p>For Samsung TVs from 2021 or later. On older TVs, use a streaming stick.</p>}
             <ol>
               <li>Install it from the {set.store}.</li>
               <li>Enter the server address shown in Strimi.</li>

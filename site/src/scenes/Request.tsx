@@ -2,13 +2,13 @@ import { useEffect, useState } from 'preact/hooks'
 import { WIDE } from './titles.ts'
 import { Icon, Picture, Poster, useStory } from './parts.tsx'
 
-/** Download timing in tenths of a second. The third episode stays incomplete. */
+/** Download timing in tenths of a second. They arrive in order, and the last three are still on their way at the end. */
 const EPISODES = [
   { name: 'Static', from: 6, to: 22 },
   { name: 'Whiteout', from: 14, to: 42 },
-  { name: 'The Long Wave', from: 24, to: 160 },
-  { name: 'Call Sign', from: 26, to: 58 },
-  { name: 'Thaw', from: 34, to: 70 },
+  { name: 'The Long Wave', from: 24, to: 96 },
+  { name: 'Call Sign', from: 34, to: 150 },
+  { name: 'Thaw', from: 44, to: 260 },
 ]
 const LAST = 72
 
@@ -64,8 +64,8 @@ export function Request() {
         })}
       </ol>
       <div class="request-foot">
-        <Icon name={asked && !running ? 'lock' : 'film'} />
-        <p role="status">{!asked ? 'This title is not in your library yet.' : running ? (ready ? `${ready} ${ready === 1 ? 'episode is' : 'episodes are'} ready. Start watching while the rest download.` : 'Searching...') : 'Episode 3 is still downloading. Strimi keeps episodes in order and will not skip ahead to episode 4.'}</p>
+        <Icon name="film" />
+        <p role="status">{!asked ? 'Not in your library yet.' : ready ? 'Start watching. The rest is on its way.' : 'Finding the first episode.'}</p>
         {/* It keeps its room while the episodes arrive, so the card never changes size. */}
         <button class="replay" type="button" data-on={(asked && !running) || undefined} onClick={start}><Icon name="again" /><span>Replay</span></button>
       </div>
