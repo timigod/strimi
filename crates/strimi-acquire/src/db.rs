@@ -79,6 +79,12 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
         ("acquire_transfers", "bulk", "INTEGER NOT NULL DEFAULT 1"),
         ("acquire_transfers", "cleanup", "INTEGER NOT NULL DEFAULT 0"),
         ("acquire_transfers", "budget", "INTEGER NOT NULL DEFAULT 0"),
+        (
+            "acquire_titles",
+            "upgrade_pending",
+            "INTEGER NOT NULL DEFAULT 0",
+        ),
+        ("acquire_transfers", "upgrade", "INTEGER NOT NULL DEFAULT 0"),
     ] {
         if !tx.column_exists(None, table, column)? {
             tx.execute_batch(&format!(
@@ -87,6 +93,20 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
         }
     }
     tx.execute_batch("
+        CREATE TRIGGER IF NOT EXISTS acquire_stop_upgrade AFTER UPDATE OF status ON acquire_titles
+        WHEN NEW.media_type='movie' AND OLD.upgrade_pending=1 AND
+             (NEW.status IN ('removed','evicted','cancelled') OR (OLD.status='ready' AND NEW.status='pending'))
+        BEGIN
+            UPDATE acquire_titles SET upgrade_pending=0 WHERE media_type='movie' AND tmdb_id=NEW.tmdb_id;
+            UPDATE acquire_transfers SET status='stopping',updated_at=NEW.updated_at
+            WHERE media_type='movie' AND tmdb_id=NEW.tmdb_id AND upgrade=1
+            AND status IN ('queued','downloading','extracting','submitting','reconciling','verifying','holding','stalled','mismatch');
+        END;
+        CREATE TRIGGER IF NOT EXISTS acquire_clear_upgrade AFTER UPDATE OF upgrade_pending ON acquire_titles
+        WHEN NEW.media_type='movie' AND NEW.upgrade_pending=0
+        BEGIN
+            DELETE FROM acquire_meta WHERE key IN ('upgrade_until:'||NEW.tmdb_id,'upgrade_miss:'||NEW.tmdb_id,'upgrade_source:'||NEW.tmdb_id);
+        END;
         CREATE INDEX IF NOT EXISTS acquire_due_title ON acquire_titles(next_check_at,tmdb_id)
             WHERE status IN ('pending','ready','scheduled');
         CREATE INDEX IF NOT EXISTS acquire_due_season ON acquire_seasons(next_check_at,tmdb_id,season_number)
@@ -126,4 +146,24 @@ pub(crate) fn get(db: &Connection, key: &str) -> Result<Option<String>> {
             r.get(0)
         })
         .optional()?)
+}
+
+#[test]
+fn an_existing_database_gains_idle_upgrade_flags_only_once() {
+    let db = Connection::open_in_memory().unwrap();
+    init_schema(&db).unwrap();
+    db.execute_batch("
+        DROP TRIGGER acquire_stop_upgrade;
+        DROP TRIGGER acquire_clear_upgrade;
+        ALTER TABLE acquire_titles DROP COLUMN upgrade_pending;
+        ALTER TABLE acquire_transfers DROP COLUMN upgrade;
+        INSERT INTO acquire_titles(media_type,tmdb_id,title,quality_profile,status,requested_by,created_at,updated_at)
+        VALUES('movie',10,'River','4k-or-1080p','ready','viewer',1,1);
+        INSERT INTO acquire_transfers(media_type,tmdb_id,season_number,release_guid,release_title,feed_id,backend,remote_id,status,created_at,updated_at,episodes)
+        VALUES('movie',10,0,'film','River','a','sabnzbd','one','completed',1,1,'[]');
+    ").unwrap();
+    init_schema(&db).unwrap();
+    init_schema(&db).unwrap();
+    assert!(db.query_row("SELECT NOT upgrade_pending AND NOT upgrade AND t.status='ready' AND j.status='completed'
+        FROM acquire_titles t JOIN acquire_transfers j USING(media_type,tmdb_id)",[], |r|r.get::<_,bool>(0)).unwrap());
 }

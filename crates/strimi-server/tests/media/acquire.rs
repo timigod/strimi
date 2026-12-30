@@ -695,3 +695,176 @@ async fn legacy_folders_join_retention_while_refusing_symlinks() {
     symlink(&outside, &movie_path).unwrap();
     assert_eq!(owner.ok(PLAN).await["complete"], false);
 }
+
+#[tokio::test]
+async fn silent_upgrade_waits_for_both_playback_authorities() {
+    movie_upgrade(false).await
+}
+
+#[tokio::test]
+async fn owner_can_remove_a_movie_while_an_upgrade_is_held() {
+    movie_upgrade(true).await
+}
+
+async fn movie_upgrade(remove: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let url = base.clone();
+    let storage = root.join("done");
+    for (id, quality, bytes) in [
+        ("first", "1080p", VIDEO),
+        (
+            "upgrade",
+            "2160p",
+            include_bytes!("../../../strimi-acquire/tests/data/dual.mkv").as_slice(),
+        ),
+    ] {
+        fs::create_dir_all(storage.join(id)).unwrap();
+        fs::write(
+            storage.join(id).join(format!("Harbour.2020.{quality}.mkv")),
+            bytes,
+        )
+        .unwrap();
+    }
+    let service=Router::new().fallback(move |uri:Uri|{
+        let base=url.clone();
+        let storage=storage.clone();
+        async move {
+            let q:HashMap<_,_>=url::form_urlencoded::parse(uri.query().unwrap_or("").as_bytes()).into_owned().collect();
+            if uri.path()=="/feed" {
+                return format!("<rss><channel>
+                    <item><title>Harbour.2020.1080p.WEB-DL.x264</title><guid>first</guid><enclosure url='{base}/first' length='1073741824'/></item>
+                    <item><title>Harbour.2020.2160p.WEB-DL.x264</title><guid>upgrade</guid><enclosure url='{base}/upgrade' length='4294967296'/></item>
+                    </channel></rss>");
+            }
+            match q["mode"].as_str() {
+                "addurl"=>json!({"status":true,"nzo_ids":[q["name"].rsplit('/').next().unwrap()]}),
+                "queue" if !q.contains_key("name")=>json!({"queue":{"noofslots":0,"slots":[]}}),
+                "history" if !q.contains_key("name")=>json!({"history":{"noofslots":2,"slots":[
+                    {"nzo_id":"first","status":"Completed","storage":storage.join("first")},
+                    {"nzo_id":"upgrade","status":"Completed","storage":storage.join("upgrade")}
+                ]}}),
+                _=>json!({"status":true}),
+            }.to_string()
+        }
+    });
+    tokio::spawn(async move { axum::serve(listener, service).await.unwrap() });
+    let world = make_world(json!({"roots":roots(root),
+        "feeds":[{"id":"a","name":"A","protocol":"newznab","url":format!("{base}/feed")}],
+        "sabnzbd":{"url":base,"api_key":"test","complete_dir":root.join("done"),"min_free_gib":0},
+        "retention":{"high_pct":1.0}
+    }))
+    .await;
+    world.stand.answer(
+        "GET /tmdb/movie/7",
+        200,
+        json!({"id":7,"title":"Harbour","release_date":"2020-01-01"}),
+    );
+    let [owner, ada, _] = world.people().await;
+    let db = Connection::open(world.app.config.data_dir.join("acquire.db")).unwrap();
+    assert_eq!(ada.post(ASK, title(7)).await.0, 201);
+    let path = root.join("movies/Harbour (2020) [tmdbid-7]/Harbour (2020) [tmdbid-7].mkv");
+    let mut item = film("harbour", "Harbour", 7, 1);
+    item["Path"] = json!(path);
+    world.stand.add([item]);
+    let arrived = tick(&owner).await;
+    assert_eq!(arrived["imported"], 1, "{arrived}");
+    assert_eq!(fs::read(&path).unwrap(), VIDEO);
+    let stamps = || {
+        db.query_row(
+            "SELECT created_at,requested_by FROM acquire_titles",
+            [],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+        )
+        .unwrap()
+    };
+    let initial = stamps();
+    let arrivals =
+        || world.one::<i64>("SELECT count(*) FROM wishes WHERE tmdb_id=7 AND done_at IS NOT NULL");
+    tokio::time::timeout(Duration::from_secs(6), async {
+        while arrivals() == 0 {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(arrivals(), 1);
+    db.execute("UPDATE acquire_titles SET next_check_at=0", [])
+        .unwrap();
+    assert_eq!(tick(&owner).await["submitted"], 1);
+    assert_eq!(owner.ok(STATUS).await["activeTransfers"], 1);
+    let quota = ada.ok(ACTIVITY).await["unwatchedCount"].clone();
+    world.watching("Ada", "harbour");
+    for source in ["lease", "session"] {
+        if source == "session" {
+            world.run("UPDATE watch_leases SET live_until=0");
+            world.stand.sessions.lock().unwrap().push(json!({"NowPlayingItem":{"Id":"another-id","Type":"Movie","ProviderIds":{"Tmdb":"7"}}}));
+            db.execute(
+                "UPDATE acquire_transfers SET hold_started_at=1 WHERE upgrade=1",
+                [],
+            )
+            .unwrap();
+        }
+        let held = tick(&owner).await;
+        assert_eq!(held["imported"], 0);
+        assert_eq!(held["upgraded"], 0);
+        assert_eq!(
+            db.query_row(
+                "SELECT status FROM acquire_transfers WHERE upgrade=1",
+                [],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+            "holding",
+            "{source}"
+        );
+        assert_eq!(fs::read(&path).unwrap(), VIDEO);
+        assert_eq!(
+            ada.ok("/api/catalog/movie/7").await["request"]["phase"],
+            "ready"
+        );
+        assert_eq!(ada.ok(ACTIVITY).await["items"][0]["phase"], "ready");
+        assert_eq!(
+            ada.ok("/api/home").await["recentlyAdded"][0]["requestStatus"],
+            "ready"
+        );
+    }
+    world.stand.sessions.lock().unwrap().clear();
+    if remove {
+        let (code, reply) = owner.post(REMOVE, title(7)).await;
+        assert_eq!(code, 200, "{reply}");
+        tick(&owner).await;
+        assert!(!path.exists());
+        assert_eq!(fs::read_dir(root.join("movies")).unwrap().count(), 0);
+        assert_eq!(
+            db.query_row(
+                "SELECT status FROM acquire_transfers WHERE upgrade=1",
+                [],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+            "cancelled"
+        );
+        assert_eq!(owner.ok(STATUS).await["activeTransfers"], 0);
+        return;
+    }
+    let done = tick(&owner).await;
+    assert_eq!(done["upgraded"], 1, "{done}");
+    assert_eq!(done["imported"], 0);
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        include_bytes!("../../../strimi-acquire/tests/data/dual.mkv")
+    );
+    assert_eq!(stamps(), initial);
+    assert_eq!(arrivals(), 1);
+    assert_eq!(ada.ok(ACTIVITY).await["unwatchedCount"], quota);
+    assert_eq!(
+        ada.ok("/api/catalog/movie/7").await["request"]["phase"],
+        "ready"
+    );
+    assert!(world.stand.calls_to("POST /jf/Library/Refresh").len() >= 2);
+    tick(&owner).await;
+    assert_eq!(owner.ok(STATUS).await["activeTransfers"], 0);
+}

@@ -34,6 +34,7 @@ struct Mock {
     delayed: Arc<AtomicBool>,
     indexed: Arc<AtomicBool>,
     label: Arc<Mutex<String>>,
+    free: Arc<AtomicI64>,
     refusal: Arc<AtomicI64>,
     cached: Arc<AtomicBool>,
     fail_cache: Arc<AtomicBool>,
@@ -54,6 +55,7 @@ impl Mock {
             delayed: Default::default(),
             indexed: Arc::new(AtomicBool::new(true)),
             label: Default::default(),
+            free: Arc::new(AtomicI64::new(500)),
             refusal: Default::default(),
             cached: Default::default(),
             fail_cache: Default::default(),
@@ -115,13 +117,18 @@ impl Mock {
                         let code=match uri.path(){"/auth"=>100,"/limit"=>500,_=>900};
                         format!("<error code='{code}'/>")
                     }
-                    "/cinema"|"/magnets"=>{
+                    "/cinema"|"/magnets"|"/large"|"/unknown"|"/only-uhd"|"/only-hd"=>{
                         let mut xml=String::from("<rss xmlns:x='urn:attr'><channel>");
                         let torrent=uri.path()=="/magnets";
                         for (p, gib) in [(2160,20),(1080,8)] {
-                            if torrent && p==1080 {continue}
+                            if p==1080 && (torrent || uri.path()=="/only-uhd") || p==2160 && uri.path()=="/only-hd" {continue}
+                            let length=match (uri.path(),p) {
+                                ("/large",1080)=>format!("length='{}'",8*GIB+1),
+                                ("/unknown",1080)=>String::new(),
+                                _=>format!("length='{}'",gib*GIB)
+                            };
                             let link=if torrent {format!("magnet:?xt=urn:btih:{HASH}")}else{format!("{url}/nzb{}",if p==2160 {3}else{2})};
-                            xml+=&format!("<item><title>River.2020.{p}p.WEB-DL.x264</title><guid>movie{p}</guid><enclosure url='{link}' length='{}'/><x:attr name='seeders' value='7'/></item>",gib*GIB);
+                            xml+=&format!("<item><title>River.2020.{p}p.WEB-DL.x264</title><guid>movie{p}</guid><enclosure url='{link}' {length}/><x:attr name='seeders' value='7'/></item>");
                         }
                         xml+"</channel></rss>"
                     }
@@ -176,6 +183,7 @@ impl Mock {
                         "addurl"=>{*state.label.lock().unwrap()=q["nzbname"].clone();json!({"status":true,"nzo_ids":[if q["name"].ends_with('2'){"two"}else if q["name"].ends_with('3'){"three"}else if q["name"].ends_with('4'){"four"}else if q["name"].ends_with('5'){"five"}else{"one"}]}).to_string()},
                         _ if q.get("name").is_some_and(|name|name=="delete") && state.fail_delete.load(Ordering::SeqCst)=>{status=StatusCode::SERVICE_UNAVAILABLE;String::new()}
                         "queue" if !q.contains_key("name")=>json!({"queue":{"noofslots":3,"slots":[{"nzo_id":"one","filename":state.label.lock().unwrap().clone(),"status":"Paused","labels":["ENCRYPTED"]},{"nzo_id":"two","status":"Downloading"},{"nzo_id":"stale","status":"Paused","fail_message":"Aborted, cannot be completed - https://sabnzbd.org/not-complete"}]}}).to_string(),
+                        "history" if state.cloud_ready.load(Ordering::SeqCst)=>json!({"history":{"noofslots":1,"slots":[{"nzo_id":"three","status":"Completed","storage":root.join("done/upgrade")}]}}).to_string(),
                         "history" if state.completed.load(Ordering::SeqCst)=>json!({"history":{"noofslots":1,"slots":[{"nzo_id":"two","status":"Completed","storage":root.join("done/job")}]}}).to_string(),
                         "history"=>json!({"history":{"noofslots":0,"slots":[]}}).to_string(),
                         _=>json!({"status":true}).to_string()
@@ -288,7 +296,10 @@ impl Library for Mock {
         Box::pin(async move { Ok(self.present.iter().copied().filter(|_| id == 10).collect()) })
     }
     fn disk_usage(&self, _path: &Path) -> Result<strimi_acquire::retention::DiskUsage> {
-        strimi_acquire::retention::DiskUsage::new(1024 * GIB, 500 * GIB)
+        strimi_acquire::retention::DiskUsage::new(
+            1024 * GIB,
+            self.free.load(Ordering::SeqCst) as u64 * GIB,
+        )
     }
     fn indexed<'a>(
         &'a self,
@@ -2109,6 +2120,10 @@ async fn cached_movie_goes_straight_to_uhd_or_falls_through_on_refusal() {
             ),
             1
         );
+        assert!(!scalar::<bool>(
+            db,
+            "SELECT upgrade_pending FROM acquire_titles"
+        ));
         if refusal == 0 {
             assert!(tick.errors.is_empty());
             let done = engine.tick().await.unwrap();
@@ -2132,4 +2147,336 @@ async fn cached_movie_goes_straight_to_uhd_or_falls_through_on_refusal() {
             );
         }
     }
+}
+
+fn movie_engine(root: &Path, m: &Mock, clock: &Arc<AtomicI64>) -> AcquireEngine<Catalogue, Mock> {
+    let mut cfg = cinema(root, m);
+    cfg.sabnzbd.as_mut().unwrap().min_free_gib = 150;
+    let t = clock.clone();
+    AcquireEngine::with_clock(
+        Connection::open(root.join("movies.db")).unwrap(),
+        cfg,
+        Catalogue,
+        m.clone(),
+        Arc::new(move || t.load(Ordering::SeqCst)),
+    )
+    .unwrap()
+}
+
+async fn fast_movie(
+    root: &Path,
+    m: &Mock,
+    clock: &Arc<AtomicI64>,
+) -> AcquireEngine<Catalogue, Mock> {
+    let mut engine = movie_engine(root, m, clock);
+    engine.request_movie(10, "viewer").await.unwrap();
+    let first = engine.tick().await.unwrap();
+    assert_eq!(first.submitted, 1, "{first:?}");
+    assert_eq!(m.hits("createtorrent"), 0);
+    let db = engine.connection();
+    assert!(scalar::<bool>(
+        db,
+        "SELECT upgrade_pending FROM acquire_titles"
+    ));
+    assert_eq!(
+        scalar::<String>(
+            db,
+            "SELECT value FROM acquire_meta WHERE key='upgrade_until:10'"
+        ),
+        "87400"
+    );
+    assert!(scalar::<bool>(
+        db,
+        "SELECT upgrade=0 AND size_bytes=8589934592 AND release_title LIKE '%1080p%' FROM acquire_transfers"
+    ));
+    fs::write(
+        root.join("done/job/River.2020.1080p.mp4"),
+        include_bytes!("data/video.mp4"),
+    )
+    .unwrap();
+    m.completed.store(true, Ordering::SeqCst);
+    let arrival = engine.tick().await.unwrap();
+    assert_eq!((arrival.imported, arrival.submitted), (1, 0), "{arrival:?}");
+    assert!(scalar::<bool>(
+        engine.connection(),
+        "SELECT status='ready' AND upgrade_pending FROM acquire_titles"
+    ));
+    clock.store(1001, Ordering::SeqCst);
+    engine
+}
+
+#[tokio::test]
+async fn fast_movie_stays_ready_across_a_restart_and_a_long_playback_hold() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let m = Mock::new(root).await;
+    let clock = Arc::new(AtomicI64::new(1000));
+    let mut engine = fast_movie(root, &m, &clock).await;
+    let old = std::path::PathBuf::from(scalar::<String>(
+        engine.connection(),
+        "SELECT path FROM acquire_files",
+    ));
+    m.free.store(140, Ordering::SeqCst);
+    assert_eq!(engine.tick().await.unwrap().submitted, 0);
+    assert_eq!(
+        scalar::<String>(
+            engine.connection(),
+            "SELECT value FROM acquire_meta WHERE key='paused'"
+        ),
+        "1"
+    );
+    // The drive has resumed but two copies of the release would cross 80%.
+    m.free.store(215, Ordering::SeqCst);
+    for at in [1002, 1302] {
+        clock.store(at, Ordering::SeqCst);
+        let deferred = engine.tick().await.unwrap();
+        assert_eq!(deferred.submitted, 0);
+        assert!(deferred.errors.is_empty(), "{deferred:?}");
+        assert!(scalar::<bool>(
+            engine.connection(),
+            "SELECT upgrade_pending FROM acquire_titles"
+        ));
+    }
+    m.free.store(500, Ordering::SeqCst);
+    clock.store(1602, Ordering::SeqCst);
+    let start = engine.tick().await.unwrap();
+    assert_eq!((start.submitted, start.imported), (1, 0), "{start:?}");
+    assert!(scalar::<bool>(
+        engine.connection(),
+        "SELECT backend='sabnzbd' AND release_title LIKE '%2160p%' FROM acquire_transfers WHERE upgrade=1"
+    ));
+    fs::create_dir(root.join("done/upgrade")).unwrap();
+    let source = root.join("done/upgrade/River.2020.2160p.mkv");
+    fs::write(&source, VIDEO).unwrap();
+    m.cloud_ready.store(true, Ordering::SeqCst);
+    m.streaming.store(true, Ordering::SeqCst);
+    for now in [1603, 2604] {
+        clock.store(now, Ordering::SeqCst);
+        let hold = engine.tick().await.unwrap();
+        assert_eq!(
+            (hold.imported, hold.upgraded, hold.submitted),
+            (0, 0, 0),
+            "{hold:?}"
+        );
+        assert_eq!(
+            scalar::<String>(
+                engine.connection(),
+                "SELECT status FROM acquire_transfers WHERE upgrade=1"
+            ),
+            "holding"
+        );
+        assert_eq!(fs::read(&old).unwrap(), include_bytes!("data/video.mp4"));
+        assert!(!old.with_extension("mkv").exists());
+        drop(engine);
+        engine = movie_engine(root, &m, &clock);
+    }
+    m.streaming.store(false, Ordering::SeqCst);
+    let swap = engine.tick().await.unwrap();
+    assert_eq!(
+        (swap.imported, swap.upgraded, swap.submitted),
+        (0, 1, 0),
+        "{swap:?}"
+    );
+    assert_eq!(m.hits("refresh"), 2);
+    assert!(!old.exists());
+    let new = old.with_extension("mkv");
+    assert_eq!(fs::read(&new).unwrap(), VIDEO);
+    assert!(scalar::<bool>(
+        engine.connection(),
+        "SELECT status='ready' AND NOT upgrade_pending AND created_at=1000 AND requested_by='viewer' FROM acquire_titles"
+    ));
+    assert_eq!(
+        scalar::<String>(engine.connection(), "SELECT path FROM acquire_files"),
+        new.to_str().unwrap()
+    );
+    assert_eq!(
+        scalar::<i64>(engine.connection(), "SELECT size_bytes FROM acquire_files"),
+        VIDEO.len() as i64
+    );
+    assert_eq!(engine.tick().await.unwrap().imported, 0);
+    assert!(!source.exists());
+    assert_eq!(fs::read_dir(new.parent().unwrap()).unwrap().count(), 2);
+    assert_eq!(
+        scalar::<i64>(
+            engine.connection(),
+            "SELECT count(*) FROM acquire_reservations"
+        ),
+        0
+    );
+}
+
+#[tokio::test]
+async fn movie_upgrade_stops_on_removal_cancel_eviction_deadline_or_exhaustion() {
+    for case in ["remove", "cancel", "evict", "expire", "exhaust"] {
+        let dir = tempdir().unwrap();
+        let m = Mock::new(dir.path()).await;
+        let clock = Arc::new(AtomicI64::new(1000));
+        let mut engine = fast_movie(dir.path(), &m, &clock).await;
+        if case == "expire" {
+            clock.store(87400, Ordering::SeqCst);
+        } else if case == "exhaust" {
+            let feeds = FeedSet::new(&cinema(dir.path(), &m).feeds, Arc::new(|| 1001)).unwrap();
+            let answer = feeds
+                .search_movie(&MovieQuery {
+                    title: "River".into(),
+                    year: Some(2020),
+                    ..Default::default()
+                })
+                .await;
+            for r in answer.releases.iter().filter(|r| r.title.contains("2160p")) {
+                engine
+                    .connection()
+                    .execute(
+                        "INSERT INTO acquire_blocklist VALUES(?,'movie',10,'failed',1001)",
+                        [r.key()],
+                    )
+                    .unwrap();
+            }
+            assert_eq!(engine.tick().await.unwrap().submitted, 0);
+            clock.store(1301, Ordering::SeqCst);
+        } else {
+            assert_eq!(engine.tick().await.unwrap().submitted, 1);
+            match case {
+                "cancel" => engine.cancel(MediaType::Movie, 10).unwrap(),
+                "remove" => engine.remove_title(MediaType::Movie, 10).unwrap(),
+                _ => engine
+                    .connection()
+                    .execute_batch("UPDATE acquire_titles SET status='evicted'")
+                    .unwrap(),
+            }
+            assert_eq!(
+                scalar::<String>(
+                    engine.connection(),
+                    "SELECT status FROM acquire_transfers WHERE upgrade=1"
+                ),
+                "stopping"
+            );
+        }
+        assert_eq!(engine.tick().await.unwrap().submitted, 0);
+        let db = engine.connection();
+        assert!(
+            !scalar::<bool>(db, "SELECT upgrade_pending FROM acquire_titles"),
+            "{case}"
+        );
+        assert_eq!(
+            scalar::<i64>(
+                db,
+                "SELECT count(*) FROM acquire_meta WHERE key LIKE 'upgrade_%'"
+            ),
+            0
+        );
+        assert_eq!(
+            scalar::<i64>(db, "SELECT count(*) FROM acquire_reservations"),
+            0
+        );
+        if matches!(case, "expire" | "exhaust") {
+            assert_eq!(
+                scalar::<String>(db, "SELECT status FROM acquire_titles"),
+                "ready"
+            );
+            assert_eq!(m.hits("mode=addurl"), 1);
+        } else {
+            assert_eq!(
+                scalar::<String>(db, "SELECT status FROM acquire_transfers WHERE upgrade=1"),
+                "cancelled"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn cache_outage_keeps_the_usable_movie_and_reports_the_error() {
+    let dir = tempdir().unwrap();
+    let m = Mock::new(dir.path()).await;
+    m.fail_cache.store(true, Ordering::SeqCst);
+    let mut engine = movie_engine(dir.path(), &m, &Arc::new(AtomicI64::new(1000)));
+    engine.request_movie(10, "viewer").await.unwrap();
+    let r = engine.tick().await.unwrap();
+    assert!(matches!(
+        r.errors.as_slice(),
+        [strimi_acquire::Error::Status {
+            service: "TorBox",
+            status: 503
+        }]
+    ));
+    assert_eq!(r.submitted, 1);
+    assert_eq!(m.hits("mode=addurl"), 1);
+    assert_eq!(m.hits("createtorrent"), 0);
+    assert!(scalar::<bool>(
+        engine.connection(),
+        "SELECT upgrade_pending FROM acquire_titles"
+    ));
+}
+
+#[tokio::test]
+async fn only_a_known_small_copy_with_a_uhd_alternative_is_a_fast_start() {
+    for (path, quality) in [
+        ("large", "2160p"),
+        ("unknown", "2160p"),
+        ("only-uhd", "2160p"),
+        ("only-hd", "1080p"),
+    ] {
+        let dir = tempdir().unwrap();
+        let m = Mock::new(dir.path()).await;
+        let mut cfg = cinema(dir.path(), &m);
+        cfg.feeds.truncate(1);
+        cfg.feeds[0].url = format!("{}/{path}", m.base).parse().unwrap();
+        let mut engine = AcquireEngine::new(
+            Connection::open_in_memory().unwrap(),
+            cfg,
+            Catalogue,
+            m.clone(),
+        )
+        .unwrap();
+        engine.request_movie(10, "viewer").await.unwrap();
+        let report = engine.tick().await.unwrap();
+        assert_eq!(report.submitted, 1, "{path}: {report:?}");
+        assert!(!scalar::<bool>(
+            engine.connection(),
+            "SELECT upgrade_pending FROM acquire_titles"
+        ));
+        assert!(
+            scalar::<String>(
+                engine.connection(),
+                "SELECT release_title FROM acquire_transfers"
+            )
+            .contains(quality)
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_unrelated_copy_cannot_be_replaced_after_a_hold() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let m = Mock::new(root).await;
+    let clock = Arc::new(AtomicI64::new(1000));
+    let mut engine = fast_movie(root, &m, &clock).await;
+    let old = std::path::PathBuf::from(scalar::<String>(
+        engine.connection(),
+        "SELECT path FROM acquire_files",
+    ));
+    assert_eq!(engine.tick().await.unwrap().submitted, 1);
+    fs::create_dir(root.join("done/upgrade")).unwrap();
+    fs::write(root.join("done/upgrade/River.2020.2160p.mkv"), VIDEO).unwrap();
+    m.cloud_ready.store(true, Ordering::SeqCst);
+    m.streaming.store(true, Ordering::SeqCst);
+    engine.tick().await.unwrap();
+    assert_eq!(
+        scalar::<String>(
+            engine.connection(),
+            "SELECT status FROM acquire_transfers WHERE upgrade=1"
+        ),
+        "holding"
+    );
+    fs::write(&old, "replacement from outside").unwrap();
+    m.streaming.store(false, Ordering::SeqCst);
+    let rejected = engine.tick().await.unwrap();
+    assert_eq!(rejected.failed, 1, "{rejected:?}");
+    assert_eq!(fs::read(&old).unwrap(), b"replacement from outside");
+    assert!(!old.with_extension("mkv").exists());
+    assert_eq!(
+        scalar::<String>(engine.connection(), "SELECT status FROM acquire_titles"),
+        "ready"
+    );
 }

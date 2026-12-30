@@ -107,7 +107,7 @@ fn report(r: &TickReport) -> Value {
         }
     }
     json!({
-        "wake":r.wake,"submitted":r.submitted,"failed":r.failed,"imported":r.imported,
+        "wake":r.wake,"submitted":r.submitted,"failed":r.failed,"imported":r.imported,"upgraded":r.upgraded,
         "prefetched":r.prefetched,"freedBytes":r.freed_bytes,
         "budgetExhausted":r.feeds.budget_exhausted,
         "errors":r.errors.len(),"lastErrors":errors
@@ -339,7 +339,7 @@ impl Worker {
             .engine
             .connection()
             .query_row(
-                "SELECT min(hold_started_at) FROM acquire_transfers WHERE status='holding'",
+                "SELECT min(hold_started_at) FROM acquire_transfers WHERE status='holding' AND upgrade=0",
                 [],
                 |r| r.get::<_, Option<i64>>(0),
             )

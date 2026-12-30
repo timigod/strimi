@@ -20,7 +20,7 @@ use crate::{
     error::{Error, Result},
     library::require_item_id,
     media::{BAD_TITLE, MediaType, Title},
-    upstream::{LibraryItem, Viewer},
+    upstream::{LibraryItem, Upstream, Viewer},
 };
 
 const OWNER_ONLY: Error = Error::new(
@@ -273,6 +273,29 @@ async fn removal_scope(
     kind: MediaType,
 ) -> Result<Scope> {
     let up = app.require_upstream()?;
+    let scope = title_scope(up, viewer, title, item, kind).await?;
+    if playing(&app.db, up, &scope, kind).await? {
+        return Err(PLAYING);
+    }
+    Ok(scope)
+}
+
+pub(crate) async fn is_playing(db: &crate::db::Db, up: &Upstream, title: Title) -> Result<bool> {
+    let viewer = Viewer {
+        user_id: None,
+        device_id: "strimi".into(),
+    };
+    let scope = title_scope(up, &viewer, Some(title), None, title.media_type).await?;
+    playing(db, up, &scope, title.media_type).await
+}
+
+async fn title_scope(
+    up: &Upstream,
+    viewer: &Viewer,
+    title: Option<Title>,
+    item: Option<&str>,
+    kind: MediaType,
+) -> Result<Scope> {
     let mut scope = Scope::default();
     if let Some(t) = title {
         scope
@@ -353,8 +376,16 @@ async fn removal_scope(
             }
         }
     }
-    let leases = app
-        .db
+    Ok(scope)
+}
+
+async fn playing(
+    db: &crate::db::Db,
+    up: &Upstream,
+    scope: &Scope,
+    kind: MediaType,
+) -> Result<bool> {
+    let leases = db
         .read(|db| {
             let mut query = db.prepare(
                 "SELECT item_id,series_id,movie_tmdb_id,item_kind FROM watch_leases
@@ -374,7 +405,7 @@ async fn removal_scope(
         })
         .await?;
     if leases.iter().any(|lease| scope.protects(lease, kind)) {
-        return Err(PLAYING);
+        return Ok(true);
     }
     let sessions = up
         .inventory_page("Sessions", &[])
@@ -389,11 +420,11 @@ async fn removal_scope(
         {
             let row: LibraryItem = serde_json::from_value(playing.clone()).map_err(|_| PLAYING)?;
             if scope.protects(&row, kind) {
-                return Err(PLAYING);
+                return Ok(true);
             }
         }
     }
-    Ok(scope)
+    Ok(false)
 }
 
 #[derive(Deserialize)]

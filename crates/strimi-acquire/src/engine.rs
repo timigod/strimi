@@ -11,8 +11,9 @@ use crate::{
     feeds::{FeedSet, MovieQuery, Release, SearchOutcome, TvQuery},
     http,
     importer::{self, Sidecars},
+    parser::Resolution,
     retention::{self, DiskUsage, Intent, Intents, RetentionItem, Show, WatchProgress},
-    scoring::{Candidate, SeasonSize, Target, Wanted, quality_profile},
+    scoring::{Candidate, QualityProfile, SeasonSize, Target, Wanted, quality_profile},
     subtitles::{SubtitleMetadata, ensure_subtitles},
     transfers::{
         Priority, SabnzbdClient, TorBoxClient, Torrent, Transfer, TransferStatus, choose_priority,
@@ -144,6 +145,10 @@ pub trait Library {
             }))
         })
     }
+    /// Hosts without per-title evidence must defer while anything is playing.
+    fn is_playing(&self, _kind: MediaType, _id: i64) -> BoxFuture<'_, Result<bool>> {
+        self.streaming()
+    }
     fn streaming(&self) -> BoxFuture<'_, Result<bool>>;
     fn refresh(&self, kind: MediaType, id: i64) -> BoxFuture<'_, Result<()>>;
     /// Only confirm a missing viewer after an authoritative removal. A short
@@ -163,6 +168,7 @@ pub struct TickReport {
     pub failed: usize,
     pub wake: bool,
     pub imported: usize,
+    pub upgraded: usize,
     pub prefetched: Vec<(i64, u32)>,
     pub freed_bytes: u64,
     pub errors: Vec<Error>,
@@ -191,6 +197,7 @@ pub struct AcquireEngine<M, L> {
 }
 #[derive(Debug)]
 struct Job {
+    upgrade: bool,
     id: i64,
     kind: MediaType,
     tmdb: i64,
@@ -221,6 +228,7 @@ impl Job {
 }
 
 struct Search {
+    upgrade: bool,
     kind: MediaType,
     id: i64,
     sn: u32,
@@ -239,13 +247,33 @@ impl Search {
         }
     }
 }
+struct Found {
+    ranked: Vec<Candidate>,
+    outcome: SearchOutcome,
+    cache_error: Option<Error>,
+    exhausted: bool,
+}
+
 struct Dispatch {
+    upgrade: bool,
     blocked: BTreeSet<String>,
     missing: BTreeSet<u32>,
     season: u32,
     paused: bool,
     sab: Option<u64>,
     cloud: Option<(u64, u64)>,
+}
+
+fn prioritize_fast_start(ranked: &mut [Candidate]) -> bool {
+    let Some(index) = ranked.iter().position(|c| {
+        c.resolution == Resolution::Hd1080
+            && !c.fallback_audio
+            && c.release.size_bytes.is_some_and(|bytes| bytes <= 8 * GIB)
+    }) else {
+        return false;
+    };
+    ranked[..=index].rotate_right(1);
+    true
 }
 
 fn budget(c: &Candidate, target: &Target) -> u64 {
@@ -255,12 +283,13 @@ fn budget(c: &Candidate, target: &Target) -> u64 {
 }
 
 impl Dispatch {
-    fn can_dispatch(&self, r: &Release, target: &Target) -> Option<Candidate> {
+    fn eligible(&self, r: &Release, target: &Target) -> Option<(Candidate, u64)> {
         if self.blocked.contains(&r.key()) {
             return None;
         }
         let c = crate::scoring::evaluate(r, target).ok()?;
         if c.points <= 0
+            || self.upgrade && c.resolution != Resolution::Uhd2160
             || c.episodes
                 .iter()
                 .any(|(sn, ep)| *sn != self.season || !self.missing.contains(ep))
@@ -277,6 +306,11 @@ impl Dispatch {
             }
             _ => return None,
         };
+        Some((c, limit))
+    }
+
+    fn can_dispatch(&self, r: &Release, target: &Target) -> Option<Candidate> {
+        let (c, limit) = self.eligible(r, target)?;
         let size = budget(&c, target);
         if size > limit
             || self.paused && (size > 15 * GIB || matches!(target.wanted, Wanted::Season { .. }))
@@ -445,7 +479,7 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
     pub fn retry(&mut self, kind: MediaType, id: i64) -> Result<()> {
         let tx = self.db.transaction()?;
         let now = (self.clock)();
-        if tx.execute("UPDATE acquire_titles SET status='pending',next_search=0,next_check_at=0,updated_at=?3 WHERE media_type=?1 AND tmdb_id=?2 AND status!='removed'",params![kind.as_str(),id,now])?==0{return Err(Error::NotFound("title".into()))}
+        if tx.execute("UPDATE acquire_titles SET status=CASE WHEN status='ready' AND upgrade_pending=1 THEN status ELSE 'pending' END,next_search=0,next_check_at=0,updated_at=?3 WHERE media_type=?1 AND tmdb_id=?2 AND status!='removed'",params![kind.as_str(),id,now])?==0{return Err(Error::NotFound("title".into()))}
         if kind == MediaType::Tv {
             tx.execute("UPDATE acquire_seasons SET status='pending',next_search=0,next_check_at=0,updated_at=?2 WHERE tmdb_id=?1 AND status!='evicted'",params![id,now])?;
         }
@@ -524,7 +558,7 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
         Ok(())
     }
     fn jobs(&self) -> Result<Vec<Job>> {
-        let mut stmt=self.db.prepare("SELECT id,media_type,tmdb_id,season_number,release_guid,release_title,backend,remote_id,episodes,status,correlation,absences,bulk,cleanup,budget,retry_at FROM acquire_transfers WHERE cleanup=1 OR status IN ('queued','downloading','extracting','stopping','submitting','reconciling','verifying','holding','stalled','mismatch') ORDER BY coalesce(episode_number,0),id")?;
+        let mut stmt=self.db.prepare("SELECT id,media_type,tmdb_id,season_number,release_guid,release_title,backend,remote_id,episodes,status,correlation,absences,bulk,cleanup,budget,retry_at,upgrade FROM acquire_transfers WHERE cleanup=1 OR status IN ('queued','downloading','extracting','stopping','submitting','reconciling','verifying','holding','stalled','mismatch') ORDER BY coalesce(episode_number,0),id")?;
         let mut rows = stmt.query([])?;
         let mut jobs = vec![];
         while let Some(r) = rows.next()? {
@@ -546,6 +580,7 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
                 cleanup: r.get(13)?,
                 budget: r.get::<_, i64>(14)? as u64,
                 retry_at: r.get(15)?,
+                upgrade: r.get(16)?,
             })
         }
         Ok(jobs)
@@ -619,7 +654,7 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
             }
         }
         self.poll(now, &mut report).await?;
-        self.release_holds(now, &mut report).await?;
+        self.release_holds(now, &mut report, true).await?;
         self.subtitle_work(now, &mut report).await?;
         let usage = self.library.disk_usage(&self.cfg.roots.staging_dir)?;
         let paused = disk_paused(
@@ -630,7 +665,7 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
         db::put(&self.db, "paused", if paused { "1" } else { "0" }, now)?;
         self.dispatch(now, paused, usage, &mut report).await?;
         // A search can have entered backoff since the poll.
-        self.release_holds(now, &mut report).await?;
+        self.release_holds(now, &mut report, false).await?;
         if playback_known {
             self.space(now, paused, usage, &mut report, None).await?;
         }
@@ -702,7 +737,11 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
                         if !done {
                             continue;
                         }
-                        report.imported += 1;
+                        if j.upgrade {
+                            report.upgraded += 1;
+                        } else {
+                            report.imported += 1;
+                        }
                         j.cleanup = true;
                         j.status = "completed".into();
                     }
@@ -908,16 +947,25 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
         let mut bulk = jobs
             .iter()
             .any(|j| j.bulk && j.status != "holding" && !j.parked());
-        let rows=self.db.prepare("SELECT media_type,tmdb_id FROM acquire_titles t INDEXED BY acquire_due_title
+        let upgrades_allowed = !paused && usage.used_pct() < self.cfg.retention.high_pct;
+        let rows=self.db.prepare("SELECT media_type,tmdb_id,status='ready' AND upgrade_pending=1 AS upgrading FROM acquire_titles t INDEXED BY acquire_due_title
             WHERE status IN ('pending','ready','scheduled') AND next_check_at<=?1 AND next_search<=?1
-            AND ((media_type='movie' AND NOT ?2 AND status='pending' AND NOT EXISTS(
+            AND ((media_type='movie' AND NOT ?2 AND (status='pending' OR (upgrading AND ?3)) AND NOT EXISTS(
                 SELECT 1 FROM acquire_transfers WHERE media_type='movie' AND tmdb_id=t.tmdb_id AND status IN ('queued','downloading','extracting','submitting','reconciling','verifying','holding','stalled','mismatch','stopping')))
                 OR (media_type='tv' AND EXISTS(SELECT 1 FROM acquire_seasons s WHERE s.tmdb_id=t.tmdb_id
                 AND s.status IN ('pending','ready','active','scheduled') AND s.next_check_at<=?1 AND s.next_search<=?1)))
-            ORDER BY next_check_at,tmdb_id LIMIT 12")?
-            .query_map(params![now,bulk],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            ORDER BY upgrading,next_check_at,tmdb_id LIMIT 12")?
+            .query_map(params![now,bulk,upgrades_allowed],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,bool>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
         let mut searches = vec![];
-        for (name, id) in rows {
+        for (name, id, upgrade) in rows {
+            if upgrade
+                && db::get(&self.db, &format!("upgrade_until:{id}"))?
+                    .and_then(|v| v.parse::<i64>().ok())
+                    .is_none_or(|until| now >= until)
+            {
+                self.end_upgrade(id)?;
+                continue;
+            }
             let kind = name.parse()?;
             let active: Vec<_> = jobs
                 .iter()
@@ -943,7 +991,8 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
                         id,
                         sn: 0,
                         target,
-                        automatic: false,
+                        upgrade,
+                        automatic: upgrade,
                         lead: false,
                         lookahead: None,
                         missing: BTreeSet::new(),
@@ -1011,6 +1060,7 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
                     let mut target = title.target.clone();
                     target.wanted = wanted;
                     searches.push(Search {
+                        upgrade: false,
                         kind,
                         id,
                         sn,
@@ -1094,7 +1144,15 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
             }
         }
         let capacity = |protocol, single| {
-            storage::capacity(&self.db, &self.cfg, &self.library, s.kind, protocol, single)
+            storage::capacity(
+                &self.db,
+                &self.cfg,
+                &self.library,
+                s.kind,
+                protocol,
+                single,
+                s.upgrade,
+            )
         };
         let sab = self
             .sab
@@ -1113,6 +1171,7 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
             None
         };
         Ok(Dispatch {
+            upgrade: s.upgrade,
             blocked,
             missing,
             season: s.sn,
@@ -1122,12 +1181,7 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
         })
     }
 
-    async fn find(
-        &self,
-        s: &Search,
-        now: i64,
-        paused: bool,
-    ) -> Result<(Vec<Candidate>, SearchOutcome, Option<Error>)> {
+    async fn find(&self, s: &Search, now: i64, paused: bool) -> Result<Found> {
         let mut cache_error = None;
         let t = &s.target;
         let policy = std::sync::Arc::new(self.dispatch_policy(s, paused)?);
@@ -1160,13 +1214,11 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
                 .await
         };
         let candidates = |outcome: &SearchOutcome, target: &Target| {
-            let mut ranked: Vec<_> = outcome
+            outcome
                 .releases
                 .iter()
                 .filter_map(|r| policy.can_dispatch(r, target))
-                .collect();
-            ranked.sort_by_key(|c| std::cmp::Reverse(c.points));
-            ranked
+                .collect::<Vec<_>>()
         };
         let mut ranked = candidates(&outcome, t);
         if ranked.is_empty()
@@ -1219,8 +1271,26 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
             usenet_failed,
             s.kind == MediaType::Movie,
         );
-        Ok((ranked, outcome, cache_error))
+        let exhausted = s.upgrade
+            && ranked.is_empty()
+            && !outcome.degraded()
+            && outcome.budget_exhausted == 0
+            && !outcome
+                .releases
+                .iter()
+                .any(|r| policy.eligible(r, t).is_some());
+        Ok(Found {
+            ranked,
+            outcome,
+            cache_error,
+            exhausted,
+        })
     }
+    fn end_upgrade(&self, id: i64) -> Result<()> {
+        self.db.execute("UPDATE acquire_titles SET upgrade_pending=0,next_search=0 WHERE media_type='movie' AND tmdb_id=?", [id])?;
+        Ok(())
+    }
+
     async fn dispatch(
         &mut self,
         now: i64,
@@ -1234,7 +1304,12 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
         let mut pending = std::collections::VecDeque::from(searches);
         let mut spare = pending.len() == 1;
         while let Some(s) = pending.pop_front() {
-            let (ranked, outcome, cache_error) = self.find(&s, now, paused).await?;
+            let Found {
+                mut ranked,
+                outcome,
+                cache_error,
+                exhausted,
+            } = self.find(&s, now, paused).await?;
             report.errors.extend(cache_error);
             let degraded = outcome.degraded();
             let mut retry_at = if degraded {
@@ -1258,14 +1333,24 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
             report
                 .errors
                 .extend(outcome.failures.into_iter().map(|f| f.error));
+            let fast_start = !s.upgrade
+                && s.kind == MediaType::Movie
+                && s.target.profile == QualityProfile::Uhd4kOr1080p
+                && ranked
+                    .first()
+                    .is_some_and(|c| c.resolution == Resolution::Uhd2160 && !c.cached)
+                && prioritize_fast_start(&mut ranked);
             let mut sent = false;
             let mut attempted = BTreeSet::new();
-            for c in ranked {
+            for (index, c) in ranked.into_iter().enumerate() {
                 if !attempted.insert(c.release.key()) {
                     continue;
                 }
                 let size = budget(&c, &s.target);
-                match self.submit(&s, &c, size, now).await {
+                match self
+                    .submit(&s, &c, size, now, fast_start && index == 0)
+                    .await
+                {
                     Ok(()) => {
                         sent = true;
                         report.submitted += 1;
@@ -1297,6 +1382,16 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
                         now,
                     )?;
                 } else if s.kind == MediaType::Movie {
+                    // Require two complete empty searches. Outages and temporary
+                    // submission refusals can retry until the original deadline.
+                    if exhausted {
+                        let key = format!("upgrade_miss:{}", s.id);
+                        if db::get(&self.db, &key)?.is_some() {
+                            self.end_upgrade(s.id)?;
+                            continue;
+                        }
+                        db::put(&self.db, &key, "1", now)?;
+                    }
                     self.db.execute("UPDATE acquire_titles SET next_check_at=?1,next_search=?1 WHERE media_type='movie' AND tmdb_id=?2",params![retry_at,s.id])?;
                 } else {
                     self.db.execute("UPDATE acquire_seasons SET next_search=?1,next_check_at=?1 WHERE tmdb_id=?2 AND season_number=?3",params![retry_at,s.id,s.sn])?;
@@ -1333,7 +1428,14 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
         }
         Ok(())
     }
-    async fn submit(&mut self, s: &Search, c: &Candidate, size: u64, now: i64) -> Result<()> {
+    async fn submit(
+        &mut self,
+        s: &Search,
+        c: &Candidate,
+        size: u64,
+        now: i64,
+        fast_start: bool,
+    ) -> Result<()> {
         let r = &c.release;
         let backend = match r.protocol {
             FeedProtocol::Newznab => "sabnzbd",
@@ -1349,10 +1451,11 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
             .map(|k| k.1)
             .collect();
         let tx = self.db.transaction()?;
-        let (id,key):(i64,String)=tx.query_row("INSERT INTO acquire_transfers(media_type,tmdb_id,season_number,episode_number,release_guid,release_title,feed_id,backend,remote_id,size_bytes,status,created_at,updated_at,episodes,correlation,bulk,budget,last_progress_at)
-            VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'',?9,'submitting',?10,?10,?11,'strimi-'||lower(hex(randomblob(16))),?12,?13,?10) RETURNING id,correlation",
-            params![s.kind.as_str(),s.id,s.sn,s.ep().or_else(||if episodes.len()==1{episodes.first().copied()}else{None}),r.key(),r.title,r.feed_id,backend,r.size_bytes.map(bytes_sql).transpose()?,now,serde_json::json!(episodes).to_string(),!s.lead,bytes_sql(size)?],|r|Ok((r.get(0)?,r.get(1)?)))?;
+        let (id,key):(i64,String)=tx.query_row("INSERT INTO acquire_transfers(media_type,tmdb_id,season_number,episode_number,release_guid,release_title,feed_id,backend,remote_id,size_bytes,status,created_at,updated_at,episodes,correlation,bulk,budget,last_progress_at,upgrade)
+            VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'',?9,'submitting',?10,?10,?11,'strimi-'||lower(hex(randomblob(16))),?12,?13,?10,?14) RETURNING id,correlation",
+            params![s.kind.as_str(),s.id,s.sn,s.ep().or_else(||if episodes.len()==1{episodes.first().copied()}else{None}),r.key(),r.title,r.feed_id,backend,r.size_bytes.map(bytes_sql).transpose()?,now,serde_json::json!(episodes).to_string(),!s.lead,bytes_sql(size)?,s.upgrade],|r|Ok((r.get(0)?,r.get(1)?)))?;
         let j = Job {
+            upgrade: s.upgrade,
             id,
             correlation: key,
             kind: s.kind,
@@ -1375,6 +1478,24 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
         }
         if s.kind == MediaType::Tv {
             tx.execute("UPDATE acquire_seasons SET active_job_id=?,status='active',updated_at=? WHERE tmdb_id=? AND season_number=?",params![id,now,s.id,s.sn])?;
+        }
+        if s.upgrade {
+            tx.execute(
+                "DELETE FROM acquire_meta WHERE key=?",
+                [format!("upgrade_miss:{}", s.id)],
+            )?;
+        } else if s.kind == MediaType::Movie {
+            // Commit the intent before the remote call so an interrupted
+            // acknowledgement can still recover the correct next step.
+            tx.execute("UPDATE acquire_titles SET upgrade_pending=? WHERE media_type='movie' AND tmdb_id=?",params![fast_start,s.id])?;
+            if fast_start {
+                db::put(
+                    &tx,
+                    &format!("upgrade_until:{}", s.id),
+                    &(now + DAY).to_string(),
+                    now,
+                )?;
+            }
         }
         tx.commit()?;
         let name = format!("{} {}", j.correlation, r.title);

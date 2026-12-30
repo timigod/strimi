@@ -33,9 +33,14 @@ impl Snapshot {
         let mut active = vec![];
         let mut stalled = 0;
         let mut details = vec![];
-        let mut stmt=db.prepare("SELECT media_type,tmdb_id,season_number,episode_number,status,size_bytes,updated_at,value
+        let upgrade = if db.column_exists(None, "acquire_transfers", "upgrade")? {
+            "upgrade"
+        } else {
+            "0"
+        };
+        let mut stmt=db.prepare(&format!("SELECT media_type,tmdb_id,season_number,episode_number,status,size_bytes,updated_at,value,{upgrade}
             FROM acquire_transfers LEFT JOIN (SELECT key,value FROM acquire_meta) ON key='progress:'||id
-            WHERE status IN ('queued','downloading','extracting','stopping','submitting','verifying','holding','reconciling','stalled','mismatch') ORDER BY id")?;
+            WHERE status IN ('queued','downloading','extracting','stopping','submitting','verifying','holding','reconciling','stalled','mismatch') ORDER BY id"))?;
         let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
             let t = Title::parse(&r.get::<_, String>(0)?, &r.get::<_, i64>(1)?.to_string())?;
@@ -50,6 +55,12 @@ impl Snapshot {
                 .unwrap_or_default();
             active.push(json!({"mediaType":t.media_type,"tmdbId":t.tmdb_id,"seasonNumber":season,"episodeNumber":episode,"status":status,"percent":fraction.map(|f|f*100.0),"etaSeconds":ends_at.map(|v|(v-now()).max(0))}));
             if status == "stopping" {
+                continue;
+            }
+            if r.get::<_, bool>(8)? {
+                // Keep the private worker status visible without changing
+                // playback, progress or cancellation on the viewer board.
+                stalled += usize::from(matches!(status.as_str(), "stalled" | "mismatch"));
                 continue;
             }
             if status == "verifying" {

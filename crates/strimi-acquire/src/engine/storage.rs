@@ -2,15 +2,12 @@ use super::*;
 use crate::transfers::CloudFile;
 use std::{fs, os::unix::fs::MetadataExt, path::Path};
 
-fn volume(path: &Path, library: &impl Library) -> Result<(u64, u64)> {
+fn volume(path: &Path, library: &impl Library) -> Result<(u64, DiskUsage)> {
     let existing = path
         .ancestors()
         .find(|p| p.exists())
         .ok_or_else(|| Error::UnsafePath("missing volume".into()))?;
-    Ok((
-        existing.metadata()?.dev(),
-        library.disk_usage(existing)?.avail_bytes,
-    ))
+    Ok((existing.metadata()?.dev(), library.disk_usage(existing)?))
 }
 
 struct Plan {
@@ -27,6 +24,7 @@ fn plan(
     kind: MediaType,
     sab: bool,
     single: bool,
+    upgrade: bool,
 ) -> Result<Plan> {
     let library = volume(
         if kind == MediaType::Movie {
@@ -53,7 +51,12 @@ fn plan(
     let mut copies = BTreeMap::new();
     let mut limit = u64::MAX;
     let floor = cfg.min_free_gib().saturating_mul(GIB);
-    for (dev, available) in needs {
+    for (dev, usage) in needs {
+        let mut available = usage.avail_bytes.saturating_sub(floor);
+        if upgrade {
+            let high = (usage.total_bytes as f64 * cfg.retention.high_pct) as u64;
+            available = available.min(high.saturating_sub(usage.used_bytes));
+        }
         let dev = bytes_sql(dev)?;
         let count = copies.entry(dev).or_insert(0);
         *count += 1;
@@ -62,12 +65,7 @@ fn plan(
             [dev],
             |r| r.get(0),
         )?;
-        limit = limit.min(
-            available
-                .saturating_sub(floor)
-                .saturating_sub(reserved as u64)
-                / *count,
-        );
+        limit = limit.min(available.saturating_sub(reserved as u64) / *count);
     }
     Ok(Plan { copies, limit })
 }
@@ -79,6 +77,7 @@ pub(super) fn capacity(
     kind: MediaType,
     protocol: FeedProtocol,
     single: bool,
+    upgrade: bool,
 ) -> Result<u64> {
     Ok(plan(
         db,
@@ -87,6 +86,7 @@ pub(super) fn capacity(
         kind,
         protocol == FeedProtocol::Newznab,
         single,
+        upgrade,
     )?
     .limit)
 }
@@ -107,6 +107,7 @@ pub(super) fn reserve(
         j.kind,
         j.backend == "sabnzbd",
         j.episodes.len() == 1,
+        j.upgrade,
     )?;
     if admit && j.budget > plan.limit {
         return Ok(false);

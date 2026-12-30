@@ -212,6 +212,16 @@ impl Library for ServerLibrary {
                 .map(|guard| Box::new(guard) as Box<dyn Send>))
         })
     }
+    fn is_playing(&self, kind: MediaType, id: i64) -> BoxFuture<'_, Result<bool>> {
+        Box::pin(async move {
+            let up = self.upstream.as_ref().ok_or_else(missing)?;
+            let title = crate::media::Title::parse(kind.as_str(), &id.to_string())
+                .map_err(|_| missing())?;
+            crate::removal::is_playing(&self.db, up, title)
+                .await
+                .map_err(|_| missing())
+        })
+    }
     fn streaming(&self) -> BoxFuture<'_, Result<bool>> {
         Box::pin(async move {
             if !self.local_streaming().await.ok_or_else(missing)?.is_empty() {

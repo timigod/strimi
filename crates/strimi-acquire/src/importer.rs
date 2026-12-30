@@ -194,6 +194,10 @@ impl Contents {
 
 #[derive(Default, Serialize, Deserialize)]
 pub(crate) struct Manifest {
+    #[serde(default)]
+    superseded: Option<Source>,
+    #[serde(default)]
+    old_nfo: Option<Source>,
     pub result: ImportResult,
     #[serde(default)]
     title_id: Option<i64>,
@@ -211,7 +215,13 @@ impl Manifest {
         for part in self.private.iter().map(|(p, _)| p).chain(&self.held_parts) {
             if part.same(&part.path) {
                 part.retire()?;
-                let _ = fs::remove_dir(part.path.parent().ok_or_else(invalid)?);
+            }
+            if let Some(dir) = part.path.parent()
+                && dir
+                    .file_name()
+                    .is_some_and(|n| n.as_encoded_bytes().starts_with(b".import-"))
+            {
+                let _ = fs::remove_dir(dir);
             }
         }
         Ok(())
@@ -231,6 +241,70 @@ impl Manifest {
         self.earlier.clear();
         Batch::prepare(self, outputs)
     }
+    /// Only replace the recorded copy, never a file that appeared during a
+    /// hold. The journal survives each rename and the cross-extension unlink.
+    pub fn install_upgrade(&self) -> Result<()> {
+        let old = self.superseded.as_ref().ok_or_else(invalid)?;
+        let [(video, dest), (metadata, nfo)] = self.private.as_slice() else {
+            return Err(invalid());
+        };
+        let folder = old.path.parent().ok_or_else(invalid)?;
+        if folder.canonicalize()? != folder
+            || dest.parent() != Some(folder)
+            || *nfo != folder.join("movie.nfo")
+            || dest.file_stem() != old.path.file_stem()
+            || !is_video(dest)
+        {
+            return Err(invalid());
+        }
+        for entry in fs::read_dir(folder)? {
+            let path = entry?.path();
+            if is_video(&path) && path != old.path && path != *dest {
+                return Err(invalid());
+            }
+        }
+        let same_path = old.path == *dest;
+        let installed = video.same(dest);
+        if (!installed && (!video.same(&video.path) || !old.same(&old.path)))
+            || (!same_path && old.path.try_exists()? && !old.same(&old.path))
+            || (!metadata.same(nfo)
+                && (!metadata.same(&metadata.path)
+                    || self
+                        .old_nfo
+                        .as_ref()
+                        .map_or(nfo.try_exists()?, |prior| !prior.same(nfo))))
+        {
+            return Err(invalid());
+        }
+        let dir = fs::File::open(folder)?;
+        if !installed {
+            if same_path {
+                fs::rename(&video.path, dest)?;
+            } else {
+                fs::hard_link(&video.path, dest)?;
+            }
+        }
+        if !metadata.same(nfo) {
+            if self.old_nfo.is_some() {
+                fs::rename(&metadata.path, nfo)?;
+            } else {
+                fs::hard_link(&metadata.path, nfo)?;
+            }
+        }
+        dir.sync_all()?;
+        if !video.same(dest) || !metadata.same(nfo) {
+            return Err(invalid());
+        }
+        if !same_path {
+            old.retire()?;
+            dir.sync_all()?;
+            if old.path.try_exists()? {
+                return Err(invalid());
+            }
+        }
+        self.discard_staging()
+    }
+
     pub fn recover_publication(&self) -> Result<()> {
         // A process can die between two no-clobber links. Finish only the
         // journaled batch, or retire just its own links on a new collision.
@@ -309,6 +383,24 @@ impl Batch {
             if !names.insert(dest.clone()) {
                 return Err(invalid());
             }
+            if let Some(old) = &manifest.superseded {
+                if is_video(&dest) {
+                    if dest.parent() != old.path.parent()
+                        || dest.file_stem() != old.path.file_stem()
+                        || !old.same(&old.path)
+                        || dest != old.path && dest.try_exists()?
+                    {
+                        return Err(invalid());
+                    }
+                } else if dest.try_exists()? {
+                    if !reuse_shared(&dest, &dest.symlink_metadata()?, manifest.title_id)? {
+                        return Err(invalid());
+                    }
+                    manifest.old_nfo = Some(Source::inspect(&dest)?);
+                }
+                pending.push((dest, data));
+                continue;
+            }
             match fs::symlink_metadata(&dest) {
                 Ok(m)
                     if reuse_shared(&dest, &m, manifest.title_id)?
@@ -323,11 +415,22 @@ impl Batch {
         }
         let mut staged = Vec::new();
         for (dest, data) in pending {
+            // A long playback hold must not introduce unknown files into the
+            // movie's removal inventory. Stage beside the folder on its volume.
+            let parent = if manifest.superseded.is_some() {
+                dest.parent().and_then(Path::parent)
+            } else {
+                staging.or_else(|| dest.parent())
+            };
             let dir = tempfile::Builder::new()
                 .prefix(".import-")
-                .tempdir_in(staging.or_else(|| dest.parent()).ok_or_else(invalid)?)?;
+                .tempdir_in(parent.ok_or_else(invalid)?)?;
             let path = dir.path().join("part");
             data.stage(&path)?;
+            if manifest.superseded.is_some() {
+                fs::File::open(&path)?.sync_all()?;
+                fs::File::open(dir.path())?.sync_all()?;
+            }
             manifest
                 .private
                 .push((Source::inspect(&path)?, dest.clone()));
@@ -453,11 +556,21 @@ pub fn import_completed(
     target: &Target,
     metadata: &Sidecars,
 ) -> Result<ImportResult> {
-    Ok(
-        prepare(roots, source_root, job, target, metadata, None, vec![])?
-            .publish()?
-            .result,
-    )
+    Ok(prepare(
+        roots,
+        source_root,
+        job,
+        target,
+        metadata,
+        None,
+        Preparation::Initial(vec![]),
+    )?
+    .publish()?
+    .result)
+}
+pub(crate) enum Preparation {
+    Initial(Vec<u32>),
+    Upgrade(Source),
 }
 pub(crate) fn prepare(
     roots: &MediaRoots,
@@ -466,8 +579,13 @@ pub(crate) fn prepare(
     target: &Target,
     metadata: &Sidecars,
     budget: Option<u64>,
-    earlier: Vec<u32>,
+    mode: Preparation,
 ) -> Result<Batch> {
+    let (earlier, superseded) = match mode {
+        Preparation::Initial(earlier) => (earlier, None),
+        Preparation::Upgrade(old) if target.wanted == Wanted::Movie => (vec![], Some(old)),
+        _ => return Err(invalid()),
+    };
     roots.validate()?;
     if !source_root.is_absolute()
         || source_root.parent().is_none()
@@ -517,6 +635,14 @@ pub(crate) fn prepare(
             .and_then(|s| s.to_str())
             .ok_or_else(invalid)?;
         let parsed = parser::parse(candidate_name(name));
+        if superseded.is_some()
+            && !matches!(
+                parsed.resolution,
+                parser::Resolution::Uhd2160 | parser::Resolution::Unknown
+            )
+        {
+            return Err(Error::NotImportable("lower resolution movie".into()));
+        }
         let mut check = target.clone();
         if let Wanted::Season { season, episodes } = &target.wanted {
             if matches!(
@@ -623,6 +749,7 @@ pub(crate) fn prepare(
     directory(root)?;
     directory(&folder)?;
     let mut manifest = Manifest {
+        superseded,
         title_id: target.ids.tmdb,
         ..Default::default()
     };
@@ -653,6 +780,52 @@ pub(crate) fn prepare(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn movie_upgrades_recover_on_either_side_of_publication() {
+        for extension in ["mp4", "mkv"] {
+            for interrupted in [false, true] {
+                let root = tempfile::tempdir().unwrap();
+                let dir = root.path().join("River");
+                fs::create_dir(&dir).unwrap();
+                let old = dir.join(format!("River.{extension}"));
+                let dest = dir.join("River.mkv");
+                let nfo = dir.join("movie.nfo");
+                fs::write(&old, "original").unwrap();
+                fs::write(&nfo, "<movie/>").unwrap();
+                let batch = Batch::prepare(
+                    Manifest {
+                        superseded: Some(Source::inspect(&old).unwrap()),
+                        ..Default::default()
+                    },
+                    vec![
+                        (dest.clone(), Contents::Xml("upgrade".into())),
+                        (nfo.clone(), Contents::Xml("<movie>new</movie>".into())),
+                    ],
+                )
+                .unwrap();
+                let text = serde_json::to_string(&batch.manifest).unwrap();
+                batch.keep();
+                let journal: Manifest = serde_json::from_str(&text).unwrap();
+                assert_eq!(fs::read(&old).unwrap(), b"original");
+                if interrupted {
+                    let part = &journal.private[0].0.path;
+                    if old == dest {
+                        fs::rename(part, &dest).unwrap();
+                    } else {
+                        fs::hard_link(part, &dest).unwrap();
+                    }
+                }
+                journal.install_upgrade().unwrap();
+                journal.install_upgrade().unwrap();
+                assert_eq!(fs::read(&dest).unwrap(), b"upgrade");
+                assert_eq!(fs::read(&nfo).unwrap(), b"<movie>new</movie>");
+                assert_eq!(fs::read_dir(dir).unwrap().count(), 2);
+                assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+                assert_eq!(dest.metadata().unwrap().nlink(), 1);
+            }
+        }
+    }
 
     #[test]
     fn only_a_delimited_job_key_is_removed_before_matching() {

@@ -37,6 +37,9 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
             "UPDATE acquire_transfers SET status=?,error=?,cleanup=1,updated_at=? WHERE id=?",
             params![status, reason, now, j.id],
         )?;
+        if j.kind == MediaType::Movie && !j.upgrade {
+            tx.execute("UPDATE acquire_titles SET upgrade_pending=0 WHERE media_type='movie' AND tmdb_id=? AND status='pending'", [j.tmdb])?;
+        }
         wake(&tx, j, now)?;
         tx.commit()?;
         Ok(())
@@ -75,7 +78,9 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
                 [j.id],
                 |r| r.get(0),
             )?;
-            if completed && manifest.installed.iter().all(|s| s.same(&s.path)) {
+            if (completed && manifest.installed.iter().all(|s| s.same(&s.path)))
+                || (j.upgrade && !completed)
+            {
                 for s in manifest.sources {
                     s.retire()?
                 }
@@ -167,6 +172,20 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
                     episodes: j.episodes.clone(),
                 },
             };
+            let mode = if j.upgrade {
+                let receipt:String = self.db.query_row(
+                    "SELECT value FROM acquire_meta m JOIN acquire_files f
+                        ON m.key='upgrade_source:'||f.tmdb_id AND json_extract(value,'$.path')=f.path
+                        AND json_extract(value,'$.size')=f.size_bytes
+                     WHERE media_type='movie' AND tmdb_id=? AND season_number=0 AND episode_number=0",
+                    [j.tmdb],|r|r.get(0))?;
+                importer::Preparation::Upgrade(
+                    serde_json::from_str(&receipt)
+                        .map_err(|_| Error::Internal("invalid movie receipt".into()))?,
+                )
+            } else {
+                importer::Preparation::Initial(earlier)
+            };
             let roots = self.cfg.roots.clone();
             let budget = j.budget;
             let task = tokio::spawn(async move {
@@ -181,7 +200,7 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
                         &target,
                         &title.details,
                         Some(budget),
-                        earlier,
+                        mode,
                     )
                 })
                 .await
@@ -199,7 +218,7 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
         };
         self.workers.remove(&j.id);
         let batch = done.map_err(|_| Error::Internal("transfer interrupted".into()))??;
-        if !batch.manifest.earlier.is_empty() {
+        if j.upgrade || !batch.manifest.earlier.is_empty() {
             self.journal(j, &batch.manifest, true, now)?;
             batch.keep();
             return Ok(false);
@@ -234,6 +253,9 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
         Ok(self.confirm(j, now).await?.unwrap_or(false))
     }
     async fn blocked(&self, j: &Job, manifest: &Manifest, now: i64) -> Result<bool> {
+        if j.upgrade {
+            return self.library.is_playing(j.kind, j.tmdb).await;
+        }
         let (started, due): (i64, i64) = self.db.query_row(
             "SELECT t.hold_started_at,s.next_search FROM acquire_transfers t JOIN acquire_seasons s
              USING(tmdb_id,season_number) WHERE t.id=?",
@@ -256,11 +278,69 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
                         && prior.episodes.iter().any(|ep| missing.contains(ep))
                 })))
     }
-    pub(super) async fn release_holds(&mut self, now: i64, report: &mut TickReport) -> Result<()> {
+    async fn release_upgrade(&mut self, j: &Job, manifest: &Manifest, now: i64) -> Result<bool> {
+        let [file] = manifest.result.files.as_slice() else {
+            return Err(Error::Internal("invalid movie manifest".into()));
+        };
+        // The same guard excludes playback starts during removal and upgrade.
+        let Some(guard) = self.library.reserve_eviction(&file.path).await? else {
+            return Ok(false);
+        };
+        if self.blocked(j, manifest, now).await? {
+            return Ok(false);
+        }
+        // Until this transaction commits, recovery sees a held journal and
+        // rechecks playback before completing either half of a swap.
+        manifest.install_upgrade()?;
+        let tx = self.db.transaction()?;
+        tx.execute(
+            "DELETE FROM acquire_subtitles WHERE path IN
+            (SELECT path FROM acquire_files WHERE media_type='movie' AND tmdb_id=?)",
+            [j.tmdb],
+        )?;
+        tx.execute(
+            "DELETE FROM acquire_files WHERE media_type='movie' AND tmdb_id=?",
+            [j.tmdb],
+        )?;
+        tx.execute(
+            "INSERT INTO acquire_files VALUES('movie',?,0,0,?,?)",
+            params![
+                j.tmdb,
+                file.path.to_string_lossy(),
+                bytes_sql(file.size_bytes)?
+            ],
+        )?;
+        tx.execute("UPDATE acquire_transfers SET status='verifying',last_progress_at=?1,updated_at=?1 WHERE id=?2",
+            params![now,j.id])?;
+        tx.commit()?;
+        drop(guard);
+        Ok(self.confirm(j, now).await?.unwrap_or(false))
+    }
+
+    pub(super) async fn release_holds(
+        &mut self,
+        now: i64,
+        report: &mut TickReport,
+        include_upgrades: bool,
+    ) -> Result<()> {
         for j in self.jobs()?.into_iter().filter(|j| j.status == "holding") {
+            if j.upgrade && !include_upgrades {
+                continue;
+            }
             let manifest = self
                 .manifest(j.id)?
                 .ok_or_else(|| Error::Internal("missing held import".into()))?;
+            if j.upgrade {
+                match self.release_upgrade(&j, &manifest, now).await {
+                    Ok(true) => report.upgraded += 1,
+                    Ok(false) => (),
+                    Err(e @ (Error::NotImportable(_) | Error::UnsafePath(_))) => {
+                        self.reject_import(&j, e, now, report)?
+                    }
+                    Err(e) => report.errors.push(e),
+                }
+                continue;
+            }
             if self.blocked(&j, &manifest, now).await? {
                 continue;
             }
@@ -287,7 +367,9 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
         let Some(manifest) = self.manifest(j.id)? else {
             return Ok(None);
         };
-        manifest.recover_publication()?;
+        if !j.upgrade {
+            manifest.recover_publication()?;
+        }
         if !manifest.installed.iter().all(|s| s.same(&s.path)) {
             return Ok(None);
         }
@@ -362,8 +444,19 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
             "UPDATE acquire_transfers SET status='completed',cleanup=1,updated_at=?,episodes=? WHERE id=?",
             params![now, serde_json::json!(covered).to_string(), j.id],
         )?;
-        tx.execute("UPDATE acquire_titles SET status='ready',updated_at=? WHERE media_type=? AND tmdb_id=?",params![now,j.kind.as_str(),j.tmdb])?;
-        wake(&tx, j, now)?;
+        if j.upgrade {
+            tx.execute("UPDATE acquire_titles SET upgrade_pending=0 WHERE media_type='movie' AND tmdb_id=?", [j.tmdb])?;
+        } else {
+            tx.execute("UPDATE acquire_titles SET status='ready',updated_at=? WHERE media_type=? AND tmdb_id=?",params![now,j.kind.as_str(),j.tmdb])?;
+            wake(&tx, j, now)?;
+            if j.kind==MediaType::Movie && tx.execute(
+                "UPDATE acquire_titles SET next_check_at=? WHERE media_type='movie' AND tmdb_id=? AND upgrade_pending=1",
+                params![now+1,j.tmdb])?==1 {
+                let original=importer::Source::inspect(&files[0].path)?;
+                let receipt=serde_json::to_string(&original).map_err(|_|Error::Internal("invalid movie receipt".into()))?;
+                db::put(&tx,&format!("upgrade_source:{}",j.tmdb),&receipt,now)?;
+            }
+        }
         tx.commit()?;
         Ok(Some(true))
     }
