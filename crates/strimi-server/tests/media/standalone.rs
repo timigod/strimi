@@ -42,7 +42,7 @@ fn kind(mut row: Value, kind: &str) -> Value {
 async fn everything_is_browsed_with_one_key() {
     let world = world().await;
     let stand = &world.stand;
-    stand.add([film("here", "Harbour Lights", 1, 1)]);
+    stand.add([film("here", "Harbor Lights", 1, 1)]);
     let genres = json!({ "genres": [{ "id": 18, "name": "Drama" }] });
     stand.answer("GET /tmdb/genre/movie/list", 200, genres.clone());
     stand.answer("GET /tmdb/genre/tv/list", 200, genres.clone());
@@ -52,7 +52,7 @@ async fn everything_is_browsed_with_one_key() {
         { "id": 9, "media_type": "person", "name": "Somebody" },
     ]));
     stand.answer("GET /tmdb/trending/all/week", 200, trending);
-    let films = page(json!([movie(1, "Harbour Lights"), movie(2, "Slow River")]));
+    let films = page(json!([movie(1, "Harbor Lights"), movie(2, "Slow River")]));
     stand.answer("GET /tmdb/discover/movie", 200, films);
     let shows = page(json!([
         series(4, "Long Road", 18),
@@ -79,7 +79,7 @@ async fn everything_is_browsed_with_one_key() {
     let item = &answer["items"][0];
     assert_eq!(
         (&item["title"], &item["year"], &item["itemId"]),
-        (&json!("Harbour Lights"), &json!("2024"), &json!("here"))
+        (&json!("Harbor Lights"), &json!("2024"), &json!("here"))
     );
     assert_eq!(item["posterUrl"], "/api/catalog/image/w342/poster.jpg");
     let asked = &stand.calls_to("GET /tmdb/discover/movie")[0].query;
@@ -115,19 +115,19 @@ async fn everything_is_browsed_with_one_key() {
 #[tokio::test]
 async fn a_search_finds_films_and_shows() {
     let world = world().await;
-    world.stand.add([film("here", "Harbour Lights", 1, 1)]);
+    world.stand.add([film("here", "Harbor Lights", 1, 1)]);
     let rows = page(json!([
-        kind(series(4, "Harbour Road", 18), "tv"),
-        { "id": 9, "media_type": "person", "name": "Ida Harbour" },
-        kind(movie(1, "Harbour Lights"), "movie"),
+        kind(series(4, "Harbor Road", 18), "tv"),
+        { "id": 9, "media_type": "person", "name": "Ida Harbor" },
+        kind(movie(1, "Harbor Lights"), "movie"),
     ]));
     world.stand.answer("GET /tmdb/search/multi", 200, rows);
     let [_, ada, _] = world.people().await;
-    let answer = ada.ok("/api/catalog/search?q=harbour%20%26%20co").await;
+    let answer = ada.ok("/api/catalog/search?q=harbor%20%26%20co").await;
     assert_eq!(each(&answer["items"], "tmdbId"), [1, 4]);
     assert_eq!(each(&answer["items"], "inLibrary"), [true, false]);
     let asked = &world.stand.calls_to("GET /tmdb/search/multi")[0].query;
-    assert_eq!((&*asked["query"], &*asked["page"]), ("harbour & co", "1"));
+    assert_eq!((&*asked["query"], &*asked["page"]), ("harbor & co", "1"));
     assert_eq!(
         (&*asked["include_adult"], &*asked["api_key"]),
         ("false", KEY)
@@ -135,7 +135,7 @@ async fn a_search_finds_films_and_shows() {
 }
 
 fn film_detail() -> Value {
-    let mut detail = movie(1, "Harbour Lights");
+    let mut detail = movie(1, "Harbor Lights");
     let more = json!({
         "tagline": "Come home.", "runtime": 121, "status": "Released",
         "genres": [{ "id": 18, "name": "Drama" }], "imdb_id": "tt0000001",
@@ -182,14 +182,14 @@ fn show_detail() -> Value {
 #[tokio::test]
 async fn a_film_has_a_whole_page() {
     let world = world().await;
-    world.stand.add([film("here", "Harbour Lights", 1, 1)]);
+    world.stand.add([film("here", "Harbor Lights", 1, 1)]);
     world.stand.answer("GET /tmdb/movie/1", 200, film_detail());
     let gone = json!({ "success": false, "status_code": 34 });
     world.stand.answer("GET /tmdb/movie/2", 404, gone);
     let [_, ada, _] = world.people().await;
     let hub = ada.ok("/api/catalog/movie/1").await;
     for (name, expected) in [
-        ("title", json!("Harbour Lights")),
+        ("title", json!("Harbor Lights")),
         ("released", json!("2024-05-01")),
         ("runtime", json!(121)),
         ("genres", json!(["Drama"])),
@@ -309,7 +309,7 @@ async fn whoever_fetches_a_show_can_ask_for_its_episodes() {
     assert_eq!(detail.ids.imdb.as_deref(), Some("tt0000001"));
     assert_eq!(
         (detail.brief.name.as_str(), detail.runtime),
-        ("Harbour Lights", Some(121))
+        ("Harbor Lights", Some(121))
     );
 }
 

@@ -17,11 +17,11 @@ fn page(items: Value) -> Value {
 async fn titles_are_browsed_with_where_they_stand() {
     let world = World::full().await;
     let stand = &world.stand;
-    stand.add([film("here", "Harbour Lights", 1, 1)]);
+    stand.add([film("here", "Harbor Lights", 1, 1)]);
     let genres = json!([{ "id": 18, "name": "Drama" }]);
     stand.answer("GET /seerr/api/v1/genres/movie", 200, genres);
     let rows = json!([
-        found("movie", 1, "Harbour Lights"),
+        found("movie", 1, "Harbor Lights"),
         found("movie", 2, "Slow River"),
         found("movie", 3, "Fair Weather"),
         { "id": 9, "mediaType": "person", "name": "Somebody" },
@@ -77,35 +77,35 @@ async fn titles_are_browsed_with_where_they_stand() {
 async fn a_search_says_each_title_once() {
     let world = World::full().await;
     world.stand.add([
-        film("here", "Harbour Lights", 1, 1),
-        film("only", "Harbour at Home", 77, 1),
+        film("here", "Harbor Lights", 1, 1),
+        film("only", "Harbor at Home", 77, 1),
     ]);
     let rows = json!([
-        found("movie", 2, "Harbour"),
-        found("movie", 1, "Harbour Lights")
+        found("movie", 2, "Harbor"),
+        found("movie", 1, "Harbor Lights")
     ]);
     world
         .stand
         .answer("GET /seerr/api/v1/search", 200, page(rows));
     let [_, ada, _] = world.people().await;
-    let answer = ada.ok("/api/catalog/search?q=harbour%20%26%20co").await;
+    let answer = ada.ok("/api/catalog/search?q=harbor%20%26%20co").await;
     assert_eq!(
         each(&answer["items"], "tmdbId"),
         [1, 2],
         "nothing here has that name"
     );
-    let answer = ada.ok("/api/catalog/search?q=HARBOUR").await;
+    let answer = ada.ok("/api/catalog/search?q=HARBOR").await;
     assert_eq!(each(&answer["items"], "tmdbId"), [1, 77, 2]);
     assert_eq!(each(&answer["items"], "inLibrary"), [true, true, false]);
     world
         .stand
         .answer("GET /seerr/api/v1/search", 503, json!({}));
-    let local = ada.ok("/api/catalog/search?q=Harbour").await;
+    let local = ada.ok("/api/catalog/search?q=Harbor").await;
     assert_eq!(local["degraded"], true);
     assert_eq!(local["items"].as_array().unwrap().len(), 2);
     assert_eq!(each(&local["items"], "partial"), [false, false]);
     let asked = world.stand.calls_to("GET /seerr/api/v1/search");
-    assert_eq!(asked[0].query["query"], "harbour & co");
+    assert_eq!(asked[0].query["query"], "harbor & co");
     assert_eq!(
         ada.ok("/api/catalog/search?q=%20").await["items"],
         json!([])
@@ -120,7 +120,7 @@ async fn a_search_says_each_title_once() {
 #[tokio::test]
 async fn the_library_is_searched_without_a_catalog() {
     let world = World::start().await;
-    world.stand.add([film("here", "Harbour Lights", 1, 1)]);
+    world.stand.add([film("here", "Harbor Lights", 1, 1)]);
     let [_, ada, _] = world.people().await;
     let answer = ada.ok("/api/catalog/search?q=lights").await;
     assert_eq!(each(&answer["items"], "itemId"), ["here"]);
@@ -239,7 +239,7 @@ async fn everybody_who_wrote_about_a_title_is_heard() {
     })
     .await;
     let stand = &world.stand;
-    let detail = json!({ "id": 1, "title": "Harbour Lights", "release_date": "2024-05-01" });
+    let detail = json!({ "id": 1, "title": "Harbor Lights", "release_date": "2024-05-01" });
     stand.answer("GET /tmdb/movie/1", 200, detail);
     let theirs = json!({ "results": [{ "id": "a1", "author": "seafan", "content": "Lovely.",
         "created_at": "2024-06-01T10:00:00Z", "author_details": { "rating": 8 } }] });
@@ -248,10 +248,10 @@ async fn everybody_who_wrote_about_a_title_is_heard() {
         "rottenTomatoes": { "score": 90, "reviews": [] }, "internal": "not for browsers" });
     stand.answer("GET /bridge/internal/reviews/movie/1", 200, critics);
     let [_, ada, ben] = world.people().await;
-    let shown = json!({ "tmdbId": 1, "title": "Harbour Lights", "rating": 4.5,
+    let shown = json!({ "tmdbId": 1, "title": "Harbor Lights", "rating": 4.5,
         "reviewText": "I cried.", "publishReview": true });
     assert_eq!(ada.post("/api/diary", shown).await.0, 201);
-    let kept = json!({ "tmdbId": 1, "title": "Harbour Lights", "reviewText": "Only for me." });
+    let kept = json!({ "tmdbId": 1, "title": "Harbor Lights", "reviewText": "Only for me." });
     assert_eq!(ada.post("/api/diary", kept).await.0, 201);
 
     let answer = ben.ok("/api/catalog/movie/1/reviews?retry=1").await;
@@ -274,7 +274,7 @@ async fn everybody_who_wrote_about_a_title_is_heard() {
     assert_eq!(asked.headers["x-strimi-bridge-secret"], SECRET);
     assert_eq!(
         (&*asked.query["title"], &*asked.query["retry"]),
-        ("Harbour Lights", "1")
+        ("Harbor Lights", "1")
     );
     assert_eq!(stand.calls_to("GET /tmdb/movie/1")[0].query["api_key"], KEY);
 

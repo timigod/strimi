@@ -6,7 +6,7 @@ use strimi_server::diary::write_down;
 use crate::world::{SECRET, World, code, each, film};
 
 async fn progress(browser: &crate::world::Browser, lease: &str, minutes: i64) -> (u16, Value) {
-    let place = json!({ "leaseId": lease, "generation": 1, "title": "Harbour Lights",
+    let place = json!({ "leaseId": lease, "generation": 1, "title": "Harbor Lights",
         "positionMs": minutes * 60_000, "durationMs": 120 * 60_000 });
     browser.post("/api/watch/progress", place).await
 }
@@ -14,7 +14,7 @@ async fn progress(browser: &crate::world::Browser, lease: &str, minutes: i64) ->
 #[tokio::test]
 async fn a_finished_film_is_written_down_once() {
     let world = World::start().await;
-    world.stand.add([film("one", "Harbour Lights", 1, 1)]);
+    world.stand.add([film("one", "Harbor Lights", 1, 1)]);
     world
         .stand
         .add(crate::world::show("road", "Long Road", 4, 2, 1));
@@ -42,7 +42,7 @@ async fn a_finished_film_is_written_down_once() {
     let entry = &diary["entries"][0];
     assert_eq!(
         (&entry["title"], &entry["year"]),
-        (&json!("Harbour Lights"), &json!("2024"))
+        (&json!("Harbor Lights"), &json!("2024"))
     );
     assert_eq!(
         (&entry["automatic"], &entry["rewatch"]),
@@ -81,7 +81,7 @@ async fn a_finished_film_is_written_down_once() {
 async fn an_entry_is_changed_taken_out_and_brought_back() {
     let world = World::start().await;
     let [_, ada, ben] = world.people().await;
-    let new = json!({ "tmdbId": 1, "title": " Harbour Lights ", "year": "2024",
+    let new = json!({ "tmdbId": 1, "title": " Harbor Lights ", "year": "2024",
         "poster": "https://image.tmdb.org/t/p/w342/abc.jpg", "watchedDate": "2026-12-01",
         "rating": 4.5, "liked": true });
     let (status, answer) = ada.post("/api/diary", new).await;
@@ -89,7 +89,7 @@ async fn an_entry_is_changed_taken_out_and_brought_back() {
     let entry = &answer["entry"];
     assert_eq!(
         (&entry["title"], &entry["rating"]),
-        (&json!("Harbour Lights"), &json!(4.5))
+        (&json!("Harbor Lights"), &json!(4.5))
     );
     assert_eq!(entry["poster"], "/api/catalog/image/w342/abc.jpg");
     let path = format!("/api/diary/{}", entry["id"].as_str().unwrap());
@@ -113,7 +113,7 @@ async fn an_entry_is_changed_taken_out_and_brought_back() {
     assert_eq!(ben.patch(&path, json!({ "liked": false })).await.0, 404);
     assert_eq!(ben.post(&undo, json!({})).await.0, 404);
 
-    let second = json!({ "tmdbId": 1, "title": "Harbour Lights", "watchedDate": "2026-12-20" });
+    let second = json!({ "tmdbId": 1, "title": "Harbor Lights", "watchedDate": "2026-12-20" });
     let (_, answer) = ada.post("/api/diary", second).await;
     assert_eq!(answer["entry"]["rewatch"], true, "it is in there already");
     assert_eq!(ada.post(&undo, json!({})).await.0, 200);
@@ -312,7 +312,7 @@ async fn entries_follow_to_the_other_diary() {
         .answer(sync, 200, json!({ "ok": true, "remoteEntryId": "far-1" }));
     world.stand.answer(undo, 200, json!({ "ok": true }));
     world.work();
-    let new = json!({ "tmdbId": 1, "title": "Harbour Lights", "rating": 4, "reviewText": "Mine." });
+    let new = json!({ "tmdbId": 1, "title": "Harbor Lights", "rating": 4, "reviewText": "Mine." });
     let (_, answer) = ada.post("/api/diary", new).await;
     let id = answer["entry"]["id"].as_str().unwrap().to_owned();
     until(&world, "SELECT remote_status = 'synced' FROM diary_entries").await;
@@ -356,7 +356,7 @@ async fn copied(world: &World) -> (crate::world::Browser, String) {
     let [_, ada, _] = world.people().await;
     let on = json!({ "connected": true, "autoLog": true });
     world.stand.answer(STATUS, 200, on);
-    let new = json!({ "tmdbId": 1, "title": "Harbour Lights" });
+    let new = json!({ "tmdbId": 1, "title": "Harbor Lights" });
     let (_, answer) = ada.post("/api/diary", new).await;
     assert_eq!(answer["entry"]["inOtherDiary"], false);
     world.run("UPDATE diary_entries SET remote_entry_id = 'far-1', remote_status = 'synced'");
@@ -573,7 +573,7 @@ async fn nothing_is_sent_that_nobody_wants_sent() {
         .stand
         .answer(sync, 200, json!({ "ok": true, "remoteEntryId": "far-1" }));
     world.work();
-    let new = json!({ "tmdbId": 1, "title": "Harbour Lights" });
+    let new = json!({ "tmdbId": 1, "title": "Harbor Lights" });
     let (_, answer) = ada.post("/api/diary", new).await;
     until(&world, "SELECT NOT EXISTS (SELECT 1 FROM diary_syncs)").await;
     assert!(world.stand.calls_to(sync).is_empty());
@@ -596,7 +596,7 @@ async fn without_a_bridge_the_diary_stays_here() {
     assert_eq!((status, code(&answer)), (503, "no_diary_sync"));
     let sign_in = json!({ "username": "b", "password": "b" });
     assert_eq!(ben.post("/api/letterboxd/connect", sign_in).await.0, 503);
-    let new = json!({ "tmdbId": 1, "title": "Harbour Lights" });
+    let new = json!({ "tmdbId": 1, "title": "Harbor Lights" });
     let (status, answer) = ben.post("/api/diary", new).await;
     assert_eq!(
         (status, &answer["entry"]["remoteStatus"]),
@@ -614,7 +614,7 @@ async fn not_sent(world: &World, status: u16, refusal: Value) -> (crate::world::
     world.stand.answer(STATUS, 200, on);
     world.stand.answer(SYNC, status, refusal);
     world.work();
-    let new = json!({ "tmdbId": 1, "title": "Harbour Lights" });
+    let new = json!({ "tmdbId": 1, "title": "Harbor Lights" });
     let (_, answer) = ada.post("/api/diary", new).await;
     (ada, answer["entry"]["id"].as_str().unwrap().to_owned())
 }
@@ -927,7 +927,7 @@ async fn export_keeps_every_entry_in_stable_order_across_page_boundaries() {
 async fn a_stalled_bridge_does_not_delay_a_local_finish() {
     let world = synced().await;
     let [_, ada, _] = world.people().await;
-    world.stand.add([film("one", "Harbour Lights", 1, 1)]);
+    world.stand.add([film("one", "Harbor Lights", 1, 1)]);
     world
         .stand
         .answer(STATUS, 200, json!({"connected":true,"autoLog":true}));

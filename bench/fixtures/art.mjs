@@ -8,7 +8,7 @@ import fs from 'node:fs/promises'
 import path from 'node:path'
 
 /** Another number paints everything again. */
-const VERSION = 4
+const VERSION = 5
 const OUT = path.resolve(import.meta.dirname, '../out/art')
 const SIZES = { backdrop: [1280, 720], poster: [400, 600], still: [480, 270] }
 
@@ -202,7 +202,7 @@ const jpeg = (pixels, [width, height], file) => new Promise((done, fail) => {
 const SUN = (x, y, r, dim) => ({ x, y, r, dim })
 /** How each title looks. The names are only for finding them here. */
 export const SCENES = {
-  'harbour-lights': { seed: 11, sky: ['#0b1630', '#1d3a5f', '#c9785a'], land: ['#33465c', '#070d18'], light: '#ffc987', sun: SUN(-0.42, 0.56, 0.035), water: true, horizon: 0.6, what: { kind: 'lighthouse', x: 0.3 } },
+  'harbor-lights': { seed: 11, sky: ['#0b1630', '#1d3a5f', '#c9785a'], land: ['#33465c', '#070d18'], light: '#ffc987', sun: SUN(-0.42, 0.56, 0.035), water: true, horizon: 0.6, what: { kind: 'lighthouse', x: 0.3 } },
   'paper-satellites': { seed: 23, sky: ['#090b22', '#2a2359', '#8a4a86'], land: ['#4a3468', '#0b0716'], light: '#f0a6c8', sun: SUN(-0.36, 0.2, 0.05, 0.8), stars: 0.02, what: { kind: 'dish', x: 0.16 } },
   'the-long-orchard': { seed: 31, sky: ['#e2a765', '#f0bf83', '#ffe1b0'], land: ['#a9773f', '#2a1c0d'], light: '#ffe2a8', sun: SUN(0.24, 0.4, 0.05), haze: 1, what: { kind: 'trees', thick: 0.3, top: 0.46 } },
   'nine-quiet-rooms': { seed: 41, sky: ['#120f16', '#120f16', '#120f16'], land: ['#1f3430', '#101a19'], light: '#ffcf85', sun: SUN(3, 0, 0.01), what: { kind: 'door', x: 0.14 } },
