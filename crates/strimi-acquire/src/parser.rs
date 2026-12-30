@@ -271,43 +271,27 @@ fn resolution(word: &str) -> Option<Resolution> {
     })
 }
 
-/// Explicit scene release language tags. Deliberately excludes generic
-/// audio words such as `dublado`, bare two-letter codes that collide with
-/// Roman numerals, editions, or group names, and obscure prose words.
+/// Declarative scene release language format tokens loaded from
+/// `scene_languages.json`. Deliberately excludes generic audio words such as
+/// `dublado`, bare two-letter codes that collide with Roman numerals, editions,
+/// or group names, and obscure prose words.
 fn release_language_tag(tag: &str) -> Option<&'static str> {
-    Some(match tag {
-        "english" | "eng" => "en",
-        "japanese" | "jpn" | "jap" => "ja",
-        "german" | "ger" | "deu" | "deutsch" => "de",
-        "french" | "fre" | "fra" | "truefrench" | "vff" | "vfq" | "vostfr" | "subfrench" => "fr",
-        "italian" | "ita" => "it",
-        "spanish" | "spa" | "esp" | "castellano" | "latino" => "es",
-        "swedish" | "swe" => "sv",
-        "danish" => "da",
-        "norwegian" => "no",
-        "finnish" => "fi",
-        "dutch" | "dut" | "nld" | "flemish" => "nl",
-        "polish" => "pl",
-        "czech" | "cze" | "ces" => "cs",
-        "hungarian" => "hu",
-        "turkish" => "tr",
-        "russian" | "rus" => "ru",
-        "ukrainian" | "ukr" => "uk",
-        "portuguese" | "portugues" | "por" | "ptbr" | "brazilian" => "pt",
-        "korean" | "kor" => "ko",
-        "chinese" | "chi" | "zho" | "mandarin" | "cantonese" => "zh",
-        "hindi" | "hin" => "hi",
-        "tamil" => "ta",
-        "telugu" => "te",
-        "arabic" | "ara" => "ar",
-        "hebrew" | "heb" => "he",
-        "greek" | "gre" | "ell" => "el",
-        "romanian" => "ro",
-        "thai" => "th",
-        "vietnamese" | "vie" => "vi",
-        "indonesian" => "id",
-        _ => return None,
-    })
+    static TAGS: LazyLock<HashMap<String, &'static str>> = LazyLock::new(|| {
+        let raw: HashMap<String, Vec<String>> =
+            serde_json::from_str(include_str!("scene_languages.json"))
+                .expect("scene_languages.json must be valid JSON");
+        let mut map = HashMap::new();
+        for (iso, aliases) in raw {
+            let code = Language::from_639_1(&iso)
+                .and_then(|language| language.to_639_1())
+                .expect("scene_languages.json keys must be valid ISO 639-1 codes");
+            for alias in aliases {
+                map.insert(alias, code);
+            }
+        }
+        map
+    });
+    TAGS.get(tag).copied()
 }
 
 fn is_audio_qualifier(word: &str) -> bool {
@@ -917,22 +901,33 @@ fn leading_group(name: &str) -> (Option<&str>, &str) {
 }
 
 pub fn parse(name: &str) -> ParsedRelease {
+    parse_for_episode(name, None)
+}
+
+/// Parses a release name while skipping a known catalogue episode title right
+/// after the episode marker so episode prose never poses as a release tag.
+pub fn parse_for_episode(name: &str, episode_title: Option<&str>) -> ParsedRelease {
     let name = without_extension(name.trim());
     let (group, rest) = leading_group(name);
-    let mut parsed = parse_words(name, group, rest);
+    let mut parsed = parse_words(name, group, rest, episode_title);
     // `[REC].2007` has its title in the brackets, and only a year after them.
     let only_a_year = match parsed.title_tokens.as_slice() {
         [word] => parsed.year.is_none() && digits(word).is_some_and(is_year),
         _ => false,
     };
     if group.is_some() && only_a_year && parsed.episode_spec == EpisodeSpec::Movie {
-        parsed = parse_words(name, None, name);
+        parsed = parse_words(name, None, name, episode_title);
     }
     parsed.is_sample = is_sample(name);
     parsed
 }
 
-fn parse_words(name: &str, leading: Option<&str>, rest: &str) -> ParsedRelease {
+fn parse_words(
+    name: &str,
+    leading: Option<&str>,
+    rest: &str,
+    episode_title: Option<&str>,
+) -> ParsedRelease {
     let words = words(&normalize(rest));
     let release_group = release_group(name, leading);
     let group_words = usize::from(words.last().is_some_and(|word| {
@@ -981,9 +976,22 @@ fn parse_words(name: &str, leading: Option<&str>, rest: &str) -> ParsedRelease {
         let year = after.unwrap_or(words.len());
         year.min(first_technical).min(soft_technical).max(title_end)
     });
-    let tail_start = marker
+    let mut tail_start = marker
         .as_ref()
         .map_or(title_end, |marker| marker.end.max(title_end));
+    let end = words.len() - group_words;
+    if let Some(ep_title) = episode_title {
+        let ep_words = title_words(ep_title);
+        if !ep_words.is_empty()
+            && tail_start + ep_words.len() <= end
+            && words[tail_start..tail_start + ep_words.len()]
+                .iter()
+                .zip(ep_words.iter())
+                .all(|(word, expected)| word.text == *expected)
+        {
+            tail_start += ep_words.len();
+        }
+    }
     let take = |end: usize| words[..end].iter().map(|word| word.text.clone()).collect();
 
     let mut parsed = ParsedRelease {
@@ -1002,7 +1010,6 @@ fn parse_words(name: &str, leading: Option<&str>, rest: &str) -> ParsedRelease {
         episode_spec: marker.map(|marker| marker.spec).unwrap_or_default(),
         ..ParsedRelease::default()
     };
-    let end = words.len() - group_words;
     read_technical(&mut parsed, &words, &technical, tail_start, end);
     // Only a standalone label or technical marker is evidence about tracks.
     let explicit_raw = parsed

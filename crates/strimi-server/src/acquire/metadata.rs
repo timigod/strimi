@@ -157,6 +157,14 @@ impl ServerMetadata {
         if !alternate.is_empty() {
             episode_map = episode_map.with_alternate(alternate);
         }
+        let episode_titles: std::collections::BTreeMap<_, _> = episodes
+            .iter()
+            .filter(|(_, details)| !details.title.is_empty())
+            .map(|(&key, details)| (key, details.title.clone()))
+            .collect();
+        if !episode_titles.is_empty() {
+            episode_map = episode_map.with_episode_titles(episode_titles);
+        }
         let is_anime = !anime_ids.is_empty()
             || (detail.language.as_deref() == Some("ja")
                 && detail.genres.iter().any(|g| g == "Animation"));

@@ -9,7 +9,8 @@ use crate::{
     config::FeedProtocol,
     feeds::Release,
     parser::{
-        Codec, EpisodeSpec, Hdr, ParsedRelease, Resolution, Source, parse, title_key, title_words,
+        Codec, EpisodeSpec, Hdr, ParsedRelease, Resolution, Source, parse, parse_for_episode,
+        title_key, title_words,
     },
     types::{EpisodeKey, GIB, MIB, ProviderIds},
 };
@@ -72,6 +73,7 @@ pub struct EpisodeMap {
     /// Seasons as another catalogue splits them, such as TVDB or an episode group.
     alternate: BTreeMap<EpisodeKey, EpisodeKey>,
     dates: BTreeMap<(u16, u8, u8), Option<EpisodeKey>>,
+    titles: BTreeMap<EpisodeKey, String>,
 }
 
 impl EpisodeMap {
@@ -141,6 +143,22 @@ impl EpisodeMap {
         }
         self.alternate = alternate;
         self
+    }
+
+    /// Canonical episode titles from the catalogue so episode prose is never read as release tags.
+    pub fn with_episode_titles(
+        mut self,
+        titles: impl IntoIterator<Item = (EpisodeKey, String)>,
+    ) -> Self {
+        self.titles = titles
+            .into_iter()
+            .filter(|(_, title)| !title.trim().is_empty())
+            .collect();
+        self
+    }
+
+    pub fn episode_title(&self, key: EpisodeKey) -> Option<&str> {
+        self.titles.get(&key).map(String::as_str)
     }
 
     /// Two episodes on one day cannot be told apart by that day.
@@ -680,6 +698,13 @@ pub struct Candidate {
 pub fn evaluate(release: &Release, target: &Target) -> Result<Candidate, RejectReason> {
     let parsed = parse(&release.title);
     let identity = matches_target(&parsed, &release.ids, target)?;
+    let parsed = match identity.episodes.as_slice() {
+        [episode] => match target.episode_map.episode_title(*episode) {
+            Some(title) => parse_for_episode(&release.title, Some(title)),
+            None => parsed,
+        },
+        _ => parsed,
+    };
     let score = score_release(release, &parsed, target, identity.episodes.len());
     if let Some(reason) = score.rejected {
         return Err(reason);
@@ -1272,5 +1297,42 @@ mod tests {
         let sails = show("Black Sails", Wanted::Episode((1, 2)));
         let ep2 = release("Black.Sails.S01E02.II.1080p.BluRay.x264-GRP");
         assert_eq!(evaluate(&ep2, &sails).unwrap().points, plain_pts);
+    }
+
+    #[test]
+    fn catalogue_episode_titles_do_not_trigger_foreign_language_penalties() {
+        let mut friends = show("Friends", Wanted::Episode((10, 13)));
+        friends.episode_map = EpisodeMap::new([(10, 13)])
+            .with_episode_titles([((10, 13), "The One Where Joey Speaks French".into())]);
+        let plain = evaluate(&release("Friends.S10E13.1080p.BluRay.x264-GRP"), &friends)
+            .unwrap()
+            .points;
+        let clean =
+            release("Friends.S10E13.The.One.Where.Joey.Speaks.French.1080p.BluRay.x264-GRP");
+        assert_eq!(evaluate(&clean, &friends).unwrap().points, plain);
+
+        let dubbed =
+            release("Friends.S10E13.The.One.Where.Joey.Speaks.French.GERMAN.1080p.BluRay.x264-GRP");
+        assert!(evaluate(&dubbed, &friends).unwrap().points < 0);
+
+        for (ep_title, rel_title) in [
+            (
+                "The German",
+                "Example.S01E01.The.German.1080p.BluRay.x264-GRP",
+            ),
+            (
+                "Double Dutch",
+                "Example.S01E01.Double.Dutch.1080p.BluRay.x264-GRP",
+            ),
+        ] {
+            let mut target = show("Example", Wanted::Episode((1, 1)));
+            target.episode_map =
+                EpisodeMap::new([(1, 1)]).with_episode_titles([((1, 1), ep_title.into())]);
+            assert_eq!(
+                evaluate(&release(rel_title), &target).unwrap().points,
+                plain,
+                "{rel_title}"
+            );
+        }
     }
 }
