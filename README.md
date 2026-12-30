@@ -77,10 +77,13 @@ Add `/media/movies` and `/media/tv` as libraries, then enter your server API key
 - **Automatic subtitles.** For audio in another language, Strimi turns on English subtitles when available. For English audio, only forced signs appear. If Strimi cannot identify the audio language, subtitles stay off.
 - **Diary.** Strimi logs finished movies it can match to a TMDB ID. Import or export a Letterboxd CSV under **You**, **Diary**. The routes are `POST /api/diary/import.csv` and `GET /api/diary/export.csv`. Importing the same file twice does not create duplicates.
 - **Reviews and alerts.** Friends can review titles and enable alerts for requested titles that become available. Only the owner can see who requested each title.
+- **Title links.** Signed-in friends open a shared title directly. Chat previews can show its public details (year, poster, and synopsis), while signed-out browsers go straight to sign-in. Neither reveals who shared it or whether it is in your library.
 
 ## Requests and disk space
 
 You can watch your library without a catalog key, download service, or writable media folder. In playback-only mode, use **Tell me** on missing catalog titles for arrival alerts. **Add to Strimi** requires Seerr or built-in requests. A TMDB key alone enables catalog search. Requests submitted directly through the API can stay pending until the title arrives. `GET /api/capabilities` reports which features are available.
+
+Friends can queue up to five unwatched requests at a time by default. Change this with `STRIMI_UNWATCHED_REQUEST_LIMIT`. With built-in downloads enabled, Strimi prepares the next season after someone watches most of the current one.
 
 ### Use Strimi's built-in request manager
 

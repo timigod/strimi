@@ -60,6 +60,8 @@ for (const [step, command] of Object.entries(commands))
   check(readme.includes(command), `README setup differs at ${step}`)
 check(commands.settings.includes('install -m 600 /dev/null .env && cat > .env'), 'settings must be private before the first write')
 check(!markdown.includes('./data:/data') && markdown.includes('strimi-data:/data'), 'setup must keep the image-owned volume')
+for (const fact of ['who shared it or whether it is in your library', 'five unwatched requests', 'who requested each title', 'prepares the next season'])
+  check(markdown.includes(fact) && readme.includes(fact), `The guide or README lost "${fact}"`)
 for (const paragraph of ['After the grace period,', 'Remove a friend to end']) {
   const warning = markdown.split('\n').find((line) => line.startsWith(paragraph))
   for (const [where, source] of Object.entries({ readme, guide: read('dist/install/index.html'), summary: read('dist/llms.txt') }))

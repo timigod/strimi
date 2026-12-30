@@ -123,6 +123,8 @@ Each friend can use up to five counted device slots by default (synced Infuse re
 
 Remove a friend to end their Strimi sessions immediately. To cut off direct TV access, remove manually linked accounts and TV logins on the media server. If Strimi created the account, direct access can continue until removal finishes.
 
+Signed-in friends open a shared title directly. Chat previews can show its public details (year, poster, and synopsis), while signed-out browsers go straight to sign-in. Neither reveals who shared it or whether it is in your library.
+
 To install Strimi on a phone, open it in the browser and choose **Add to Home Screen**.
 
 ## Connect TVs
@@ -154,6 +156,8 @@ Infuse uses a username and password. Generating or resetting credentials in Conn
 
 In playback-only mode, use **Tell me** on missing catalog titles for arrival alerts. **Add to Strimi** requires Seerr or built-in requests. A TMDB key alone enables catalog search. Requests submitted directly through the API can stay pending until the title arrives.
 
+Friends can queue up to five unwatched requests at a time by default. Change this with `STRIMI_UNWATCHED_REQUEST_LIMIT`. Only the owner can see who requested each title.
+
 ### Connect existing request services
 
 Strimi can send requests to a server that supports the Seerr API and read download progress from Radarr and Sonarr. Add the services you use under `environment` for `strimi`, and put their keys in `.env`:
@@ -170,6 +174,8 @@ Strimi can send requests to a server that supports the Seerr API and read downlo
 ### Use built-in requests and downloads
 
 Strimi can search configured sources, download files, import them into the library, fetch subtitles, and clean up disk space. You must connect your own sources. Strimi includes none. Only download content you have the right to access.
+
+With built-in downloads enabled, Strimi prepares the next season after someone watches most of the current one.
 
 You need a TMDB API key for the catalog and a private `acquire.json` file:
 
