@@ -233,7 +233,10 @@ async function visit(browser, engine, view, theme) {
     say((await words.locator('p').count()) === 1, 'English sound keeps the spoken lines on')
     await press('watch', 'Styled')
     say((await scene('watch').getByRole('img').getAttribute('aria-label')) === 'Night ferry. Boarding here', 'the sign is not kept with English sound')
-    const drawn = await scene('watch').locator('canvas').evaluate((canvas) => canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height).data.some((value) => value))
+    const drawn = await page.waitForFunction((canvas) => {
+      if (!canvas || !canvas.width || !canvas.height) return false
+      return canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height).data.some((value) => value)
+    }, await scene('watch').locator('canvas').elementHandle(), { timeout: 2000 }).then(() => true, () => false)
     say(drawn, 'the styled subtitles are not drawn')
     await shot('watch-english', scene('watch'))
     await press('watch', 'Japanese')

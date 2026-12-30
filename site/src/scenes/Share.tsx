@@ -118,7 +118,7 @@ export const QuietLink = () => (
       </div>
     </div>
     <h3>Share a title without sharing your activity</h3>
-    <p>Signed-in friends open the title directly. Chat previews can show public title details (year, poster, and synopsis), while signed-out browsers see only the title and a sign-in option. Neither reveals who shared it or whether it is in your library.</p>
+    <p>Signed-in friends open the title directly. Chat previews can show public title details (year, poster, and synopsis), while signed-out browsers go straight to sign-in. Neither reveals who shared it or whether it is in your library.</p>
   </li>
 )
 const DEVICES = [['phone', 'iPhone'], ['connect', 'Living room TV'], ['laptop', 'Laptop'], ['phone', 'iPad'], ['connect', 'Bedroom TV']] as const

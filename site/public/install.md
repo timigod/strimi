@@ -111,7 +111,7 @@ curl -sS -o /dev/null -w '%{http_code}\n' https://watch.example.com/api/internal
 
 The first command must return `200`. The second must return `404`.
 
-Sign in and play a title. Strimi uses English subtitles when available. If the audio is in the same language, only forced subtitles appear, such as translations of signs.
+Sign in and play a title. For tagged audio in another language, Strimi turns on English subtitles when available. For English audio, only forced signs appear; untagged audio leaves subtitles off.
 
 If the page loads but video does not start, check Caddy's `STRIMI_MEDIA` setting first. Caddy accepts both `http://media:8096` and `media:8096`. Keep the scheme in `STRIMI_MEDIA_UPSTREAM_URL` because Strimi needs a URL.
 
