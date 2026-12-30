@@ -1,5 +1,5 @@
 import { useState } from 'preact/hooks'
-import type { Title } from './films.ts'
+import type { Title } from './titles.ts'
 import { Icon, Poster, useStory } from './parts.tsx'
 import type { IconName } from './parts.tsx'
 
@@ -12,7 +12,7 @@ const ITEMS: Item[] = [
   { title: 'Winter Frequency', size: 88, why: 'Playing now', icon: 'play' },
   { title: 'Harbour Lights', size: 58, why: 'A favorite', icon: 'heart' },
   { title: 'Night Ferry', size: 96, why: 'Season finished 3 weeks ago', turn: 1 },
-  { title: 'Copper Weather', size: 71, why: 'Here a month, nobody started it', turn: 2 },
+  { title: 'Copper Weather', size: 71, why: 'Unwatched after 1 month', turn: 2 },
   { title: 'Paper Satellites', size: 62, why: 'Finished 2 months ago', turn: 3 },
   { title: 'A Map of Tuesday', size: 52, why: 'Finished 6 weeks ago', turn: 4 },
   { title: 'The Long Orchard', size: 66, why: 'Finished a month ago', turn: 5 },
@@ -46,7 +46,7 @@ export function Disk() {
   return (
     <div class="disk" data-scene="disk" {...story.bind}>
       <div class="gauge">
-        <p><b>{Math.round(used * 100)}%</b> of the disk is in use</p>
+        <p><b>{Math.round(used * 100)}%</b> disk used</p>
         <div class="bar" aria-hidden="true">
           <i style={{ '--done': used }} data-over={used > HIGH || undefined} />
           <span style={{ '--at': LOW }}>70</span><span style={{ '--at': HIGH }}>80</span>
@@ -68,8 +68,8 @@ export function Disk() {
         })}
       </ul>
       <div class="disk-foot">
-        <button class="button primary" type="button" onClick={() => setCleaned(!cleaned)}><Icon name={cleaned ? 'again' : 'bin'} />{cleaned ? 'Put it back' : 'Clean up'}</button>
-        <p role="status">{!cleaned ? 'Pin what you want to keep. Then clean up.' : used <= LOW ? `${freed} GB freed. It stopped at ${Math.round(used * 100)}%.` : `${freed} GB freed. Nothing else is safe to remove.`}</p>
+        <button class="button primary" type="button" onClick={() => setCleaned(!cleaned)}><Icon name={cleaned ? 'again' : 'bin'} />{cleaned ? 'Reset' : 'Clean up'}</button>
+        <p role="status">{!cleaned ? 'Pin titles to protect them, then run cleanup.' : used <= LOW ? `${freed} GB freed. Disk usage is now ${Math.round(used * 100)}%.` : `${freed} GB freed. No other titles are safe to remove.`}</p>
       </div>
     </div>
   )

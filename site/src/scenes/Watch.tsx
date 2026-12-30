@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'preact/hooks'
-import { WIDE } from './films.ts'
+import { WIDE } from './titles.ts'
 import { Choice, Icon, Picture, useSeen, wantsStill } from './parts.tsx'
 
 type Sound = 'japanese' | 'english'
@@ -24,12 +24,12 @@ function drawStyled(canvas: HTMLCanvasElement, line: string | undefined): void {
   canvas.width = Math.round(clientWidth * sharp)
   canvas.height = Math.round(clientHeight * sharp)
   const high = canvas.height
-  const write = (text: string, font: string, x: number, y: number, colour: string, edge: string, wide: number): void => {
+  const write = (text: string, font: string, x: number, y: number, color: string, edge: string, wide: number): void => {
     pen.font = font
     pen.lineWidth = wide
     pen.strokeStyle = edge
     pen.strokeText(text, x, y)
-    pen.fillStyle = colour
+    pen.fillStyle = color
     pen.fillText(text, x, y)
   }
   pen.textAlign = 'center'
@@ -85,14 +85,14 @@ export function Watch() {
           : <div class="stage" style={{ '--share': SHARE[size], '--least': `${LEAST[size]}px` }}>{plain.map((words) => <p key={words}>{words}</p>)}</div>}
         <button class="round" type="button" aria-label={playing ? 'Pause' : 'Play'} onClick={pause}><Icon name={playing ? 'pause' : 'play'} /></button>
       </div>
-      <div class="panel" role="group" aria-label="Sound and subtitles">
-        <div><h3>Sound</h3><Choice label="Sound" options={SOUNDS} value={sound} onChange={setSound} /></div>
+      <div class="panel" role="group" aria-label="Audio and subtitles">
+        <div><h3>Audio</h3><Choice label="Audio" options={SOUNDS} value={sound} onChange={setSound} /></div>
         <div><h3>Subtitles</h3><Choice label="Subtitles" options={LOOKS} value={look} onChange={setLook} /></div>
         <div>
-          <h3>Size {look === 'styled' && <small>Set by the file</small>}</h3>
+          <h3>Size {look === 'styled' && <small>From subtitle file</small>}</h3>
           <Choice label="Size" options={SIZES} value={size} onChange={setSize} disabled={look === 'styled'} />
         </div>
-        <p role="status">{sound === 'japanese' ? 'The sound is in Japanese, so English subtitles are on.' : 'The sound is in English, so only the sign is translated.'}</p>
+        <p role="status">{sound === 'japanese' ? 'Japanese audio. English subtitles are enabled automatically.' : 'English audio. Only the sign is translated.'}</p>
       </div>
     </figure>
   )

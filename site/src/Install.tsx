@@ -73,7 +73,7 @@ const Command = ({ text, name, exact }: { text: string; name: string; exact?: bo
   </div>
 )
 
-const VIEWS = [['self', 'Do it yourself'], ['agent', 'Hand it to an agent']] as const
+const VIEWS = [['self', 'Manual setup'], ['agent', 'Use a coding agent']] as const
 type View = (typeof VIEWS)[number][0]
 
 export function Install() {
@@ -94,28 +94,28 @@ export function Install() {
       <div role="tabpanel" id="panel-self" aria-labelledby="tab-self" hidden={view !== 'self'}>
         <ol class="steps">
           <li>
-            <h3>Make a folder</h3>
-            <p>This gets the settings for Caddy, which handles HTTPS and sends the video. Then put an API key from your media server after <code>MEDIA_KEY=</code> in <code>.env</code>.</p>
-            <Command name="Make a folder" text={FETCH} />
+            <h3>Create the config files</h3>
+            <p>Download the Caddyfile and create a private <code>.env</code> file. Caddy handles HTTPS and authorizes media requests. Add your media server API key after <code>MEDIA_KEY=</code> in <code>.env</code>.</p>
+            <Command name="Create config files" text={FETCH} />
           </li>
           <li>
-            <h3>Save this as <code>compose.yaml</code></h3>
-            <p>Use your own address in place of <code>watch.example.com</code>, and your media server in place of <code>192.168.1.20:8096</code>.</p>
+            <h3>Create <code>compose.yaml</code></h3>
+            <p>Replace both instances of <code>watch.example.com</code> with your public host name and both instances of <code>192.168.1.20:8096</code> with your media server address.</p>
             <Command name="compose.yaml" text={COMPOSE} exact />
           </li>
           <li>
-            <h3>Start it and sign in</h3>
-            <p>The code works once, for 15 minutes. The first one makes you the owner. <a href="/install.md#find-your-user-id">Find your user ID</a></p>
+            <h3>Start Strimi and create the owner account</h3>
+            <p>Replace <code>YOUR_USER_ID</code> with your media server user ID. The first sign-in code creates the owner account. It works once and expires after 15 minutes. <a href="/install.md#find-your-user-id">Find your user ID</a></p>
             <Command name="Start Strimi" text={OWNER} />
           </li>
         </ol>
-        <p class="more">Connecting TVs, requests, disk cleanup and backups are in <a href="/install.md">the full steps</a>.</p>
+        <p class="more">The <a href="/install.md">full installation guide</a> covers TV connections, requests, disk cleanup, backups, and restores.</p>
       </div>
       <div role="tabpanel" id="panel-agent" aria-labelledby="tab-agent" hidden={view !== 'agent'}>
-        <p>Paste this into the coding agent on your server.</p>
+        <p>Paste this prompt into a coding agent that has access to your server.</p>
         <blockquote>{PROMPT}</blockquote>
         <Copy text={PROMPT} what="Copy prompt" primary />
-        <p class="more">It follows <a href="/install.md">these steps</a>. You can read them first.</p>
+        <p class="more">The agent will follow the <a href="/install.md">full installation guide</a> and ask for any details it needs.</p>
       </div>
     </div>
   )

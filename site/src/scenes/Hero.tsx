@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState } from 'preact/hooks'
-import { WIDE } from './films.ts'
-import type { Title } from './films.ts'
+import { WIDE } from './titles.ts'
+import type { Title } from './titles.ts'
 import { Icon, Phone, Picture, Poster, TabBar, useSeen, wantsStill, Window } from './parts.tsx'
 
 /** `at` and `length` are seconds. `line` is what somebody is saying there. */
-const FILMS = [
+const TITLES = [
   { title: 'Night Ferry', label: 'S1 E1', at: 1534, length: 2880, line: 'There is one more on board than we sold tickets for.' },
   { title: 'Harbour Lights', label: '', at: 2210, length: 6720, line: 'That ship sank forty years ago.' },
   { title: 'Paper Satellites', label: '', at: 3630, length: 5820, line: 'Turn it up. That is our street.' },
@@ -28,8 +28,8 @@ export function Hero() {
   const [ref, seen] = useSeen<HTMLDivElement>(0.3)
   const [on, setOn] = useState<At>(0)
   const [playing, setPlaying] = useState(false)
-  const [places, setPlaces] = useState<number[]>(FILMS.map((film) => film.at))
-  const film = FILMS[on]
+  const [places, setPlaces] = useState<number[]>(TITLES.map((film) => film.at))
+  const film = TITLES[on]
   const place = places[on] ?? 0
   const pressed = useRef(false)
 
@@ -39,7 +39,7 @@ export function Hero() {
   }, [seen])
   useEffect(() => {
     if (!playing || !seen) return
-    const tick = setInterval(() => setPlaces((all) => all.map((at, index) => (index === on ? (at + 1) % (FILMS[on]?.length ?? 1) : at))), 1000)
+    const tick = setInterval(() => setPlaces((all) => all.map((at, index) => (index === on ? (at + 1) % (TITLES[on]?.length ?? 1) : at))), 1000)
     return () => clearInterval(tick)
   }, [playing, seen, on])
 
@@ -56,7 +56,7 @@ export function Hero() {
     setOn(index)
     setPlaying(true)
   }
-  const cards = (small: boolean) => FILMS.map((one, index) => {
+  const cards = (small: boolean) => TITLES.map((one, index) => {
     const at = places[index] ?? 0
     const inside = (
       <>
@@ -73,7 +73,7 @@ export function Hero() {
   return (
     <figure class="hero" data-scene="hero" data-playing={playing || undefined}>
       <div class="hero-light" aria-hidden="true">
-        {FILMS.map((one, index) => <img key={one.title} src={WIDE[one.title]} alt="" data-on={index === on || undefined} />)}
+        {TITLES.map((one, index) => <img key={one.title} src={WIDE[one.title]} alt="" data-on={index === on || undefined} />)}
       </div>
       <div class="hero-stage" ref={ref}>
         <Window on="Home">
@@ -85,13 +85,13 @@ export function Hero() {
           </div>
         </Window>
         <div class="player dark-room" role="group" aria-label={`${film.title}, in the player`}>
-          {FILMS.map((one, index) => <span key={one.title} class="frame" data-on={index === on || undefined}><Picture src={WIDE[one.title]} eager /></span>)}
+          {TITLES.map((one, index) => <span key={one.title} class="frame" data-on={index === on || undefined}><Picture src={WIDE[one.title]} eager /></span>)}
           <p class="said" key={film.title}>{film.line}</p>
           <div class="chrome">
             <b class="chrome-title">{film.title}{film.label && <small>{film.label}</small>}</b>
             <button class="big-play" type="button" aria-label={playing ? 'Pause' : 'Play'} onClick={toggle}><Icon name={playing ? 'pause' : 'play'} /></button>
             <input
-              class="scrub" type="range" min="0" max={film.length} step="10" value={place} aria-label="Place in the film" aria-valuetext={clock(place)}
+              class="scrub" type="range" min="0" max={film.length} step="10" value={place} aria-label="Playback position" aria-valuetext={clock(place)}
               style={{ '--done': place / film.length }} onInput={(event) => move(Number(event.currentTarget.value))}
             />
             <span class="time">{clock(place)} / {clock(film.length)}</span>
@@ -108,7 +108,7 @@ export function Hero() {
           <TabBar />
         </Phone>
       </div>
-      <figcaption>Your place is the same on every screen. Pause here, and carry on there from the same second.</figcaption>
+      <figcaption>Your playback position stays in sync across browser, phone, and TV.</figcaption>
     </figure>
   )
 }

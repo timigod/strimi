@@ -31,7 +31,7 @@ h1 { margin: auto 0 26px; font-size: 78px; font-weight: 800; font-stretch: 112%;
 <div class="shade"></div>
 <div class="words">
   <div class="mark"><svg viewBox="112 80 288 352" fill="none" stroke="currentColor" stroke-width="56" stroke-linecap="round"><path d="M354 153c-24-25-58-30-90-30-54 0-94 27-94 64 0 38 35 51 92 62 53 13 92 31 92 73 0 40-44 65-100 65-39 0-74-9-99-36"/></svg>Strimi</div>
-  <h1>Your movies and shows, from your own server.</h1>
+  <h1>Stream your movies and shows from your own server.</h1>
   <p>Free and open source.</p>
 </div>`
 

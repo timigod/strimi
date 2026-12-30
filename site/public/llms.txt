@@ -1,22 +1,22 @@
 # Strimi
 
-> A self-hosted web app for watching your own movies and shows with friends. One Rust program serves the app, the API and the streams. It plays from a media server that speaks the Jellyfin API. Free, under MIT or Apache 2.0.
+> Strimi is a self-hosted streaming app for movies and shows. One Rust binary serves the web app and API. It uses a media server that supports the Jellyfin API and is dual-licensed under MIT and Apache 2.0.
 
-- Friends join with an invite that works once, and sign in with a passkey.
-- Everybody keeps their place on every screen, TV apps included.
-- Subtitles are plain in four sizes, or styled with their own font, position and color.
-- Requests, downloads and disk cleanup are built in and optional. Strimi comes with no sources.
-- Video goes from the media server to the browser after Strimi has approved each request.
-- Strimi does not replace the media server. TVs use an app that connects to the media server.
+- Friends join through one-time invites and sign in with passkeys.
+- Playback positions stay in sync across browsers, phones, and TV apps.
+- Subtitles adapt to the audio language. Plain subtitles offer four sizes, while styled subtitles preserve fonts, positioning, and colors.
+- Requests, downloads, subtitle fetching, and disk cleanup are optional. You connect your own media sources.
+- Caddy checks each media request with Strimi before sending content to the browser.
+- TVs connect through apps that talk to the media server. Strimi does not replace the media server.
 
 ## Docs
 
-- [Installation]({{SITE}}/install.md): Docker Compose, Caddy, TVs, requests, disk cleanup, backup and restore
-- [README]({{REPO}}/blob/main/README.md): every setting and how the parts fit together
-- [Caddyfile]({{REPO}}/blob/main/deploy/caddy/Caddyfile): the proxy that asks Strimi before it sends video
+- [Installation]({{SITE}}/install.md): Docker Compose, Caddy, TV connections, requests, disk cleanup, backup, and restore
+- [README]({{REPO}}/blob/main/README.md): configuration reference and architecture
+- [Caddyfile]({{REPO}}/blob/main/deploy/caddy/Caddyfile): HTTPS and authorized media delivery
 
 ## Source
 
 - [Repository]({{REPO}})
-- [Measurements]({{REPO}}/blob/main/bench/baselines/scorecard.json): size, memory and speed, written by the project's own benchmark
+- [Benchmarks]({{REPO}}/blob/main/bench/baselines/scorecard.json): binary size, memory usage, startup, and request handling from the project's benchmark suite
 - Image: {{IMAGE}}:latest

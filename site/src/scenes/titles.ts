@@ -18,7 +18,7 @@ import tuesday from '../art/a-map-of-tuesday-poster.webp'
 import winter from '../art/winter-frequency-poster.webp'
 import winterWide from '../art/winter-frequency-wide.webp'
 
-/** None of these films exists. `scripts/art.mjs` draws them. */
+/** These sample titles do not exist. `scripts/art.mjs` draws their artwork. */
 export const POSTER = {
   'Night Ferry': ferryPoster, 'Harbour Lights': harbourPoster, 'Paper Satellites': satellites, 'Winter Frequency': winter,
   'Copper Weather': copper, 'The Long Orchard': orchard, 'Northbound, Slowly': northbound, 'Nine Quiet Rooms': rooms,

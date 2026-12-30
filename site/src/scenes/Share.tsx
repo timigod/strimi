@@ -1,10 +1,10 @@
 import { useState } from 'preact/hooks'
-import { WIDE } from './films.ts'
+import { WIDE } from './titles.ts'
 import { Choice, Icon, Mark, Phone, Picture, Poster, TabBar, useStory, Window } from './parts.tsx'
 
 /** Nobody yet, the link is made, Kemi is in, Kemi is out. */
 type Step = 'before' | 'invited' | 'in' | 'out'
-const FRIENDS = [['Ada', 'Here 20 min ago'], ['Ben', 'Here yesterday']] as const
+const FRIENDS = [['Ada', 'Active 20 minutes ago'], ['Ben', 'Active yesterday']] as const
 
 export function Share() {
   const [step, setStep] = useState<Step>('in')
@@ -23,20 +23,20 @@ export function Share() {
               {step === 'invited' && (
                 <div class="invite">
                   <b>Kemi's invite</b>
-                  <span>Send this to Kemi. It works once, and is only shown now.</span>
+                  <span>Send this one-time link to Kemi. It will not be shown again.</span>
                   <code>watch.example.com/invite/V41S9a5iVso</code>
                 </div>
               )}
               <ul>
                 {step === 'in' && (
                   <li class="arrived">
-                    <i>K</i><span><b>Kemi</b><small>Here just now</small></span>
+                    <i>K</i><span><b>Kemi</b><small>Active now</small></span>
                     <button class="button danger" type="button" onClick={() => setStep('out')}>Remove</button>
                   </li>
                 )}
                 {FRIENDS.map(([name, last]) => <li key={name}><i>{name[0]}</i><span><b>{name}</b><small>{last}</small></span></li>)}
               </ul>
-              <p class="toast" role="status">{step === 'out' ? 'Kemi no longer has access' : step === 'in' ? 'The invite is used up' : ''}</p>
+              <p class="toast" role="status">{step === 'out' ? 'Kemi no longer has access' : step === 'in' ? 'Invite accepted' : ''}</p>
             </div>
           </Window>
         </div>
@@ -61,7 +61,7 @@ export function Share() {
                 {step === 'invited'
                   ? <button class="button primary" type="button" onClick={() => setStep('in')}><Icon name="key" />Join with a passkey</button>
                   : <span class="button" aria-hidden="true"><Icon name="key" />Use your passkey</span>}
-                <p>{step === 'invited' ? 'You sign in with your face, your finger or your screen lock. There is no password.' : step === 'out' ? 'The film has stopped, and the old passkey no longer works.' : 'Nobody gets in without an invite.'}</p>
+                <p>{step === 'invited' ? 'Sign in with your face, fingerprint, or screen lock. No password is required.' : step === 'out' ? 'Playback has stopped, and the old passkey no longer works.' : 'A valid invite is required to create an account.'}</p>
               </div>
             )}
           </Phone>
@@ -84,9 +84,9 @@ export function AddedBy() {
           <small class="by" data-on={viewer === 'you' || undefined} aria-hidden={viewer !== 'you'}>Added by Kemi</small>
         </div>
       </div>
-      <Choice label="Who is looking" options={[['you', 'You see'], ['friend', 'Friends see']]} value={viewer} onChange={setViewer} />
-      <h3>Only you see who asked</h3>
-      <p>Friends see the same library, without seeing who asked.</p>
+      <Choice label="Current viewer" options={[['you', 'Your view'], ['friend', 'Friend view']]} value={viewer} onChange={setViewer} />
+      <h3>Requesters stay private</h3>
+      <p>Only the owner can see who requested each title. Friends see the same library without that information.</p>
     </li>
   )
 }
@@ -99,8 +99,8 @@ export const QuietLink = () => (
         <span><b>Harbour Lights (2024)</b><small>A lighthouse keeper logs a ship that sank forty years ago.</small><small class="address">watch.example.com/s/k3Vd</small></span>
       </div>
     </div>
-    <h3>A shared link shows only the title</h3>
-    <p>The person you send it to opens the title right away. Anyone else sees the title and a way to sign in, not who sent it or whether you have it.</p>
+    <h3>Share a title without sharing your activity</h3>
+    <p>Signed-in friends open the title directly. Everyone else sees only the title and a sign-in option, not who shared it or whether it is in your library.</p>
   </li>
 )
 const DEVICES = [['phone', 'iPhone'], ['connect', 'Living room TV'], ['laptop', 'Laptop'], ['phone', 'iPad'], ['connect', 'Bedroom TV']] as const
@@ -109,7 +109,7 @@ export const FiveDevices = () => (
     <ul class="tile-art dark-room devices" aria-hidden="true">
       {DEVICES.map(([icon, name]) => <li key={name}><Icon name={icon} />{name}<i /></li>)}
     </ul>
-    <h3>Five devices each</h3>
-    <p>Browsers and TVs count together. A sixth has to take the place of one of them. You can lift the limit for anyone.</p>
+    <h3>Five devices per friend</h3>
+    <p>Browsers and TVs share the same five-device limit. Adding a sixth device requires removing one first. The owner can change or remove the limit.</p>
   </li>
 )

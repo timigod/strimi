@@ -1,8 +1,8 @@
 import { useEffect, useState } from 'preact/hooks'
-import { WIDE } from './films.ts'
+import { WIDE } from './titles.ts'
 import { Icon, Picture, Poster, useStory } from './parts.tsx'
 
-/** When each episode starts to arrive and when it is here, in tenths of a second. The third never makes it. */
+/** Download timing in tenths of a second. The third episode stays incomplete. */
 const EPISODES = [
   { name: 'Static', from: 6, to: 22 },
   { name: 'Whiteout', from: 14, to: 42 },
@@ -47,7 +47,7 @@ export function Request() {
             ? <button class="button primary" type="button" onClick={start}><Icon name="plus" />Add to Strimi</button>
             : ready
               ? <span class="button primary" aria-hidden="true"><Icon name="play" />Watch S1 E1</span>
-              : <span class="button" aria-hidden="true">Getting it</span>}
+              : <span class="button" aria-hidden="true">Downloading</span>}
         </div>
       </div>
       <ol class="episodes">
@@ -57,7 +57,7 @@ export function Request() {
             <li key={episode.name} data-ready={part === 1 || undefined}>
               <Icon name={part === 1 ? 'play' : 'film'} />
               <b>{at + 1}. {episode.name}</b>
-              <small>{part === 1 ? 'Ready' : asked ? 'Getting it' : 'Not here yet'}</small>
+              <small>{part === 1 ? 'Ready' : asked ? 'Downloading' : 'Not in library'}</small>
               <i class="done" style={{ '--done': part }} />
             </li>
           )
@@ -65,9 +65,9 @@ export function Request() {
       </ol>
       <p class="request-foot" role="status">
         <Icon name={asked && !running ? 'lock' : 'film'} />
-        {!asked ? 'Nothing is here yet.' : running ? (ready ? `${ready} ready. Start now, the rest is on its way.` : 'Looking for it.') : 'After episode 2, Strimi waits for episode 3. It does not play 4 first.'}
+        {!asked ? 'This title is not in your library yet.' : running ? (ready ? `${ready} ${ready === 1 ? 'episode is' : 'episodes are'} ready. Start watching while the rest download.` : 'Searching...') : 'Episode 3 is still downloading. Strimi keeps episodes in order and will not skip ahead to episode 4.'}
       </p>
-      {asked && !running && <button class="replay" type="button" onClick={start}><Icon name="again" />Again</button>}
+      {asked && !running && <button class="replay" type="button" onClick={start}><Icon name="again" />Replay</button>}
     </div>
   )
 }

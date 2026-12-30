@@ -1,5 +1,5 @@
 import { useState } from 'preact/hooks'
-import type { Title } from './films.ts'
+import type { Title } from './titles.ts'
 import { Icon, Poster, useStory } from './parts.tsx'
 
 const SETS = {
@@ -48,19 +48,19 @@ export function Tv() {
       <div class="finder">
         {step === 'store' && (
           <>
-            <p class="step">Check 1 of 2</p>
+            <p class="step">Step 1 of 2</p>
             <h3>Do you see the Google Play Store?</h3>
             <p>Press Home on the remote, then open Apps.</p>
             <div class="answers">
-              <button type="button" onClick={() => pick('google')}>Yes, I see it<Icon name="next" /></button>
-              <button type="button" onClick={() => setStep('which')}>No, I do not<Icon name="next" /></button>
+              <button type="button" onClick={() => pick('google')}>Yes, Google Play is listed<Icon name="next" /></button>
+              <button type="button" onClick={() => setStep('which')}>No, it is not listed<Icon name="next" /></button>
             </div>
           </>
         )}
         {step === 'which' && (
           <>
-            <p class="step">Check 2 of 2</p>
-            <h3>Which one looks like your TV?</h3>
+            <p class="step">Step 2 of 2</p>
+            <h3>Choose your TV platform</h3>
             <div class="answers two">{ASKED.map((id) => <button key={id} type="button" onClick={() => pick(id)}>{SETS[id].name}<Icon name="next" /></button>)}</div>
           </>
         )}
@@ -69,20 +69,20 @@ export function Tv() {
             <p class="step">{set.name}</p>
             <h3>Install {set.app}</h3>
             <ol>
-              <li>Get it from the {set.store}.</li>
-              <li>Enter the address Strimi gives you.</li>
-              <li>Type the code that is on the TV.</li>
+              <li>Install it from the {set.store}.</li>
+              <li>Enter the server address shown in Strimi.</li>
+              <li>Enter the six-digit code shown on the TV.</li>
             </ol>
             <p class="digits" aria-label={`The code is ${CODE}`}>{[...CODE].map((digit, at) => <span key={at}>{digit}</span>)}</p>
-            <button class="button primary" type="button" onClick={() => setStep('on')}>Sign in this device</button>
+            <button class="button primary" type="button" onClick={() => setStep('on')}>Connect this TV</button>
           </>
         )}
         {step === 'on' && (
           <>
             <p class="step"><Icon name="check" />{set.name}</p>
-            <h3>It is signed in</h3>
-            <p>Press play on the TV. It keeps your place, the same as everywhere else.</p>
-            <button class="button" type="button" onClick={() => setStep('store')}>Try another TV</button>
+            <h3>TV connected</h3>
+            <p>Start watching on the TV. Your playback position stays in sync with your other devices.</p>
+            <button class="button" type="button" onClick={() => setStep('store')}>Connect another TV</button>
           </>
         )}
       </div>
