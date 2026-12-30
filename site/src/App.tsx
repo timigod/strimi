@@ -39,10 +39,10 @@ function Themes() {
 const PLACES = [['#watch', 'Watch'], ['#share', 'Share'], ['#request', 'Request'], ['#tv', 'TV'], ['#install', 'Install']] as const
 
 const WATCHING: [IconName, string, string][] = [
-  ['again', 'Resume watching', 'Pick up from saved progress. TV updates depend on your app and media server plugin.'],
+  ['again', 'Resume watching', 'Pick up from saved progress on your media account. TV resume depends on the app saving progress to your media server.'],
   ['film', 'Up Next', 'Strimi uses credit markers to time the next episode prompt. It can miss short post-credits scenes.'],
   ['diary', 'Watch diary', 'Strimi logs finished movies it can match to a TMDB ID. Import and export your diary as a Letterboxd CSV.'],
-  ['lock', 'Your media server stays private', 'Browsers receive short-lived signed URLs. Your media server address and API key stay on the server.'],
+  ['lock', 'Browser streams stay private', 'Browsers receive short-lived signed URLs; your internal media address and API key stay on the server. Optional TV sign-in uses its own public host.'],
 ]
 
 const WAYS: [string, string][] = [
@@ -95,7 +95,7 @@ export function App() {
           <div class="bounds lead">
             <h2>Automatic subtitles that match your audio.</h2>
             <div>
-              <p>With English audio, dialogue subtitles stay off. Strimi keeps English signs and forced subtitles when available. For other languages, Strimi turns on English subtitles when an English track is available.</p>
+              <p>Strimi uses English subtitles when available. If the audio is in the same language, only forced subtitles appear, such as translations of signs.</p>
               <p>Styled subtitles preserve their fonts, positioning, and colors.</p>
             </div>
           </div>

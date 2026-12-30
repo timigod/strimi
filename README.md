@@ -68,12 +68,13 @@ Add `/media/movies` and `/media/tv` as libraries, then enter your server API key
 
 ## Watch with friends
 
-- **Library and playback sync.** Each viewer uses their own media server account, library, watch history, and playback position. Resume from saved progress. Direct TV playback reporting depends on the app and media server plugin. Use a server API key so playback is reported for the correct account.
+- **Library and playback sync.** Each viewer uses their own media server account, library, watch history, and playback position. Resume reads progress saved on the media server, so TV resume depends on the TV app saving progress back to the media server. The optional playback plugin reports finished movies to your diary rather than moving resume positions. Use a server API key so playback is reported for the correct account.
 - **Invites.** Open **You**, then **Friends**. Each invite works once. Choose 1, 7, or 30 days in the app. The API accepts any whole number from 1 to 30 days. Joining creates a passkey and a media server account.
 - **Access.** Remove a friend to end their Strimi sessions immediately. To cut off direct TV access, remove manually linked accounts and TV logins on the media server. If Strimi created the account, direct access can continue until removal finishes.
-- **Devices.** Friends can sign in on five devices at once, including browsers and TVs. The owner has no device limit and can change each friend's limit. A signed-in device can authorize another device to add its own passkey with a code.
+- **Devices.** Friends can use up to five counted device slots at once across browsers and TVs (synced Infuse registrations under a saved app login share one slot). Adding another counted device requires removing one first. The owner has no device limit and can change or remove each friend's limit. A signed-in device can authorize another device to add its own passkey with a code.
 - **TV connections.** Compatible apps show a six-digit Quick Connect code. For Samsung TVs made before 2021 or TVs without a compatible app, use a streaming stick. Infuse uses a username and password. Generating or resetting credentials in Connect changes the media server password immediately, even before TV sign-in. Strimi uses the existing username. Viewing saved credentials leaves the password unchanged. Set `STRIMI_TV_HOST` to an HTTPS host the TV can reach, such as `tv.example.com`. TV apps need their own route to the media server. The supplied Caddyfile serves Strimi only.
 - **Playback.** Up Next uses credit markers to time the next episode prompt. It can miss short post-credits scenes. Streaming quality adapts during playback. Choose the audio track, plain subtitles, styled ASS or SSA subtitles with embedded fonts, or subtitles burned into the video by the media server.
+- **Automatic subtitles.** Strimi uses English subtitles when available. If the audio is in the same language, only forced subtitles appear, such as translations of signs.
 - **Diary.** Strimi logs finished movies it can match to a TMDB ID. Import or export a Letterboxd CSV under **You**, **Diary**. The routes are `POST /api/diary/import.csv` and `GET /api/diary/export.csv`. Importing the same file twice does not create duplicates.
 - **Reviews and alerts.** Friends can review titles and enable alerts for requested titles that become available. Only the owner can see who requested each title.
 
@@ -132,7 +133,7 @@ Leave `STRIMI_ACQUIRE_CONFIG` and `STRIMI_ACQUIRE_CONFIG_JSON` unset to use Seer
 | [`deploy`](deploy) | Compose, Caddy and optional request settings. |
 | [`bench`](bench) | Synthetic media, service test doubles, and checks in real browsers. |
 
-**Streaming.** Strimi signs short-lived URLs for each playback lease. Caddy checks every segment, preview, and font request with Strimi before fetching the content directly. Playlists and subtitles go through Strimi. The browser never receives the media server address or API key. [How access is checked](SECURITY.md).
+**Streaming.** Strimi signs short-lived URLs for each playback lease. Caddy checks every segment, preview, and font request with Strimi before fetching the content directly. Playlists and subtitles go through Strimi. The browser never receives the internal media server address or API key. If you add the optional TV host block for direct TV apps, that hostname exposes the media server directly under its own authentication. [How access is checked](SECURITY.md).
 
 **In the browser.** The first visit has a 25 KiB gzip budget for HTML, CSS, and JavaScript, excluding the font. Pages and the player load on demand. One video element stays in place when quality or subtitles change. Posters and backdrops are served through Strimi.
 

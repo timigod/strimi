@@ -94,7 +94,7 @@ export function Watch() {
           <h3>Size {look === 'styled' && <small>From subtitle file</small>}</h3>
           <Choice label="Size" options={SIZES} value={size} onChange={setSize} disabled={look === 'styled'} />
         </div>
-        <p role="status">{sound === 'japanese' ? 'Japanese audio. English subtitles are enabled automatically.' : 'English audio. Only the sign is translated.'}</p>
+        <p role="status">{sound === 'japanese' ? 'The dialogue and the sign are translated.' : 'Only the sign is translated.'}</p>
       </div>
     </figure>
   )

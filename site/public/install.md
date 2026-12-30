@@ -111,13 +111,15 @@ curl -sS -o /dev/null -w '%{http_code}\n' https://watch.example.com/api/internal
 
 The first command must return `200`. The second must return `404`.
 
-Sign in and play a title. If the page loads but video does not start, check Caddy's `STRIMI_MEDIA` setting first. Caddy accepts both `http://media:8096` and `media:8096`. Keep the scheme in `STRIMI_MEDIA_UPSTREAM_URL` because Strimi needs a URL.
+Sign in and play a title. Strimi uses English subtitles when available. If the audio is in the same language, only forced subtitles appear, such as translations of signs.
+
+If the page loads but video does not start, check Caddy's `STRIMI_MEDIA` setting first. Caddy accepts both `http://media:8096` and `media:8096`. Keep the scheme in `STRIMI_MEDIA_UPSTREAM_URL` because Strimi needs a URL.
 
 ## Invite people
 
 Open **You**, then **Friends**, and create an invite. Each invite works once. Choose 1, 7, or 30 days in the app. The API accepts any whole number from 1 to 30 days. The friend creates a passkey, and Strimi creates their media server account.
 
-Each friend can sign in on up to five devices by default. The owner can change or remove this limit.
+Each friend can use up to five counted device slots by default (synced Infuse registrations under a saved app login share one slot). Adding another counted device requires removing one first. The owner can change or remove this limit.
 
 Remove a friend to end their Strimi sessions immediately. To cut off direct TV access, remove manually linked accounts and TV logins on the media server. If Strimi created the account, direct access can continue until removal finishes.
 

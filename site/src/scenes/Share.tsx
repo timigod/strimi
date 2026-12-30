@@ -118,7 +118,7 @@ export const QuietLink = () => (
       </div>
     </div>
     <h3>Share a title without sharing your activity</h3>
-    <p>Signed-in friends open the title directly. Everyone else sees only the title and a sign-in option, not who shared it or whether it is in your library.</p>
+    <p>Signed-in friends open the title directly. Chat previews can show public title details (year, poster, and synopsis), while signed-out browsers see only the title and a sign-in option. Neither reveals who shared it or whether it is in your library.</p>
   </li>
 )
 const DEVICES = [['phone', 'iPhone'], ['connect', 'Living room TV'], ['laptop', 'Laptop'], ['phone', 'iPad'], ['connect', 'Bedroom TV']] as const
@@ -128,6 +128,6 @@ export const FiveDevices = () => (
       {DEVICES.map(([icon, name]) => <li key={name}><Icon name={icon} />{name}<i /></li>)}
     </ul>
     <h3>Five devices per friend</h3>
-    <p>Browsers and TVs share the same five-device limit. Adding a sixth device requires removing one first. The owner can change or remove the limit.</p>
+    <p>Browsers and TVs share a default five-slot limit (synced Infuse apps under a saved app login count as one slot). Adding another counted device requires removing one first. The owner can change or remove the limit.</p>
   </li>
 )

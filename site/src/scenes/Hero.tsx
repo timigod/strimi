@@ -112,7 +112,7 @@ export function Hero() {
           <TabBar />
         </Phone>
       </div>
-      <figcaption>Your playback position stays in sync across browser, phone, and TV.</figcaption>
+      <figcaption>Pick up where you left off across browser, phone, and TV apps that save progress to your media server.</figcaption>
     </figure>
   )
 }
