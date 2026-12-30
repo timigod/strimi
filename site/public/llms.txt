@@ -1,10 +1,10 @@
 # Strimi
 
-> A self-hosted web app for watching your own films and shows with friends. One Rust program serves the app, the API and the streams. It plays from a media server that speaks the Jellyfin API. Free, under MIT or Apache 2.0.
+> A self-hosted web app for watching your own movies and shows with friends. One Rust program serves the app, the API and the streams. It plays from a media server that speaks the Jellyfin API. Free, under MIT or Apache 2.0.
 
 - Friends join with an invite that works once, and sign in with a passkey.
 - Everybody keeps their place on every screen, TV apps included.
-- Subtitles are plain in four sizes, or styled the way the file asks.
+- Subtitles are plain in four sizes, or styled with their own font, position and color.
 - Requests, downloads and disk cleanup are built in and optional. Strimi comes with no sources.
 - Video goes from the media server to the browser after Strimi has approved each request.
 - Strimi does not replace the media server. TVs use an app that connects to the media server.

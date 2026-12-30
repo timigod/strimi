@@ -176,7 +176,7 @@ Infuse asks for a name and a password. Strimi makes a sign-in for that. The firs
 
 ## Requests
 
-There are three ways. Without any of them, a request is a wish. It comes true when the title appears in the library.
+There are three ways. Without any of them, Strimi just waits and adds the title when it appears in the library.
 
 ### Use the services you already have
 
@@ -361,7 +361,7 @@ The program is `target/release/strimi-server`, with the web app inside. `strimi-
 
 To look around first, `npm run demo` starts it with made-up titles.
 
-## When something is wrong
+## Troubleshooting
 
 | What you see | Look at |
 | --- | --- |

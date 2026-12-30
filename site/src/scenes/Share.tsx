@@ -86,7 +86,7 @@ export function AddedBy() {
       </div>
       <Choice label="Who is looking" options={[['you', 'You see'], ['friend', 'Friends see']]} value={viewer} onChange={setViewer} />
       <h3>Only you see who asked</h3>
-      <p>Friends see the same library, without the names.</p>
+      <p>Friends see the same library, without seeing who asked.</p>
     </li>
   )
 }
@@ -99,8 +99,8 @@ export const QuietLink = () => (
         <span><b>Harbour Lights (2024)</b><small>A lighthouse keeper logs a ship that sank forty years ago.</small><small class="address">watch.example.com/s/k3Vd</small></span>
       </div>
     </div>
-    <h3>Links that keep quiet</h3>
-    <p>Friends go straight to the title. Anyone else sees its name and a way to sign in. Not who sent it, and not whether you have it.</p>
+    <h3>A shared link shows only the title</h3>
+    <p>The person you send it to opens the title right away. Anyone else sees the title and a way to sign in, not who sent it or whether you have it.</p>
   </li>
 )
 const DEVICES = [['phone', 'iPhone'], ['connect', 'Living room TV'], ['laptop', 'Laptop'], ['phone', 'iPad'], ['connect', 'Bedroom TV']] as const

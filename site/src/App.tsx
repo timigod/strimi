@@ -35,16 +35,16 @@ function Themes() {
 const PLACES = [['#watch', 'Watch'], ['#share', 'Share'], ['#request', 'Request'], ['#tv', 'TV'], ['#install', 'Install']] as const
 
 const WATCHING: [IconName, string, string][] = [
-  ['again', 'One place everywhere', 'Pause on the TV and carry on in the browser, from the same second.'],
-  ['film', 'Up Next waits', 'The next episode is offered at the end. If there is a scene after the credits, it waits for that too.'],
-  ['diary', 'A diary that travels', 'Every film you finish is written down. It moves to and from Letterboxd as a CSV file.'],
-  ['lock', 'Your server stays hidden', 'Browsers get signed addresses that expire. They never see your media server or its key.'],
+  ['again', 'Pick up where you left off', 'Pause on the TV and carry on in the browser, from the same second.'],
+  ['film', 'Up Next waits for the right moment', 'The next episode is offered at the end. If a scene comes after the credits, it waits for that too.'],
+  ['diary', 'Your watch diary', 'Strimi records every film you finish. Move the list to and from Letterboxd as a CSV file.'],
+  ['lock', 'Your media server is never exposed', 'Browsers get signed addresses that expire. They never see your media server or its key.'],
 ]
 
 const WAYS: [string, string][] = [
-  ['Let Strimi do it', 'Requests, downloads, subtitles and cleanup are built in. They do the work of six separate services. You add your own sources. Strimi comes with none.'],
-  ['Keep what you have', 'Point Strimi at the request and download services you already run. It shows how far each title is.'],
-  ['Only play', 'Leave it all off. Strimi still plays your library, and a request becomes a wish that comes true when the title appears.'],
+  ['Let Strimi do it', 'Requests, downloads, subtitles and cleanup are built in, replacing the six separate services you would otherwise run. You add your own sources. Strimi comes with none.'],
+  ['Keep what you have', 'Point Strimi at the request and download services you already run. It shows how far each title has come.'],
+  ['Only play', 'Leave it all off. Strimi still plays your library, and a request waits until the title appears.'],
 ]
 
 const TVS: [IconName, string][] = [
@@ -55,13 +55,13 @@ const TVS: [IconName, string][] = [
 /** Measured, never estimated. The project's own benchmark writes the file these come from. */
 const { measuredOn, server, shellGzipBytes } = scorecard
 const NUMBERS: [string, string][] = [
-  [`${(shellGzipBytes.total / 1024).toFixed(1)} KiB`, 'The first visit, gzipped. The player loads when it is needed.'],
+  [`${(shellGzipBytes.total / 1024).toFixed(1)} KiB`, 'The first visit, compressed. The player loads only when it is needed.'],
   [`${server.binaryMiB} MiB`, 'The whole program, with the web app inside'],
-  [`${server.idleRssMiB} MiB`, 'Memory while it waits'],
-  [`${Math.round(server.coldStartMs.median)} ms`, 'To start, at the median'],
-  [`${server.revokeToRefusalMs} ms`, 'From taking access back to the first refused request'],
+  [`${server.idleRssMiB} MiB`, 'Memory while idle'],
+  [`${Math.round(server.coldStartMs.median)} ms`, 'Time to start, at the median'],
+  [`${server.revokeToRefusalMs} ms`, 'From revoking access to the first refused request'],
 ]
-const MEASURED = new Date(measuredOn.date).toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' })
+const MEASURED = new Date(measuredOn.date).toLocaleDateString('en-US', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' })
 
 export function App() {
   return (
@@ -75,9 +75,9 @@ export function App() {
       <main>
         <section class="opening">
           <div class="bounds intro">
-            <h1>Movie night, from your own server.</h1>
+            <h1>Your movies and shows, from your own server.</h1>
             <div>
-              <p>Watch your own films and shows with friends, in any browser or on the TV. One small program. Free and open source.</p>
+              <p>Strimi is one small program that plays your library in any browser and on the TV, for you and the people you invite. Free and open source.</p>
               <div class="actions">
                 <a class="button primary" href="#install">Host it yourself</a>
                 <a class="button" href={REPO}>Read the source</a>
@@ -89,10 +89,10 @@ export function App() {
 
         <section id="watch">
           <div class="bounds lead">
-            <h2>It knows when you need subtitles.</h2>
+            <h2>Subtitles that follow the sound.</h2>
             <div>
-              <p>English sound plays without them. Any other language starts with English subtitles on.</p>
-              <p>Styled ones keep their place, font and color.</p>
+              <p>English audio plays without subtitles. Any other language starts with English subtitles on.</p>
+              <p>Styled subtitles keep their own font, position and color.</p>
             </div>
           </div>
           <Watch />
@@ -103,9 +103,9 @@ export function App() {
 
         <section id="share" class="bounds">
           <div class="lead">
-            <h2>An invite works once. A&nbsp;passkey does the rest.</h2>
+            <h2>Invite a friend with a link.</h2>
             <div>
-              <p>Send a friend a link. They join with their face, finger or screen lock. There is no password to share or to lose.</p>
+              <p>Send a friend a one-time link. They join with their face, finger or screen lock. There is no password to share or to lose.</p>
               <p>Take access back, and their streams stop on every device.</p>
             </div>
           </div>
@@ -120,18 +120,18 @@ export function App() {
         <section id="request" class="bounds">
           <div class="split">
             <div class="lead stacked">
-              <h2>Ask for a show. Start with episode one.</h2>
-              <p>Search for a title and add it. You can watch each episode as soon as it arrives.</p>
-              <p>When most of a season is watched, Strimi gets the next one ready.</p>
+              <h2>Ask for a title and start watching as it arrives.</h2>
+              <p>Search for a title and add it. You can watch each episode as soon as it is ready.</p>
+              <p>When most of a season has been watched, Strimi gets the next one ready.</p>
               <p>A friend can have five titles waiting that they have not started.</p>
             </div>
             <Request />
           </div>
           <div class="split turned" id="disk">
             <div class="lead stacked">
-              <h2>It makes room before the disk is full.</h2>
-              <p>Above 80 percent, Strimi removes what people are done with. It stops at 70.</p>
-              <p>Favorites, pins and anything playing are safe. Nothing is removed until you turn cleanup on.</p>
+              <h2>Clean up disk space before it is full.</h2>
+              <p>Above 80 percent, Strimi removes what people are done with and stops at 70 percent.</p>
+              <p>Favorites, pins and anything playing are left alone. Nothing is removed until you turn cleanup on.</p>
             </div>
             <Disk />
           </div>
@@ -142,10 +142,10 @@ export function App() {
 
         <section id="tv" class="bounds">
           <div class="lead">
-            <h2>Two questions, six digits, and it is on the TV.</h2>
+            <h2>Connect any TV in about two minutes.</h2>
             <div>
-              <p>Strimi asks what you see on your TV and names the free app to install. Then you type the code on the screen.</p>
-              <p>Infuse and other apps that want a password get a sign-in of their own.</p>
+              <p>Strimi asks what you see on your TV and names the free app to install. Then you enter the six-digit code from the TV.</p>
+              <p>Apps that ask for a username and password get a sign-in of their own.</p>
             </div>
           </div>
           <Tv />
@@ -158,12 +158,12 @@ export function App() {
           <div class="lead">
             <h2>Run it on your own machine.</h2>
             <div>
-              <p>One container holds the server, the web app and the streams. It plays from a media server that speaks the Jellyfin API.</p>
+              <p>One container runs the server, the web app and the streams. It plays from a media server that speaks the Jellyfin API.</p>
             </div>
           </div>
           <Install />
           <div class="receipt" id="measured">
-            <h3>What it needs</h3>
+            <h3>Measured, never estimated</h3>
             <dl>{NUMBERS.map(([number, text]) => <div key={text}><dt>{number}</dt><dd>{text}</dd></div>)}</dl>
             <p>Measured on {MEASURED} on a Linux server with {measuredOn.threads} threads. <a href={`${REPO}/blob/main/bench/baselines/scorecard.json`}>See every number</a></p>
           </div>
@@ -180,7 +180,7 @@ export function App() {
           </nav>
           <div class="legal">
             <p>MIT or Apache 2.0, at your choice.</p>
-            <p>The films on this page are made up. This page loads nothing from any other site and does not track you.</p>
+            <p>Every title on this page is an example, not a real film. This page loads nothing from any other site and does not track you.</p>
           </div>
         </div>
       </footer>

@@ -1,8 +1,8 @@
-<p align="center"><a href="https://strimi.org"><img src="site/public/og.png" alt="Strimi. Watch your own media library with friends and family." width="840"></a></p>
+<p align="center"><a href="https://strimi.org"><img src="site/public/og.png" alt="Strimi. Your movies and shows, from your own server." width="840"></a></p>
 
 # Strimi
 
-A self-hosted cinema companion for watching your own media library with friends and family. One Rust binary serves the API, SolidJS web app, adaptive browser player, and optional native request and disk manager.
+A self-hosted app for watching your own movies and shows with friends and family. One Rust binary serves the API, the web app, the adaptive browser player, and the optional request and disk manager.
 
 [See what Strimi does](https://strimi.org). An agent can set this up for you: give it [strimi.org/install.md](https://strimi.org/install.md).
 
@@ -110,7 +110,7 @@ Leave `STRIMI_ACQUIRE_CONFIG` and `STRIMI_ACQUIRE_CONFIG_JSON` unset to use Seer
 | Radarr | `STRIMI_RADARR_URL`, `STRIMI_RADARR_API_KEY` |
 | Sonarr | `STRIMI_SONARR_URL`, `STRIMI_SONARR_API_KEY` |
 
-## How it fits together
+## How it works
 
 | Folder | What it does |
 | --- | --- |
@@ -250,6 +250,6 @@ Open the address it prints. The demo makes short test videos and uses a temporar
 
 [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Third-party notices](THIRD_PARTY_NOTICES.md)
 
-## Licence
+## License
 
 [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE), whichever you prefer.
