@@ -464,7 +464,7 @@ async fn restart_encrypted_failure_cloud_fallback_and_ready_while_remainder_down
     assert!(first.errors.is_empty(), "{first:?}");
     assert_eq!(first.submitted, 2);
     assert_eq!(m.hits("priority=1"), 2);
-    assert_eq!(m.hits("value=15M"), 1);
+    assert_eq!(m.hits("value=35M"), 1);
     drop(engine);
     let mut engine = open();
     let src = d.path().join("done/job/River.S01E02.mkv");
@@ -478,7 +478,7 @@ async fn restart_encrypted_failure_cloud_fallback_and_ready_while_remainder_down
         (second.failed, second.imported, second.submitted),
         (1, 0, 1)
     );
-    assert_eq!(m.hits("value=35M"), 1);
+    assert_eq!(m.hits("value=50M"), 1);
     assert_eq!(m.hits("name=delete&value=one&del_files=1"), 1);
     assert_eq!(m.hits("/torrents/createtorrent"), 1);
     let db = engine.connection();
@@ -1259,7 +1259,7 @@ async fn slow_cloud_download_does_not_stop_sab_throttling_or_cancellation() {
     m.streaming.store(true, Ordering::SeqCst);
     engine.cancel(MediaType::Tv, 10).unwrap();
     engine.tick().await.unwrap();
-    assert_eq!(m.hits("value=15M"), 1);
+    assert_eq!(m.hits("value=35M"), 1);
     assert_eq!(m.hits("/movie"), 0);
     assert_eq!(m.hits("controltorrent"), 1);
     assert_eq!(fs::read_dir(d.path().join("cloud")).unwrap().count(), 0);

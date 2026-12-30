@@ -150,10 +150,10 @@ mod defaults {
         "tv".into()
     }
     pub fn idle_speed() -> u32 {
-        35
+        50
     }
     pub fn streaming_speed() -> u32 {
-        15
+        35
     }
     pub fn min_free() -> u64 {
         super::MIN_FREE_GIB
@@ -373,7 +373,7 @@ mod tests {
                 sabnzbd.streaming_speed_mbps,
                 sabnzbd.min_free_gib
             ),
-            (35, 15, 150)
+            (50, 35, 150)
         );
         assert_eq!(config.retention, RetentionConfig::default());
         assert!(!config.retention.execute, "removal is off until asked for");

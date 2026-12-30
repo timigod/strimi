@@ -450,8 +450,8 @@ async fn encrypted_transfer_falls_back_imports_and_alerts_early() {
     assert_eq!(status["activeTransfers"], 1);
     assert!(!status.to_string().contains(&base));
     for part in [
-        "value=15M",
         "value=35M",
+        "value=50M",
         "/torrents/checkcached",
         "/torrents/createtorrent",
         "name=delete",

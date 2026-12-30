@@ -220,7 +220,7 @@ You need a TMDB API key for the catalog and a private `acquire.json` file:
 - `complete_dir` is where SABnzbd places finished downloads, using the path visible to Strimi. It must not overlap a library folder.
 - `protocol` accepts `newznab` or `torznab`. Between otherwise equal releases, the lower `priority` wins. The default is 25.
 - SABnzbd needs the categories `movies` and `tv`. Set `movie_category` and `tv_category` if your categories have different names.
-- Downloads use a lower speed limit during playback. `idle_speed_mbps` defaults to 35 and `streaming_speed_mbps` defaults to 15.
+- Downloads use a lower speed limit during playback. `idle_speed_mbps` defaults to 50 and `streaming_speed_mbps` defaults to 35.
 - Large packs wait when free space falls below 150 GiB. Set `min_free_gib` in `sabnzbd` to change this limit.
 - Omit `feeds`, `sabnzbd`, or `subtitles` if you do not use them. Configure a cloud download service under `debrid`.
 - Unknown fields and invalid paths stop startup with a general error. Strimi reports `Invalid STRIMI_ACQUIRE_CONFIG or STRIMI_ACQUIRE_CONFIG_JSON. Check the JSON, service addresses and absolute media folders.`
