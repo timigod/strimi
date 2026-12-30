@@ -24,6 +24,8 @@ const run = (script) => new Promise((done) => {
 })
 
 let passed = await run('fixtures/generate.mjs')
+// A fresh checkout or a renamed title needs new artwork before the timed suites.
+if (!await run('fixtures/art.mjs')) process.exit(1)
 const results = {}
 for (const suite of SUITES) {
   await fs.rm(path.join(HERE, 'out', `${suite}.json`), { force: true })
