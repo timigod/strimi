@@ -40,6 +40,11 @@
       "tests": ["packages/core/test/choosing.test.ts"],
       "runner": "vitest"
     },
+    "title-search": {
+      "source": "packages/core/src/title-search.ts",
+      "tests": ["packages/core/test/title-search.test.ts"],
+      "runner": "vitest"
+    },
     "routes": {
       "source": "packages/core/src/routes.ts",
       "tests": ["packages/core/test/routes.test.ts"],

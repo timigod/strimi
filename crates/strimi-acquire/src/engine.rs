@@ -399,6 +399,11 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
             tx.execute("UPDATE acquire_seasons SET status='pending',next_search=0,next_check_at=0,updated_at=?2 WHERE tmdb_id=?1 AND status!='evicted'",params![id,now])?;
         }
         tx.execute(
+            "UPDATE acquire_transfers SET retry_at=0,retry_delay=0
+             WHERE media_type=?1 AND tmdb_id=?2 AND status IN ('stalled','mismatch')",
+            params![kind.as_str(), id],
+        )?;
+        tx.execute(
             "DELETE FROM acquire_meta WHERE key GLOB ?",
             [format!("miss:{id}:*")],
         )?;

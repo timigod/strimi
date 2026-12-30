@@ -59,6 +59,8 @@ impl Metadata for Catalog {
 struct State {
     indexed: AtomicBool,
     complete: AtomicBool,
+    history_size: AtomicUsize,
+    history_pages: AtomicUsize,
     percent: AtomicUsize,
     scans: AtomicUsize,
     deletes: AtomicUsize,
@@ -153,6 +155,28 @@ impl Rig {
                     return json!({"status":true}).to_string();
                 }
                 let done = state.complete.load(SeqCst);
+                let total = state.history_size.load(SeqCst);
+                if done && total > 0 {
+                    if q["mode"] == "queue" {
+                        return json!({"queue":{"slots":[],"noofslots":0}}).to_string();
+                    }
+                    if q["mode"] == "history" {
+                        state.history_pages.fetch_add(1, SeqCst);
+                        let start = q.get("start").map_or(0, |v| v.parse::<usize>().unwrap());
+                        let limit = match q["limit"].parse::<usize>().unwrap() {
+                            0 => 10,
+                            n => n,
+                        };
+                        let slots: Vec<_> = (start..total).take(limit).map(|index| {
+                            if index + 1 == total {
+                                json!({"nzo_id":"pack","status":"Completed","storage":job})
+                            } else {
+                                json!({"nzo_id":index.to_string(),"status":"Failed"})
+                            }
+                        }).collect();
+                        return json!({"history":{"slots":slots,"noofslots":total}}).to_string();
+                    }
+                }
                 match q["mode"].as_str() {
                     "queue" => json!({"queue":{"slots":[{"nzo_id":"pack","status":"Downloading","percentage":state.percent.load(SeqCst)},{"nzo_id":"fresh","status":"Downloading"}]}}),
                     "history" if done => json!({"history":{"slots":[{"nzo_id":"pack","status":"Completed","storage":job}]}}),
@@ -210,6 +234,71 @@ fn status(engine: &Engine) -> String {
         engine,
         "SELECT status FROM acquire_transfers WHERE remote_id='pack'",
     )
+}
+
+#[tokio::test]
+async fn completed_pack_imports_from_the_last_history_page_without_a_queue_entry() {
+    let r = Rig::new().await;
+    let mut engine = r.pack().await;
+    for file in ["River.S01E01.mkv", "River.S01E02.mkv"] {
+        fs::write(r.job().join(file), VIDEO).unwrap();
+    }
+    r.state.complete.store(true, SeqCst);
+    r.state.indexed.store(true, SeqCst);
+    r.state.history_size.store(525, SeqCst);
+    let report = engine.tick().await.unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(r.state.history_pages.load(SeqCst), 2);
+    assert_eq!(report.imported, 1);
+    assert_eq!(status(&engine), "completed");
+    assert_eq!(
+        scalar::<i64>(
+            &engine,
+            "SELECT count(*) FROM acquire_files WHERE tmdb_id=10 AND season_number=1 AND episode_number IN (1,2)"
+        ),
+        2
+    );
+}
+
+#[tokio::test]
+async fn retry_polls_a_stalled_transfer_without_waiting_for_backoff() {
+    let r = Rig::new().await;
+    let mut engine = r.pack().await;
+    r.now.store(NOW + 901, SeqCst);
+    engine.tick().await.unwrap();
+    assert_eq!(status(&engine), "stalled");
+    r.state.percent.store(50, SeqCst);
+    engine.tick().await.unwrap();
+    assert_eq!(status(&engine), "stalled");
+    engine.retry(MediaType::Tv, 10).unwrap();
+    assert_eq!(
+        scalar::<i64>(
+            &engine,
+            "SELECT retry_at + retry_delay FROM acquire_transfers WHERE remote_id='pack'"
+        ),
+        0
+    );
+    engine.tick().await.unwrap();
+    assert_eq!(status(&engine), "downloading");
+}
+
+#[tokio::test]
+async fn retry_rechecks_a_mismatched_import_only_for_the_requested_title() {
+    let r = Rig::new().await;
+    let mut engine = r.pack().await;
+    fs::write(r.job().join("River.S01E01.mkv"), VIDEO).unwrap();
+    r.state.complete.store(true, SeqCst);
+    engine.tick().await.unwrap();
+    r.now.store(NOW + 901, SeqCst);
+    engine.tick().await.unwrap();
+    assert_eq!(status(&engine), "mismatch");
+    r.state.indexed.store(true, SeqCst);
+    engine.request_movie(10, "viewer").await.unwrap();
+    engine.retry(MediaType::Movie, 10).unwrap();
+    assert_eq!(engine.tick().await.unwrap().imported, 0);
+    engine.retry(MediaType::Tv, 10).unwrap();
+    assert_eq!(engine.tick().await.unwrap().imported, 1);
+    assert_eq!(status(&engine), "completed");
 }
 
 #[tokio::test]

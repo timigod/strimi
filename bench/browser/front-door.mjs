@@ -679,4 +679,21 @@ export async function catalogUpdates(run) {
   await page.goto(`${origin}/app/title/movie/9001`)
   await page.locator('.coming').waitFor()
   check('the title says how long is left', await page.getByText('About 14 min left').isVisible())
+
+  await page.route('**/api/library/items', async (route) => {
+    const response = await route.fetch()
+    const library = await response.json()
+    library.items[0].title = 'Attack on Titan'
+    library.items[1].title = 'River'
+    await route.fulfill({ response, json: library })
+  })
+  await page.goto(`${origin}/app/library`)
+  const search = page.getByRole('searchbox', { name: 'Find in the library' })
+  const titles = () => page.locator('.grid .title-card .name').allTextContents()
+  await search.fill('AOT')
+  check('Library finds Attack on Titan by its initials', (await titles()).join() === 'Attack on Titan')
+  await search.fill('AO')
+  check('two initials do not match part of a longer name', !(await titles()).includes('Attack on Titan'))
+  await search.fill('a')
+  check('one letter still needs a literal match', (await titles()).includes('Attack on Titan') && !(await titles()).includes('River'))
 }

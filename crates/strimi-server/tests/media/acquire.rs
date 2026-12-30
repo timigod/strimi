@@ -63,6 +63,53 @@ async fn make_world(cfg: Value) -> World {
     world
 }
 #[tokio::test]
+async fn stalled_status_keeps_the_last_poll_failure_until_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let sab = Router::new().fallback(|uri: Uri| async move {
+        let q: HashMap<_, _> =
+            url::form_urlencoded::parse(uri.query().unwrap().as_bytes()).collect();
+        match q["mode"].as_ref() {
+            "queue" => json!({"queue":{"slots":[]}}),
+            "history" => json!({"history":{"noofslots":20,"slots":[]}}),
+            _ => json!({"status":true}),
+        }
+        .to_string()
+    });
+    tokio::spawn(async move { axum::serve(listener, sab).await.unwrap() });
+    let world = make_world(json!({
+        "roots":roots(dir.path()),
+        "sabnzbd":{"url":base,"api_key":"test","complete_dir":dir.path().join("done"),"min_free_gib":0}
+    })).await;
+    let [owner, _, _] = world.people().await;
+    tick(&owner).await;
+    let db = Connection::open(world.app.config.data_dir.join("acquire.db")).unwrap();
+    db.execute_batch(
+        "INSERT INTO acquire_transfers(media_type,tmdb_id,season_number,release_guid,
+        release_title,feed_id,backend,remote_id,status,created_at,updated_at,episodes)
+        VALUES('tv',10,1,'job','River','feed','sabnzbd','job','stalled',1,1,'[1]');",
+    )
+    .unwrap();
+    let (code, failed) = owner.post(TICK, json!({})).await;
+    assert_eq!(code, 200);
+    assert_eq!(failed["errors"], 1);
+    assert_eq!(
+        failed["lastErrors"],
+        json!(["SABnzbd sent something unexpected: incomplete listing"])
+    );
+    tick(&owner).await;
+    let status = owner.ok(STATUS).await;
+    assert_eq!(status["stalledJobs"], 1);
+    assert_eq!(status["lastTick"]["errors"], 0);
+    assert_eq!(status["lastTick"]["lastErrors"], failed["lastErrors"]);
+    db.execute_batch("UPDATE acquire_transfers SET status='completed'")
+        .unwrap();
+    tick(&owner).await;
+    assert_eq!(owner.ok(STATUS).await["lastTick"]["lastErrors"], json!([]));
+}
+
+#[tokio::test]
 async fn native_quota_attribution_retry_and_cancellation() {
     let dir = tempfile::tempdir().unwrap();
     let world = make_world(json!({"roots":roots(dir.path())})).await;

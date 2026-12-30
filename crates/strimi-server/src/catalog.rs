@@ -17,6 +17,7 @@ use axum::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tokio::task::JoinSet;
+use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
 use crate::{
     app::App,
@@ -991,6 +992,36 @@ pub struct SearchQuery {
     page: String,
 }
 
+fn search_text(text: &str) -> String {
+    text.nfkd()
+        .filter(|c| !is_combining_mark(*c))
+        .collect::<String>()
+        .to_lowercase()
+}
+
+/// Keep local search in step with ShelfGrid when the catalog is unavailable.
+fn title_search(query: &str) -> impl Fn(&str) -> bool {
+    let words: Vec<_> = search_text(query)
+        .split_whitespace()
+        .map(|word| {
+            let token: String = word.chars().filter(|c| c.is_alphanumeric()).collect();
+            (word.to_owned(), token.chars().count(), token)
+        })
+        .collect();
+    move |title| {
+        let name = search_text(title);
+        let initials: String = name
+            .split(|c: char| !c.is_alphanumeric())
+            .filter_map(|part| part.chars().next())
+            .collect();
+        words.iter().all(|(word, length, token)| {
+            name.contains(word)
+                || (*length >= 2 && initials == *token)
+                || (*length >= 3 && initials.contains(token))
+        })
+    }
+}
+
 /// Looks in the library and in the catalog, and says each title once. What is
 /// only in the library is found without a catalog too.
 pub async fn search(
@@ -1017,11 +1048,11 @@ pub async fn search(
         None => (Vec::new(), false),
     };
     let desk = app.desk_within(Duration::from_millis(1200)).await?;
-    let wanted = text.to_lowercase();
+    let matches = title_search(text);
     let mut seen: HashSet<Title> = found.iter().map(|item| item.title).collect();
     let mut here: Vec<Value> = Vec::new();
     for item in shelf.items() {
-        if page > 1 || here.len() >= 20 || !item.name.to_lowercase().contains(&wanted) {
+        if page > 1 || here.len() >= 20 || !matches(&item.name) {
             continue;
         }
         if let Some(title) = item.title
@@ -1194,6 +1225,33 @@ pub fn own_poster(address: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_search_matches_words_and_initials_without_short_fragments() {
+        for (query, title) in [
+            ("AOT", "Attack on Titan"),
+            ("a.o.t. TIT", "Attack on Titan"),
+            ("aot", "A.O.T."),
+            ("LOTR", "The Lord of the Rings"),
+            ("GoT", "Game of Thrones"),
+            ("SM", "Spider-Man"),
+            ("e:2", "Été: 2020"),
+            ("  tIt   ÁTT  ", "Attack on Titan"),
+            ("a", "Game of Thrones"),
+        ] {
+            assert!(title_search(query)(title), "{query} in {title}");
+        }
+        for (query, title) in [
+            ("a", "River"),
+            ("a.", "Attack"),
+            ("ao", "Attack on Titan"),
+            ("AOT missing", "Attack on Titan"),
+            ("ltr", "The Lord of the Rings"),
+            ("𐐨T", "𐐨 Two Three"),
+        ] {
+            assert!(!title_search(query)(title), "{query} in {title}");
+        }
+    }
 
     #[test]
     fn both_spellings_say_the_same() {

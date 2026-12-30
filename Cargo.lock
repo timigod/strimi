@@ -2074,6 +2074,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tower-http",
+ "unicode-normalization",
  "url",
 ]
 

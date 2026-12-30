@@ -143,14 +143,55 @@ impl SabnzbdClient {
             .ok_or_else(|| Error::unexpected(SAB, "missing job id"))
     }
     async fn slots(&self, mode: &str) -> Result<Vec<Transfer>> {
-        let v = self.request(mode, &[("limit", "0")]).await?;
-        let slots = v[mode]["slots"]
-            .as_array()
-            .ok_or_else(|| Error::unexpected(SAB, "missing slots"))?;
-        if number(&v[mode]["noofslots"]).is_some_and(|n| n > slots.len() as f64) {
-            return Err(Error::unexpected(SAB, "incomplete listing"));
+        const PAGE_LIMIT: usize = 500;
+        const MAX_SLOTS: usize = 100_000;
+        let incomplete = || Error::unexpected(SAB, "incomplete listing");
+        let mut transfers = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut total = None;
+        let mut start: usize = 0;
+        loop {
+            let v = self
+                .request(
+                    mode,
+                    &[
+                        ("start", &start.to_string()),
+                        ("limit", &PAGE_LIMIT.to_string()),
+                    ],
+                )
+                .await?;
+            let listing = &v[mode];
+            let page = listing["slots"]
+                .as_array()
+                .ok_or_else(|| Error::unexpected(SAB, "missing slots"))?;
+            total = total.max(slot_count(&listing["noofslots"]));
+            if mode == "queue" {
+                total = total.max(slot_count(&listing["noofslots_total"]));
+            }
+            if total > Some(MAX_SLOTS) || page.len() > MAX_SLOTS - start {
+                return Err(incomplete());
+            }
+            let before = transfers.len();
+            for entry in page {
+                let id = sab_id(entry)?;
+                if seen.insert(id.to_owned()) {
+                    transfers.push(sab_slot(entry, id)?);
+                }
+            }
+            // A new job at the front can move the previous page's last job
+            // onto this one. Count positions for the cursor, unique jobs for progress.
+            start += page.len();
+            let covered = total.map_or(page.len() < PAGE_LIMIT, |n| start >= n);
+            if transfers.len() == before && (!page.is_empty() || !covered) {
+                return Err(incomplete());
+            }
+            if covered {
+                return Ok(transfers);
+            }
+            if start == MAX_SLOTS {
+                return Err(incomplete());
+            }
         }
-        slots.iter().map(sab_slot).collect()
     }
     pub async fn queue(&self) -> Result<Vec<Transfer>> {
         self.slots("queue").await
@@ -193,6 +234,11 @@ fn number(v: &Value) -> Option<f64> {
         .or_else(|| v.as_str()?.parse().ok())
         .filter(|n| n.is_finite())
 }
+fn slot_count(v: &Value) -> Option<usize> {
+    number(v)
+        .filter(|n| *n >= 0.0 && n.fract() == 0.0)
+        .map(|n| n as usize)
+}
 fn clock_seconds(value: &str) -> Option<i64> {
     let mut parts = value.split(':');
     let mut seconds = 0i64;
@@ -203,11 +249,13 @@ fn clock_seconds(value: &str) -> Option<i64> {
     }
     parts.next().is_none().then_some(seconds)
 }
-fn sab_slot(v: &Value) -> Result<Transfer> {
-    let id = v["nzo_id"]
+fn sab_id(v: &Value) -> Result<&str> {
+    v["nzo_id"]
         .as_str()
-        .ok_or_else(|| Error::unexpected(SAB, "missing id"))?
-        .to_owned();
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| Error::unexpected(SAB, "missing id"))
+}
+fn sab_slot(v: &Value, id: &str) -> Result<Transfer> {
     let state = v["status"]
         .as_str()
         .unwrap_or_default()
@@ -267,7 +315,7 @@ fn sab_slot(v: &Value) -> Result<Transfer> {
             .or_else(|| v["name"].as_str())
             .unwrap_or_default()
             .to_owned(),
-        id,
+        id: id.to_owned(),
         status,
         fraction: number(&v["percentage"]).map(|n| n / 100.0),
         eta_seconds: v["timeleft"].as_str().and_then(clock_seconds),
@@ -518,7 +566,7 @@ fn only_structured_labels_are_terminal() {
         ("password-free", false),
         ("not encrypted", false),
     ] {
-        let slot=sab_slot(&json!({"nzo_id":"a","status":"Completed","storage":"file","labels":[label],"fail_message":"check password"})).unwrap();
+        let slot=sab_slot(&json!({"nzo_id":"a","status":"Completed","storage":"file","labels":[label],"fail_message":"check password"}), "a").unwrap();
         assert_eq!(matches!(slot.status, TransferStatus::Failed { .. }), failed);
     }
 }
@@ -559,4 +607,96 @@ async fn streaming_limit_rejects_chunked_overrun_without_publishing() {
     assert!(matches!(result, Err(Error::NotImportable(_))));
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     server.abort();
+}
+
+#[cfg(test)]
+mod sab_tests {
+    use super::*;
+    use axum::{Router, http::Uri};
+
+    async fn client(page: fn(&str, usize) -> Value) -> SabnzbdClient {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cfg = serde_json::from_value(json!({
+            "url":format!("http://{}", listener.local_addr().unwrap()),
+            "api_key":"test", "complete_dir":"/done"
+        }))
+        .unwrap();
+        let app = Router::new().fallback(move |uri: Uri| async move {
+            let q = url::form_urlencoded::parse(uri.query().unwrap().as_bytes())
+                .into_owned()
+                .collect::<std::collections::BTreeMap<_, _>>();
+            assert_eq!(q["limit"], "500");
+            let mode = &q["mode"];
+            json!({(mode):page(mode, q["start"].parse().unwrap())}).to_string()
+        });
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        SabnzbdClient::new(cfg).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_new_completion_shifts_the_boundary_but_keeps_the_first_observation() {
+        let sab = client(|_, start| match start {
+            0 => json!({"noofslots":4, "slots":[{"nzo_id":"a"},{"nzo_id":"b","name":"first"}]}),
+            2 => json!({"noofslots":5, "slots":[{"nzo_id":"b","name":"later"},{"nzo_id":"c"}]}),
+            4 => json!({"noofslots":5, "slots":[{"nzo_id":"d"}]}),
+            _ => panic!("unexpected offset {start}"),
+        })
+        .await;
+        let slots = sab.history().await.unwrap();
+        assert_eq!(
+            slots.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            ["a", "b", "c", "d"]
+        );
+        assert_eq!(slots[1].name, "first");
+    }
+
+    #[tokio::test]
+    async fn queue_uses_the_larger_count_and_history_ignores_queue_totals() {
+        let sab = client(|mode, start| match (mode, start) {
+            (_, 0) => json!({"noofslots":1,"noofslots_total":"2","slots":[{"nzo_id":"a"}]}),
+            ("queue", 1) => json!({"noofslots":3,"noofslots_total":2,"slots":[{"nzo_id":"b"}]}),
+            ("queue", 2) => json!({"slots":[{"nzo_id":"c"}]}),
+            _ => panic!("unexpected offset {start}"),
+        })
+        .await;
+        assert_eq!(sab.queue().await.unwrap().len(), 3);
+        assert_eq!(sab.history().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn short_answers_without_valid_counts_need_only_one_request() {
+        let sab = client(|mode, start| {
+            assert_eq!(start, 0);
+            match mode {
+                "queue" => {
+                    json!({"noofslots":1.5,"noofslots_total":"NaN","slots":[{"nzo_id":"a"}]})
+                }
+                _ => json!({"slots":[]}),
+            }
+        })
+        .await;
+        assert_eq!(sab.queue().await.unwrap().len(), 1);
+        assert!(sab.history().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn premature_end_repeated_pages_and_excessive_totals_are_incomplete() {
+        for sab in [
+            client(|_, start| match start {
+                0 => json!({"noofslots":2,"slots":[{"nzo_id":"a"}]}),
+                _ => json!({"slots":[]}),
+            })
+            .await,
+            client(|_, _| json!({"noofslots":2,"slots":[{"nzo_id":"a"}]})).await,
+            client(|_, start| {
+                assert_eq!(start, 0);
+                json!({"noofslots":100001,"slots":[{"nzo_id":"a"}]})
+            })
+            .await,
+        ] {
+            assert!(
+                matches!(sab.history().await, Err(Error::Unexpected { service: SAB, detail }) if detail == "incomplete listing")
+            );
+        }
+    }
 }

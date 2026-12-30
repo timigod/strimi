@@ -84,8 +84,40 @@ fn allowed(cfg: &AcquireConfig, execute: bool) -> Result<()> {
     }
     Ok(())
 }
+fn diagnostic(error: &strimi_acquire::Error) -> String {
+    use strimi_acquire::Error as AcquireError;
+    // The service adapters strip request URLs and never quote response bodies.
+    // Local paths and database errors can include untrusted text.
+    match error {
+        AcquireError::UnsafePath(_) => "unsafe path".into(),
+        AcquireError::Database(e) => format!("database error: {:?}", e.sqlite_error_code()),
+        AcquireError::Io(e) => format!("files: {}", e.kind()),
+        AcquireError::Config(_) => "invalid acquisition configuration".into(),
+        _ => error.to_string(),
+    }
+}
 fn report(r: &TickReport) -> Value {
-    json!({"wake":r.wake,"submitted":r.submitted,"failed":r.failed,"imported":r.imported,"prefetched":r.prefetched,"freedBytes":r.freed_bytes,"errors":r.errors.len()})
+    let mut errors = Vec::new();
+    for (index, error) in r.errors.iter().enumerate() {
+        let message = diagnostic(error);
+        eprintln!("acquisition error: {message}");
+        if r.errors.len() - index <= 10 {
+            errors.push(message);
+        }
+    }
+    json!({
+        "wake":r.wake,"submitted":r.submitted,"failed":r.failed,"imported":r.imported,
+        "prefetched":r.prefetched,"freedBytes":r.freed_bytes,
+        "errors":r.errors.len(),"lastErrors":errors
+    })
+}
+fn retain_stall_errors(status: &mut Value, previous: &Value) {
+    if status["stalledJobs"].as_u64().is_some_and(|n| n > 0)
+        && status["lastTick"]["errors"] == 0
+        && let Some(errors) = previous["lastTick"]["lastErrors"].as_array()
+    {
+        status["lastTick"]["lastErrors"] = json!(errors);
+    }
 }
 fn plan(r: &TickReport) -> Value {
     r.retention
@@ -187,6 +219,7 @@ impl Worker {
             &self.last_tick,
             &self.plan,
         )?;
+        retain_stall_errors(&mut snapshot.status, &self.snapshots.borrow().status);
         snapshot.status["lastSuccessAt"] = json!(self.last_success);
         snapshot.status["consecutiveFailures"] = json!(self.failures);
         snapshot.status["unmatchedFiles"] = json!(
@@ -352,7 +385,16 @@ impl Worker {
                 self.plan = Value::Null;
             }
             Command::TickNow => {
-                let r = self.engine.tick().await.map_err(internal)?;
+                let r = match self.engine.tick().await {
+                    Ok(r) => r,
+                    Err(error) => {
+                        self.last_tick = report(&TickReport {
+                            errors: vec![error],
+                            ..Default::default()
+                        });
+                        return Err(Error::Internal("acquisition tick failed".into()));
+                    }
+                };
                 self.last_tick = report(&r);
                 self.plan = plan(&r);
                 return Ok(self.last_tick.clone());
@@ -598,4 +640,45 @@ pub async fn cli(config: Config, execute: Option<bool>) -> Result<Value> {
     result["disk"] = worker.apply(Command::StatusSnapshot).await?["disk"].clone();
     worker.library.flush().await.map_err(internal)?;
     Ok(result)
+}
+
+#[test]
+fn tick_errors_are_bounded_and_survive_idle_ticks_only_while_stalled() {
+    use strimi_acquire::Error as AcquireError;
+    let mut tick = TickReport::default();
+    for status in 500..510 {
+        tick.errors.push(AcquireError::Status {
+            service: "feed",
+            status,
+        });
+    }
+    tick.errors
+        .push(AcquireError::UnsafePath("private filename".into()));
+    tick.errors.push(AcquireError::Unexpected {
+        service: "SABnzbd",
+        detail: "incomplete listing".into(),
+    });
+    let last = report(&tick);
+    assert_eq!(last["errors"], 12);
+    assert_eq!(last["lastErrors"].as_array().unwrap().len(), 10);
+    assert_eq!(last["lastErrors"][8], "unsafe path");
+    assert_eq!(
+        last["lastErrors"][9],
+        "SABnzbd sent something unexpected: incomplete listing"
+    );
+    let mut previous = json!({"lastTick":last});
+    for stalled in [1, 1, 0] {
+        let mut status = json!({"stalledJobs":stalled, "lastTick": report(&TickReport::default())});
+        retain_stall_errors(&mut status, &previous);
+        assert_eq!(status["lastTick"]["errors"], 0);
+        assert_eq!(
+            status["lastTick"]["lastErrors"],
+            if stalled > 0 {
+                last["lastErrors"].clone()
+            } else {
+                json!([])
+            }
+        );
+        previous = status;
+    }
 }

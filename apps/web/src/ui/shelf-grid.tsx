@@ -1,3 +1,4 @@
+import { titleSearch } from '@strimi/core/title-search'
 import { createMemo, createSignal, For, Show } from 'solid-js'
 import type { JSX } from 'solid-js'
 import { capabilities } from '../store.ts'
@@ -6,7 +7,6 @@ import { useApi } from './data.ts'
 import type { Card, Kind } from './shapes.ts'
 
 const KINDS = [['all', 'Everything'], ['movie', 'Movies'], ['tv', 'Shows']] as const satisfies (readonly ['all' | Kind, string])[]
-const plain = (text: string): string => text.normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase()
 
 /** Everything in the library, to look through. */
 export function ShelfGrid(props: { search?: boolean }): JSX.Element {
@@ -14,8 +14,8 @@ export function ShelfGrid(props: { search?: boolean }): JSX.Element {
   const [kind, setKind] = createSignal<'all' | Kind>('all')
   const [text, setText] = createSignal('')
   const shown = createMemo(() => {
-    const words = plain(text()).split(/\s+/).filter(Boolean)
-    return library.value?.items.filter((card) => (kind() === 'all' || card.mediaType === kind()) && words.every((word) => plain(card.title).includes(word))) ?? []
+    const matches = text() ? titleSearch(text()) : undefined
+    return library.value?.items.filter((card) => (kind() === 'all' || card.mediaType === kind()) && (!matches || matches(card.title))) ?? []
   })
   const hasBoth = () => new Set(library.value?.items.map((card) => card.mediaType)).size > 1
   return (

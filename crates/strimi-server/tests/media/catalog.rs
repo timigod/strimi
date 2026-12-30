@@ -104,6 +104,9 @@ async fn a_search_says_each_title_once() {
     assert_eq!(local["degraded"], true);
     assert_eq!(local["items"].as_array().unwrap().len(), 2);
     assert_eq!(each(&local["items"], "partial"), [false, false]);
+    let initials = ada.ok("/api/catalog/search?q=HAH").await;
+    assert_eq!(initials["degraded"], true);
+    assert_eq!(each(&initials["items"], "tmdbId"), [77]);
     let asked = world.stand.calls_to("GET /seerr/api/v1/search");
     assert_eq!(asked[0].query["query"], "harbour & co");
     assert_eq!(
