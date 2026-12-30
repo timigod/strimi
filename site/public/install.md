@@ -111,7 +111,7 @@ curl -sS -o /dev/null -w '%{http_code}\n' https://watch.example.com/api/internal
 
 The first command must return `200`. The second must return `404`.
 
-Sign in and play a title. For tagged audio in another language, Strimi turns on English subtitles when available. For English audio, only forced signs appear; untagged audio leaves subtitles off.
+Sign in and play a title. For audio in another language, Strimi turns on English subtitles when available. For English audio, only forced signs appear. If Strimi cannot identify the audio language, subtitles stay off.
 
 If the page loads but video does not start, check Caddy's `STRIMI_MEDIA` setting first. Caddy accepts both `http://media:8096` and `media:8096`. Keep the scheme in `STRIMI_MEDIA_UPSTREAM_URL` because Strimi needs a URL.
 
@@ -326,7 +326,7 @@ Every build also has a unique tag, such as `sha-3dfe764`. Use a specific tag ins
 
 ## Run a local demo
 
-You need Node 22.12 or newer, the Rust toolchain in `rust-toolchain.toml`, FFmpeg, Fontconfig, and DejaVu Sans. Run these commands from the repository root.
+You need Node 22.13 or newer, the Rust toolchain in `rust-toolchain.toml`, FFmpeg, Fontconfig, and DejaVu Sans. Run these commands from the repository root.
 
 ```sh
 npm ci

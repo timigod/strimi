@@ -95,7 +95,7 @@ export function App() {
           <div class="bounds lead">
             <h2>Automatic subtitles that match your audio.</h2>
             <div>
-              <p>For tagged audio in another language, Strimi turns on English subtitles when available. For English audio, only forced signs appear; untagged audio leaves subtitles off.</p>
+              <p>For audio in another language, Strimi turns on English subtitles when available. For English audio, only forced signs appear. If Strimi cannot identify the audio language, subtitles stay off.</p>
               <p>Styled subtitles preserve their fonts, positioning, and colors.</p>
             </div>
           </div>

@@ -6,7 +6,7 @@
   "license": "MIT OR Apache-2.0",
   "description": "A self-hosted streaming companion: one Rust binary, one fast web app.",
   "engines": {
-    "node": ">=22.12"
+    "node": ">=22.13"
   },
   "workspaces": [
     "packages/*",
