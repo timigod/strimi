@@ -1,9 +1,10 @@
 /**
  * Makes dist/, ready for a static host. The page's words go into its HTML, the
- * addresses into the text files, and the licences beside them.
+ * addresses into the text files, and the licenses beside them.
  */
+import { guide } from './guide.mjs'
 import { build } from 'esbuild'
-import { cpSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { basename, join, resolve } from 'node:path'
 
 const root = resolve(import.meta.dirname, '..')
@@ -16,6 +17,7 @@ const REPO = setting('VITE_REPO_URL', 'https://github.com/timigod/strimi')
 const IMAGE = setting('VITE_IMAGE', 'ghcr.io/timigod/strimi')
 const fill = (text) => text.replaceAll('{{SITE}}', SITE).replaceAll('{{REPO}}', REPO).replaceAll('{{IMAGE}}', IMAGE)
 
+const installation = guide(fill(read('public', 'install.md')))
 const shared = {
   absWorkingDir: root,
   bundle: true,
@@ -25,7 +27,7 @@ const shared = {
   publicPath: '/assets',
   assetNames: '[name]-[hash]',
   loader: { '.webp': 'file', '.woff2': 'file' },
-  define: { __SITE__: JSON.stringify(SITE), __REPO__: JSON.stringify(REPO), __IMAGE__: JSON.stringify(IMAGE) },
+  define: { __SETUP__: JSON.stringify(installation.commands), __SITE__: JSON.stringify(SITE), __REPO__: JSON.stringify(REPO), __IMAGE__: JSON.stringify(IMAGE) },
   logLevel: 'warning',
 }
 
@@ -54,10 +56,17 @@ for (const [place, value] of Object.entries(parts)) {
 writeFileSync(join(dist, 'index.html'), page)
 for (const file of ['install.md', 'llms.txt', 'robots.txt', 'sitemap.xml']) writeFileSync(join(dist, file), fill(read('public', file)))
 
-const licences = [
+mkdirSync(join(dist, 'install'))
+const instructions = fill(read('src/install.html'))
+  .replace('<!--font-->', parts['<!--font-->'])
+  .replace('<!--css-->', parts['<!--css-->'])
+  .replace('<!--guide-->', () => installation.html)
+writeFileSync(join(dist, 'install/index.html'), instructions)
+
+const licenses = [
   ['Strimi, this page and the pictures on it', read('../LICENSE-MIT')],
   ['Preact', read('node_modules/preact/LICENSE')],
   ['Archivo, the typeface', read('src/fonts/archivo-LICENSE.txt')],
 ]
-writeFileSync(join(dist, 'licenses.txt'), licences.map(([name, text]) => `${name}\n${'='.repeat(name.length)}\n\n${text.trim()}\n`).join('\n\n'))
+writeFileSync(join(dist, 'licenses.txt'), licenses.map(([name, text]) => `${name}\n${'='.repeat(name.length)}\n\n${text.trim()}\n`).join('\n\n'))
 console.log(`Page finished in dist/ for ${SITE}`)

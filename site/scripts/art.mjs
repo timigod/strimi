@@ -430,7 +430,7 @@ void main() {
 
 /** Where each title's picture comes from, and how its poster is lettered. `at` moves the view for the poster. */
 const TITLES = {
-  'harbour-lights': { scene: 'lighthouse', at: [0.13, 0], ink: '#ffe7c4', words: [['HARBOUR', 40, 900, 'expanded', 0.075], ['LIGHTS', 40, 900, 'expanded', 0.135]] },
+  'harbor-lights': { scene: 'lighthouse', at: [0.13, 0], ink: '#ffe7c4', words: [['HARBOR', 40, 900, 'expanded', 0.075], ['LIGHTS', 40, 900, 'expanded', 0.135]] },
   'night-ferry': { scene: 'ferry', at: [0.02, 0], ink: '#f7d9a8', words: [['NIGHT', 74, 900, 'extra-condensed', 0.79], ['FERRY', 74, 900, 'extra-condensed', 0.905]] },
   'paper-satellites': { scene: 'dish', at: [-0.03, 0], ink: '#ffe3ea', words: [['Paper', 48, 300, 'expanded', 0.09], ['Satellites', 48, 300, 'expanded', 0.165]] },
   'the-long-orchard': { scene: 'orchard', at: [0.16, 0], ink: '#3a1a0a', words: [['The Long', 46, 700, 'normal', 0.09], ['Orchard', 62, 800, 'normal', 0.175]] },
@@ -450,7 +450,7 @@ const TITLES = {
 const draft = process.argv.includes('--draft')
 const only = process.argv.slice(2).filter((word) => word !== '--draft')
 const jobs = Object.entries(TITLES).filter(([name]) => !only.length || only.includes(name)).flatMap(([name, title]) => [
-  { name, kind: 'wide', w: name === 'the-pier' || name === 'harbour-lights' || name === 'night-ferry' ? 1600 : 1120, ...title },
+  { name, kind: 'wide', w: name === 'the-pier' || name === 'harbor-lights' || name === 'night-ferry' ? 1600 : 1120, ...title },
   ...(title.only ? [] : [{ name, kind: 'poster', w: 400, h: 600, ...title }]),
 ]).map((job) => ({ h: Math.round(job.w * 9 / 16), ...job, draft, code: TOOLS + SCENES[job.scene] + FRAME }))
 

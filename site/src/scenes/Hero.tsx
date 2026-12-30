@@ -6,7 +6,7 @@ import { Icon, Phone, Picture, Poster, TabBar, useSeen, wantsStill, Window } fro
 /** `at` and `length` are seconds. `line` is what somebody is saying there. */
 const TITLES = [
   { title: 'Night Ferry', label: 'S1 E1', at: 1534, length: 2880, line: 'There is one more on board than we sold tickets for.' },
-  { title: 'Harbour Lights', label: '', at: 2210, length: 6720, line: 'That ship sank forty years ago.' },
+  { title: 'Harbor Lights', label: '', at: 2210, length: 6720, line: 'That ship sank forty years ago.' },
   { title: 'Paper Satellites', label: '', at: 3630, length: 5820, line: 'Turn it up. That is our street.' },
 ] as const satisfies { title: Title & keyof typeof WIDE; label: string; at: number; length: number; line: string }[]
 type At = 0 | 1 | 2

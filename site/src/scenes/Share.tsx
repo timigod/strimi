@@ -54,7 +54,7 @@ export function Share() {
                 )}
                 {FRIENDS.map(([name, last]) => <li key={name}><i><b>{name[0]}</b></i><span><b>{name}</b><small>{last}</small></span></li>)}
               </ul>
-              <p class="toast" role="status">{step === 'out' ? 'Kemi no longer has access' : step === 'in' ? 'Invite accepted' : ''}</p>
+              <p class="toast" role="status">{step === 'out' ? 'Kemi is signed out of Strimi' : step === 'in' ? 'Invite accepted' : ''}</p>
             </div>
           </Window>
         </div>
@@ -66,7 +66,7 @@ export function Share() {
                 <div class="rows watching" aria-hidden="true">
                   <span class="wide"><Picture src={WIDE['Winter Frequency']} /></span>
                   <h3>Winter Frequency</h3>
-                  <span class="button primary"><Icon name="play" />Watch</span>
+                  <span class="preview-status"><Icon name="check" />Ready to watch</span>
                   <h3>Recently added</h3>
                   <div class="row posters">{(['Copper Weather', 'Night Ferry', 'Salt and Signal'] as const).map((title) => <span key={title}><Poster of={title} /></span>)}</div>
                 </div>
@@ -78,8 +78,8 @@ export function Share() {
                 <h3>{step === 'invited' ? 'You are invited' : 'Sign in'}</h3>
                 {step === 'invited'
                   ? <button class="button primary" type="button" onClick={() => go('in', 'kemi')}><Icon name="key" />Join with a passkey</button>
-                  : <span class="button" aria-hidden="true"><Icon name="key" />Use your passkey</span>}
-                <p>{step === 'invited' ? 'Sign in with your face, fingerprint, or screen lock. No password is required.' : step === 'out' ? 'Playback has stopped, and the old passkey no longer works.' : 'A valid invite is required to create an account.'}</p>
+                  : <span class="preview-status"><Icon name="key" />Passkey required</span>}
+                <p>{step === 'invited' ? 'Sign in with your face, fingerprint, or screen lock. No password is required.' : step === 'out' ? 'Your Strimi session ended. The old passkey no longer works.' : 'A valid invite is required to create an account.'}</p>
               </div>
             )}
           </Phone>
@@ -113,8 +113,8 @@ export const QuietLink = () => (
     <div class="tile-art dark-room chat" aria-hidden="true">
       <p>Tonight?</p>
       <div>
-        <Poster of="Harbour Lights" />
-        <span><b>Harbour Lights (2024)</b><small>A lighthouse keeper logs a ship that sank forty years ago.</small><small class="address">watch.example.com/s/k3Vd</small></span>
+        <Poster of="Harbor Lights" />
+        <span><b>Harbor Lights (2024)</b><small>A lighthouse keeper logs a ship that sank forty years ago.</small><small class="address">watch.example.com/s/k3Vd</small></span>
       </div>
     </div>
     <h3>Share a title without sharing your activity</h3>

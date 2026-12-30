@@ -46,8 +46,8 @@ export function Request() {
           {!asked
             ? <button class="button primary" type="button" onClick={start}><Icon name="plus" />Add to Strimi</button>
             : ready
-              ? <span class="button primary" aria-hidden="true"><Icon name="play" />Watch S1 E1</span>
-              : <span class="button" aria-hidden="true">Downloading</span>}
+              ? <span class="preview-status"><Icon name="check" />S1 E1 ready</span>
+              : <span class="preview-status">Downloading</span>}
         </div>
       </div>
       <ol class="episodes">

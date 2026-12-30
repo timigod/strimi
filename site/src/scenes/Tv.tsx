@@ -59,19 +59,23 @@ export function Tv() {
         )}
         {step === 'which' && (
           <>
+            <button class="back" type="button" onClick={() => setStep('store')}>Back</button>
             <p class="step">Step 2 of 2</p>
             <h3>Choose your TV platform</h3>
+            <p>No compatible app? Use a streaming stick and choose its platform.</p>
             <div class="answers two">{ASKED.map((id) => <button key={id} type="button" onClick={() => pick(id)}>{SETS[id].name}<Icon name="next" /></button>)}</div>
           </>
         )}
         {step === 'code' && (
           <>
+            <button class="back" type="button" onClick={() => setStep(kind === 'google' ? 'store' : 'which')}>Back</button>
             <p class="step">{set.name}</p>
             <h3>Install {set.app}</h3>
+            {kind === 'samsung' && <p>For Samsung TVs from 2021 or later. On older TVs, use a streaming stick.</p>}
             <ol>
               <li>Install it from the {set.store}.</li>
               <li>Enter the server address shown in Strimi.</li>
-              <li>Enter the six-digit code shown on the TV.</li>
+              <li>Choose Quick Connect in the TV app. Enter its six-digit code in Strimi.</li>
             </ol>
             <p class="digits" aria-label={`The code is ${CODE}`}>{[...CODE].map((digit, at) => <span key={at}>{digit}</span>)}</p>
             <button class="button primary" type="button" onClick={() => setStep('on')}>Connect this TV</button>
@@ -81,7 +85,7 @@ export function Tv() {
           <>
             <p class="step"><Icon name="check" />{set.name}</p>
             <h3>TV connected</h3>
-            <p>Start watching on the TV. Your playback position stays in sync with your other devices.</p>
+            <p>Open your library on the TV to start watching.</p>
             <button class="button" type="button" onClick={() => setStep('store')}>Connect another TV</button>
           </>
         )}

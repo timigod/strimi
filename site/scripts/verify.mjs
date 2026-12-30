@@ -10,6 +10,7 @@ import { extname, join, resolve } from 'node:path'
 import { chromium, webkit } from 'playwright'
 import { PNG } from 'pngjs'
 import { rules, serve } from './serve.mjs'
+import { guide } from './guide.mjs'
 
 const root = resolve(import.meta.dirname, '..')
 const dist = join(root, 'dist')
@@ -28,7 +29,7 @@ mkdirSync(shots, { recursive: true })
 
 const og = PNG.sync.read(readFileSync(join(dist, 'og.png')))
 check(og.width === 1200 && og.height === 630, `og.png is ${og.width} by ${og.height}`)
-for (const file of ['install.md', '_headers', 'llms.txt', 'robots.txt', 'sitemap.xml', 'icon.svg', 'icon-192.png', 'apple-touch-icon.png', 'theme.js', 'licenses.txt'])
+for (const file of ['install/index.html', 'install.md', '_headers', 'llms.txt', 'robots.txt', 'sitemap.xml', 'icon.svg', 'icon-192.png', 'apple-touch-icon.png', 'theme.js', 'licenses.txt'])
   check(existsSync(join(dist, file)) && statSync(join(dist, file)).size > 0, `dist/${file} is missing or empty`)
 
 const files = (folder) => readdirSync(folder, { withFileTypes: true }).flatMap((entry) =>
@@ -52,6 +53,18 @@ check(headers['/assets/*']?.['Cache-Control']?.includes('immutable'), 'Assets ar
 check(headers['/install.md']?.['Content-Type']?.startsWith('text/markdown'), 'install.md is not sent as Markdown')
 
 const html = read('dist/index.html')
+const markdown = read('public/install.md').replaceAll('{{REPO}}', 'https://github.com/timigod/strimi')
+const readme = read('../README.md')
+const { commands } = guide(markdown)
+for (const [step, command] of Object.entries(commands))
+  check(readme.includes(command), `README setup differs at ${step}`)
+check(commands.settings.includes('install -m 600 /dev/null .env && cat > .env'), 'settings must be private before the first write')
+check(!markdown.includes('./data:/data') && markdown.includes('strimi-data:/data'), 'setup must keep the image-owned volume')
+for (const paragraph of ['After the grace period,', 'Remove a friend to end']) {
+  const warning = markdown.split('\n').find((line) => line.startsWith(paragraph))
+  for (const [where, source] of Object.entries({ readme, html, guide: read('dist/install/index.html'), summary: read('dist/llms.txt') }))
+    check(warning && source.includes(warning), `${where} differs from the guide on "${paragraph}"`)
+}
 for (const part of ['<link rel="canonical"', 'type="text/markdown" href="/install.md"', 'property="og:image"', 'name="twitter:card" content="summary_large_image"', '<h1>'])
   check(html.includes(part), `index.html has no ${part}`)
 
@@ -62,7 +75,7 @@ const SCENES = ['hero', 'watch', 'share', 'request', 'disk', 'tv']
 
 /** Text that is too faint for its background, on plain surfaces. Words on a picture are looked at by eye. */
 const faint = () => {
-  const channels = (colour) => (colour.match(/[\d.]+/g) ?? []).map(Number)
+  const channels = (color) => (color.match(/[\d.]+/g) ?? []).map(Number)
   const light = ([r, g, b]) => [r, g, b].map((v) => (v /= 255) <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4).reduce((sum, v, i) => sum + v * [0.2126, 0.7152, 0.0722][i], 0)
   const found = []
   for (const element of document.querySelectorAll('body *')) {
@@ -106,9 +119,10 @@ const cramped = () => {
 /** Letters in circles that are not in the middle of them. */
 const uneven = () => [...document.querySelectorAll('.friends li > i')].filter((circle) => circle.checkVisibility()).flatMap((circle) => {
   const range = document.createRange()
-  range.selectNodeContents(circle)
+  range.selectNodeContents(circle.querySelector('b'))
   const [outer, inner] = [circle.getBoundingClientRect(), range.getBoundingClientRect()]
   const off = Math.max(Math.abs(outer.x + outer.width / 2 - inner.x - inner.width / 2), Math.abs(outer.y + outer.height / 2 - inner.y - inner.height / 2))
+  if (Math.abs(outer.width - 44) > 0.5 || Math.abs(outer.height - 44) > 0.5) return [`${circle.textContent} is ${outer.width}x${outer.height}`]
   return off > 1.5 ? [`${circle.textContent} by ${off.toFixed(1)} px`] : []
 })
 
@@ -163,6 +177,12 @@ async function visit(browser, engine, view, theme) {
       const cut = phone ? await page.evaluate(cramped) : []
       say(!cut.length, `${when}, cramped: ${cut.join(', ')}`)
     }
+    say((await page.locator('.friends li > i:visible').allTextContents()).join('') === 'KAB', 'missing avatar initials')
+    say(await page.locator('.command pre').evaluateAll((blocks) => blocks.every((block) =>
+      getComputedStyle(block).whiteSpace === 'pre' && getComputedStyle(block).overflowX === 'auto'
+      && parseFloat(getComputedStyle(block.querySelector('code')).fontSize) >= 12)), 'setup commands wrap or are too small')
+    say(await page.locator('.tabbar span').evaluateAll((labels) => labels.every((label) =>
+      !label.checkVisibility() || parseFloat(getComputedStyle(label).fontSize) >= 12)), 'small phone tab labels')
     await clear('at first')
     if (phone) {
       const high = await page.locator('header').evaluate((element) => element.getBoundingClientRect().height)
@@ -190,9 +210,9 @@ async function visit(browser, engine, view, theme) {
     const before = await scrub.inputValue()
     await scrub.press('ArrowRight')
     say(Number(await scrub.inputValue()) > Number(before), 'the hero cannot be moved')
-    await hero.getByRole('button', { name: 'Play Harbour Lights' }).click()
-    say((await hero.locator('.chrome-title').textContent())?.startsWith('Harbour Lights'), 'another film does not open')
-    await hero.getByRole('button', { name: 'Pause Harbour Lights' }).click()
+    await hero.getByRole('button', { name: 'Play Harbor Lights' }).click()
+    say((await hero.locator('.chrome-title').textContent())?.startsWith('Harbor Lights'), 'another film does not open')
+    await hero.getByRole('button', { name: 'Pause Harbor Lights' }).click()
     say((await hero.getAttribute('data-playing')) === null, 'the film that plays cannot be paused in the row')
     await hero.getByRole('button', { name: 'Play Paper Satellites' }).click()
     await clear('with a long film')
@@ -228,7 +248,7 @@ async function visit(browser, engine, view, theme) {
     await turn("Kemi's phone", 'share-kemi')
     await turn('Your screen', 'share-you')
     await press('share', 'Remove')
-    await sees('share', 'Kemi no longer has access')
+    await sees('share', 'Kemi is signed out of Strimi')
     await step('share', 'out')
     await clear('access revoked')
     await shot('share-revoked', scene('share'))
@@ -251,9 +271,19 @@ async function visit(browser, engine, view, theme) {
     await shot('request-downloading', scene('request'))
     await press('disk', 'Reset')
     await shot('disk-full', scene('disk'))
-    await scene('disk').getByRole('button', { name: /clean|make room/i }).click()
+    const row = (name) => scene('disk').locator('li').filter({ hasText: name })
+    say((await row('Copper Weather').innerText()).includes('Unwatched after 1 month'), 'missing unwatched example')
+    await press('disk', 'Pin Copper Weather')
+    await press('disk', 'Clean up')
+    say((await row('Copper Weather').innerText()).includes('Pinned by you'), 'cleanup removed a pinned title')
+    await press('disk', 'Pin Copper Weather')
+    await press('disk', 'Clean up')
     await scene('disk').getByRole('button', { name: 'Reset' }).waitFor()
 
+    for (const name of ['Night Ferry', 'Copper Weather']) say(await row(name).getAttribute('data-gone'), `cleanup missed ${name}`)
+    for (const name of ['Harbor Lights', 'Winter Frequency', 'Paper Satellites']) say(!await row(name).getAttribute('data-gone'), `cleanup removed ${name}`)
+
+    await sees('tv', 'use a streaming stick')
     await press('tv', 'Connect this TV')
     await step('tv', 'on')
     await clear('TV connected')
@@ -266,6 +296,14 @@ async function visit(browser, engine, view, theme) {
     await shot('tv-which', scene('tv'))
     await press('tv', 'Roku')
     await sees('tv', 'Install Moonfin')
+    await press('tv', 'Back')
+    await step('tv', 'which')
+    await press('tv', 'Back')
+    await step('tv', 'store')
+    await press('tv', 'Yes, Google Play is listed')
+    await step('tv', 'code')
+    await press('tv', 'Back')
+    await step('tv', 'store')
 
     await page.getByRole('tab', { name: 'Use a coding agent' }).click()
     say(await page.locator('blockquote').isVisible(), 'the prompt does not show')
@@ -273,6 +311,35 @@ async function visit(browser, engine, view, theme) {
     await page.getByRole('button', { name: 'Copy prompt' }).click()
     await page.locator('#panel-agent [data-on]', { hasText: 'Copied' }).waitFor()
     say((await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)) <= 0, 'too wide after everything was pressed')
+
+    await page.getByRole('tab', { name: 'Manual setup' }).click()
+    const setup = await page.locator('.steps pre code').allTextContents()
+    say((await page.locator('a[href="/install"]').count()) === 3, 'missing HTML installation links')
+    await page.getByRole('link', { name: 'Find your user ID' }).click()
+    await page.waitForURL(`${site.url}/install#find-your-user-id`)
+    await ready()
+    say(await themed() === theme, 'guide theme differs')
+    const guide = await page.evaluate(() => {
+      const target = document.querySelector('h3:target')
+      const rect = target?.getBoundingClientRect()
+      const labels = [...document.querySelectorAll('main *, header *')].filter((element) =>
+        [...element.childNodes].some((node) => node.nodeType === 3 && node.data.trim()))
+      return {
+        reached: document.contentType === 'text/html' && target?.id === 'find-your-user-id'
+          && rect.top >= 0 && rect.bottom <= innerHeight && scrollY > 0,
+        ids: [...document.querySelectorAll('main :is(h1, h2, h3, h4, h5, h6)')].every((h) => h.id && document.getElementById(h.id) === h),
+        width: document.documentElement.scrollWidth - innerWidth,
+        size: Math.min(...labels.map((element) => parseFloat(getComputedStyle(element).fontSize))),
+        blocks: [...document.querySelectorAll('pre')].map((block) => block.textContent.trim()),
+      }
+    })
+    say(guide.reached && guide.ids, 'guide heading missing or outside viewport')
+    say(guide.width <= 0 && guide.size >= 12, `guide is ${guide.width}px too wide or has ${guide.size}px text`)
+    say(setup.length === 3 && setup.every((block) => guide.blocks.includes(block)), 'setup and guide commands differ')
+    await shot('guide-id')
+    await page.goto(`${site.url}/install/`)
+    say(await page.getByRole('heading', { name: 'Install Strimi', exact: true }).isVisible(), '/install/ is unavailable')
+    say(await page.locator('header .wordmark').getAttribute('href') === '/', 'no way home from guide')
   } catch (error) {
     say(false, error.message.split('\n').slice(0, 4).join(' '))
   }

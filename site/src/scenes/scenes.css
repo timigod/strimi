@@ -28,7 +28,7 @@
 .phone-top i { width: 7.6em; height: 2.2em; border-radius: 2em; background: #17151a; }
 .phone-top b { justify-self: end; width: 2.2em; height: 1.1em; border-radius: 0.35em; background: linear-gradient(90deg, var(--text) 72%, #55505a 72%); }
 .tabbar { display: grid; grid-template-columns: repeat(5, 1fr); flex: none; margin-top: auto; padding: 0.8em 0.8em 1.8em; border-top: 1px solid var(--line); background: #000; }
-.tabbar span { display: grid; justify-items: center; gap: 0.3em; color: var(--dim); font-size: 0.95em; font-weight: 650; }
+.tabbar span { display: grid; justify-items: center; gap: 0.3em; color: var(--dim); font-size: max(12px, 0.95em); font-weight: 650; }
 .tabbar .icon { width: 2.3em; height: 2.3em; }
 .tabbar [data-on] { color: var(--accent); }
 
@@ -157,7 +157,7 @@
 .friends ul { display: grid; }
 .friends li { display: grid; grid-template-columns: 4.4em minmax(0, 1fr) auto; align-items: center; gap: 1.4em; min-height: 7em; }
 .friends li + li { border-top: 1px solid var(--line); }
-.friends li > i { display: grid; place-items: center; aspect-ratio: 1; border-radius: 50%; background: var(--surface-2); font-style: normal; }
+.friends li > i { width: 4.4em; height: 4.4em; flex: 0 0 4.4em; display: inline-flex; align-items: center; justify-content: center; line-height: 1; border-radius: 50%; background: var(--surface-2); font-style: normal; }
 .friends li > i > b { font-weight: 800; line-height: 1; }
 .friends b, .friends small { display: block; }
 .friends b { font-size: 1.6em; font-weight: 700; }
@@ -176,7 +176,9 @@
 .watching .wide { margin: 0 -1.6em 1.6em; }
 .watching h3 { font-size: 2.2em; }
 .watching h3 ~ h3 { margin-top: 1.5em; font-size: 1.7em; }
-.watching .button { width: 100%; margin-top: 14px; }
+.preview-status { display: flex; align-items: center; gap: 6px; min-height: 46px; color: var(--good); font-size: 1rem; font-weight: 650; }
+.entry .preview-status { color: var(--dim); }
+.watching .preview-status { margin-top: 4px; }
 .watching .row { gap: 1em; margin: 1.2em 0 0; }
 .watching .posters > * { width: 10.4em; }
 .entry { display: grid; justify-items: center; align-content: center; gap: 1.6em; flex: 1; padding: 0 2em 6em; text-align: center; }
@@ -368,6 +370,7 @@
 .tv-apps [data-tell] .icon { width: 4.4em; height: 4.4em; }
 .tv-apps [data-tell] b { color: inherit; font-size: 2.4em; }
 .finder { display: grid; align-content: center; justify-items: start; gap: 12px; min-height: 380px; }
+.finder .back { min-width: 44px; min-height: 44px; color: var(--accent); font-weight: 650; text-decoration: underline; text-underline-offset: 4px; }
 .finder h3 { font-size: clamp(1.5rem, 2.6vw, 2rem); font-weight: 800; font-stretch: 110%; letter-spacing: -0.035em; line-height: 1.05; text-wrap: balance; }
 .finder p:not(.step, .digits) { color: var(--dim); }
 .step { display: flex; align-items: center; gap: 8px; color: var(--accent); font-weight: 700; }

@@ -1,7 +1,6 @@
 # strimi.org
 
-The public page for Strimi. One static page, with its words already in the HTML, and the
-installation steps as Markdown beside it.
+The public page for Strimi. The home page and installation guide are static HTML. The same guide is available as Markdown.
 
 ```sh
 npm ci
@@ -27,7 +26,7 @@ pictures of every scene in `out/screenshots`. Look at them after changing anythi
 | `scripts/build.mjs` | Makes `dist/` |
 
 The numbers under Install come from `bench/baselines/scorecard.json` when the page is built.
-The commands in `src/Install.tsx` and `public/install.md` have to say the same.
+`scripts/guide.mjs` renders `public/install.md` and supplies its setup commands to `src/Install.tsx`.
 
 ## Put it online
 
@@ -43,6 +42,6 @@ Any static host that reads `_headers` works. On Cloudflare Pages, the build comm
 ## Credits
 
 - The typeface is [Archivo](https://github.com/Omnibus-Type/Archivo), under the SIL Open Font
-  License 1.1. Its licence is in `src/fonts` and goes out with the page in `licenses.txt`.
+  License 1.1. Its license is in `src/fonts` and goes out with the page in `licenses.txt`.
 - The films are made up. `scripts/art.mjs` draws their pictures from nothing. The Japanese sign
   on the pier is lettered with IPAGothic. The font itself is not part of the page.

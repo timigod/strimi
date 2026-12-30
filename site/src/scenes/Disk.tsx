@@ -10,7 +10,7 @@ const FULL = 0.84
 const [HIGH, LOW] = [0.8, 0.7]
 const ITEMS: Item[] = [
   { title: 'Winter Frequency', size: 88, why: 'Playing now', icon: 'play' },
-  { title: 'Harbour Lights', size: 58, why: 'A favorite', icon: 'heart' },
+  { title: 'Harbor Lights', size: 58, why: 'A favorite', icon: 'heart' },
   { title: 'Night Ferry', size: 96, why: 'Season finished 3 weeks ago', turn: 1 },
   { title: 'Copper Weather', size: 71, why: 'Unwatched after 1 month', turn: 2 },
   { title: 'Paper Satellites', size: 62, why: 'Finished 2 months ago', turn: 3 },
@@ -62,14 +62,14 @@ export function Disk() {
               <em>{item.size} GB</em>
               {item.icon
                 ? <span class="safe" title={item.why}><Icon name={item.icon} /></span>
-                : <button type="button" class="pin" aria-pressed={isKept} aria-label={`Keep ${item.title}`} onClick={() => keep(item.title)}><Icon name="pin" /></button>}
+                : <button type="button" class="pin" aria-pressed={isKept} aria-label={`Pin ${item.title}`} onClick={() => keep(item.title)}><Icon name="pin" /></button>}
             </li>
           )
         })}
       </ul>
       <div class="disk-foot">
         <button class="button primary" type="button" onClick={() => setCleaned(!cleaned)}><Icon name={cleaned ? 'again' : 'bin'} />{cleaned ? 'Reset' : 'Clean up'}</button>
-        <p role="status">{!cleaned ? 'Pin titles to protect them, then run cleanup.' : used <= LOW ? `${freed} GB freed. Disk usage is now ${Math.round(used * 100)}%.` : `${freed} GB freed. No other titles are safe to remove.`}</p>
+        <p role="status">{!cleaned ? 'Pin a title to protect it in this demo.' : used <= LOW ? `${freed} GB freed. Disk usage is now ${Math.round(used * 100)}%.` : `${freed} GB freed. No other titles are safe to remove.`}</p>
       </div>
     </div>
   )

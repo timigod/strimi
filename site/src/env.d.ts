@@ -1,3 +1,4 @@
+declare const __SETUP__: { download: string; settings: string; owner: string }
 declare const __SITE__: string
 declare const __REPO__: string
 declare const __IMAGE__: string

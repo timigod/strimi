@@ -1,4 +1,4 @@
-/* The page around the scenes. Colours are the app's own: a dark room, or paper by daylight. */
+/* The page around the scenes. Colors are the app's own: a dark room, or paper by daylight. */
 
 @font-face { font-family: Archivo; src: url('./fonts/archivo.woff2') format('woff2'); font-weight: 100 900; font-stretch: 62% 125%; font-display: swap; }
 /* The same file at its narrowest, for the sign in the subtitles scene. A canvas cannot ask for a width in every browser. */
@@ -217,12 +217,10 @@ section[id], #disk { scroll-margin-top: calc(48px - var(--between)); }
 code, pre { font: 500 0.875rem/1.6 ui-monospace, 'SF Mono', Menlo, Consolas, monospace; }
 p code, h3 code { padding: 0.12em 0.38em; border-radius: 6px; background: var(--surface-2); color: var(--text); font-size: 0.86em; overflow-wrap: anywhere; }
 .command { position: relative; display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; border-radius: 16px; background: var(--surface-2); }
-.command pre { padding: 18px 20px 10px; border-radius: 16px 16px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
-/* The spaces in this one mean something, so its lines never break. */
-.command[data-exact] pre { overflow-x: auto; white-space: pre; scrollbar-width: thin; scrollbar-color: var(--dim) transparent; }
+.command pre { padding: 18px 20px 10px; border-radius: 16px 16px 0 0; overflow-x: auto; white-space: pre; scrollbar-width: thin; scrollbar-color: var(--dim) transparent; }
 /* Fades where there is more to the right. */
 .command[data-more] pre { -webkit-mask: linear-gradient(90deg, #000 calc(100% - 44px), transparent); mask: linear-gradient(90deg, #000 calc(100% - 44px), transparent); }
-.command .button { justify-self: end; margin: 0 10px 10px; background: var(--bg); font-size: 0.9375rem; }
+.command .button { place-self: end; margin: 0 10px 10px; background: var(--bg); font-size: 0.9375rem; }
 @media (max-width: 899px) {
   .command { border-radius: 14px; }
   .command pre { overflow-x: auto; overscroll-behavior-x: contain; padding: 14px 16px 8px; font-size: 0.8125rem; line-height: 1.65; white-space: pre; scrollbar-width: none; }
@@ -268,3 +266,23 @@ footer nav a { display: flex; align-items: center; min-height: 44px; font-weight
   html { scroll-behavior: auto; }
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
+
+
+/* The installation guide shares the home page theme and type. */
+html.guide { scroll-behavior: auto; --wide: 46rem; }
+.guide body { overflow: visible; line-height: 1.65; overflow-wrap: anywhere; }
+.guide header { display: flex; align-items: center; justify-content: space-between; padding-block: 1rem; border-bottom: 1px solid var(--line); }
+.guide header a { display: inline-flex; align-items: center; min-height: 44px; }
+.guide main { padding-block: clamp(2rem, 6vw, 4rem) 6rem; }
+.guide main > * + * { margin-top: 1rem; }
+.guide :is(h1, h2, h3) { scroll-margin-top: 1.5rem; max-width: none; }
+.guide h1 { font-size: clamp(2.5rem, 8vw, 4rem); }
+.guide h2 { font-size: clamp(1.65rem, 4vw, 2.3rem); margin-top: 3rem; line-height: 1.1; }
+.guide h3 { margin-top: 2rem; font-size: 1.35rem; }
+.guide :is(ul, ol) { list-style: revert; padding-left: 1.4em; }
+.guide li + li { margin-top: 0.45em; }
+.guide li::marker, .guide :target { color: var(--accent); }
+.guide pre { padding: 1rem; background: var(--surface-2); border-radius: 12px; overflow-x: auto; white-space: pre; }
+.guide table { table-layout: fixed; width: 100%; border-collapse: collapse; font-size: 1rem; }
+.guide :is(td, th) { padding: 0.75rem 0.5rem; vertical-align: top; text-align: left; border-bottom: 1px solid var(--line); }
+.guide :is(td, th):first-child { width: 38%; padding-left: 0; }

@@ -6,7 +6,7 @@ import { join, resolve } from 'node:path'
 const root = resolve(import.meta.dirname, '..')
 const data = (type, path) => `data:${type};base64,${readFileSync(join(root, path)).toString('base64')}`
 const art = (name) => data('image/webp', `src/art/${name}.webp`)
-const POSTERS = ['harbour-lights', 'winter-frequency', 'copper-weather', 'the-glass-meadow', 'paper-satellites', 'lanterns-over-osei']
+const POSTERS = ['harbor-lights', 'winter-frequency', 'copper-weather', 'the-glass-meadow', 'paper-satellites', 'lanterns-over-osei']
 
 const page = `<!doctype html><meta charset="utf-8"><style>
 @font-face { font-family: Archivo; src: url(${data('font/woff2', 'src/fonts/archivo.woff2')}); font-weight: 100 900; font-stretch: 62% 125%; }
