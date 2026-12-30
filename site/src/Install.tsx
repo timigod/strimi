@@ -1,4 +1,4 @@
-import { useState } from 'preact/hooks'
+import { useEffect, useRef, useState } from 'preact/hooks'
 import { IMAGE, REPO, SITE } from './config.ts'
 
 export const PROMPT = `Read ${SITE}/install.md and set up Strimi for me. Ask where my media server is, which address people will use, and whether Strimi should also handle requests and disk cleanup. Then install it, check that it works, and give me my sign-in code.`
@@ -66,12 +66,26 @@ function Copy({ text, what, primary = false }: { text: string; what: string; pri
   )
 }
 
-const Command = ({ text, name, exact }: { text: string; name: string; exact?: boolean }) => (
-  <div class="command">
-    <pre tabIndex={exact ? 0 : undefined} role={exact ? 'group' : undefined} aria-label={exact ? name : undefined}><code>{text}</code></pre>
-    <Copy text={text} what="Copy" />
-  </div>
-)
+/** `exact` text is laid out by its spaces, so its lines never break. On a phone none of them do. */
+function Command({ text, name, exact }: { text: string; name: string; exact?: boolean }) {
+  const pre = useRef<HTMLPreElement>(null)
+  const [more, setMore] = useState(false)
+  const look = (): void => {
+    const element = pre.current
+    if (element) setMore(element.scrollLeft + element.clientWidth < element.scrollWidth - 2)
+  }
+  useEffect(() => {
+    const watcher = new ResizeObserver(look)
+    if (pre.current) watcher.observe(pre.current)
+    return () => watcher.disconnect()
+  }, [])
+  return (
+    <div class="command" data-exact={exact || undefined} data-more={more || undefined}>
+      <pre ref={pre} tabIndex={0} role="group" aria-label={name} onScroll={look}><code>{text}</code></pre>
+      <Copy text={text} what="Copy" />
+    </div>
+  )
+}
 
 const VIEWS = [['self', 'Manual setup'], ['agent', 'Use a coding agent']] as const
 type View = (typeof VIEWS)[number][0]

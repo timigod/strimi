@@ -37,8 +37,10 @@ function drawStyled(canvas: HTMLCanvasElement, line: string | undefined): void {
   pen.lineJoin = 'round'
   // The sign's own words go right under the sign, in its own light.
   const x = canvas.width / 2 - 0.42 * high
-  write(SIGN[0] ?? '', `900 ${high * 0.066}px "Archivo Sign", Archivo, sans-serif`, x, high * 0.488, '#ffd9a0', '#1a1410', high * 0.014)
-  write(SIGN[1] ?? '', `700 ${high * 0.038}px "Archivo Sign", Archivo, sans-serif`, x, high * 0.548, '#ffd9a0', '#1a1410', high * 0.011)
+  // On a phone they stop shrinking while they can still be read.
+  const [big, small] = [Math.max(14 * sharp, high * 0.066), Math.max(12 * sharp, high * 0.038)]
+  write(SIGN[0] ?? '', `900 ${big}px "Archivo Sign", Archivo, sans-serif`, x, high * 0.455 + big / 2, '#ffd9a0', '#1a1410', big * 0.21)
+  write(SIGN[1] ?? '', `700 ${small}px "Archivo Sign", Archivo, sans-serif`, x, high * 0.463 + big + small / 2, '#ffd9a0', '#1a1410', small * 0.29)
   if (line) write(line, `italic 650 ${Math.max(15 * sharp, high * 0.048)}px Archivo, sans-serif`, canvas.width / 2, high * 0.905, '#fff6e4', '#5a2413', Math.max(3 * sharp, high * 0.0125))
 }
 

@@ -63,11 +63,12 @@ export function Request() {
           )
         })}
       </ol>
-      <p class="request-foot" role="status">
+      <div class="request-foot">
         <Icon name={asked && !running ? 'lock' : 'film'} />
-        {!asked ? 'This title is not in your library yet.' : running ? (ready ? `${ready} ${ready === 1 ? 'episode is' : 'episodes are'} ready. Start watching while the rest download.` : 'Searching...') : 'Episode 3 is still downloading. Strimi keeps episodes in order and will not skip ahead to episode 4.'}
-      </p>
-      {asked && !running && <button class="replay" type="button" onClick={start}><Icon name="again" />Replay</button>}
+        <p role="status">{!asked ? 'This title is not in your library yet.' : running ? (ready ? `${ready} ${ready === 1 ? 'episode is' : 'episodes are'} ready. Start watching while the rest download.` : 'Searching...') : 'Episode 3 is still downloading. Strimi keeps episodes in order and will not skip ahead to episode 4.'}</p>
+        {/* It keeps its room while the episodes arrive, so the card never changes size. */}
+        <button class="replay" type="button" data-on={(asked && !running) || undefined} onClick={start}><Icon name="again" /><span>Replay</span></button>
+      </div>
     </div>
   )
 }

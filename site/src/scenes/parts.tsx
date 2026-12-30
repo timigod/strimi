@@ -41,33 +41,25 @@ export const Icon = ({ name }: { name: IconName }) => (
   </svg>
 )
 
-/** The S that a projector throws on the wall. */
-export const Mark = () => (
-  <svg class="mark" viewBox="112 80 288 352" fill="none" stroke="currentColor" stroke-width="56" stroke-linecap="round" aria-hidden="true">
-    <path d="M354 153c-24-25-58-30-90-30-54 0-94 27-94 64 0 38 35 51 92 62 53 13 92 31 92 73 0 40-44 65-100 65-39 0-74-9-99-36" />
-  </svg>
-)
-
-export const Wordmark = () => <><Mark />Strimi</>
-
 /** Every picture here is part of a scene that has its own words, so none needs any. */
 export const Picture = ({ src, eager }: { src: string; eager?: boolean }) => (
   <img src={src} alt="" decoding="async" loading={eager ? 'eager' : 'lazy'} draggable={false} />
 )
 export const Poster = ({ of, eager }: { of: Title; eager?: boolean }) => <span class="poster"><Picture src={POSTER[of]} eager={eager ?? false} /></span>
 
-/** A few choices side by side, one of them on. */
-export function Choice<T extends string>({ label, options, value, onChange, disabled = false }: {
+/** A few choices side by side, one of them on. A dot marks one where something has changed. */
+export function Choice<T extends string>({ label, options, value, onChange, disabled = false, marked }: {
   label: string
   options: readonly (readonly [T, string])[]
   value: T
   onChange: (value: T) => void
   disabled?: boolean
+  marked?: T | undefined
 }) {
   return (
     <div class="choice" role="group" aria-label={label}>
       {options.map(([id, name]) => (
-        <button key={id} type="button" aria-pressed={!disabled && value === id} disabled={disabled} onClick={() => onChange(id)}>{name}</button>
+        <button key={id} type="button" aria-pressed={!disabled && value === id} data-marked={marked === id || undefined} disabled={disabled} onClick={() => onChange(id)}>{name}</button>
       ))}
     </div>
   )
@@ -147,7 +139,7 @@ export const TabBar = () => (
 export const Window = ({ on, children }: { on: string; children: ComponentChildren }) => (
   <div class="window dark-room">
     <div class="window-bar" aria-hidden="true">
-      <span class="wordmark"><Wordmark /></span>
+      <span class="wordmark">Strimi</span>
       {TABS.map(([, name]) => <span key={name} data-on={name === on || undefined}>{name}</span>)}
     </div>
     {children}

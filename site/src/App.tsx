@@ -4,7 +4,7 @@ import { REPO } from './config.ts'
 import { Install } from './Install.tsx'
 import { Disk } from './scenes/Disk.tsx'
 import { Hero } from './scenes/Hero.tsx'
-import { Icon, Wordmark } from './scenes/parts.tsx'
+import { Icon } from './scenes/parts.tsx'
 import type { IconName } from './scenes/parts.tsx'
 import { Request } from './scenes/Request.tsx'
 import { AddedBy, FiveDevices, QuietLink, Share } from './scenes/Share.tsx'
@@ -25,10 +25,14 @@ function Themes() {
     setTheme(next)
   }
   return (
-    <div class="themes" role="group" aria-label="Page theme">
-      <button type="button" aria-pressed={theme === 'dark'} onClick={() => choose('dark')}><Icon name="moon" />Dark</button>
-      <button type="button" aria-pressed={theme === 'light'} onClick={() => choose('light')}><Icon name="sun" />Light</button>
-    </div>
+    <>
+      <div class="themes" role="group" aria-label="Page theme">
+        <button type="button" aria-pressed={theme === 'dark'} onClick={() => choose('dark')}><Icon name="moon" />Dark</button>
+        <button type="button" aria-pressed={theme === 'light'} onClick={() => choose('light')}><Icon name="sun" />Light</button>
+      </div>
+      {/* On a phone, one button. The style sheet shows the theme it goes to. */}
+      <button class="flip" type="button" aria-label="Switch theme" onClick={() => choose(theme === 'light' ? 'dark' : 'light')}><Icon name="sun" /><Icon name="moon" /></button>
+    </>
   )
 }
 
@@ -67,7 +71,7 @@ export function App() {
   return (
     <>
       <header class="bounds bar">
-        <a href="/" class="wordmark" aria-label="Strimi"><Wordmark /></a>
+        <a href="/" class="wordmark" >Strimi</a>
         <nav aria-label="On this page">{PLACES.map(([to, name]) => <a key={to} href={to}>{name}</a>)}</nav>
         <Themes />
         <a class="source" href={REPO}>GitHub</a>
@@ -77,7 +81,7 @@ export function App() {
           <div class="bounds intro">
             <h1>Stream your movies and shows from your own server.</h1>
             <div>
-              <p>Strimi is a self-hosted streaming app for you and the people you invite. One Rust binary serves the web app and API, with playback in any browser and guided sign-in for TV apps. Free and open source.</p>
+              <p>Strimi is a self-hosted streaming app for you and the people you invite. One Rust binary serves the web app and API, with playback in any browser and guided <span class="whole">sign-in</span> for TV apps. Free and open source.</p>
               <div class="actions">
                 <a class="button primary" href="#install">Host it yourself</a>
                 <a class="button" href={REPO}>Read the source</a>
@@ -144,8 +148,8 @@ export function App() {
           <div class="lead">
             <h2>Connect any TV with a six-digit code.</h2>
             <div>
-              <p>Strimi identifies your TV platform, recommends a free app, and provides the server address. Enter the TV's six-digit Quick Connect code to sign in.</p>
-              <p>For apps that require a username and password, Strimi creates the sign-in credentials.</p>
+              <p>Strimi identifies your TV platform, recommends a free app, and provides the server address. Enter the TV's <span class="whole">six-digit</span> Quick Connect code to sign in.</p>
+              <p>For apps that require a username and password, Strimi creates the <span class="whole">sign-in</span> credentials.</p>
             </div>
           </div>
           <Tv />
@@ -171,7 +175,7 @@ export function App() {
       </main>
       <footer>
         <div class="bounds">
-          <p class="wordmark"><Wordmark /></p>
+          <p class="wordmark">Strimi</p>
           <nav aria-label="Strimi elsewhere">
             <a href="/install.md">Installation guide</a>
             <a href={REPO}>Source code</a>
@@ -180,7 +184,7 @@ export function App() {
           </nav>
           <div class="legal">
             <p>Dual-licensed under MIT and Apache 2.0.</p>
-            <p>Sample titles shown for demonstration. Zero third-party scripts or tracking.</p>
+            <p>Sample titles shown for demonstration. Zero <span class="whole">third-party</span> scripts or tracking.</p>
           </div>
         </div>
       </footer>

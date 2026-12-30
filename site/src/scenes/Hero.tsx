@@ -23,7 +23,7 @@ const left = (seconds: number): string => {
   return `${minutes >= 60 ? `${Math.floor(minutes / 60)} h ` : ''}${minutes % 60} min left`
 }
 
-/** One place, three screens: what plays in the player moves the bars on the other two. */
+/** One place, three screens: what plays in the player moves the bars on the other two. A phone gets the player and one row. */
 export function Hero() {
   const [ref, seen] = useSeen<HTMLDivElement>(0.3)
   const [on, setOn] = useState<At>(0)
@@ -54,7 +54,7 @@ export function Hero() {
   const watch = (index: At): void => {
     pressed.current = true
     setOn(index)
-    setPlaying(true)
+    setPlaying(index !== on || !playing)
   }
   const cards = (small: boolean) => TITLES.map((one, index) => {
     const at = places[index] ?? 0
@@ -62,12 +62,12 @@ export function Hero() {
       <>
         <span class="wide"><Picture src={WIDE[one.title]} eager /><Icon name={index === on && playing ? 'pause' : 'play'} /><i class="done" style={{ '--done': at / one.length }} /></span>
         <b>{one.title}</b>
-        <small>{[one.label, left(one.length - at)].filter(Boolean).join(' · ')}</small>
+        <small>{one.label && <span>{one.label} · </span>}{left(one.length - at)}</small>
       </>
     )
     return small
       ? <span key={one.title} class="going">{inside}</span>
-      : <button key={one.title} class="going" type="button" aria-label={`Play ${one.title}`} aria-pressed={index === on} onClick={() => watch(index as At)}>{inside}</button>
+      : <button key={one.title} class="going" type="button" aria-label={`${index === on && playing ? 'Pause' : 'Play'} ${one.title}`} aria-current={index === on || undefined} onClick={() => watch(index as At)}>{inside}</button>
   })
 
   return (
@@ -81,7 +81,7 @@ export function Hero() {
             <h3>Continue watching</h3>
             <div class="row">{cards(false)}</div>
             <h3>Recently added</h3>
-            <div class="row posters" aria-hidden="true">{ADDED.map((title) => <span key={title}><Poster of={title} eager /><b>{title}</b></span>)}</div>
+            <div class="row posters" aria-hidden="true">{ADDED.map((title) => <span key={title}><Poster of={title} /><b>{title}</b></span>)}</div>
           </div>
         </Window>
         <div class="player dark-room" role="group" aria-label={`${film.title}, in the player`}>
@@ -98,12 +98,16 @@ export function Hero() {
             <span class="chrome-tools" aria-hidden="true"><Icon name="captions" /><Icon name="expand" /></span>
           </div>
         </div>
+        <div class="strip dark-room">
+          <h3>Continue watching</h3>
+          <div>{cards(false)}</div>
+        </div>
         <Phone>
           <div class="rows" aria-hidden="true">
             <h3>Continue watching</h3>
             <div class="row" style={{ '--on': on }}>{cards(true)}</div>
             <h3>Recently added</h3>
-            <div class="row posters">{ON_PHONE.map((title) => <span key={title}><Poster of={title} eager /><b>{title}</b></span>)}</div>
+            <div class="row posters">{ON_PHONE.map((title) => <span key={title}><Poster of={title} /><b>{title}</b></span>)}</div>
           </div>
           <TabBar />
         </Phone>

@@ -1,6 +1,6 @@
 /**
- * Builds the page and looks at it the way people will: Chromium and WebKit, a desk and a phone, dark and
- * light. Every scene is worked by hand, and pictures of all of it go to out/screenshots.
+ * Builds the page and looks at it the way people will: Chromium and WebKit, a desk and three phones, dark
+ * and light. Every scene is worked by hand, and pictures of all of it go to out/screenshots.
  *
  * `npm run verify -- webkit` looks with one of them only.
  */
@@ -57,7 +57,7 @@ for (const part of ['<link rel="canonical"', 'type="text/markdown" href="/instal
 
 // What people see.
 const site = await serve(dist)
-const VIEWS = { desktop: { width: 1440, height: 900 }, mobile: { width: 390, height: 844 } }
+const VIEWS = { desktop: { width: 1440, height: 900 }, 'mobile-320': { width: 320, height: 568 }, 'mobile-390': { width: 390, height: 844 }, 'mobile-430': { width: 430, height: 932 } }
 const SCENES = ['hero', 'watch', 'share', 'request', 'disk', 'tv']
 
 /** Text that is too faint for its background, on plain surfaces. Words on a picture are looked at by eye. */
@@ -67,7 +67,7 @@ const faint = () => {
   const found = []
   for (const element of document.querySelectorAll('body *')) {
     if (![...element.childNodes].some((node) => node.nodeType === 3 && node.data.trim()) || !element.checkVisibility({ opacityProperty: true, visibilityProperty: true })) continue
-    if (element.closest('.picture, .player, .request-head, .themes, button:disabled, [data-gone]')) continue
+    if (element.closest('.picture, .player, .request-head, .themes')) continue
     let behind = element
     while (behind && (channels(getComputedStyle(behind).backgroundColor)[3] ?? 1) < 0.9) behind = behind.parentElement
     const style = getComputedStyle(element)
@@ -78,13 +78,47 @@ const faint = () => {
   return found
 }
 
+/** Words on a phone that are cut off by a box around them or by the screen, or too small to read. */
+const cramped = () => {
+  const found = new Set()
+  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT)
+  while (walker.nextNode()) {
+    const [node, element] = [walker.currentNode, walker.currentNode.parentElement]
+    // Code scrolls sideways, and the name of a button that is only an icon is there for a screen reader.
+    if (!node.data.trim() || element.closest('.command, .replay span') || !element.checkVisibility({ opacityProperty: true, visibilityProperty: true })) continue
+    const name = `"${node.data.trim().slice(0, 30)}"`
+    const size = parseFloat(getComputedStyle(element).fontSize)
+    if (size < 12) found.add(`${name} is ${size.toFixed(1)} px`)
+    const range = document.createRange()
+    range.selectNodeContents(node)
+    const box = range.getBoundingClientRect()
+    if (box.left < -0.5 || box.right > innerWidth + 0.5) found.add(`${name} leaves the screen`)
+    for (let around = element; around && around !== document.body; around = around.parentElement) {
+      const style = getComputedStyle(around)
+      if (style.overflowX === 'visible' && style.overflowY === 'visible') continue
+      const edge = around.getBoundingClientRect()
+      if (box.left < edge.left - 1 || box.right > edge.right + 1 || box.top < edge.top - 1 || box.bottom > edge.bottom + 1) found.add(`${name} is cut off by .${around.className}`)
+    }
+  }
+  return [...found]
+}
+
+/** Letters in circles that are not in the middle of them. */
+const uneven = () => [...document.querySelectorAll('.friends li > i')].filter((circle) => circle.checkVisibility()).flatMap((circle) => {
+  const range = document.createRange()
+  range.selectNodeContents(circle)
+  const [outer, inner] = [circle.getBoundingClientRect(), range.getBoundingClientRect()]
+  const off = Math.max(Math.abs(outer.x + outer.width / 2 - inner.x - inner.width / 2), Math.abs(outer.y + outer.height / 2 - inner.y - inner.height / 2))
+  return off > 1.5 ? [`${circle.textContent} by ${off.toFixed(1)} px`] : []
+})
+
 async function visit(browser, engine, view, theme) {
   const where = `${engine} ${view} ${theme}`
   const say = (good, what) => check(good, `${where}: ${what}`)
-  const phone = view === 'mobile'
+  const phone = view !== 'desktop'
   const context = await browser.newContext({ viewport: VIEWS[view], deviceScaleFactor: phone ? 2 : 1, hasTouch: phone, reducedMotion: 'reduce', colorScheme: theme === 'dark' ? 'light' : 'dark' })
   const page = await context.newPage()
-  page.setDefaultTimeout(10_000)
+  page.setDefaultTimeout(40_000)
   page.on('console', (message) => ['error', 'warning'].includes(message.type()) && say(false, `console: ${message.text()}`))
   page.on('pageerror', (error) => say(false, `page error: ${error.message}`))
   page.on('requestfailed', (request) => say(false, `failed: ${request.url()}`))
@@ -104,12 +138,12 @@ async function visit(browser, engine, view, theme) {
   try {
     // The device asks for the other theme, so this shows that a choice wins and is kept.
     await page.goto(site.url)
-    const button = page.getByRole('button', { name: theme === 'dark' ? 'Dark' : 'Light', exact: true })
+    const button = page.getByRole('button', { name: phone ? 'Switch theme' : theme === 'dark' ? 'Dark' : 'Light', exact: true })
     await button.click()
     say((await themed()) === theme, 'the theme button does nothing')
     await page.reload()
     say((await themed()) === theme, 'the theme is forgotten')
-    say((await button.getAttribute('aria-pressed')) === 'true', 'the theme button does not show what is on')
+    if (!phone) say((await button.getAttribute('aria-pressed')) === 'true', 'the theme button does not show what is on')
     await ready()
 
     const wide = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)
@@ -119,12 +153,27 @@ async function visit(browser, engine, view, theme) {
       .filter((element) => element.checkVisibility()).map((element) => [element.getBoundingClientRect(), element.textContent || element.getAttribute('aria-label')])
       .filter(([box]) => box.height < 43.9 || box.width < 43.9).map(([box, name]) => `${name} ${Math.round(box.width)}x${Math.round(box.height)}`))
     say(!small.length, `too small to tap: ${small.join(', ')}`)
-    const dim = await page.evaluate(faint)
-    say(!dim.length, `too faint: ${dim.join(', ')}`)
+    const clear = async (when) => {
+      const dim = await page.evaluate(faint)
+      say(!dim.length, `${when}, too faint: ${dim.join(', ')}`)
+      const off = await page.evaluate(uneven)
+      say(!off.length, `${when}, off center: ${off.join(', ')}`)
+      const wide = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)
+      say(wide <= 0, `${when}, ${wide} px too wide`)
+      const cut = phone ? await page.evaluate(cramped) : []
+      say(!cut.length, `${when}, cramped: ${cut.join(', ')}`)
+    }
+    await clear('at first')
+    if (phone) {
+      const high = await page.locator('header').evaluate((element) => element.getBoundingClientRect().height)
+      say(high <= 60, `the header is ${high} px high`)
+      const under = await page.locator('.command').evaluateAll((all) => all.filter((one) => one.checkVisibility() && one.querySelector('pre').getBoundingClientRect().bottom > one.querySelector('button').getBoundingClientRect().top + 0.5).length)
+      say(!under, 'a Copy button lies on the code')
+    }
 
     await shot('top')
     await shot('hero', page.locator('[data-scene="hero"]'))
-    for (const part of ['watch', 'share', 'request', 'tv', 'install']) await shot(part, page.locator(`#${part}`))
+    for (const part of ['watch', 'share', 'request', 'disk', 'tv', 'install', 'measured']) await shot(part, page.locator(`#${part}`))
 
     const scene = (name) => page.locator(`[data-scene="${name}"]`)
     const press = (name, label) => scene(name).getByRole('button', { name: label, exact: true }).click()
@@ -141,10 +190,14 @@ async function visit(browser, engine, view, theme) {
     const before = await scrub.inputValue()
     await scrub.press('ArrowRight')
     say(Number(await scrub.inputValue()) > Number(before), 'the hero cannot be moved')
-    if (!phone) {
-      await hero.getByRole('button', { name: 'Play Harbour Lights' }).click()
-      say((await hero.locator('.chrome-title').textContent())?.startsWith('Harbour Lights'), 'another film does not open')
-    }
+    await hero.getByRole('button', { name: 'Play Harbour Lights' }).click()
+    say((await hero.locator('.chrome-title').textContent())?.startsWith('Harbour Lights'), 'another film does not open')
+    await hero.getByRole('button', { name: 'Pause Harbour Lights' }).click()
+    say((await hero.getAttribute('data-playing')) === null, 'the film that plays cannot be paused in the row')
+    await hero.getByRole('button', { name: 'Play Paper Satellites' }).click()
+    await clear('with a long film')
+    await shot('hero-other', hero)
+    await hero.locator('.player').getByRole('button', { name: 'Pause', exact: true }).click()
 
     await press('watch', 'Plain')
     const words = scene('watch').locator('.stage')
@@ -154,6 +207,7 @@ async function visit(browser, engine, view, theme) {
       sizes.push(await words.evaluate((element) => parseFloat(getComputedStyle(element).fontSize)))
     }
     say(sizes.every((size, at) => !at || size > sizes[at - 1]), `the sizes do not grow: ${sizes.join(', ')}`)
+    await clear('with large subtitles')
     await shot('watch-plain', scene('watch'))
     await press('watch', 'English')
     say((await words.locator('p').count()) === 1, 'English sound keeps the spoken lines on')
@@ -164,20 +218,37 @@ async function visit(browser, engine, view, theme) {
     await shot('watch-english', scene('watch'))
     await press('watch', 'Japanese')
 
+    // A phone shows one of the two screens at a time.
+    const turn = async (to, name) => {
+      if (!phone) return
+      await press('share', to)
+      await clear(name)
+      await shot(name, scene('share'))
+    }
+    await turn("Kemi's phone", 'share-kemi')
+    await turn('Your screen', 'share-you')
     await press('share', 'Remove')
     await sees('share', 'Kemi no longer has access')
     await step('share', 'out')
+    await clear('access revoked')
     await shot('share-revoked', scene('share'))
+    await turn("Kemi's phone", 'share-kemi-out')
+    await turn('Your screen', 'share-you-out')
     await press('share', 'Invite Kemi again')
     await sees('share', 'one-time link')
+    await clear('invited')
     await shot('share-invited', scene('share'))
+    await turn("Kemi's phone", 'share-kemi-invited')
     await press('share', 'Join with a passkey')
     await step('share', 'in')
+    await turn('Your screen', 'share-you-in')
     await page.getByRole('button', { name: 'Friend view' }).click()
     say((await page.getByText('Added by Kemi').getAttribute('aria-hidden')) === 'true', 'friends see who asked')
 
     await press('request', 'Replay')
     await sees('request', 'Downloading')
+    await clear('downloading')
+    await shot('request-downloading', scene('request'))
     await press('disk', 'Reset')
     await shot('disk-full', scene('disk'))
     await scene('disk').getByRole('button', { name: /clean|make room/i }).click()
@@ -185,10 +256,13 @@ async function visit(browser, engine, view, theme) {
 
     await press('tv', 'Connect this TV')
     await step('tv', 'on')
+    await clear('TV connected')
     await shot('tv-on', scene('tv'))
     await press('tv', 'Connect another TV')
+    await clear('TV store')
     await shot('tv-store', scene('tv'))
     await press('tv', 'No, it is not listed')
+    await clear('TV platform')
     await shot('tv-which', scene('tv'))
     await press('tv', 'Roku')
     await sees('tv', 'Install Moonfin')
@@ -206,27 +280,38 @@ async function visit(browser, engine, view, theme) {
 }
 
 /** With movement allowed, each scene plays its own steps once it is seen, and ends where the still picture is. */
-async function watchStories(browser, engine) {
-  const context = await browser.newContext({ viewport: VIEWS.desktop, reducedMotion: 'no-preference' })
+async function watchStories(browser, engine, view) {
+  const where = `${engine} ${view} moving`
+  const context = await browser.newContext({ viewport: VIEWS[view], hasTouch: view !== 'desktop', reducedMotion: 'no-preference' })
   const page = await context.newPage()
-  page.on('pageerror', (error) => check(false, `${engine} moving: ${error.message}`))
+  page.on('pageerror', (error) => check(false, `${where}: ${error.message}`))
   await page.goto(site.url)
-  const until = (test, what) => page.waitForFunction(test, null, { timeout: 15_000 }).catch(() => check(false, `${engine} moving: ${what}`))
+  const until = (test, what) => page.waitForFunction(test, null, { timeout: 40_000 }).catch(() => check(false, `${where}: ${what}`))
   await until(() => document.querySelector('[data-scene="hero"]').hasAttribute('data-playing'), 'the hero never starts')
   for (const [name, first, last] of [['share', 'before', 'in'], ['tv', 'store', 'code']]) {
     const scene = page.locator(`[data-scene="${name}"]`)
-    check((await scene.getAttribute('data-step')) === first, `${engine} moving: ${name} does not start at the beginning`)
+    check((await scene.getAttribute('data-step')) === first, `${where}: ${name} does not start at the beginning`)
     await scene.scrollIntoViewIfNeeded()
     await scene.evaluate((element) => element.scrollIntoView({ block: 'center', behavior: 'instant' }))
-    await page.waitForFunction(([id, step]) => document.querySelector(`[data-scene="${id}"]`).dataset.step === step, [name, last], { timeout: 15_000 })
-      .catch(() => check(false, `${engine} moving: ${name} never gets to the end`))
+    if (view !== 'desktop' && name === 'share') await until(() => document.querySelector('[data-scene="share"]').dataset.side === 'kemi', 'share never shows the other screen')
+    await page.waitForFunction(([id, step]) => document.querySelector(`[data-scene="${id}"]`).dataset.step === step, [name, last], { timeout: 40_000 })
+      .catch(() => check(false, `${where}: ${name} never gets to the end`))
+  }
+  if (view !== 'desktop') {
+    await until(() => document.querySelector('[data-scene="share"]').dataset.side === 'you', 'share does not come back to the first screen')
+    const wide = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)
+    check(wide <= 0, `${where}: ${wide} px too wide`)
   }
   await context.close()
 }
 
 await Promise.all(ENGINES.map(async ([engine, kind]) => {
   const browser = await kind.launch()
-  await Promise.all([watchStories(browser, engine), ...Object.keys(VIEWS).flatMap((view) => ['dark', 'light'].map((theme) => visit(browser, engine, view, theme)))])
+  // A few pages at a time, so that a busy machine does not make them all late.
+  const jobs = [...['desktop', 'mobile-390'].map((view) => () => watchStories(browser, engine, view)), ...Object.keys(VIEWS).flatMap((view) => ['dark', 'light'].map((theme) => () => visit(browser, engine, view, theme)))]
+  await Promise.all(Array.from({ length: 3 }, async () => {
+    for (let job = jobs.shift(); job; job = jobs.shift()) await job()
+  }))
   await browser.close()
 }))
 await site.close()
@@ -235,4 +320,4 @@ if (wrong.length) {
   console.error(`\n${wrong.map((line) => `FAIL  ${line}`).join('\n')}`)
   process.exit(1)
 }
-console.log(`Passed in ${ENGINES.map(([name]) => name).join(' and ')}, on a desk and a phone, dark and light.\n${readdirSync(shots).length} pictures are in site/out/screenshots`)
+console.log(`Passed in ${ENGINES.map(([name]) => name).join(' and ')}, on a desk and three phones, dark and light.\n${readdirSync(shots).length} pictures are in site/out/screenshots`)

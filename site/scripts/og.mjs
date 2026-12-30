@@ -20,8 +20,7 @@ body { position: relative; width: 1200px; height: 630px; overflow: hidden; backg
 .row i { flex: none; width: 128px; height: 192px; border-radius: 8px; background-size: cover; box-shadow: 0 0 0 1px rgb(255 255 255 / 0.12), 0 -14px 40px rgb(0 0 0 / 0.5); }
 .shade { position: absolute; inset: 440px 0 0; background: linear-gradient(transparent 45%, rgb(0 0 0 / 0.72)); }
 .words { position: absolute; inset: 52px auto 50px 60px; display: flex; flex-direction: column; width: 540px; }
-.mark { display: flex; align-items: center; gap: 13px; font-size: 40px; font-weight: 800; font-stretch: 112%; letter-spacing: -0.045em; line-height: 1; }
-.mark svg { width: 33px; color: #f2a65a; }
+.wordmark { font-size: 40px; font-weight: 800; font-stretch: 112%; letter-spacing: -0.045em; line-height: 1; }
 h1 { margin: auto 0 26px; font-size: 78px; font-weight: 800; font-stretch: 112%; letter-spacing: -0.05em; line-height: 0.94; }
 .words > p { color: #c9c2b8; font-size: 26px; font-weight: 500; letter-spacing: -0.01em; line-height: 1.3; }
 </style>
@@ -30,7 +29,7 @@ h1 { margin: auto 0 26px; font-size: 78px; font-weight: 800; font-stretch: 112%;
 <div class="row">${POSTERS.map((name) => `<i style="background-image:url(${art(`${name}-poster`)})"></i>`).join('')}</div></div>
 <div class="shade"></div>
 <div class="words">
-  <div class="mark"><svg viewBox="112 80 288 352" fill="none" stroke="currentColor" stroke-width="56" stroke-linecap="round"><path d="M354 153c-24-25-58-30-90-30-54 0-94 27-94 64 0 38 35 51 92 62 53 13 92 31 92 73 0 40-44 65-100 65-39 0-74-9-99-36"/></svg>Strimi</div>
+  <div class="wordmark">Strimi</div>
   <h1>Stream your movies and shows from your own server.</h1>
   <p>Free and open source.</p>
 </div>`

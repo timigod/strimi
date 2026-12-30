@@ -1,16 +1,34 @@
 import { useState } from 'preact/hooks'
 import { WIDE } from './titles.ts'
-import { Choice, Icon, Mark, Phone, Picture, Poster, TabBar, useStory, Window } from './parts.tsx'
+import { Choice, Icon, Phone, Picture, Poster, TabBar, useStory, Window } from './parts.tsx'
 
 /** Nobody yet, the link is made, Kemi is in, Kemi is out. */
 type Step = 'before' | 'invited' | 'in' | 'out'
+/** On a phone only one of the two is on screen at a time. */
+type Side = 'you' | 'kemi'
+const SIDES = [['you', 'Your screen'], ['kemi', "Kemi's phone"]] as const
 const FRIENDS = [['Ada', 'Active 20 minutes ago'], ['Ben', 'Active yesterday']] as const
 
 export function Share() {
   const [step, setStep] = useState<Step>('in')
-  const story = useStory([[900, () => setStep('invited')], [2800, () => setStep('in')]], () => setStep('before'))
+  const [side, setSide] = useState<Side>('you')
+  const [news, setNews] = useState<Side>()
+  const story = useStory(
+    [[900, () => setStep('invited')], [1900, () => setSide('kemi')], [900, () => setStep('in')], [1900, () => setSide('you')]],
+    () => setStep('before'),
+  )
+  /** Whatever happens on one side shows on the other, so the other gets the dot. */
+  const go = (next: Step, on: Side): void => {
+    setStep(next)
+    setNews(on === 'you' ? 'kemi' : 'you')
+  }
+  const look = (at: Side): void => {
+    setSide(at)
+    setNews(undefined)
+  }
   return (
-    <div class="share" data-scene="share" data-step={step} {...story.bind}>
+    <div class="share" data-scene="share" data-step={step} data-side={side} {...story.bind}>
+      <Choice label="Whose screen" options={SIDES} value={side} onChange={look} marked={news} />
       <div class="plate">
         <div class="side">
           <p class="whose">Your screen</p>
@@ -18,23 +36,23 @@ export function Share() {
             <div class="friends">
               <div class="friends-head">
                 <h3>Friends</h3>
-                {(step === 'before' || step === 'out') && <button class="button primary" type="button" onClick={() => setStep('invited')}><Icon name="plus" />Invite {step === 'out' ? 'Kemi again' : 'a friend'}</button>}
+                {(step === 'before' || step === 'out') && <button class="button primary" type="button" onClick={() => go('invited', 'you')}><Icon name="plus" />Invite {step === 'out' ? 'Kemi again' : 'a friend'}</button>}
               </div>
               {step === 'invited' && (
                 <div class="invite">
                   <b>Kemi's invite</b>
                   <span>Send this one-time link to Kemi. It will not be shown again.</span>
-                  <code>watch.example.com/invite/V41S9a5iVso</code>
+                  <code>watch.example.com/invite/<wbr />V41S9a5iVso</code>
                 </div>
               )}
               <ul>
                 {step === 'in' && (
                   <li class="arrived">
-                    <i>K</i><span><b>Kemi</b><small>Active now</small></span>
-                    <button class="button danger" type="button" onClick={() => setStep('out')}>Remove</button>
+                    <i><b>K</b></i><span><b>Kemi</b><small>Active now</small></span>
+                    <button class="button danger" type="button" onClick={() => go('out', 'you')}>Remove</button>
                   </li>
                 )}
-                {FRIENDS.map(([name, last]) => <li key={name}><i>{name[0]}</i><span><b>{name}</b><small>{last}</small></span></li>)}
+                {FRIENDS.map(([name, last]) => <li key={name}><i><b>{name[0]}</b></i><span><b>{name}</b><small>{last}</small></span></li>)}
               </ul>
               <p class="toast" role="status">{step === 'out' ? 'Kemi no longer has access' : step === 'in' ? 'Invite accepted' : ''}</p>
             </div>
@@ -56,10 +74,10 @@ export function Share() {
               </>
             ) : (
               <div class="entry">
-                <Mark />
+                <p class="wordmark">Strimi</p>
                 <h3>{step === 'invited' ? 'You are invited' : 'Sign in'}</h3>
                 {step === 'invited'
-                  ? <button class="button primary" type="button" onClick={() => setStep('in')}><Icon name="key" />Join with a passkey</button>
+                  ? <button class="button primary" type="button" onClick={() => go('in', 'kemi')}><Icon name="key" />Join with a passkey</button>
                   : <span class="button" aria-hidden="true"><Icon name="key" />Use your passkey</span>}
                 <p>{step === 'invited' ? 'Sign in with your face, fingerprint, or screen lock. No password is required.' : step === 'out' ? 'Playback has stopped, and the old passkey no longer works.' : 'A valid invite is required to create an account.'}</p>
               </div>
