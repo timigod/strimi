@@ -127,6 +127,7 @@ pub struct Order {
     pub seasons: BTreeSet<i64>,
     pub(crate) refilling: bool,
     pub(crate) publishing: bool,
+    pub(crate) queued: bool,
     transfers: Vec<Transfer>,
 }
 
@@ -869,6 +870,11 @@ impl Desk {
             transfers,
         };
         let mut progress = progress(&facts, now());
+        if order.is_some_and(|o| o.queued)
+            && matches!(progress.phase, Phase::Searching | Phase::Waiting)
+        {
+            progress.phase = Phase::Queued;
+        }
         if self.board.native
             && progress.phase == Phase::Downloading
             && (progress.percent == Some(100)

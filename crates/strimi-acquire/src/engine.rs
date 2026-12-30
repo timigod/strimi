@@ -179,6 +179,7 @@ pub struct FeedCounts {
 }
 pub struct AcquireEngine<M, L> {
     workers: BTreeMap<i64, storage::Worker>,
+    retry_stalls: BTreeSet<i64>,
     db: Connection,
     cfg: AcquireConfig,
     metadata: M,
@@ -261,6 +262,7 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
         let cloud = cfg.debrid.clone().map(TorBoxClient::new).transpose()?;
         let engine = Self {
             workers: BTreeMap::new(),
+            retry_stalls: BTreeSet::new(),
             db,
             cfg,
             metadata,
@@ -408,7 +410,15 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
             "DELETE FROM acquire_meta WHERE key GLOB ?",
             [format!("miss:{id}:*")],
         )?;
+        let stalled = tx
+            .prepare(
+                "SELECT id FROM acquire_transfers WHERE media_type=? AND tmdb_id=?
+            AND status='stalled' AND backend='sabnzbd' AND remote_id!=''",
+            )?
+            .query_map(params![kind.as_str(), id], |r| r.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         tx.commit()?;
+        self.retry_stalls.extend(stalled);
         Ok(())
     }
     pub fn cancel(&mut self, kind: MediaType, id: i64) -> Result<()> {
@@ -627,6 +637,8 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
                 Err(e) => report.errors.push(e),
             }
         }
+        // A viewer retry applies once, only to the jobs stalled when they tapped.
+        let retry_stalls = std::mem::take(&mut self.retry_stalls);
         for mut j in jobs {
             let complete = observed.contains(j.backend.as_str());
             if j.cleanup && j.remote.is_empty() {
@@ -734,6 +746,25 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
                                 report.errors.push(e);
                                 continue;
                             }
+                        }
+                    }
+                    _ if complete
+                        && !history
+                        && retry_stalls.contains(&j.id)
+                        && j.status == "stalled" =>
+                    {
+                        // History wins over the queue. A resumed download must
+                        // also survive the retry, even if it was parked locally.
+                        self.progress(&j, "downloading", slot.fraction, now)?;
+                        let frozen: bool = self.db.query_row(
+                            "SELECT status='stalled' FROM acquire_transfers WHERE id=?",
+                            [j.id],
+                            |r| r.get(0),
+                        )?;
+                        if frozen {
+                            self.finish(&j, "failed", Some("stalled"), now)?;
+                            report.failed += 1;
+                            j.status = "failed".into();
                         }
                     }
                     _ => {}
@@ -1009,48 +1040,64 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
     ) -> Result<(Vec<Candidate>, SearchOutcome, Option<Error>)> {
         let mut cache_error = None;
         let t = &s.target;
-        let mut outcome = if s.kind == MediaType::Movie {
-            self.feeds
-                .search_movie(&MovieQuery {
-                    ids: t.ids.clone(),
-                    title: t.title.clone(),
-                    year: t.year,
-                })
-                .await
-        } else {
-            self.feeds
-                .search_tv(&TvQuery {
-                    ids: t.ids.clone(),
-                    title: t.title.clone(),
-                    season: Some(s.sn),
-                    episode: s.ep(),
-                })
-                .await
-        };
-        let blocked=self.db.prepare("SELECT release_guid FROM acquire_blocklist WHERE media_type=?1 AND tmdb_id=?2 UNION SELECT release_guid FROM acquire_transfers WHERE media_type=?1 AND tmdb_id=?2 AND status IN ('queued','downloading','extracting','submitting','reconciling','verifying','holding','stalled','mismatch')")?.query_map(params![s.kind.as_str(),s.id],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<BTreeSet<_>>>()?;
-        let eligible = |r: &crate::feeds::Release| {
+        let blocked=self.db.prepare("SELECT release_guid FROM acquire_blocklist WHERE media_type=?1 AND tmdb_id=?2 UNION SELECT release_guid FROM acquire_transfers WHERE cleanup=0 AND status IN ('queued','downloading','extracting','submitting','reconciling','verifying','holding','stalled','mismatch')")?.query_map(params![s.kind.as_str(),s.id],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<BTreeSet<_>>>()?;
+        let (sab, cloud) = (self.sab.is_some(), self.cloud.is_some());
+        let available = move |r: &crate::feeds::Release| {
             !blocked.contains(&r.key())
                 && match r.protocol {
-                    FeedProtocol::Newznab => self.sab.is_some() && r.link.is_some(),
+                    FeedProtocol::Newznab => sab && r.link.is_some(),
                     FeedProtocol::Torznab => {
-                        self.cloud.is_some()
-                            && (r.magnet.is_some() || r.link.is_some() || r.infohash.is_some())
+                        cloud && (r.magnet.is_some() || r.link.is_some() || r.infohash.is_some())
                     }
                 }
         };
-        outcome.releases.retain(eligible);
-        // A matching pack or double episode may also include a file the
-        // viewer already has. Reject it before deciding whether to fall back.
-        let candidates = |outcome: &SearchOutcome, target: &Target| {
+        let missing = s.missing.clone();
+        let season = s.sn;
+        let covers_missing = move |c: &Candidate| {
+            c.episodes
+                .iter()
+                .all(|(sn, ep)| *sn == season && missing.contains(ep))
+        };
+        let eligible = |target: &Target| -> crate::feeds::Eligible {
+            let (target, available, covers_missing) =
+                (target.clone(), available.clone(), covers_missing.clone());
+            std::sync::Arc::new(move |r| {
+                available(r)
+                    && crate::scoring::evaluate(r, &target)
+                        .is_ok_and(|c| c.points > 0 && covers_missing(&c))
+            })
+        };
+        let mut outcome = if s.kind == MediaType::Movie {
+            self.feeds
+                .search_movie_for(
+                    &MovieQuery {
+                        ids: t.ids.clone(),
+                        title: t.title.clone(),
+                        year: t.year,
+                    },
+                    eligible(t),
+                )
+                .await
+        } else {
+            self.feeds
+                .search_tv_for(
+                    &TvQuery {
+                        ids: t.ids.clone(),
+                        title: t.title.clone(),
+                        season: Some(s.sn),
+                        episode: s.ep(),
+                    },
+                    eligible(t),
+                )
+                .await
+        };
+        let candidates = |outcome: &mut SearchOutcome, target: &Target| {
+            outcome.releases.retain(&available);
             let mut ranked = rank_releases(&outcome.releases, target);
-            ranked.retain(|c| {
-                c.episodes
-                    .iter()
-                    .all(|(sn, ep)| *sn == s.sn && s.missing.contains(ep))
-            });
+            ranked.retain(&covers_missing);
             ranked
         };
-        let mut ranked = candidates(&outcome, t);
+        let mut ranked = candidates(&mut outcome, t);
         if ranked.is_empty()
             && let Wanted::Season { episodes, .. } = &t.wanted
         {
@@ -1059,16 +1106,18 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
                 single.wanted = Wanted::Episode((s.sn, ep));
                 let answer = self
                     .feeds
-                    .search_tv(&TvQuery {
-                        ids: t.ids.clone(),
-                        title: t.title.clone(),
-                        season: Some(s.sn),
-                        episode: Some(ep),
-                    })
+                    .search_tv_for(
+                        &TvQuery {
+                            ids: t.ids.clone(),
+                            title: t.title.clone(),
+                            season: Some(s.sn),
+                            episode: Some(ep),
+                        },
+                        eligible(&single),
+                    )
                     .await;
                 outcome.merge(answer);
-                outcome.releases.retain(eligible);
-                ranked = candidates(&outcome, &single);
+                ranked = candidates(&mut outcome, &single);
             }
         }
         let ep = match &t.wanted {

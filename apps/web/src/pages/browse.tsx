@@ -52,9 +52,14 @@ function Found(props: { words: string }): JSX.Element {
   return (
     <Show when={items()} fallback={found.error ? <Failed text={found.error} retry={found.refresh} /> : <Waiting shape="grid" />}>
       {(list) => (
-        <Show when={list().length > 0} fallback={<p class="dim">{found.value?.degraded ? 'Catalog search is temporarily unavailable. Try again in a moment.' : `Nothing is called “${props.words}”.`}</p>}>
-          <div class="grid"><For each={list()}>{(card) => <TitleCard card={card} />}</For></div>
-        </Show>
+        <>
+          <Show when={found.value?.degraded}>
+            <p class="dim" role="status">Catalog search is temporarily unavailable. Try again in a moment.</p>
+          </Show>
+          <Show when={list().length > 0} fallback={!found.value?.degraded && <p class="dim">Nothing is called “{props.words}”.</p>}>
+            <div class="grid"><For each={list()}>{(card) => <TitleCard card={card} />}</For></div>
+          </Show>
+        </>
       )}
     </Show>
   )

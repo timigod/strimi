@@ -1951,6 +1951,10 @@ async fn replace_bad_episode_blocklists_and_refuses_while_playing() {
     assert_eq!(owner.post(REPLACE, target.clone()).await.0, 409);
     assert!(path(2).exists());
     w.stand.sessions.lock().unwrap().clear();
+    w.stand.add(show("other", "Elsewhere", 111, 2, 1));
+    w.watching("Ada", "other-e1");
+    *w.stand.sessions.lock().unwrap() =
+        vec![json!({"NowPlayingItem":{"Type":"Episode","Id":"old","SeriesId":"other"}})];
     w.run("UPDATE users SET is_admin=1 WHERE name='Ben'");
     let (status, answer) = ben.post(REPLACE, target).await;
     assert_eq!(status, 200, "{answer}");
@@ -2232,7 +2236,10 @@ async fn grouped_folders_preserve_viewer_progress_and_block_removal_for_both_par
         "../../strimi-acquire/tests/wire/jellyfin-grouped.json"
     ))
     .unwrap();
-    let parents = fixture["series"].clone();
+    let mut parents = fixture["series"].clone();
+    for parent in parents["Items"].as_array_mut().unwrap() {
+        parent["Path"] = json!(dir.path().join(parent["Path"].as_str().unwrap()));
+    }
     let rows = fixture["viewer"]["Items"].as_array_mut().unwrap();
     for row in rows.iter_mut().skip(1) {
         let file = dir.path().join(row["Path"].as_str().unwrap());
@@ -2332,6 +2339,64 @@ async fn grouped_folders_preserve_viewer_progress_and_block_removal_for_both_par
         assert_eq!(reply["error"]["code"], "currently_playing");
         w.run("UPDATE watch_leases SET live_until=0");
     }
+    let replace = json!({"mediaType":"tv","tmdbId":1429,"seasonNumber":1,"episodeNumber":1});
+    let (code, reply) = owner.post(REMOVE, title.clone()).await;
+    assert_eq!(code, 409, "{reply}");
+    assert_eq!(reply["error"]["code"], "unverified_files");
+    assert!(reply.get("removed").is_none());
+    for row in &rows[1..] {
+        assert_eq!(fs::read(row["Path"].as_str().unwrap()).unwrap(), b"film");
+    }
+    // The owner sees only the legacy episodes. A friend's playback on the
+    // hidden parent must still block both operations, including missing IDs.
+    w.stand.answer(
+        episodes,
+        200,
+        json!({"Items":&rows[3..],"TotalRecordCount":2}),
+    );
+    let intact = || {
+        for row in &rows[1..] {
+            assert_eq!(fs::read(row["Path"].as_str().unwrap()).unwrap(), b"film");
+        }
+    };
+    for incomplete in [false, true] {
+        let mut mapping = parents.clone();
+        if incomplete {
+            mapping["Items"][1]["ProviderIds"]
+                .as_object_mut()
+                .unwrap()
+                .remove("Tmdb");
+        }
+        w.stand.answer(series, 200, mapping);
+        for (route, body) in [(REMOVE, &title), (REPLACE, &replace)] {
+            for playing in [
+                json!({"Type":"Episode","Id":"not-listed","SeriesId":"native-parent"}),
+                json!({"Type":"Episode","Id":"s1e1","SeriesId":"unknown"}),
+                json!({"Type":"Episode","Id":"not-listed","SeriesId":"unknown"}),
+                json!({"Type":"Episode","Id":"other","SeriesId":"unknown","Path":rows[1]["Path"]}),
+            ] {
+                *w.stand.sessions.lock().unwrap() =
+                    vec![json!({"UserId":ADA,"NowPlayingItem":playing})];
+                let (code, reply) = owner.post(route, body.clone()).await;
+                assert_eq!(code, 409, "{reply}");
+                assert_eq!(reply["error"]["code"], "currently_playing");
+                intact();
+            }
+            w.stand.sessions.lock().unwrap().clear();
+            w.watching("Ada", "not-listed");
+            w.run("UPDATE watch_leases SET series_id='native-parent', item_kind='Episode'");
+            let (code, reply) = owner.post(route, body.clone()).await;
+            assert_eq!(code, 409, "{reply}");
+            assert_eq!(reply["error"]["code"], "currently_playing");
+            w.run("UPDATE watch_leases SET live_until=0");
+            intact();
+        }
+        let (code, reply) = owner.post(REMOVE, title.clone()).await;
+        assert_eq!(code, 409, "{reply}");
+        assert_eq!(reply["error"]["code"], "unverified_files");
+        assert!(reply.get("removed").is_none());
+        intact();
+    }
     let mut conflict = parents.clone();
     conflict["Items"][0]["ProviderIds"]["Tmdb"] = json!("999");
     w.stand.answer(series, 200, conflict);
@@ -2342,4 +2407,64 @@ async fn grouped_folders_preserve_viewer_progress_and_block_removal_for_both_par
     assert_eq!(owner.ok(PLAN).await["complete"], false);
     assert_eq!(owner.post(REMOVE, title).await.0, 409);
     assert!(Path::new(rows[1]["Path"].as_str().unwrap()).is_file());
+}
+
+#[tokio::test]
+async fn two_visible_parents_have_one_card_and_one_episode_list() {
+    let w = World::start().await;
+    let [_, ada, ben] = w.people().await;
+    let mut a = show("a", "River", 10, 1, 1);
+    a[2]["IndexNumberEnd"] = json!(2);
+    let mut b = show("b", "River", 10, 2, 1);
+    b[2]["IndexNumber"] = json!(3);
+    w.stand.add(a);
+    w.stand.add(b);
+    w.stand.place(
+        ADA,
+        "a-e1",
+        world::Place {
+            played: true,
+            ..Default::default()
+        },
+    );
+    let cards = ada.ok("/api/library/items").await;
+    assert_eq!(cards["items"].as_array().unwrap().len(), 1);
+    assert_eq!(cards["items"][0]["readyEpisodes"], 3);
+    for id in ["a", "b"] {
+        let path = format!("/api/library/shows/{id}/seasons");
+        let seasons = ada.ok(&path).await;
+        assert_eq!(seasons["seasons"].as_array().unwrap().len(), 1);
+        assert_eq!(seasons["seasons"][0]["availableCount"], 3);
+        assert_eq!(seasons["seasons"][0]["watchedCount"], 2);
+        assert_eq!(ben.ok(&path).await["seasons"][0]["watchedCount"], 0);
+        let list = ada.ok(&format!("{path}/1")).await;
+        assert_eq!(list["episodes"].as_array().unwrap().len(), 2);
+        assert_eq!(list["episodes"][0]["episodeNumberEnd"], 2);
+        assert_eq!(list["episodes"][1]["itemId"], "b-e1");
+        assert_eq!(
+            ada.ok(&format!("/api/library/shows/{id}/next")).await["itemId"],
+            "b-e1"
+        );
+    }
+}
+
+#[tokio::test]
+async fn next_after_played_overlap_keeps_the_longest_covered_span() {
+    let w = World::start().await;
+    let [_, ada, _] = w.people().await;
+    let mut rows = show("r", "River", 10, 1, 3);
+    rows[2]["IndexNumberEnd"] = json!(3);
+    rows[4]["IndexNumber"] = json!(4);
+    w.stand.add(rows);
+    for id in ["r-e1", "r-e2"] {
+        w.stand.place(
+            ADA,
+            id,
+            world::Place {
+                played: true,
+                ..Default::default()
+            },
+        );
+    }
+    assert_eq!(ada.ok("/api/library/shows/r/next").await["itemId"], "r-e3");
 }

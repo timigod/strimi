@@ -18,6 +18,7 @@ pub enum Phase {
     /// Not out yet.
     Upcoming,
     Searching,
+    Queued,
     Downloading,
     Importing,
     Ready,
@@ -31,6 +32,7 @@ impl Phase {
     pub const fn message(self) -> &'static str {
         match self {
             Self::Upcoming => "Not out yet",
+            Self::Queued => "Waiting in queue",
             Self::Searching => "Looking for it",
             Self::Downloading => "Downloading",
             Self::Importing => "Adding to the library",

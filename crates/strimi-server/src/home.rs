@@ -263,7 +263,10 @@ pub async fn library(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<
         app.desk(false),
         app.shelf(&viewer, false)
     )?;
-    items.retain(|item| item.kind != "Series" || item.recursive_item_count != Some(0));
+    let mut shows = std::collections::HashSet::new();
+    items.retain(|item| {
+        item.kind != "Series" || (item.recursive_item_count != Some(0) && shows.insert(key(item)))
+    });
     let asks = items.iter().filter_map(|item| {
         Some(Ask {
             title: item.title()?,
@@ -297,11 +300,8 @@ pub async fn seasons(
     let viewer = app.viewer(&session)?;
     require_item_id(&series_id)?;
     let upstream = app.require_upstream()?;
-    let (seasons, shelf, desk) = tokio::try_join!(
-        upstream.seasons(&viewer, &series_id),
-        app.shelf(&viewer, false),
-        app.desk(false)
-    )?;
+    let (shelf, desk) = tokio::try_join!(app.shelf(&viewer, false), app.desk(false))?;
+    let seasons = shelf.seasons(upstream, &viewer, &series_id).await?;
     let title = shelf.by_id(&series_id).and_then(|series| series.title);
     let seasons: Vec<Value> = seasons
         .iter()
@@ -376,15 +376,12 @@ pub async fn episodes(
     let number = number.filter(|number| (0..=9_999).contains(number));
     let number = number.ok_or(Error::bad_request("bad_season", "There is no such season."))?;
     let upstream = app.require_upstream()?;
-    let mut episodes = upstream
-        .episodes(&viewer, &series_id, Some(&number.to_string()))
-        .await?;
     let (shelf, desk) = tokio::try_join!(app.shelf(&viewer, false), app.desk(false))?;
+    let mut episodes = shelf
+        .episodes(upstream, &viewer, &series_id, Some(&number.to_string()))
+        .await?;
     // Specials can be listed between the episodes they belong to.
-    episodes.retain(|episode| {
-        shelf.playable_in(episode, &series_id)
-            && episode.season.is_none_or(|season| season == number)
-    });
+    episodes.retain(|episode| episode.season.is_none_or(|season| season == number));
     let missing = Series {
         app: &app,
         session: &session,

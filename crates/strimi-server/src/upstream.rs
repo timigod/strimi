@@ -326,7 +326,7 @@ impl Upstream {
         let mut items = Vec::new();
         let mut ids = std::collections::HashSet::new();
         let mut total = None;
-        for _ in 0..100 {
+        loop {
             let start = items.len().to_string();
             let limit = SIZE.to_string();
             let mut params = query.to_vec();
@@ -376,31 +376,39 @@ impl Upstream {
     /// AutomaticSeriesGrouping hides secondary Series rows from viewers but
     /// leaves their IDs on episodes. Only use this index to resolve identity.
     pub(crate) async fn series_parents(&self) -> Result<BTreeMap<String, i64>> {
+        Ok(self
+            .identity_rows("Series")
+            .await?
+            .into_iter()
+            .filter_map(|row| {
+                let title = row.title()?;
+                Some((row.id, title.tmdb_id))
+            })
+            .collect())
+    }
+
+    /// Unscoped identities are for safety checks only, never viewer listings.
+    pub(crate) async fn identity_rows(&self, kind: &str) -> Result<Vec<LibraryItem>> {
         let viewer = Viewer {
             user_id: None,
             device_id: "strimi".into(),
         };
         let query = [
             ("recursive", "true"),
-            ("includeItemTypes", "Series"),
-            ("fields", "ProviderIds"),
+            ("includeItemTypes", kind),
+            ("fields", "ProviderIds,Path"),
             ("enableImages", "false"),
             ("enableTotalRecordCount", "true"),
         ];
-        let (series, complete) = self.library_snapshot(&viewer, "Items", &query).await?;
-        if !complete {
-            return Err(Error::Upstream("incomplete series list".into()));
+        let (rows, complete) = self.library_snapshot(&viewer, "Items", &query).await?;
+        if !complete
+            || rows
+                .iter()
+                .any(|row| row.kind != kind || !crate::util::is_url_safe(&row.id, 64))
+        {
+            return Err(Error::Upstream("incomplete identity list".into()));
         }
-        let mut parents = BTreeMap::new();
-        for row in series {
-            if row.kind != "Series" || !crate::util::is_url_safe(&row.id, 64) {
-                return Err(Error::Upstream("invalid series row".into()));
-            }
-            if let Some(title) = row.title() {
-                parents.insert(row.id, title.tmdb_id);
-            }
-        }
-        Ok(parents)
+        Ok(rows)
     }
 
     pub async fn resume_snapshot(&self, viewer: &Viewer) -> Result<(Vec<LibraryItem>, bool)> {
@@ -444,7 +452,7 @@ impl Upstream {
         season: Option<&str>,
     ) -> Result<Vec<LibraryItem>> {
         let path = format!("Shows/{series_id}/Episodes");
-        let mut query = vec![("fields", "Overview"), ("isMissing", "false")];
+        let mut query = vec![("fields", "Overview,Path"), ("isMissing", "false")];
         if let Some(season) = season {
             query.push(("season", season));
         }
@@ -1007,6 +1015,7 @@ pub struct UserData {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct LibraryItem {
+    pub path: Option<std::path::PathBuf>,
     pub id: String,
     pub name: Option<String>,
     #[serde(rename = "Type")]

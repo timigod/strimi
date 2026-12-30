@@ -1650,7 +1650,17 @@ async fn refill_rejects_a_double_episode_that_overlaps_the_library() {
         AcquireEngine::new(Connection::open_in_memory().unwrap(), cfg, River, m.clone()).unwrap();
     engine.request_tv(10, &[1], "viewer").await.unwrap();
     assert_eq!(engine.tick().await.unwrap().submitted, 0);
-    assert_eq!(m.hits("ep=4"), 1);
+    // Both the ID response and its text fallback overlap the library.
+    let seen = m.seen.lock().unwrap();
+    let searches: Vec<_> = seen
+        .iter()
+        .filter(|url| url.starts_with("/overlap?"))
+        .collect();
+    assert_eq!(searches.len(), 2);
+    assert!(searches.iter().all(|url| url.contains("ep=4")));
+    assert!(searches[0].contains("tmdbid=10") && !searches[0].contains("q="));
+    assert!(searches[1].contains("q=River") && !searches[1].contains("tmdbid="));
+    drop(seen);
     assert_eq!(m.hits("mode=addurl"), 0);
 }
 

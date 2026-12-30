@@ -1,6 +1,6 @@
 /** The few words said about a title: how long, how ready, how recent. */
 
-export type Phase = 'upcoming' | 'searching' | 'downloading' | 'importing' | 'ready' | 'waiting' | 'stuck' | 'failed'
+export type Phase = 'upcoming' | 'queued' | 'searching' | 'downloading' | 'importing' | 'ready' | 'waiting' | 'stuck' | 'failed'
 
 export interface Standing {
   mediaType?: 'movie' | 'tv' | null
@@ -14,6 +14,7 @@ export interface Standing {
 
 const COMING: Record<Phase, string | undefined> = {
   upcoming: 'Not out yet',
+  queued: 'Waiting in queue',
   searching: 'Getting it',
   downloading: 'Getting it',
   importing: 'Adding to the library',

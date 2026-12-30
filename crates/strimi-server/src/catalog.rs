@@ -565,6 +565,9 @@ impl Catalog {
             }
         }
         let answer: Value = self.remote.get(path, &query).await?;
+        if !answer["results"].is_array() {
+            return Err(UNAVAILABLE);
+        }
         let mut listing = listing(&answer, shelf.media_type());
         if popular_shows {
             listing.items.retain(|item| !item.everyday);
@@ -573,6 +576,17 @@ impl Catalog {
     }
 
     pub(crate) async fn search_page(
+        &self,
+        text: &str,
+        year: Option<&str>,
+        page: i64,
+    ) -> Result<Listing> {
+        self.search_listing(text, year, page)
+            .await
+            .map_err(|_| UNAVAILABLE)
+    }
+
+    pub(crate) async fn search_listing(
         &self,
         text: &str,
         year: Option<&str>,
@@ -594,11 +608,18 @@ impl Catalog {
         if let Some(year) = year {
             query.push(("year", year));
         }
-        let answer: Value = self.remote.get(path, &query).await?;
-        if !answer["results"].is_array() {
+        let answer = self
+            .remote
+            .send(Method::GET, path, &query, None, TIMEOUT)
+            .await
+            .map_err(|_| Error::Connect)?;
+        if !answer.status.is_success() {
+            return Err(Error::Http(answer.status));
+        }
+        if !answer.body["results"].is_array() {
             return Err(UNAVAILABLE);
         }
-        Ok(listing(&answer, movie.then_some(MediaType::Movie)))
+        Ok(listing(&answer.body, movie.then_some(MediaType::Movie)))
     }
 
     /// Whether TMDB itself is asked, and nobody in between.
@@ -727,7 +748,7 @@ impl App {
             .iter()
             .map(|(&sn, &(count, _))| (sn, count))
             .collect();
-        if let Ok(seasons) = upstream.seasons(viewer, &item.id).await {
+        if let Ok(seasons) = shelf.seasons(upstream, viewer, &item.id).await {
             for season in seasons {
                 if let (Some(number), Some(count)) = (
                     season.number,

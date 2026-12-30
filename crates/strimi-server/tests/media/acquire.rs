@@ -473,7 +473,13 @@ async fn encrypted_transfer_falls_back_imports_and_alerts_early() {
     assert_eq!(ada.post(REMOVE, tv.clone()).await.0, 403);
     let extra = video(1).with_file_name("extra.mkv");
     fs::write(&extra, "private").unwrap();
+    world.stand.add(show("other", "Elsewhere", 111, 2, 1));
+    world.watching("Ada", "other-e1");
+    *world.stand.sessions.lock().unwrap() =
+        vec![json!({"NowPlayingItem":{"Type":"Episode","Id":"old","SeriesId":"other"}})];
     assert_eq!(owner.post(REMOVE, tv).await.0, 200);
+    world.stand.sessions.lock().unwrap().clear();
+    world.run("UPDATE watch_leases SET live_until=0");
     assert_eq!(fs::read(&extra).unwrap(), b"private");
     assert!(!video(1).with_extension("en.srt").exists());
     assert!(!video(1).with_extension("nfo").exists());

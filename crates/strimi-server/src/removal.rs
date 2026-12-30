@@ -1,7 +1,11 @@
 //! Takes a title out of everything at once: the library, the programs that
 //! fetch it, and the requests. Only the owner can.
 
-use std::sync::Arc;
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use axum::{
     Json,
@@ -16,7 +20,7 @@ use crate::{
     error::{Error, Result},
     library::require_item_id,
     media::{BAD_TITLE, MediaType, Title},
-    upstream::Viewer,
+    upstream::{LibraryItem, Viewer},
 };
 
 const OWNER_ONLY: Error = Error::new(
@@ -87,8 +91,9 @@ async fn take_out(
     };
     let title = named.or_else(|| item?.title);
     let _turn = title.map(|title| app.turns.title(title)).transpose()?;
-    if !body.force {
-        ensure_idle(
+    let mut indexed = Vec::new();
+    if !body.force || body.media_type == MediaType::Tv {
+        let scope = ensure_idle(
             app,
             viewer,
             title,
@@ -96,10 +101,19 @@ async fn take_out(
             body.media_type,
         )
         .await?;
+        if body.media_type == MediaType::Tv {
+            if !shelf.complete
+                || (app.acquire.is_some() && scope.unverified)
+                || (app.acquire.is_none() && scope.grouped)
+            {
+                return Err(NOT_OWNED);
+            }
+            indexed = scope.files.into_iter().collect();
+        }
     }
     // First whoever would fetch it again, and last the note that it was wanted.
     let downloads = if let Some(native) = &app.acquire {
-        let removed = native.remove(title.ok_or(NOT_FOUND)?).await?;
+        let removed = native.remove(title.ok_or(NOT_FOUND)?, indexed).await?;
         if !removed && item.is_some() {
             return Err(NOT_FOUND);
         }
@@ -149,116 +163,234 @@ pub(crate) const NO_COPY: Error = Error::new(
     "This copy cannot be replaced safely.",
 );
 
-/// This runs under the write side of the playback lock. Web starts take the
-/// read side before looking up their media, through committing the lease.
+pub(crate) const NOT_OWNED: Error = Error::new(
+    StatusCode::CONFLICT,
+    "unverified_files",
+    "Strimi cannot safely remove all the files for this show. Nothing was removed.",
+);
+
+#[derive(Default)]
+struct Scope {
+    ids: HashSet<String>,
+    unrelated: HashSet<String>,
+    providers: HashSet<(String, String)>,
+    folders: HashSet<PathBuf>,
+    files: HashSet<PathBuf>,
+    unverified: bool,
+    grouped: bool,
+}
+
+fn providers(row: &LibraryItem) -> impl Iterator<Item = (String, String)> + '_ {
+    row.provider_ids
+        .iter()
+        .flatten()
+        .filter_map(|(key, value)| {
+            let key = key.to_ascii_lowercase();
+            let value = value.as_ref()?.trim();
+            (matches!(key.as_str(), "tmdb" | "tvdb" | "imdb") && !value.is_empty())
+                .then(|| (key, value.to_ascii_lowercase()))
+        })
+}
+
+impl Scope {
+    fn matches_path(&self, path: &Path) -> bool {
+        self.files.contains(path)
+            || path.ancestors().any(|dir| {
+                self.folders.contains(dir)
+                    || crate::acquire::tagged(dir)
+                        .is_some_and(|n| self.providers.contains(&("tmdb".into(), n.to_string())))
+            })
+    }
+
+    fn contains(&self, row: &LibraryItem) -> bool {
+        self.ids.contains(&row.id)
+            || row
+                .series_id
+                .as_ref()
+                .is_some_and(|id| self.ids.contains(id))
+            || row.path.as_deref().is_some_and(|p| self.matches_path(p))
+    }
+
+    fn include(&mut self, row: &LibraryItem) {
+        self.ids.insert(row.id.clone());
+        self.providers.extend(providers(row));
+        if let Some(path) = row.path.as_ref().filter(|p| !p.as_os_str().is_empty()) {
+            if row.kind == "Series" {
+                self.folders.insert(path.clone());
+            } else {
+                self.files.insert(path.clone());
+            }
+        }
+    }
+
+    fn episode(&mut self, row: &LibraryItem) {
+        self.ids.insert(row.id.clone());
+        if let Some(path) = &row.path {
+            self.files.insert(path.clone());
+            if let Some(parent) = path.parent() {
+                self.folders.insert(parent.to_owned());
+            }
+        } else {
+            self.unverified = true;
+        }
+    }
+
+    fn protects(&self, row: &LibraryItem, kind: MediaType) -> bool {
+        if self.contains(row) {
+            return true;
+        }
+        if matches!(
+            (kind, row.kind.as_str()),
+            (MediaType::Movie, "Episode" | "Series") | (MediaType::Tv, "Movie")
+        ) {
+            return false;
+        }
+        if providers(row).any(|p| self.providers.contains(&p)) {
+            return true;
+        }
+        // Episode provider numbers identify the episode, not its show.
+        let known_other = self.unrelated.contains(&row.id)
+            || row
+                .series_id
+                .as_ref()
+                .is_some_and(|id| self.unrelated.contains(id));
+        let different_title = matches!(row.kind.as_str(), "Series" | "Movie")
+            && row.title().is_some()
+            && self.providers.iter().any(|(key, _)| key == "tmdb");
+        !known_other && !different_title
+    }
+}
+
+/// The playback write lock covers the entire check and the subsequent mutation.
 async fn ensure_idle(
     app: &App,
     viewer: &Viewer,
     title: Option<Title>,
     item: Option<&str>,
     kind: MediaType,
-) -> Result<()> {
-    let mut ids = std::collections::HashSet::new();
-    if let Some(show) = title.filter(|t| !t.is_movie()) {
-        let parents = app
-            .require_upstream()?
-            .series_parents()
-            .await
-            .map_err(|_| NO_COPY)?;
-        if item
-            .and_then(|id| parents.get(id))
-            .is_some_and(|&id| id != show.tmdb_id)
+) -> Result<Scope> {
+    let up = app.require_upstream()?;
+    let mut scope = Scope::default();
+    if let Some(t) = title {
+        scope
+            .providers
+            .insert(("tmdb".into(), t.tmdb_id.to_string()));
+    }
+    if let Some(id) = item {
+        scope.ids.insert(id.to_owned());
+    }
+    let tv = kind == MediaType::Tv;
+    let rows = up
+        .identity_rows(if tv { "Series" } else { "Movie" })
+        .await
+        .map_err(|_| NO_COPY)?;
+    // Start with confirmed parents, then include aliases even when only an
+    // external number or a media folder survived grouping.
+    for row in &rows {
+        if item == Some(&row.id) && row.title().is_some() && title.is_some() && row.title() != title
         {
             return Err(NO_COPY);
         }
-        ids.extend(
-            parents
-                .into_iter()
-                .filter_map(|(id, tmdb)| (tmdb == show.tmdb_id).then_some(id)),
-        );
+        if scope.ids.contains(&row.id) || title.is_some() && row.title() == title {
+            scope.include(row);
+        }
     }
-    if let Some(id) = item {
-        ids.insert(id.to_owned());
-        if kind == MediaType::Tv {
-            for ep in app.require_upstream()?.episodes(viewer, id, None).await? {
-                ids.insert(ep.id);
+    // A folder can supply the identifier that links a third parent. Resolve
+    // the whole group independently of the order of pages in the index.
+    loop {
+        let before = scope.ids.len();
+        for row in &rows {
+            if !scope.ids.contains(&row.id)
+                && (scope.contains(row) || providers(row).any(|p| scope.providers.contains(&p)))
+            {
+                scope.include(row);
+            }
+        }
+        if scope.ids.len() == before {
+            break;
+        }
+    }
+    scope.grouped = scope.ids.len() > 1;
+    for row in &rows {
+        if !scope.ids.contains(&row.id) && row.title().is_some() && title.is_some() {
+            scope.unrelated.insert(row.id.clone());
+        }
+    }
+    if tv {
+        let episodes = up.identity_rows("Episode").await.map_err(|_| NO_COPY)?;
+        if let Some(id) = item {
+            for ep in up.episodes(viewer, id, None).await? {
+                let parent = ep.series_id.as_deref().unwrap_or(id);
+                if ep.playable_in(parent) && !scope.unrelated.contains(parent) {
+                    scope.episode(&ep);
+                }
+            }
+        }
+        for ep in &episodes {
+            if !ep.playable_in(ep.series_id.as_deref().unwrap_or_default()) {
+                continue;
+            }
+            if scope.contains(ep) {
+                scope.episode(ep);
+            } else if ep
+                .series_id
+                .as_ref()
+                .is_some_and(|id| scope.unrelated.contains(id))
+            {
+                scope.unrelated.insert(ep.id.clone());
+            }
+        }
+        // A second folder without episode paths cannot prove importer ownership.
+        for row in rows.iter().filter(|r| scope.ids.contains(&r.id)) {
+            if row.path.as_ref().map_or(scope.grouped, |folder| {
+                !scope.files.iter().any(|file| file.starts_with(folder))
+                    && crate::acquire::tagged(folder) != title.map(|t| t.tmdb_id)
+            }) {
+                scope.unverified = true;
             }
         }
     }
-    let web = app
+    let leases = app
         .db
-        .read({
-            let ids = ids.clone();
-            move |db| {
-                let mut query = db.prepare(
-                    "SELECT item_id,series_id,movie_tmdb_id,item_kind FROM watch_leases
-                WHERE revoked_at IS NULL AND live_until>?1 AND expires_at>?1",
-                )?;
-                let mut rows = query.query([crate::util::now()])?;
-                while let Some(row) = rows.next()? {
-                    let id: String = row.get(0)?;
-                    let series: Option<String> = row.get(1)?;
-                    let movie: Option<i64> = row.get(2)?;
-                    let ty: Option<String> = row.get(3)?;
-                    if ids.contains(&id)
-                        || series.is_some_and(|s| ids.contains(&s))
-                        || title.is_some_and(|t| t.is_movie() && movie == Some(t.tmdb_id))
-                        || ids.is_empty()
-                            && ty
-                                .as_deref()
-                                .is_none_or(|k| (k == "Movie") == (kind == MediaType::Movie))
-                    {
-                        return Ok(true);
-                    }
-                }
-                Ok(false)
-            }
+        .read(|db| {
+            let mut query = db.prepare(
+                "SELECT item_id,series_id,movie_tmdb_id,item_kind FROM watch_leases
+            WHERE revoked_at IS NULL AND live_until>?1 AND expires_at>?1",
+            )?;
+            let rows = query.query_map([crate::util::now()], |row| {
+                let movie: Option<i64> = row.get(2)?;
+                Ok(LibraryItem {
+                    id: row.get(0)?,
+                    series_id: row.get(1)?,
+                    kind: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                    provider_ids: movie.map(|n| [("Tmdb".into(), Some(n.to_string()))].into()),
+                    ..Default::default()
+                })
+            })?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
         })
         .await?;
-    if web {
+    if leases.iter().any(|lease| scope.protects(lease, kind)) {
         return Err(PLAYING);
     }
-    let sessions = app
-        .require_upstream()?
+    let sessions = up
         .inventory_page("Sessions", &[])
-        .await?;
-    for session in sessions.as_array().ok_or(NO_COPY)? {
-        let playing = &session.as_object().ok_or(NO_COPY)?.get("NowPlayingItem");
-        let Some(p) = playing.filter(|v| !v.is_null()) else {
-            continue;
-        };
-        if ["Id", "SeriesId"]
-            .iter()
-            .any(|k| p[*k].as_str().is_some_and(|id| ids.contains(id)))
+        .await
+        .map_err(|_| PLAYING)?;
+    for session in sessions.as_array().ok_or(PLAYING)? {
+        if let Some(playing) = session
+            .as_object()
+            .ok_or(PLAYING)?
+            .get("NowPlayingItem")
+            .filter(|v| !v.is_null())
         {
-            return Err(PLAYING);
-        }
-        let ty = p["Type"].as_str();
-        if matches!(
-            (kind, ty),
-            (MediaType::Movie, Some("Series" | "Episode")) | (MediaType::Tv, Some("Movie"))
-        ) {
-            continue;
-        }
-        if ty != Some("Episode")
-            && let Some(t) = title
-            && let Some(n) = p["ProviderIds"]["Tmdb"]
-                .as_i64()
-                .or_else(|| p["ProviderIds"]["Tmdb"].as_str()?.parse().ok())
-        {
-            if t.tmdb_id == n {
+            let row: LibraryItem = serde_json::from_value(playing.clone()).map_err(|_| PLAYING)?;
+            if scope.protects(&row, kind) {
                 return Err(PLAYING);
             }
-            continue;
-        }
-        if ids.is_empty()
-            || p["Id"].as_str().is_none()
-            || (kind == MediaType::Tv && p["SeriesId"].as_str().is_none())
-        {
-            return Err(PLAYING);
         }
     }
-    Ok(())
+    Ok(scope)
 }
 
 #[derive(Deserialize)]

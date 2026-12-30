@@ -109,7 +109,7 @@ impl Snapshot {
         let mut shows = HashMap::new();
         let mut titles = vec![];
         let mut busy = !active.is_empty();
-        let mut stmt=db.prepare("SELECT media_type,tmdb_id,title,status,created_at FROM acquire_titles WHERE status IN ('pending','ready','active') ORDER BY created_at DESC")?;
+        let mut stmt=db.prepare("SELECT media_type,tmdb_id,title,status,created_at,next_search FROM acquire_titles WHERE status IN ('pending','ready','active') ORDER BY created_at DESC")?;
         let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
             let id = r.get::<_, i64>(1)?;
@@ -123,6 +123,9 @@ impl Snapshot {
             let mut order = Order::native(r.get(4)?, ready);
             order.publishing = publishing.contains(&t);
             if t.is_movie() {
+                // Only dispatch writes a future next_search after an unanswered
+                // movie search. A pending first attempt can wait behind bulk work.
+                order.queued = !ready && transfers.is_empty() && r.get::<_, i64>(5)? == 0;
                 films.insert(
                     id,
                     Film {

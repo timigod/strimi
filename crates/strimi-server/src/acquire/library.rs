@@ -40,7 +40,8 @@ fn missing() -> Error {
 async fn page(up: &Upstream, path: &str, query: &[(&str, &str)]) -> Option<Value> {
     up.inventory_page(path, query).await.ok()
 }
-async fn pages(up: &Upstream, path: &str, users: bool) -> Option<Vec<Value>> {
+async fn pages(up: &Upstream, path: &str, users: bool) -> crate::error::Result<Vec<Value>> {
+    let incomplete = || crate::error::Error::Upstream("incomplete listing".into());
     let mut rows = vec![];
     let mut total = None;
     let mut seen = BTreeSet::new();
@@ -62,46 +63,55 @@ async fn pages(up: &Upstream, path: &str, users: bool) -> Option<Vec<Value>> {
                 ("sortBy", "SortName"),
             ]);
         }
-        let data = page(up, path, &query).await?;
+        let data = up.inventory_page(path, &query).await?;
         // /Users normally returns one complete array. A paged response
         // must prove its total and keep it stable across all pages.
         let items = if users && data.is_array() && rows.is_empty() {
-            let list = data.as_array()?;
+            let list = data.as_array().ok_or_else(incomplete)?;
             total = Some(list.len());
             list
         } else {
-            let n = usize::try_from(data["TotalRecordCount"].as_u64()?).ok()?;
+            let n = usize::try_from(data["TotalRecordCount"].as_u64().ok_or_else(incomplete)?)
+                .map_err(|_| incomplete())?;
             if total.is_some_and(|v| v != n)
                 || data
                     .get("StartIndex")
                     .is_some_and(|v| v.as_u64() != Some(rows.len() as u64))
             {
-                return None;
+                return Err(incomplete());
             }
             total = Some(n);
-            data["Items"].as_array()?
+            data["Items"].as_array().ok_or_else(incomplete)?
         };
         for item in items {
-            if !seen.insert(upstream_id(item["Id"].as_str()?)?) {
-                return None;
+            if !seen.insert(
+                item["Id"]
+                    .as_str()
+                    .and_then(upstream_id)
+                    .ok_or_else(incomplete)?,
+            ) {
+                return Err(incomplete());
             }
             rows.push(item.clone());
         }
-        if rows.len() == total? {
-            return Some(rows);
+        if rows.len() == total.ok_or_else(incomplete)? {
+            return Ok(rows);
         }
-        if items.is_empty() || rows.len() > total? {
-            return None;
+        if items.is_empty() || rows.len() > total.ok_or_else(incomplete)? {
+            return Err(incomplete());
         }
     }
 }
-pub(super) async fn viewers(up: &Upstream) -> Option<BTreeSet<String>> {
+pub(super) async fn viewers(up: &Upstream) -> crate::error::Result<BTreeSet<String>> {
     let ids: BTreeSet<_> = pages(up, "Users", true)
         .await?
         .iter()
         .map(|r| upstream_id(r["Id"].as_str()?))
-        .collect::<Option<_>>()?;
-    (!ids.is_empty()).then_some(ids)
+        .collect::<Option<_>>()
+        .ok_or_else(|| crate::error::Error::Upstream("invalid viewer".into()))?;
+    (!ids.is_empty())
+        .then_some(ids)
+        .ok_or_else(|| crate::error::Error::Upstream("empty viewer list".into()))
 }
 async fn playing(up: &Upstream) -> Option<Vec<Value>> {
     let data = page(up, "Sessions", &[]).await?;
@@ -255,7 +265,7 @@ fn verified(path: &Path) -> std::io::Result<()> {
     }
     Ok(())
 }
-fn tagged(path: &Path) -> Option<i64> {
+pub(crate) fn tagged(path: &Path) -> Option<i64> {
     let name = path.file_name()?.to_str()?;
     let (_, id) = name.strip_suffix(']')?.rsplit_once(" [tmdbid-")?;
     if !id.bytes().all(|b| b.is_ascii_digit()) || id.starts_with('0') {
@@ -502,7 +512,7 @@ impl ServerLibrary {
         let Some(up) = self.upstream.as_ref() else {
             return Ok(false);
         };
-        let rows = pages(up, "Items", false).await.ok_or_else(missing)?;
+        let rows = pages(up, "Items", false).await.map_err(|_| missing())?;
         let mut series = BTreeMap::new();
         for row in rows.iter().filter(|v| v["Type"] == "Series") {
             if let Some(tid) = tmdb(row)
@@ -552,7 +562,7 @@ impl ServerLibrary {
     }
     async fn scan(&self) -> Option<Inventory> {
         let up = self.upstream.as_ref()?;
-        let roster = viewers(up).await?;
+        let roster = viewers(up).await.ok()?;
         let mut files = scan_files(&self.roots, None, false).ok()?;
         let mut inv = Inventory {
             viewers: roster.clone(),
@@ -571,7 +581,9 @@ impl ServerLibrary {
         let mut all_series = parents.clone();
         let mut unmatched = BTreeSet::new();
         for (index, user) in roster.iter().enumerate() {
-            let rows = pages(up, &format!("Users/{user}/Items"), false).await?;
+            let rows = pages(up, &format!("Users/{user}/Items"), false)
+                .await
+                .ok()?;
             let mut series = parents.clone();
             let mut matched = BTreeSet::new();
             let mut watched = BTreeMap::<(i64, u32), BTreeSet<u32>>::new();
@@ -783,7 +795,7 @@ impl ServerLibrary {
                 }
             }
         }
-        if viewers(up).await? != roster {
+        if viewers(up).await.ok()? != roster {
             return None;
         }
         for (&key @ (kind, id, sn), r) in &records {

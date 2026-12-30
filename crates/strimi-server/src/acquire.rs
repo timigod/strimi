@@ -1,5 +1,6 @@
 //! A single long-lived writer. Only its immutable snapshots reach page reads.
 mod library;
+pub(crate) use library::tagged;
 mod metadata;
 mod snapshot;
 use crate::{
@@ -34,7 +35,7 @@ enum Command {
     RequestTv(i64, Vec<u32>, String),
     Retry(Title),
     Cancel(Title),
-    RemoveTitle(Title),
+    RemoveTitle(Title, Vec<std::path::PathBuf>),
     ReplaceCopy(Title, u32, u32),
     PinKeep(Title),
     UnpinKeep(Title),
@@ -269,7 +270,7 @@ impl Worker {
                     | Command::RequestTv(..)
                     | Command::Retry(_)
                     | Command::Cancel(_)
-                    | Command::RemoveTitle(_)
+                    | Command::RemoveTitle(..)
                     | Command::ReplaceCopy(..)
             );
             let tick = matches!(cmd, Command::TickNow);
@@ -387,7 +388,7 @@ impl Worker {
                         .map_err(internal)?;
                 }
             }
-            Command::RemoveTitle(t) => return self.remove(t),
+            Command::RemoveTitle(t, paths) => return self.remove(t, paths),
             Command::ReplaceCopy(t, sn, ep) => self.replace_copy(t, sn, ep)?,
             Command::PinKeep(t) | Command::UnpinKeep(t) => {
                 let db = self.engine.connection();
@@ -543,10 +544,14 @@ impl Worker {
         Ok(())
     }
 
-    fn remove(&mut self, t: Title) -> Result<Value> {
+    fn remove(&mut self, t: Title, indexed: Vec<std::path::PathBuf>) -> Result<Value> {
         let k = kind(t);
         let id = t.tmdb_id;
         let files = library::scan_files(&self.cfg.roots, Some((k, id)), true).map_err(internal)?;
+        // Check the entire title before cancelling jobs or deleting even one file.
+        if indexed.iter().any(|path| !files.contains_key(path)) {
+            return Err(crate::removal::NOT_OWNED);
+        }
         let known: bool = self.engine.connection().query_row(
             "SELECT EXISTS(SELECT 1 FROM acquire_titles WHERE media_type=? AND tmdb_id=?)",
             params![k.as_str(), id],
@@ -624,8 +629,8 @@ impl AcquireHandle {
     pub async fn replace_copy(&self, t: Title, sn: u32, ep: u32) -> Result<()> {
         self.call(Command::ReplaceCopy(t, sn, ep)).await.map(drop)
     }
-    pub async fn remove(&self, t: Title) -> Result<bool> {
-        Ok(self.call(Command::RemoveTitle(t)).await? == true)
+    pub(crate) async fn remove(&self, t: Title, indexed: Vec<std::path::PathBuf>) -> Result<bool> {
+        Ok(self.call(Command::RemoveTitle(t, indexed)).await? == true)
     }
     pub async fn tick(&self) -> Result<Value> {
         self.call(Command::TickNow).await
@@ -651,12 +656,46 @@ pub async fn probe(config: Config) -> Value {
         transfers::{SabnzbdClient, TorBoxClient},
         types::system_clock,
     };
-    let mut checks = vec![];
-    let mut record = |name: &str, ok: bool| {
-        if !ok {
-            eprintln!("probe failed: {name}");
+    fn http(status: u16) -> String {
+        match status {
+            401 | 403 => "auth_failed".into(),
+            _ => format!("http_{status}"),
         }
-        checks.push(json!({"name":name,"ok":ok}));
+    }
+    fn service(error: strimi_acquire::Error) -> String {
+        use strimi_acquire::Error::*;
+        match error {
+            Status { status, .. } => http(status),
+            Unreachable { .. } => "connect_failed".into(),
+            Refused { .. } => "request_refused".into(),
+            Unexpected { detail, .. }
+                if matches!(
+                    detail.as_str(),
+                    "incomplete listing" | "incomplete transfer listing"
+                ) =>
+            {
+                "incomplete_listing".into()
+            }
+            _ => "invalid_response".into(),
+        }
+    }
+    fn upstream(error: Error) -> String {
+        match error {
+            Error::Http(code) => http(code.as_u16()),
+            Error::Connect => "connect_failed".into(),
+            Error::Upstream(_) => "incomplete_listing".into(),
+            _ => "invalid_response".into(),
+        }
+    }
+    let native = config.acquire.is_some();
+    let mut checks = vec![];
+    let mut record = |name: &str, result: Result<(), String>| {
+        let mut check = json!({"name":name,"ok":result.is_ok()});
+        if let Err(reason) = result {
+            eprintln!("probe failed: {name}: {reason}");
+            check["reason"] = json!(reason);
+        }
+        checks.push(check);
     };
     if let Some(cfg) = config.acquire {
         // SABnzbd actions are GETs too. Never inherit commands from a base URL.
@@ -665,32 +704,41 @@ pub async fn probe(config: Config) -> Value {
             || cfg.debrid.as_ref().is_some_and(|s| has_query(&s.url))
             || cfg.feeds.iter().any(|f| f.enabled && has_query(&f.url))
         {
-            record("service base URL contains a query", false);
+            record(
+                "service base URL contains a query",
+                Err("invalid_config".into()),
+            );
             return json!({"ok":false,"checks":checks});
         }
         if let Some(sab) = cfg.sabnzbd {
             match SabnzbdClient::new(sab) {
                 Ok(client) => {
-                    record("SABnzbd queue", client.queue().await.is_ok());
-                    record("SABnzbd history", client.history().await.is_ok());
+                    record(
+                        "SABnzbd queue",
+                        client.queue().await.map(drop).map_err(service),
+                    );
+                    record(
+                        "SABnzbd history",
+                        client.history().await.map(drop).map_err(service),
+                    );
                 }
-                Err(_) => record("SABnzbd", false),
+                Err(_) => record("SABnzbd", Err("invalid_config".into())),
             }
         }
         if let Some(cloud) = cfg.debrid {
             let ok = match TorBoxClient::new(cloud) {
-                Ok(client) => client.list_transfers().await.is_ok(),
-                Err(_) => false,
+                Ok(client) => client.list_transfers().await.map(drop).map_err(service),
+                Err(_) => Err("invalid_config".into()),
             };
             record("TorBox mylist", ok);
         }
         match FeedSet::new(&cfg.feeds, system_clock()) {
             Ok(feeds) => {
                 for (i, ok) in feeds.probe().await.into_iter().enumerate() {
-                    record(&format!("feed {} caps", i + 1), ok);
+                    record(&format!("feed {} caps", i + 1), ok.map_err(service));
                 }
             }
-            Err(_) => record("feeds", false),
+            Err(_) => record("feeds", Err("invalid_config".into())),
         }
     }
     if let Some(cfg) = config.upstream {
@@ -700,24 +748,41 @@ pub async fn probe(config: Config) -> Value {
         };
         match Upstream::new(cfg) {
             Ok(up) => {
-                record("Jellyfin Users", library::viewers(&up).await.is_some());
-                record("Jellyfin Items", up.items(&viewer).await.is_ok());
+                record(
+                    "Jellyfin Users",
+                    library::viewers(&up).await.map(drop).map_err(upstream),
+                );
+                record(
+                    "Jellyfin Items",
+                    up.items(&viewer).await.map(drop).map_err(upstream),
+                );
             }
-            Err(_) => record("Jellyfin", false),
+            Err(_) => record("Jellyfin", Err("invalid_config".into())),
         }
     }
-    if config.services.tmdb_key.is_some() {
-        let catalog = crate::remote::client()
-            .ok()
-            .and_then(|client| crate::app::find_catalog(&config.services, &client, true));
-        let ok = match catalog {
-            Some(catalog) => catalog
-                .search_page("The Matrix", None, 1)
-                .await
-                .is_ok_and(|r| !r.items.is_empty()),
-            None => false,
-        };
-        record("TMDB search", ok);
+    match crate::remote::client() {
+        Ok(client) => {
+            if let Some(catalog) = crate::app::find_catalog(&config.services, &client, native) {
+                let name = if catalog.is_direct() {
+                    "TMDB search"
+                } else {
+                    "Seerr search"
+                };
+                let result = catalog
+                    .search_listing("The Matrix", None, 1)
+                    .await
+                    .map_err(upstream)
+                    .and_then(|listing| {
+                        if listing.items.is_empty() {
+                            Err("empty_results".into())
+                        } else {
+                            Ok(())
+                        }
+                    });
+                record(name, result);
+            }
+        }
+        Err(_) => record("catalog", Err("invalid_config".into())),
     }
     json!({"ok": !checks.is_empty() && checks.iter().all(|c| c["ok"]==true), "checks":checks})
 }

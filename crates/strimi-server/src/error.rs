@@ -17,6 +17,10 @@ pub enum Error {
     Database(#[from] rusqlite::Error),
     #[error("media server: {0}")]
     Upstream(String),
+    #[error("upstream HTTP status {0}")]
+    Http(StatusCode),
+    #[error("upstream connection failed")]
+    Connect,
     #[error("internal: {0}")]
     Internal(String),
 }
@@ -47,7 +51,7 @@ impl Error {
     pub fn status(&self) -> StatusCode {
         match self {
             Self::Refused { status, .. } => *status,
-            Self::Upstream(_) => StatusCode::BAD_GATEWAY,
+            Self::Upstream(_) | Self::Http(_) | Self::Connect => StatusCode::BAD_GATEWAY,
             Self::Database(_) | Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -56,7 +60,13 @@ impl Error {
 impl From<reqwest::Error> for Error {
     fn from(error: reqwest::Error) -> Self {
         // A URL can carry identifiers that do not belong in a log.
-        Self::Upstream(error.without_url().to_string())
+        if let Some(status) = error.status() {
+            Self::Http(status)
+        } else if error.is_connect() || error.is_timeout() {
+            Self::Connect
+        } else {
+            Self::Upstream(error.without_url().to_string())
+        }
     }
 }
 
@@ -64,7 +74,7 @@ impl IntoResponse for Error {
     fn into_response(self) -> Response {
         let (code, message) = match &self {
             Self::Refused { code, message, .. } => (*code, *message),
-            Self::Upstream(_) => (
+            Self::Upstream(_) | Self::Http(_) | Self::Connect => (
                 "media_unavailable",
                 "The media server did not answer as expected.",
             ),

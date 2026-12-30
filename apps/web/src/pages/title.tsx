@@ -65,7 +65,7 @@ export default function TitlePage(): JSX.Element {
     const found = card()
     return hub.value ?? (found && fromLibrary(found, place.value, playableId() ?? null, next.value?.nextGap))
   })
-  every(8_000, hub.refresh, () => ['searching', 'downloading', 'importing', 'stuck'].includes(hub.value?.request.phase ?? ''))
+  every(8_000, hub.refresh, () => ['queued', 'searching', 'downloading', 'importing', 'stuck'].includes(hub.value?.request.phase ?? ''))
   const isGone = () => !title() && (hub.error ?? library.error ?? (library.value && 'This title is not here any more.'))
   createMemo(() => setHeading(title()?.title))
   onCleanup(() => setHeading(undefined))

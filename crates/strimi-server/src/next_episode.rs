@@ -390,12 +390,10 @@ impl Series<'_> {
         let id = self.shelf.visible_id(id);
         require_item_id(id)?;
         let mut files = self
-            .app
-            .require_upstream()?
-            .episodes(self.viewer, id, None)
+            .shelf
+            .episodes(self.app.require_upstream()?, self.viewer, id, None)
             .await?;
-        files.retain(|f| self.shelf.playable_in(f, id) && f.season > Some(0) && f.number > Some(0));
-        files.sort_by_key(|f| (f.season, f.number));
+        files.retain(|f| f.season > Some(0) && f.number > Some(0));
         let mut guide = self.guide(id);
         let (sn, end) = if let Some(item) = current {
             let (Some(s), Some(n)) = (item.season, item.episode) else {
@@ -457,7 +455,15 @@ impl Series<'_> {
                 } else if n > position.1.saturating_add(1) {
                     break;
                 }
-                position = (s, file.end_number().unwrap_or(n));
+                let end = file.end_number().unwrap_or(n);
+                position = (
+                    s,
+                    if s == position.0 {
+                        end.max(position.1)
+                    } else {
+                        end
+                    },
+                );
             }
             position
         };

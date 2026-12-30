@@ -126,6 +126,8 @@ pub struct FeedSet {
     clock: Clock,
 }
 
+pub(crate) type Eligible = Arc<dyn Fn(&Release) -> bool + Send + Sync>;
+
 type Parameters = Vec<(&'static str, String)>;
 
 impl FeedSet {
@@ -160,6 +162,14 @@ impl FeedSet {
     }
 
     pub async fn search_movie(&self, query: &MovieQuery) -> SearchOutcome {
+        self.search_movie_for(query, Arc::new(|_| true)).await
+    }
+
+    pub(crate) async fn search_movie_for(
+        &self,
+        query: &MovieQuery,
+        eligible: Eligible,
+    ) -> SearchOutcome {
         let mut params = Vec::new();
         push_ids(&mut params, &query.ids);
         self.search(
@@ -167,11 +177,16 @@ impl FeedSet {
             params,
             with_year(&query.title, query.year),
             false,
+            eligible,
         )
         .await
     }
 
     pub async fn search_tv(&self, query: &TvQuery) -> SearchOutcome {
+        self.search_tv_for(query, Arc::new(|_| true)).await
+    }
+
+    pub(crate) async fn search_tv_for(&self, query: &TvQuery, eligible: Eligible) -> SearchOutcome {
         let mut params = Vec::new();
         push_ids(&mut params, &query.ids);
         if let Some(season) = query.season {
@@ -180,19 +195,26 @@ impl FeedSet {
         if let Some(episode) = query.episode {
             params.push(("ep", episode.to_string()));
         }
-        self.search(Some(MediaType::Tv), params, query.title.clone(), false)
-            .await
+        self.search(
+            Some(MediaType::Tv),
+            params,
+            query.title.clone(),
+            false,
+            eligible,
+        )
+        .await
     }
 
     pub async fn search_raw(&self, media: Option<MediaType>, words: &str) -> SearchOutcome {
-        self.search(media, vec![], words.into(), true).await
+        self.search(media, vec![], words.into(), true, Arc::new(|_| true))
+            .await
     }
 
     /// Check each enabled endpoint without running a search or exposing its URL.
-    pub async fn probe(&self) -> Vec<bool> {
+    pub async fn probe(&self) -> Vec<Result<()>> {
         let mut results = vec![];
         for feed in &self.feeds {
-            results.push(feed.capabilities(&self.http).await.is_ok());
+            results.push(feed.capabilities(&self.http).await.map(drop));
         }
         results
     }
@@ -203,12 +225,14 @@ impl FeedSet {
         wanted: Parameters,
         words: String,
         raw: bool,
+        eligible: Eligible,
     ) -> SearchOutcome {
         let mut running = JoinSet::new();
         for (index, feed) in self.feeds.iter().enumerate() {
             let (feed, http, clock) = (feed.clone(), self.http.clone(), self.clock.clone());
             let wanted = wanted.clone();
             let words = words.clone();
+            let eligible = eligible.clone();
             running.spawn(async move {
                 let mut guard = feed.gate.lock().await;
                 let answer = if feed.is_resting(clock()) {
@@ -229,8 +253,14 @@ impl FeedSet {
                     };
                     let mut result = SearchOutcome::default();
                     for query in queries {
-                        result = feed.ask(&http, &clock, media, &query).await;
-                        if result.degraded() || !result.releases.is_empty() {
+                        let answer = feed.ask(&http, &clock, media, &query).await;
+                        let stop =
+                            !answer.failures.is_empty() || answer.releases.iter().any(&*eligible);
+                        // Keep diagnostics from both queries, counting this feed once.
+                        let answered = result.answered.max(answer.answered);
+                        result.merge(answer);
+                        result.answered = answered;
+                        if stop {
                             break;
                         }
                     }

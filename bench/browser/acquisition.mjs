@@ -16,21 +16,33 @@ export async function nativeAcquisition({ page, context, engine, check, shot }) 
   const movie = { id: 8002, title: 'River', release_date: '2020-01-01', media_type: 'movie' }
   const row = (id, Name) => ({ ...ITEMS[0], Name, Id: String(id).padStart(32, '0'), ProviderIds: { Tmdb: String(id) }, ImageTags: {}, BackdropImageTags: [] })
   const show = { ...row(1429, 'Attack on Titan'), Type: 'Series' }
-  media.addItems(show, { ...row(90001, 'Test episode'), Type: 'Episode', SeriesId: show.Id, ParentIndexNumber: 1, IndexNumber: 1 },
+  const second = { ...show, Id: row(90002).Id }
+  media.addItems(show, second,
+    { ...row(90001, 'First episode'), Type: 'Episode', SeriesId: show.Id, ParentIndexNumber: 1, IndexNumber: 1 },
+    { ...row(90003, 'Second episode'), Type: 'Episode', SeriesId: second.Id, ParentIndexNumber: 2, IndexNumber: 1 },
+    { ...row(90004, 'Season 1'), Type: 'Season', SeriesId: show.Id, IndexNumber: 1 },
+    { ...row(90005, 'Season 2'), Type: 'Season', SeriesId: second.Id, IndexNumber: 2 },
     row(557, 'Spider-Man'), row(11, "Ocean's Eleven"))
   const state = { available: false, percent: 25, complete: false, submissions: 0 }
   const service = http.createServer((req, res) => {
     const { pathname, searchParams: q } = new URL(req.url, 'http://fixture')
     const json = (value) => res.end(JSON.stringify(value))
     const unavailable = () => { res.statusCode = 503; res.end('private-fixture-value') }
+    if (pathname === '/trending/all/week' && state.unreadable) {
+      res.setHeader('Content-Type', 'text/html')
+      return res.end('<html>Unavailable</html>')
+    }
     if (pathname === '/search/multi') {
       if (state.outage) return unavailable()
       return json({ results: q.get('query') === movie.title ? [movie] : [] })
     }
     if (pathname === '/movie/8002') return json(movie)
+    if (pathname === '/movie/8005') return json({ ...movie, id: 8005, title: 'Downstream' })
     if (pathname === '/movie/8004') return json({ ...movie, id: 8004 })
     if (pathname === '/movie/8003') return unavailable()
-    if (pathname === '/tv/1429') return json({ id: 1429, name: 'Attack on Titan', alternative_titles: { results: [{ title: 'Shingeki no Kyojin' }] } })
+    if (pathname === '/tv/1429') return json({ id: 1429, name: 'Attack on Titan',
+      seasons: [1, 2].map(n => ({ season_number: n, name: 'Season ' + n, episode_count: 1, air_date: '2020-01-01' })),
+      alternative_titles: { results: [{ title: 'Shingeki no Kyojin' }] } })
     if (pathname === '/torrent') {
       if (q.get('t') === 'caps') return res.end('<caps><searching><movie-search available="yes" supportedParams="q,tmdbid"/></searching></caps>')
       const item = q.get('tmdbid') === '8004' ? `<item><title>River.2020.1080p.WEB-DL.x264</title><guid>backup</guid>
@@ -41,23 +53,30 @@ export async function nativeAcquisition({ page, context, engine, check, shot }) 
     if (pathname === '/feed') {
       if (q.get('t') === 'caps') return res.end('<caps><searching><movie-search available="yes" supportedParams="q,tmdbid"/></searching></caps>')
       if (state.feedDown) return unavailable()
-      const item = state.available ? `<item><title>River.2020.1080p.WEB-DL.x264</title><guid>film</guid><enclosure url="${origin}/film" length="1073741824"/></item>` : ''
+      const guid = state.cancelled && q.get('q') === 'River 2020' ? 'replacement' : 'film'
+      if (guid === 'replacement') state.researched = true
+      const item = state.available ? `<item><title>River.2020.1080p.WEB-DL.x264</title><guid>${guid}</guid><enclosure url="${origin}/${guid}" length="1073741824"/></item>` : ''
       return res.end(`<rss><channel>${item}</channel></rss>`)
     }
     if (pathname === '/api') {
-      if (q.get('name') === 'delete') { state.name = undefined; return json({ status: true }) }
+      if (q.get('name') === 'delete') {
+        if (q.get('mode') === 'queue' && q.get('value') === 'film') state.cancelled = true
+        state.name = undefined
+        return json({ status: true })
+      }
       if (q.get('mode') === 'addurl') {
         state.submissions++
         state.name = q.get('nzbname')
-        return json({ status: true, nzo_ids: ['film'] })
+        state.job = state.cancelled ? 'replacement' : 'film'
+        return json({ status: true, nzo_ids: [state.job] })
       }
       if (q.get('mode') === 'queue' || q.get('mode') === 'history') {
         if (state.sabDown) return unavailable()
         const mode = q.get('mode')
         const slots = []
         if (state.name && state.complete === (mode === 'history')) {
-          slots.push(state.complete ? { nzo_id: 'film', name: state.name, storage, status: 'Completed' }
-            : { nzo_id: 'film', filename: state.name, status: 'Downloading', percentage: String(state.percent) })
+          slots.push(state.complete ? { nzo_id: state.job, name: state.name, storage, status: 'Completed' }
+            : { nzo_id: state.job, filename: state.name, status: 'Downloading', percentage: String(state.percent) })
         }
         return json({ [mode]: { noofslots: slots.length, slots } })
       }
@@ -109,6 +128,17 @@ export async function nativeAcquisition({ page, context, engine, check, shot }) 
       await library.fill(query)
       check('Library finds ' + query, await page.locator('.grid .name').allTextContents().then(names => names.length === 1 && names[0] === title))
     }
+    await library.fill('Attack on Titan')
+    const card = page.locator('.title-card').filter({ hasText: 'Attack on Titan' })
+    check('one Library card for two visible folders', await card.count() === 1)
+    await shot('library-grouped')
+    await card.tap()
+    await page.getByRole('button', { name: 'Season 1', exact: true }).tap()
+    await page.getByRole('button', { name: 'Watch episode 1, First episode' }).waitFor()
+    await page.getByRole('button', { name: 'Season 2', exact: true }).tap()
+    await page.getByRole('button', { name: 'Watch episode 1, Second episode' }).waitFor()
+    await shot('library-second-folder')
+    await page.goto(server.origin + '/app/library')
     await library.fill('x'.repeat(100))
     await shot('library-long-search')
     check('a long query stays inside the grid', await page.locator('.grid > button.nothing').evaluate(el =>
@@ -130,17 +160,43 @@ export async function nativeAcquisition({ page, context, engine, check, shot }) 
     await page.reload()
     await page.getByText('Downloading', { exact: true }).waitFor()
     check('the worker submitted one transfer', state.submissions === 1)
-    db.exec("UPDATE acquire_transfers SET last_progress_at=1 WHERE remote_id='film'")
+    await page.goto(server.origin + '/app/title/movie/8005')
+    await button('Add to Strimi').tap()
+    await page.getByText('Waiting in queue', { exact: true }).waitFor()
+    db.exec("UPDATE acquire_titles SET created_at=1 WHERE tmdb_id=8005")
+    const requests = new DatabaseSync(path.join(dir, 'data/strimi.db'), { timeout: 5000 })
+    try {
+      requests.exec("UPDATE external_requesters SET added_at=1 WHERE tmdb_id=8005")
+    } finally {
+      requests.close()
+    }
     await tick()
     await page.reload()
+    await page.getByText('Waiting in queue', { exact: true }).waitFor()
+    check('a queued film has no false miss or retry', !await page.getByText('Not found yet').count() && !await button('Check again').count())
+    await shot('acquisition-queued')
+    await button('Cancel request').tap()
+    await button('Add to Strimi').waitFor()
+    await page.waitForLoadState('networkidle')
+    db.exec("UPDATE acquire_transfers SET last_progress_at=1 WHERE remote_id='film'")
+    await tick()
+    await page.goto(server.origin + '/app/title/movie/8002')
     await page.getByText('Taking longer than usual').waitFor()
     await shot('acquisition-stuck')
-    state.percent = 60
+    // One transfer resumes. The other stays frozen until it is replaced.
+    const frozen = engine === 'chromium'
+    if (!frozen) state.percent = 60
     await button('Check again').tap()
     await page.getByText('Looking for it again').waitFor()
+    await tick()
     await page.reload()
     await page.getByText('Downloading', { exact: true }).waitFor()
-    check('Check again polled the original transfer', (await status()).transfers[0].percent === 60 && state.submissions === 1)
+    if (frozen) {
+      check('Check again replaced the frozen transfer using the text fallback',
+        state.cancelled && state.researched && state.job === 'replacement' && state.submissions === 2)
+    } else {
+      check('Check again polled the original transfer', (await status()).transfers[0].percent === 60 && state.submissions === 1)
+    }
     await fs.copyFile(path.join(ROOT, 'crates/strimi-acquire/tests/data/video.mkv'), storage)
     state.complete = true
     for (let i = 0; i < 10 && (await status()).transfers[0]?.status !== 'verifying'; i++) await tick()
@@ -155,12 +211,30 @@ export async function nativeAcquisition({ page, context, engine, check, shot }) 
     await button('Watch').tap()
     await page.waitForFunction(() => document.querySelector('video')?.currentTime > 0.5)
     check('the imported film plays', media.playsOf('jf-native').length > 0)
-    state.outage = true
+    state.unreadable = true
     await page.goto(server.origin + '/app/browse')
+    await page.getByText(/could not load/).waitFor()
+    check('unreadable catalog never looks empty', !await page.getByText('Nothing fits that.').count())
+    await shot('browse-unreadable')
+    const warning = page.getByText('Catalog search is temporarily unavailable. Try again in a moment.')
+    await browse.fill('Unlisted title')
+    await page.getByText(/Nothing is called/).waitFor()
+    check('a healthy miss has no warning', !await warning.count())
+    await browse.fill('Attack on Titan')
+    await card.waitFor()
+    check('a healthy local match has no warning', !await warning.count())
+    state.outage = true
     await browse.fill('Unlisted title')
     await page.getByText('Catalog search is temporarily unavailable. Try again in a moment.').waitFor()
     check('an outage is distinct from no matches', !await page.getByText(/Nothing is called/).count())
     await shot('browse-outage')
+    await browse.fill('Attack on Titan')
+    await card.waitFor()
+    await warning.waitFor()
+    check('partial outage keeps one matching local card and a warning', await card.count() === 1 && await warning.isVisible())
+    await shot('browse-partial-outage')
+    await card.tap()
+    await page.getByRole('button', { name: 'Season 2', exact: true }).waitFor()
     if (engine === 'chromium') await faults({ state, db, media, server, check, tick, status })
   } finally {
     db?.close()

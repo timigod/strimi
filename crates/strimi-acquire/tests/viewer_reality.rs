@@ -60,6 +60,11 @@ struct State {
     indexed: AtomicBool,
     complete: AtomicBool,
     history_size: AtomicUsize,
+    caps: AtomicUsize,
+    id_queries: AtomicUsize,
+    text_queries: AtomicUsize,
+    id_result: AtomicUsize,
+    cancelled: AtomicUsize,
     history_pages: AtomicUsize,
     percent: AtomicUsize,
     scans: AtomicUsize,
@@ -141,11 +146,30 @@ impl Rig {
                     return json!({"success":true,"data":null}).to_string();
                 }
                 if uri.path() == "/feed" {
+                    let mode = state.id_result.load(SeqCst);
+                    if mode != 0 {
+                        if q["t"] == "caps" {
+                            state.caps.fetch_add(1,SeqCst);
+                            return r#"<caps><searching><movie-search available="yes" supportedParams="q,tmdbid"/></searching></caps>"#.into();
+                        }
+                        let (guid,quality) = if q.contains_key("tmdbid") {
+                            state.id_queries.fetch_add(1,SeqCst);
+                            ("original", if mode == 1 {"CAM"} else {"1080p.WEB-DL.x264"})
+                        } else {
+                            assert_eq!(q["q"],"River 2020");
+                            state.text_queries.fetch_add(1,SeqCst);
+                            ("replacement","1080p.WEB-DL.x264")
+                        };
+                        return format!("<rss><channel><item><title>River.2020.{quality}</title><guid>{guid}</guid><enclosure url='{url}/{guid}' length='1073741824'/></item></channel></rss>");
+                    }
                     let ep = q.get("ep");
                     let title = ep.map_or_else(|| "River.2020".to_owned(), |e| format!("River.S01E{e:0>2}"));
                     return format!("<rss><channel><item><title>{title}.1080p.WEB-DL.x264</title><guid>{title}</guid><enclosure url='{url}/nzb' length='1073741824'/></item></channel></rss>");
                 }
                 if q.get("name").is_some_and(|s| s == "delete") {
+                    if q["mode"] == "queue" && q["del_files"] == "1" {
+                        state.cancelled.fetch_add(1,SeqCst);
+                    }
                     state.queued.lock().unwrap().remove(&q["value"]);
                     if q["mode"] == "history" && q["value"] == "pack" && q["del_files"] == "1" {
                         if state.refuse_cleanup.load(SeqCst) {
@@ -946,4 +970,84 @@ async fn stalled_cloud_pack_resumes_from_verified_receipts_after_restart() {
         2
     );
     assert!(!folder.exists());
+}
+
+#[tokio::test]
+async fn unusable_id_hit_falls_back_and_usable_hit_skips_text() {
+    for (mode, expected) in [(1, 1), (2, 0)] {
+        let r = Rig::new().await;
+        r.state.id_result.store(mode, SeqCst);
+        let mut engine = r.open();
+        engine.request_movie(10, "friend").await.unwrap();
+        let report = engine.tick().await.unwrap();
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.submitted, 1);
+        assert_eq!(engine.tick().await.unwrap().submitted, 0);
+        assert_eq!(r.state.id_queries.load(SeqCst), 1);
+        assert_eq!(r.state.text_queries.load(SeqCst), expected);
+        assert_eq!(r.state.caps.load(SeqCst), 1);
+        assert_eq!(r.state.queued.lock().unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn stalled_retry_replaces_frozen_job_and_falls_back_from_blocked_id_hit() {
+    let r = Rig::new().await;
+    r.state.id_result.store(2, SeqCst);
+    let mut engine = r.open();
+    engine.request_movie(10, "friend").await.unwrap();
+    assert_eq!(engine.tick().await.unwrap().submitted, 1);
+    let old = scalar::<String>(&engine, "SELECT release_guid FROM acquire_transfers");
+    r.now.store(NOW + 901, SeqCst);
+    engine.tick().await.unwrap();
+    assert_eq!(
+        scalar::<String>(&engine, "SELECT status FROM acquire_transfers"),
+        "stalled"
+    );
+    engine.retry(MediaType::Movie, 10).unwrap();
+    let report = engine.tick().await.unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(report.submitted, 1);
+    assert_eq!(r.state.cancelled.load(SeqCst), 1);
+    assert_eq!(r.state.queued.lock().unwrap().len(), 1);
+    assert_eq!(
+        scalar::<String>(
+            &engine,
+            "SELECT release_guid FROM acquire_blocklist WHERE reason='stalled'"
+        ),
+        old
+    );
+    assert_ne!(
+        scalar::<String>(
+            &engine,
+            "SELECT release_guid FROM acquire_transfers WHERE status='queued'"
+        ),
+        old
+    );
+    assert_eq!(engine.tick().await.unwrap().submitted, 0);
+    assert_eq!(r.state.caps.load(SeqCst), 1);
+    assert_eq!(r.state.id_queries.load(SeqCst), 2);
+    assert_eq!(r.state.text_queries.load(SeqCst), 1);
+}
+
+#[tokio::test]
+async fn stalled_retry_imports_completed_history_before_cancelling() {
+    let r = Rig::new().await;
+    let mut engine = r.pack().await;
+    r.now.store(NOW + 901, SeqCst);
+    engine.tick().await.unwrap();
+    assert_eq!(status(&engine), "stalled");
+    for n in 1..=3 {
+        fs::write(r.job().join(format!("River.S01E{n:02}.mkv")), VIDEO).unwrap();
+    }
+    r.state.complete.store(true, SeqCst);
+    r.state.indexed.store(true, SeqCst);
+    engine.retry(MediaType::Tv, 10).unwrap();
+    assert_eq!(r.import_outcome(&mut engine).await.imported, 1);
+    assert_eq!(status(&engine), "completed");
+    assert_eq!(r.state.cancelled.load(SeqCst), 0);
+    assert_eq!(
+        scalar::<i64>(&engine, "SELECT count(*) FROM acquire_blocklist"),
+        0
+    );
 }
