@@ -801,7 +801,11 @@ async fn v19_poisoned_bundle_with_exe_lnk_ps1_or_rar_quarantined_and_cleaned() {
             0
         );
         // Both the replacement and its lookahead now have distinct queue IDs.
-        assert!(report.errors.is_empty(), "{ext}: {report:?}");
+        assert_eq!(report.errors.len(), 1, "{ext}: {report:?}");
+        assert_eq!(
+            report.errors[0].to_string(),
+            "import refused: suspect companion file"
+        );
         assert_eq!(report.submitted, 2);
         assert_eq!(
             scalar::<i64>(
@@ -895,6 +899,7 @@ async fn rejected_sab_cleanup_retries_after_restart_without_following_links() {
     r.state.refuse_cleanup.store(true, SeqCst);
     let report = engine.tick().await.unwrap();
     assert_eq!(report.failed, 1);
+    assert_eq!(report.errors[0].to_string(), "import refused: unsafe path");
     assert_eq!(
         scalar::<i64>(
             &engine,

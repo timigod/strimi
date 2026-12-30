@@ -818,6 +818,29 @@ pub async fn cli(config: Config, execute: Option<bool>) -> Result<Value> {
 }
 
 #[test]
+fn import_rejections_reach_private_tick_status() {
+    let mut tick = TickReport::default();
+    for (service, detail) in [
+        ("import", "invalid video container"),
+        ("import", "unsafe path"),
+        ("held import", "unverified files"),
+    ] {
+        tick.errors.push(strimi_acquire::Error::Refused {
+            service,
+            detail: detail.into(),
+        });
+    }
+    assert_eq!(
+        report(&tick)["lastErrors"],
+        json!([
+            "import refused: invalid video container",
+            "import refused: unsafe path",
+            "held import refused: unverified files",
+        ])
+    );
+}
+
+#[test]
 fn tick_errors_are_bounded_and_survive_idle_ticks_only_while_stalled() {
     use strimi_acquire::Error as AcquireError;
     let mut tick = TickReport::default();

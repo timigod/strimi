@@ -787,12 +787,7 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
                                 j.status = "completed".into();
                             }
                             Err(e @ (Error::NotImportable(_) | Error::UnsafePath(_))) => {
-                                let reason = match &e {
-                                    Error::NotImportable(reason) => reason.as_str(),
-                                    _ => "unsafe path",
-                                };
-                                self.finish(&j, "failed", Some(reason), now)?;
-                                report.failed += 1;
+                                self.reject_import(&j, e, now, report)?;
                                 j.status = "failed".into();
                             }
                             Err(e) => {

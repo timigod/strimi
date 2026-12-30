@@ -399,6 +399,19 @@ pub(crate) fn check_companion(path: &Path) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn correlation_suffix(name: &str) -> Option<&str> {
+    let (key, suffix) = name.strip_prefix("strimi-")?.split_at_checked(32)?;
+    key.bytes().all(|c| c.is_ascii_hexdigit()).then_some(suffix)
+}
+
+// A downloader can restore the job label in place of an obfuscated filename.
+// Strip only the delimited job key. The release still has to match in full.
+pub(crate) fn candidate_name(name: &str) -> &str {
+    correlation_suffix(name)
+        .and_then(|s| s.strip_prefix(|c: char| c.is_whitespace() || c.is_ascii_punctuation()))
+        .unwrap_or(name)
+}
+
 fn scan(path: &Path, files: &mut Vec<(PathBuf, u64)>, sample: bool) -> Result<()> {
     let meta = fs::symlink_metadata(path)?;
     if meta.is_symlink() {
@@ -408,7 +421,7 @@ fn scan(path: &Path, files: &mut Vec<(PathBuf, u64)>, sample: bool) -> Result<()
         .file_name()
         .and_then(|s| s.to_str())
         .ok_or_else(invalid)?;
-    let sample = sample || parser::is_sample(name);
+    let sample = sample || parser::is_sample(candidate_name(name));
     if meta.is_dir() {
         for child in fs::read_dir(path)? {
             scan(&child?.path(), files, sample)?
@@ -503,7 +516,7 @@ pub(crate) fn prepare(
             .file_name()
             .and_then(|s| s.to_str())
             .ok_or_else(invalid)?;
-        let parsed = parser::parse(name);
+        let parsed = parser::parse(candidate_name(name));
         let mut check = target.clone();
         if let Wanted::Season { season, episodes } = &target.wanted {
             if matches!(
@@ -640,6 +653,31 @@ pub(crate) fn prepare(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_delimited_job_key_is_removed_before_matching() {
+        let key = "strimi-428d0481ec2e8c2ea52982e8c1c27f5a";
+        for release in [
+            "Iron.Man.3.2013.UHD.BluRay.2160p.DD.5.1.HDR.x265-BHDStudio.mp4",
+            "Attack.On.Titan.S01E23.1080p.x265-SiQ.mkv",
+            "Other.Movie.2013.mp4",
+        ] {
+            for separator in [" ", ".", "_", "-"] {
+                let name = format!("{key}{separator}{release}");
+                assert_eq!(parser::parse(candidate_name(&name)), parser::parse(release));
+            }
+        }
+        for name in [
+            format!("{key}0 Movie.mp4"),
+            format!("{key}Movie.mp4"),
+            format!("{} Movie.mp4", &key[..38]),
+            format!("{}g Movie.mp4", &key[..38]),
+            format!("other {key} Movie.mp4"),
+            format!("{}é Movie.mp4", &key[..38]),
+        ] {
+            assert_eq!(candidate_name(&name), name);
+        }
+    }
 
     #[test]
     fn a_late_collision_rolls_back_only_new_writes() {

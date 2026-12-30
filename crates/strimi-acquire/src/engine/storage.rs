@@ -127,10 +127,7 @@ impl Drop for Worker {
     }
 }
 pub(super) fn cloud_path(cfg: &AcquireConfig, j: &Job) -> Result<PathBuf> {
-    if !j.correlation.starts_with("strimi-")
-        || j.correlation.len() != 39
-        || !j.correlation[7..].bytes().all(|c| c.is_ascii_hexdigit())
-    {
+    if importer::correlation_suffix(&j.correlation) != Some("") {
         return Err(Error::UnsafePath("invalid staging key".into()));
     }
     Ok(cfg
@@ -172,7 +169,7 @@ fn file_map(files: &[CloudFile], budget: u64, root: &Path) -> Result<Vec<(u64, u
         if !importer::is_video(path)
             || path
                 .iter()
-                .any(|p| crate::parser::is_sample(&p.to_string_lossy()))
+                .any(|p| crate::parser::is_sample(importer::candidate_name(&p.to_string_lossy())))
         {
             continue;
         }

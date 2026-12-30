@@ -569,6 +569,41 @@ async fn movie_request_and_invalid_season_are_independent() {
 }
 
 #[tokio::test]
+async fn restored_job_names_still_require_the_requested_movie_or_episode() {
+    let d = tempdir().unwrap();
+    let cfg = Mock::new(d.path()).await.config(d.path());
+    let root = d.path().join("done");
+    let job = root.join("job");
+    let run = |t: &Target| import_completed(&cfg.roots, &root, &job, t, &Sidecars::default());
+    let mut film = target();
+    film.title = "Iron Man 3".into();
+    film.year = Some(2013);
+    film.wanted = Wanted::Movie;
+    let wrong = job.join("strimi-428d0481ec2e8c2ea52982e8c1c27f5a Other.Movie.2013.mp4");
+    fs::write(&wrong, include_bytes!("data/video.mp4")).unwrap();
+    assert!(
+        matches!(run(&film), Err(strimi_acquire::Error::NotImportable(reason))
+        if reason == "unidentified or ambiguous video")
+    );
+    assert!(!cfg.roots.movies_dir.exists());
+    let movie = job.join("strimi-428d0481ec2e8c2ea52982e8c1c27f5a Iron.Man.3.2013.UHD.BluRay.2160p.DD.5.1.HDR.x265-BHDStudio.mp4");
+    fs::rename(wrong, &movie).unwrap();
+    let imported = run(&film).unwrap();
+    assert_eq!(
+        imported.files[0].path.file_name().unwrap(),
+        "Iron Man 3 (2013) [tmdbid-10].mp4"
+    );
+    assert!(imported.files[0].path.is_file());
+    fs::remove_file(movie).unwrap();
+
+    let episode =
+        job.join("strimi-428d0481ec2e8c2ea52982e8c1c27f5a River.S01E01.1080p.WEB-DL.x264.mkv");
+    fs::write(episode, VIDEO).unwrap();
+    assert!(run(&film).is_err());
+    assert_eq!(run(&target()).unwrap().files[0].episodes, [(1, 1)]);
+}
+
+#[tokio::test]
 async fn movie_xml_escaping_sample_and_ambiguity() {
     let d = tempdir().unwrap();
     let m = Mock::new(d.path()).await;
@@ -1256,7 +1291,11 @@ async fn scan_then_owned_source_retirement_then_language_retry_without_video() {
         .execute("INSERT INTO acquire_files VALUES('tv',10,1,1,'one',1)", [])
         .unwrap();
     engine.tick().await.unwrap();
-    let source = d.path().join("done/job/River.S01E02.mkv");
+    let label: String = scalar(
+        engine.connection(),
+        "SELECT correlation || ' ' || release_title FROM acquire_transfers WHERE remote_id='two'",
+    );
+    let source = d.path().join("done/job").join(format!("{label}.mkv"));
     fs::write(&source, VIDEO).unwrap();
     m.completed.store(true, Ordering::SeqCst);
     m.indexed.store(false, Ordering::SeqCst);
@@ -1907,6 +1946,30 @@ async fn incomplete_pivots_to_cached_transfer_and_holds_until_indexed_in_order()
             "SELECT episode_number FROM acquire_transfers WHERE status='holding'"
         ),
         12
+    );
+}
+
+#[tokio::test]
+async fn a_changed_held_file_reports_the_refused_step_without_a_filename() {
+    let d = tempdir().unwrap();
+    let root = d.path();
+    let m = Mock::new(root).await;
+    let clock = Arc::new(AtomicI64::new(1000));
+    let mut engine = out_of_order(root, &m, &clock).await;
+    let part = fs::read_dir(root.join("stage"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path()
+        .join("part");
+    fs::remove_file(&part).unwrap();
+    clock.store(1900, Ordering::SeqCst);
+    let r = engine.tick().await.unwrap();
+    assert_eq!((r.failed, r.imported), (1, 1), "{r:?}");
+    assert_eq!(
+        r.errors[0].to_string(),
+        "held import refused: unverified files"
     );
 }
 

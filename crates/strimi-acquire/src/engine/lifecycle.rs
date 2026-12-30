@@ -41,6 +41,30 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
         tx.commit()?;
         Ok(())
     }
+    pub(super) fn reject_import(
+        &mut self,
+        j: &Job,
+        error: Error,
+        now: i64,
+        report: &mut TickReport,
+    ) -> Result<()> {
+        // Import checks supply fixed reasons. Unsafe paths can contain private filenames.
+        let reason = match error {
+            Error::NotImportable(_) if j.status == "holding" => "unverified files".into(),
+            Error::NotImportable(reason) => reason,
+            Error::UnsafePath(_) => "unsafe path".into(),
+            other => return Err(other),
+        };
+        self.finish(j, "failed", Some(&reason), now)?;
+        report.failed += 1;
+        let step = if j.status == "holding" {
+            "held import"
+        } else {
+            "import"
+        };
+        report.errors.push(Error::refused(step, reason));
+        Ok(())
+    }
     pub(super) fn cleaned(&mut self, j: &Job) -> Result<()> {
         self.workers.remove(&j.id);
         storage::remove_stage(&self.cfg, j)?;
@@ -249,9 +273,8 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
                     Ok(false) => (),
                     Err(e) => report.errors.push(e),
                 },
-                Err(Error::NotImportable(_) | Error::UnsafePath(_)) => {
-                    self.finish(&j, "failed", Some("unverified files"), now)?;
-                    report.failed += 1;
+                Err(e @ (Error::NotImportable(_) | Error::UnsafePath(_))) => {
+                    self.reject_import(&j, e, now, report)?;
                 }
                 Err(e) => report.errors.push(e),
             }

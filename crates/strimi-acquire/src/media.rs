@@ -4,6 +4,7 @@ use crate::{Error, Result};
 use std::{
     fs::File,
     io::{Read, Seek, SeekFrom},
+    os::unix::fs::FileExt,
     path::Path,
 };
 const LIMIT: u64 = 2 * 1024 * 1024;
@@ -49,17 +50,18 @@ pub fn contains_video(path: &Path) -> Result<bool> {
 fn probe(path: &Path, expected: Option<f64>, english_target: bool, silent: bool) -> Result<()> {
     let mut file = File::open(path)?;
     let size = file.metadata()?.len();
-    let mut head = Vec::new();
-    (&mut file).take(LIMIT).read_to_end(&mut head)?;
     let mut info = Probe::default();
-    let valid = match path
+    let ext = path
         .extension()
         .and_then(|s| s.to_str())
         .unwrap_or_default()
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "mkv" => matroska(&mut file, &head, size, &mut info).is_some(),
+        .to_ascii_lowercase();
+    let mut head = Vec::new();
+    if matches!(ext.as_str(), "ts" | "avi") {
+        (&mut file).take(LIMIT).read_to_end(&mut head)?;
+    }
+    let valid = match ext.as_str() {
+        "mkv" => matroska(&file, size, &mut info).is_some(),
         "mp4" | "m4v" | "mov" => bmff(&mut file, size, &mut info)?,
         "ts" => transport(&mut file, &head, size, &mut info)?,
         "avi" => avi(&head, size, &mut info),
@@ -95,90 +97,112 @@ fn vint(bytes: &[u8]) -> Option<(usize, u64)> {
     (bytes.len() >= len).then_some((len, n))
 }
 
-fn element<'a>(bytes: &'a [u8], id: &[u8], remaining: u64) -> Option<(&'a [u8], usize)> {
-    let after = bytes.strip_prefix(id)?;
-    let (width, n) = vint(after)?;
-    let start = id.len() + width;
-    let max = remaining.checked_sub(start as u64)?;
-    let n = if n == (1u64 << (7 * width)) - 1 {
-        max
-    } else {
-        n
-    };
-    if n > max {
-        return None;
-    }
-    let end = start.checked_add(usize::try_from(n).ok()?)?;
-    Some((&bytes[start..end.min(bytes.len())], end))
+const EBML: u32 = 0x1a45dfa3;
+const SEGMENT: u32 = 0x18538067;
+const INFO: u32 = 0x1549a966;
+const TRACKS: u32 = 0x1654ae6b;
+const CLUSTER: u32 = 0x1f43b675;
+
+struct Element {
+    id: u32,
+    start: u64,
+    end: u64,
 }
-fn child<'a>(mut data: &'a [u8], id: &[u8], mut left: u64) -> Option<&'a [u8]> {
-    for _ in 0..4096 {
-        let width = data.first()?.leading_zeros() as usize + 1;
-        let tag = data.get(..width)?;
-        let (body, end) = element(data, tag, left)?;
-        if tag == id {
-            return Some(body);
+
+impl Element {
+    // Only the ID and size need to be buffered. All offsets are relative
+    // to the same file or slice as pos, and bounded by the parent.
+    fn parse(bytes: &[u8], pos: u64, limit: u64) -> Option<Self> {
+        let width = bytes.first()?.leading_zeros() as usize + 1;
+        if width > 4 {
+            return None;
         }
-        data = data.get(end..)?;
-        left = left.checked_sub(end as u64)?;
+        let id = unsigned(bytes.get(..width)?)? as u32;
+        if id == (1 << (7 * width + 1)) - 1 {
+            return None;
+        }
+        let (n, size) = vint(bytes.get(width..)?)?;
+        let start = pos.checked_add((width + n) as u64)?;
+        let end = if size == (1u64 << (7 * n)) - 1 {
+            if !matches!(id, SEGMENT | CLUSTER) {
+                return None;
+            }
+            limit
+        } else {
+            start.checked_add(size)?
+        };
+        (start <= end && end <= limit && end > pos).then_some(Self { id, start, end })
     }
-    None
+
+    fn metadata(&self, file: &File) -> Option<Vec<u8>> {
+        let len = self.end - self.start;
+        if len > LIMIT {
+            return None;
+        }
+        let mut data = vec![0; len as usize];
+        file.read_exact_at(&mut data, self.start).ok()?;
+        Some(data)
+    }
 }
+
+fn fields(data: &[u8]) -> Option<Vec<(u32, &[u8])>> {
+    let mut fields = Vec::new();
+    let mut pos = 0;
+    while pos < data.len() {
+        if fields.len() == 4096 {
+            return None;
+        }
+        let e = Element::parse(&data[pos..], pos as u64, data.len() as u64)?;
+        pos = e.end as usize;
+        fields.push((e.id, &data[e.start as usize..pos]));
+    }
+    Some(fields)
+}
+
+fn field<'a>(fields: &[(u32, &'a [u8])], id: u32) -> Option<&'a [u8]> {
+    fields.iter().find(|f| f.0 == id).map(|f| f.1)
+}
+
 fn unsigned(data: &[u8]) -> Option<u64> {
     (1..=8)
         .contains(&data.len())
         .then(|| data.iter().fold(0, |n, b| n << 8 | u64::from(*b)))
 }
 
-fn tracks(mut data: &[u8], info: &mut Probe) -> Option<()> {
-    for _ in 0..4096 {
-        if data.is_empty() {
-            return Some(());
-        }
-        let width = data[0].leading_zeros() as usize + 1;
-        let tag = data.get(..width)?;
-        let (entry, end) = element(data, tag, data.len() as u64)?;
-        data = data.get(end..)?;
-        if tag != [0xae] {
+fn tracks(data: &[u8], info: &mut Probe) -> Option<()> {
+    for (id, entry) in fields(data)? {
+        if id != 0xae {
             continue;
         }
-        let field = |id: &[u8]| child(entry, id, entry.len() as u64);
+        let track = fields(entry)?;
         let code = std::str::from_utf8(
-            field(b"\x22\xb5\x9d")
-                .or_else(|| field(b"\x22\xb5\x9c"))
+            field(&track, 0x22b59d)
+                .or_else(|| field(&track, 0x22b59c))
                 .unwrap_or(b"und"),
         )
         .ok()?
         .trim_end_matches('\0');
-        let codec = field(b"\x86")?;
-        match unsigned(field(b"\x83")?)? {
+        let codec = field(&track, 0x86)?;
+        match unsigned(field(&track, 0x83)?)? {
             1 if codec.starts_with(b"V_") => info.video = true,
             2 if codec.starts_with(b"A_") => info.audio(code),
             17 if codec.starts_with(b"S_") => info.accessible |= english(code),
             _ => {}
         }
     }
-    None
+    Some(())
 }
 
-fn matroska(file: &mut File, bytes: &[u8], size: u64, probe: &mut Probe) -> Option<()> {
-    let (header, end) = element(bytes, b"\x1a\x45\xdf\xa3", size)?;
-    if !matches!(
-        child(header, b"\x42\x82", header.len() as u64)?,
-        b"matroska" | b"webm"
-    ) {
-        return None;
-    }
-    let rest = bytes.get(end..)?;
-    let (segment, n) = element(rest, b"\x18\x53\x80\x67", size - end as u64)?;
-    let start = 4 + vint(rest.get(4..)?)?.0;
-    let length = (n - start) as u64;
-    let info = child(segment, b"\x15\x49\xa9\x66", length)?;
-    let scale = match child(info, b"\x2a\xd7\xb1", info.len() as u64) {
+fn timing(data: &[u8], probe: &mut Probe) -> Option<f64> {
+    let info = fields(data)?;
+    let scale = match field(&info, 0x2ad7b1) {
         Some(raw) => unsigned(raw)? as f64 / 1e9,
         None => 0.001,
     };
-    if let Some(value) = child(info, b"\x44\x89", info.len() as u64) {
+    if scale == 0.0 {
+        return None;
+    }
+    if let Some(value) = field(&info, 0x4489) {
         let ticks = match value.len() {
             4 => f32::from_be_bytes(value.try_into().ok()?) as f64,
             8 => f64::from_be_bytes(value.try_into().ok()?),
@@ -190,37 +214,91 @@ fn matroska(file: &mut File, bytes: &[u8], size: u64, probe: &mut Probe) -> Opti
         }
         probe.duration = Some(duration);
     }
-    tracks(child(segment, b"\x16\x54\xae\x6b", length)?, probe)?;
-    let cluster = child(segment, b"\x1f\x43\xb6\x75", length)?;
-    if cluster.len() <= 12 || !cluster.iter().any(|b| matches!(b, 0xa3 | 0xa0)) {
+    Some(scale)
+}
+
+fn cluster_time(prefix: &[u8], length: u64, first: bool) -> Option<u64> {
+    if first && length <= 12 {
         return None;
     }
-    // Skip payload by declared length. This also checks the last cluster of
-    // unknown-size segments and catches cuts exactly between clusters.
-    let mut pos = (end + start) as u64;
-    let limit = pos + length;
-    let mut last = None;
-    for _ in 0..16384 {
-        if pos == limit {
-            let last = last?;
-            return probe
-                .duration
-                .is_none_or(|d| last + 60.0 >= d * 0.8)
-                .then_some(());
+    let mut pos = 0;
+    let mut timestamp = None;
+    let mut block = false;
+    while pos < prefix.len() as u64 {
+        let e = Element::parse(&prefix[pos as usize..], pos, length)?;
+        match e.id {
+            0xe7 => timestamp = Some(unsigned(prefix.get(e.start as usize..e.end as usize)?)?),
+            0xa3 | 0xa0 if e.end - e.start >= 5 => block = true,
+            _ => {}
         }
-        let mut buf = [0; 96];
-        let width = (limit - pos).min(buf.len() as u64) as usize;
-        file.seek(SeekFrom::Start(pos)).ok()?;
-        file.read_exact(&mut buf[..width]).ok()?;
-        let data = &buf[..width];
-        let tag = data.get(..data[0].leading_zeros() as usize + 1)?;
-        let (body, span) = element(data, tag, limit - pos)?;
-        if tag == b"\x1f\x43\xb6\x75" {
-            last = Some(unsigned(child(body, b"\xe7", span as u64)?)? as f64 * scale);
+        if timestamp.is_some() && (!first || block) {
+            return timestamp;
         }
-        pos += span as u64;
+        pos = e.end;
     }
     None
+}
+
+fn matroska(file: &File, size: u64, probe: &mut Probe) -> Option<()> {
+    let read = |pos: u64, limit: u64| {
+        // One small read normally covers both the header and timestamp.
+        let mut buf = [0; 64];
+        let len = (limit - pos).min(buf.len() as u64) as usize;
+        file.read_exact_at(&mut buf[..len], pos).ok()?;
+        Some((Element::parse(&buf[..len], pos, limit)?, buf, len))
+    };
+    let (header, _, _) = read(0, size)?;
+    if header.id != EBML
+        || !matches!(
+            field(&fields(&header.metadata(file)?)?, 0x4282)?,
+            b"matroska" | b"webm"
+        )
+    {
+        return None;
+    }
+    let (segment, _, _) = read(header.end, size)?;
+    if segment.id != SEGMENT {
+        return None;
+    }
+    let mut pos = segment.start;
+    let mut scale = None;
+    let mut have_tracks = false;
+    let mut last = None;
+    for _ in 0..500_000 {
+        if pos == segment.end {
+            break;
+        }
+        let (e, buf, len) = read(pos, segment.end)?;
+        match e.id {
+            INFO if scale.is_none() => scale = Some(timing(&e.metadata(file)?, probe)?),
+            TRACKS if !have_tracks => {
+                tracks(&e.metadata(file)?, probe)?;
+                have_tracks = true;
+            }
+            CLUSTER => {
+                let length = e.end - e.start;
+                let prefix = &buf[(e.start - pos) as usize..len.min((e.end - pos) as usize)];
+                let first = last.is_none();
+                let ticks = cluster_time(prefix, length, first).or_else(|| {
+                    let mut buf = [0; 4096];
+                    let n = length.min(buf.len() as u64) as usize;
+                    if n <= prefix.len() {
+                        return None;
+                    }
+                    file.read_exact_at(&mut buf[..n], e.start).ok()?;
+                    cluster_time(&buf[..n], length, first)
+                })?;
+                last = Some(ticks);
+            }
+            _ => {}
+        }
+        pos = e.end;
+    }
+    // Info may follow the clusters. Compare in seconds only after walking
+    // the full segment, including the tail of unknown-size segments.
+    let last = last? as f64 * scale?;
+    (pos == segment.end && have_tracks && probe.duration.is_none_or(|d| last + 60.0 >= d * 0.8))
+        .then_some(())
 }
 
 fn contains(data: &[u8], pattern: &[u8]) -> bool {
@@ -455,6 +533,178 @@ fn containers_require_video_and_complete_payload() {
         for part in [&data[..4], &data[..data.len() - 1], b"oops"] {
             std::fs::write(&bad, part).unwrap();
             assert!(probe(&bad, None, true, false).is_err(), "{ext}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod matroska_tests {
+    use super::*;
+    use std::fs;
+
+    const VIDEO: &[u8] = include_bytes!("../tests/data/video.mkv");
+
+    fn element(id: &[u8], data: &[u8]) -> Vec<u8> {
+        let size = (1u64 << 56 | data.len() as u64).to_be_bytes();
+        [id, &size, data].concat()
+    }
+
+    // Keep the real fixture's track descriptions and block. Omit its seek
+    // table and checksums because rearranging the segment changes offsets.
+    fn metadata() -> Vec<u8> {
+        let root = fields(VIDEO).unwrap();
+        let segment = fields(field(&root, SEGMENT).unwrap()).unwrap();
+        let info = [
+            element(b"\x2a\xd7\xb1", &2_000_000u32.to_be_bytes()),
+            element(b"\x44\x89", &3_600_000f64.to_be_bytes()),
+        ]
+        .concat();
+        [
+            element(&INFO.to_be_bytes(), &info),
+            element(&TRACKS.to_be_bytes(), field(&segment, TRACKS).unwrap()),
+        ]
+        .concat()
+    }
+
+    fn cluster(ticks: u32, padding: usize) -> Vec<u8> {
+        let root = fields(VIDEO).unwrap();
+        let segment = fields(field(&root, SEGMENT).unwrap()).unwrap();
+        let cluster = fields(field(&segment, CLUSTER).unwrap()).unwrap();
+        let body = [
+            element(b"\xec", &vec![0; padding]),
+            element(b"\xe7", &ticks.to_be_bytes()),
+            element(b"\xa3", field(&cluster, 0xa3).unwrap()),
+        ]
+        .concat();
+        element(&CLUSTER.to_be_bytes(), &body)
+    }
+
+    fn movie(segment: &[u8]) -> Vec<u8> {
+        let root = fields(VIDEO).unwrap();
+        [
+            element(&EBML.to_be_bytes(), field(&root, EBML).unwrap()),
+            element(&SEGMENT.to_be_bytes(), segment),
+        ]
+        .concat()
+    }
+
+    fn check(data: &[u8], runtime: Option<f64>) -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("film.mkv");
+        fs::write(&path, data).unwrap();
+        probe(&path, runtime, true, false)
+    }
+
+    #[test]
+    fn large_void_before_metadata_or_first_cluster() {
+        let padding = element(b"\xec", &vec![0; LIMIT as usize + 1]);
+        let tracks = metadata();
+        let video = cluster(3_599_000, 0);
+        for parts in [[&padding, &tracks, &video], [&tracks, &padding, &video]] {
+            check(&movie(&parts.map(Vec::as_slice).concat()), Some(7200.0)).unwrap();
+        }
+    }
+
+    #[test]
+    fn sparse_attachment_beyond_four_gibibytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large.mkv");
+        let file = File::create(&path).unwrap();
+        let padding = 24_700_000_000u64;
+        let tail = [metadata(), cluster(3_599_000, 0)].concat();
+        let header = element(
+            &EBML.to_be_bytes(),
+            field(&fields(VIDEO).unwrap(), EBML).unwrap(),
+        );
+        let size = (1u64 << 56) | (12 + padding + tail.len() as u64);
+        let head = [
+            header.as_slice(),
+            &SEGMENT.to_be_bytes(),
+            &size.to_be_bytes(),
+            b"\x19\x41\xa4\x69",
+            &((1u64 << 56) | padding).to_be_bytes(),
+        ]
+        .concat();
+        file.write_all_at(&head, 0).unwrap();
+        file.write_all_at(&tail, head.len() as u64 + padding)
+            .unwrap();
+        probe(&path, Some(7200.0), true, false).unwrap();
+    }
+
+    #[test]
+    fn twenty_thousand_clusters_and_a_cut_between_clusters() {
+        let mut segment = metadata();
+        for i in 0..20_000 {
+            segment.extend(cluster(i * 180, 0));
+        }
+        let mut data = movie(&segment);
+        check(&data, Some(7200.0)).unwrap();
+        data.pop();
+        assert!(check(&data, None).is_err());
+        let mut short = movie(&[metadata(), cluster(0, 0)].concat());
+        let start = Element::parse(&short, 0, short.len() as u64).unwrap().end as usize;
+        short[start + 4..start + 12].copy_from_slice(b"\x01\xff\xff\xff\xff\xff\xff\xff");
+        assert!(check(&short, None).is_err());
+    }
+
+    #[test]
+    fn late_timestamps_and_metadata_after_clusters() {
+        let clusters = [cluster(0, 240), cluster(3_599_000, 240)].concat();
+        check(&movie(&[clusters, metadata()].concat()), Some(7200.0)).unwrap();
+    }
+
+    #[test]
+    fn malformed_headers_lengths_and_block_impostors_are_rejected() {
+        let good = movie(&[metadata(), cluster(3_599_000, 0)].concat());
+        for (at, byte) in [(0, 0), (4, 0), (4, 0x7f)] {
+            let mut bad = good.clone();
+            bad[at] = byte;
+            assert!(check(&bad, None).is_err());
+        }
+        let fake = element(
+            &CLUSTER.to_be_bytes(),
+            &[
+                element(b"\xe7", &3_599_000u32.to_be_bytes()),
+                element(b"\xec", &[0xa3, 0xa0]),
+            ]
+            .concat(),
+        );
+        assert!(check(&movie(&[metadata(), fake].concat()), None).is_err());
+        for suffix in [
+            b"\xec\x00".as_slice(),
+            b"\xec\x01",
+            b"\xec\x7f\xfe",
+            b"\x00\x80",
+        ] {
+            let segment = [metadata(), cluster(3_599_000, 0), suffix.to_vec()].concat();
+            assert!(check(&movie(&segment), None).is_err());
+        }
+    }
+
+    #[test]
+    fn video_audio_language_and_runtime_are_still_required() {
+        let replace = |from: &[u8], to: &[u8]| {
+            let mut data = VIDEO.to_vec();
+            let at = data.windows(from.len()).position(|b| b == from).unwrap();
+            data[at..at + from.len()].copy_from_slice(to);
+            data
+        };
+        let audio_only = replace(b"V_", b"X_");
+        let foreign = replace(b"eng", b"pol");
+        for (data, expected, reason) in [
+            (audio_only.as_slice(), None, "invalid video container"),
+            (
+                include_bytes!("../tests/data/silent.mkv"),
+                None,
+                "missing audio",
+            ),
+            (&foreign, None, "missing target language"),
+            (VIDEO, Some(7200.0), "unexpected runtime"),
+        ] {
+            assert!(
+                matches!(check(data, expected), Err(Error::NotImportable(s)) if s == reason),
+                "{reason}"
+            );
         }
     }
 }
