@@ -72,7 +72,9 @@ export function useSeen<T extends Element>(share = 0.4) {
   useEffect(() => {
     const element = ref.current
     if (!element) return
-    const watcher = new IntersectionObserver(([entry]) => {
+    const watcher = new IntersectionObserver((entries) => {
+      // A busy browser hands over several at once, oldest first. Only the last one is still true.
+      const entry = entries.at(-1)
       // A scene taller than the screen counts by how much of the screen it fills.
       if (entry) setSeen(entry.intersectionRatio >= share || entry.intersectionRect.height >= innerHeight * share)
     }, { threshold: [0, 0.1, 0.2, 0.3, share, 0.6, 0.8] })
