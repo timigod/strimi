@@ -397,35 +397,47 @@ pub(super) fn scan_files(
                         dirs.push((path, Some(n)));
                         continue;
                     }
-                    if let Scan::Removal(known) = &mut scan {
-                        // Inspect nonstandard subfolders too, without granting
-                        // importer ownership to any of their contents.
-                        if path.is_dir() {
-                            verified(&path)?;
-                            dirs.push((path, None));
-                            continue;
-                        }
-                        if is_video(&path) {
-                            verified(&path)?;
-                            if !path.symlink_metadata()?.is_file() {
-                                return Err(missing());
-                            }
-                            // Preserve unrelated non-video extras. Even a file
-                            // without episode coordinates can be playable.
-                            if kind == MediaType::Movie
-                                || parser::parse(name).episode_spec != EpisodeSpec::Movie
-                                || strimi_acquire::contains_video(&path)?
-                            {
-                                known.insert(path.clone());
-                            }
-                        }
-                    }
-                    let Some(sn) = sn else { continue };
                     let ext = path
                         .extension()
                         .and_then(|s| s.to_str())
                         .unwrap_or("")
                         .to_ascii_lowercase();
+                    if let Scan::Removal(known) = &mut scan {
+                        // Inspect nonstandard subfolders too, without granting
+                        // importer ownership to any of their contents.
+                        verified(&path)?;
+                        let metadata = path.symlink_metadata()?;
+                        if metadata.is_dir() {
+                            dirs.push((path, None));
+                            continue;
+                        }
+                        if !metadata.is_file() {
+                            return Err(missing());
+                        }
+                        // An importer or container probe cannot rule out an
+                        // alternate format. Only explicit sidecars are exempt.
+                        if !matches!(
+                            ext.as_str(),
+                            "nfo"
+                                | "srt"
+                                | "ass"
+                                | "ssa"
+                                | "vtt"
+                                | "sub"
+                                | "idx"
+                                | "sup"
+                                | "jpg"
+                                | "jpeg"
+                                | "png"
+                                | "webp"
+                                | "bif"
+                                | "txt"
+                                | "json"
+                        ) {
+                            known.insert(path.clone());
+                        }
+                    }
+                    let Some(sn) = sn else { continue };
                     if is_video(&path)
                         || sidecars && matches!(ext.as_str(), "nfo" | "srt" | "ass" | "vtt" | "ssa")
                     {

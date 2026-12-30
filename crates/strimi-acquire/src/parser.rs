@@ -5,6 +5,9 @@
 //! part. Only what comes after the title says anything about language or
 //! quality, so `The.French.Dispatch` is not a French release.
 
+use std::{collections::HashMap, sync::LazyLock};
+
+use isolang::Language;
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
 use crate::types::ProviderIds;
@@ -117,11 +120,32 @@ pub struct ParsedRelease {
 #[derive(Debug)]
 struct Word {
     text: String,
+    uppercase: bool,
     /// What stood between this word and the one before.
     gap: String,
 }
 
 impl Word {
+    fn new(text: String, gap: String) -> Self {
+        let uppercase = text.bytes().all(|b| b.is_ascii_uppercase());
+        Self {
+            text: text.to_lowercase(),
+            uppercase,
+            gap,
+        }
+    }
+
+    fn language(&self) -> Option<&'static str> {
+        // Short words in episode names (Let It Be) are not ISO tags.
+        if self.text.len() <= 3 && !self.uppercase && !self.gap.ends_with('[') {
+            return None;
+        }
+        if is_technical_in_company(&self.text) || is_technical(&self.text) {
+            return None;
+        }
+        language(&self.text)
+    }
+
     fn number(&self) -> Option<u32> {
         digits(&self.text)
     }
@@ -158,6 +182,10 @@ fn versioned(text: &str) -> Option<u32> {
 /// Lower case and without accents. Apostrophes vanish instead of splitting a
 /// word, because `Bob's` is written `Bobs` in most names.
 fn fold(text: &str) -> String {
+    normalize(text).to_lowercase()
+}
+
+fn normalize(text: &str) -> String {
     let mut folded = String::with_capacity(text.len());
     for letter in text.nfkd().filter(|letter| !is_combining_mark(*letter)) {
         match letter {
@@ -171,37 +199,37 @@ fn fold(text: &str) -> String {
             'þ' | 'Þ' => folded.push_str("th"),
             // Some names use the long dashes. They mean the same here.
             '\u{2010}'..='\u{2015}' | '\u{2212}' => folded.push('-'),
-            other => folded.extend(other.to_lowercase()),
+            other => folded.push(other),
         }
     }
     folded
 }
 
-fn words(folded: &str) -> Vec<Word> {
+fn words(normalized: &str) -> Vec<Word> {
     let mut found = Vec::new();
     let (mut text, mut gap) = (String::new(), String::new());
-    for letter in folded.chars() {
+    for letter in normalized.chars() {
         if letter.is_alphanumeric() {
             text.push(letter);
             continue;
         }
         if !text.is_empty() {
-            found.push(Word {
-                text: std::mem::take(&mut text),
-                gap: std::mem::take(&mut gap),
-            });
+            found.push(Word::new(
+                std::mem::take(&mut text),
+                std::mem::take(&mut gap),
+            ));
         }
         gap.push(letter);
     }
     if !text.is_empty() {
-        found.push(Word { text, gap });
+        found.push(Word::new(text, gap));
     }
     found
 }
 
 /// The words of a title, ready to compare.
 pub fn title_words(title: &str) -> Vec<String> {
-    words(&fold(title))
+    words(&normalize(title))
         .into_iter()
         .map(|word| word.text)
         .collect()
@@ -254,39 +282,37 @@ fn resolution(word: &str) -> Option<Resolution> {
     })
 }
 
-fn language(word: &str) -> Option<&'static str> {
-    Some(match word {
-        "english" | "eng" => "en",
-        "japanese" | "jpn" | "jap" => "ja",
-        "german" | "ger" | "deutsch" => "de",
-        "french" | "truefrench" | "vff" | "vfq" | "vostfr" | "subfrench" => "fr",
-        "italian" | "ita" => "it",
-        "spanish" | "castellano" | "latino" | "esp" => "es",
-        "swedish" | "swe" => "sv",
-        "danish" => "da",
-        "norwegian" => "no",
-        "finnish" => "fi",
-        "dutch" | "flemish" => "nl",
-        "polish" => "pl",
-        "czech" => "cs",
-        "hungarian" => "hu",
-        "turkish" => "tr",
-        "russian" | "rus" => "ru",
-        "ukrainian" => "uk",
-        "portuguese" | "brazilian" | "dublado" => "pt",
-        "korean" | "kor" => "ko",
-        "chinese" | "mandarin" | "cantonese" => "zh",
-        "hindi" => "hi",
-        "tamil" => "ta",
-        "telugu" => "te",
-        "arabic" => "ar",
-        "hebrew" => "he",
-        "greek" => "el",
-        "romanian" => "ro",
-        "thai" => "th",
-        "vietnamese" => "vi",
-        _ => return None,
-    })
+/// Use the same ISO names and codes for release tags and feed attributes.
+/// The release format also permits a compact Brazilian locale (PTBR).
+fn language(tag: &str) -> Option<&'static str> {
+    static NAMES: LazyLock<HashMap<String, &'static str>> = LazyLock::new(|| {
+        let mut names = HashMap::new();
+        for language in isolang::languages() {
+            if let Some(code) = language.to_639_1() {
+                names.insert(fold(language.to_name()), code);
+                if let Some(local) = language.to_autonym() {
+                    names.insert(fold(local), code);
+                }
+            }
+        }
+        names
+    });
+    let tag = if tag == "ptbr" { &tag[..2] } else { tag };
+    Language::from_639_1(tag)
+        .or_else(|| Language::from_639_3(tag))
+        .and_then(|language| language.to_639_1())
+        .or_else(|| NAMES.get(tag.strip_prefix("true").unwrap_or(tag)).copied())
+}
+
+pub(crate) fn feed_language(value: &str) -> Option<&'static str> {
+    let tag = fold(value.trim());
+    if let Some((code, region)) = tag.split_once(['-', '_'])
+        && region.len() == 2
+        && region.bytes().all(|b| b.is_ascii_alphabetic())
+    {
+        return Language::from_639_1(code)?.to_639_1();
+    }
+    language(&tag)
 }
 
 /// Words that are never part of a title.
@@ -353,60 +379,59 @@ fn is_technical(word: &str) -> bool {
 /// Words that are technical only next to other technical words. `Cam`, `Web` and
 /// `German` all appear in titles.
 fn is_technical_in_company(word: &str) -> bool {
-    language(word).is_some()
-        || matches!(
-            word,
-            "web"
-                | "dl"
-                | "rip"
-                | "bd"
-                | "blu"
-                | "ray"
-                | "cam"
-                | "ts"
-                | "tc"
-                | "telecine"
-                | "scr"
-                | "screener"
-                | "r5"
-                | "dv"
-                | "dolby"
-                | "vision"
-                | "dual"
-                | "multi"
-                | "audio"
-                | "dubbed"
-                | "dub"
-                | "subbed"
-                | "sub"
-                | "subs"
-                | "nordic"
-                | "internal"
-                | "complete"
-                | "batch"
-                | "h"
-                | "x"
-                | "hdr10p"
-                | "imax"
-                | "extended"
-                | "uncut"
-                | "unrated"
-                | "remastered"
-                | "theatrical"
-                | "nf"
-                | "amzn"
-                | "dsnp"
-                | "hmax"
-                | "max"
-                | "hulu"
-                | "atvp"
-                | "pcok"
-                | "pmtp"
-                | "cr"
-                | "sdr"
-                | "raw"
-                | "raws"
-        )
+    matches!(
+        word,
+        "web"
+            | "dl"
+            | "rip"
+            | "bd"
+            | "blu"
+            | "ray"
+            | "cam"
+            | "ts"
+            | "tc"
+            | "telecine"
+            | "scr"
+            | "screener"
+            | "r5"
+            | "dv"
+            | "dolby"
+            | "vision"
+            | "dual"
+            | "multi"
+            | "audio"
+            | "dubbed"
+            | "dub"
+            | "subbed"
+            | "sub"
+            | "subs"
+            | "nordic"
+            | "internal"
+            | "complete"
+            | "batch"
+            | "h"
+            | "x"
+            | "hdr10p"
+            | "imax"
+            | "extended"
+            | "uncut"
+            | "unrated"
+            | "remastered"
+            | "theatrical"
+            | "nf"
+            | "amzn"
+            | "dsnp"
+            | "hmax"
+            | "max"
+            | "hulu"
+            | "atvp"
+            | "pcok"
+            | "pmtp"
+            | "cr"
+            | "sdr"
+            | "raw"
+            | "raws"
+    )
 }
 
 /// Marks every technical word. A doubtful one counts when what follows it does,
@@ -427,7 +452,7 @@ fn technical(words: &[Word], end: usize) -> Vec<bool> {
         marks[index] = is_technical(word)
             || provider_id(words, index).is_some()
             || pair
-            || (is_technical_in_company(word) && company);
+            || (company && (is_technical_in_company(word) || words[index].language().is_some()));
     }
     marks
 }
@@ -831,7 +856,7 @@ pub fn parse(name: &str) -> ParsedRelease {
 }
 
 fn parse_words(name: &str, leading: Option<&str>, rest: &str) -> ParsedRelease {
-    let words = words(&fold(rest));
+    let words = words(&normalize(rest));
     let release_group = release_group(name, leading);
     let group_words = usize::from(words.last().is_some_and(|word| {
         word.gap.ends_with('-')
@@ -974,7 +999,14 @@ fn read_technical(parsed: &mut ParsedRelease, words: &[Word], technical: &[bool]
             }
             _ => {}
         }
-        if let Some(language) = language(word)
+        // A region in PT-BR is not a second language. Format markers
+        // such as DV and TS also have unrelated two-letter ISO codes.
+        let region = index > 0
+            && words[index].gap == "-"
+            && Language::from_639_1(&words[index - 1].text).is_some()
+            && word.len() == 2;
+        if !region
+            && let Some(language) = words[index].language()
             && !parsed.languages.contains(&language)
         {
             parsed.languages.push(language);
@@ -1025,8 +1057,8 @@ fn better_known(known: Source, found: Source) -> Source {
 /// that only name a web site.
 pub fn is_sample(name: &str) -> bool {
     let name = without_extension(name.rsplit(['/', '\\']).next().unwrap_or(name).trim());
-    let folded = fold(name);
-    let words = words(&folded);
+    let normalized = normalize(name);
+    let words = words(&normalized);
     if words.iter().any(|word| {
         word.text
             .trim_matches(|letter: char| letter.is_ascii_digit())
@@ -1034,7 +1066,7 @@ pub fn is_sample(name: &str) -> bool {
     }) {
         return true;
     }
-    let is_site = !folded.contains(' ')
+    let is_site = !normalized.contains(' ')
         && (words.len() == 2 || (words.len() == 3 && words[0].text == "www"))
         && words
             .last()
@@ -1217,6 +1249,39 @@ mod tests {
             title("House.of.the.Dragon.S01E01.1080p"),
             "house of the dragon"
         );
+    }
+
+    #[test]
+    fn only_explicit_language_tags_select_portuguese() {
+        for tag in ["DUBLADO", "BRAZILIAN", "DUBBED", "DV", "TS"] {
+            let parsed = parse(&format!("Movie.2019.{tag}.1080p.WEB-DL"));
+            assert!(
+                parsed.languages.is_empty() && !parsed.foreign_first_dl,
+                "{tag}"
+            );
+        }
+        for tag in [
+            "PT-BR",
+            "PTBR",
+            "PT",
+            "POR",
+            "PORTUGUESE",
+            "PORTUGUES",
+            "Português",
+        ] {
+            let parsed = parse(&format!("Movie.2019.DUBLADO.{tag}.1080p.WEB-DL"));
+            assert_eq!(parsed.languages, ["pt"], "{tag}");
+            assert!(!parsed.is_dual_audio);
+        }
+        assert!(
+            parse("Show.S01E01.Let.It.Be.1080p.WEB")
+                .languages
+                .is_empty()
+        );
+        assert_eq!(parse("Movie.2019.[en].1080p").languages, ["en"]);
+        assert_eq!(feed_language("pt-BR"), Some("pt"));
+        assert_eq!(feed_language("DUBLADO"), None);
+        assert_eq!(feed_language("The French Connection"), None);
     }
 
     #[test]

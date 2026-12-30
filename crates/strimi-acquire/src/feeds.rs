@@ -43,6 +43,7 @@ pub struct Release {
     pub peers: Option<u32>,
     pub grabs: Option<u32>,
     pub categories: Vec<u32>,
+    pub language: Option<&'static str>,
 }
 
 impl Release {
@@ -258,8 +259,10 @@ impl FeedSet {
                     let mut result = SearchOutcome::default();
                     for query in queries {
                         let answer = feed.ask(&http, &clock, media, &query).await;
-                        let stop = !answer.failures.is_empty()
-                            || answer.releases.iter().any(&*can_dispatch);
+                        // A refusal can apply to just these parameters. Only a
+                        // feed-wide pause or a usable hit rules out the next query.
+                        let stop =
+                            feed.is_resting(clock()) || answer.releases.iter().any(&*can_dispatch);
                         // Keep diagnostics from both queries, counting this feed once.
                         let answered = result.answered.max(answer.answered);
                         result.merge(answer);
@@ -758,6 +761,7 @@ fn parse_item(item: Node, feed: &FeedConfig) -> Option<Release> {
         peers: count(&["peers"]),
         grabs: count(&["grabs"]),
         categories,
+        language: attribute(&["language"]).and_then(crate::parser::feed_language),
     })
 }
 
@@ -813,6 +817,7 @@ mod tests {
             <newznab:attr name="tmdbid" value="603"/>
             <newznab:attr name="tvdbid" value="0"/>
             <newznab:attr name="grabs" value="12"/>
+            <newznab:attr name="language" value="pt-BR"/>
           </item></channel></rss>"#;
         let releases = parse_feed(xml, &feed("newznab")).unwrap().releases;
         let release = &releases[0];
@@ -826,6 +831,7 @@ mod tests {
         assert_eq!(release.ids.imdb_number(), Some(133_093));
         assert_eq!(release.categories, [2000, 2040]);
         assert_eq!(release.grabs, Some(12));
+        assert_eq!(release.language, Some("pt"));
         assert_eq!(release.published_at, Some(1_583_229_600));
         assert!(
             release

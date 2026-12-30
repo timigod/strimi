@@ -6,6 +6,13 @@ import { DatabaseSync } from 'node:sqlite'
 import { startMediaServer } from '../lib/media-server.mjs'
 import { ROOT, startStrimi } from '../lib/strimi.mjs'
 import { ITEMS } from '../lib/world.mjs'
+import { press } from './one-thing.mjs'
+
+// Run the same two browser journeys when invoked directly.
+if (process.argv[1] === import.meta.filename) {
+  process.argv.push('--only', 'acquisition')
+  void import('./run.mjs')
+}
 
 export async function nativeAcquisition({ page, context, engine, check, shot }) {
   const dir = await fs.mkdtemp(path.join(ROOT, 'bench/out/acquire-'))
@@ -24,10 +31,23 @@ export async function nativeAcquisition({ page, context, engine, check, shot }) 
     { ...row(90005, 'Season 2'), Type: 'Season', SeriesId: second.Id, IndexNumber: 2 },
     row(557, 'Spider-Man'), row(11, "Ocean's Eleven"))
   const state = { available: false, percent: 25, complete: false, submissions: 0 }
+  const scored = ['Upstream', 'Downstream']
+  const pages = []
+  let rated = 0
   const service = http.createServer((req, res) => {
     const { pathname, searchParams: q } = new URL(req.url, 'http://fixture')
     const json = (value) => res.end(JSON.stringify(value))
     const unavailable = () => { res.statusCode = 503; res.end('private-fixture-value') }
+    if (pathname === '/discover/movie') {
+      const number = Number(q.get('page'))
+      pages.push(number)
+      return json({ total_pages: 2, results: [{ ...movie, id: 8100 + number, title: scored[number - 1] }] })
+    }
+    if (pathname === '/internal/ratings/batch') {
+      const ratings = Object.fromEntries(scored.slice(0, rated).map((_, i) =>
+        ['movie:' + (8101 + i), { metacritic: 90, rottenTomatoes: 90 }]))
+      return json({ complete: rated === scored.length, ratings })
+    }
     if (state.badRow && ['/trending/all/week', '/search/multi'].includes(pathname)) {
       return json({ results: [{ ...movie, id: 'unreadable' }] })
     }
@@ -98,6 +118,7 @@ export async function nativeAcquisition({ page, context, engine, check, shot }) 
     server = await startStrimi({ mediaOrigin: media.origin, dataDir: dir, more: {
       STRIMI_TMDB_URL: origin, STRIMI_TMDB_API_KEY: 'private-fixture-value', STRIMI_CATALOG_PREFER_TMDB: '1',
       STRIMI_ADMIN_SECRET: 'bench-admin',
+      STRIMI_RATINGS_BRIDGE_URL: origin, STRIMI_BRIDGE_SECRET: 'private-fixture-value',
       STRIMI_ACQUIRE_CONFIG_JSON: JSON.stringify({
         roots, feeds: [
           { id: 'test', name: 'Test', protocol: 'newznab', url: origin + '/feed' },
@@ -214,6 +235,33 @@ export async function nativeAcquisition({ page, context, engine, check, shot }) 
     await button('Watch').tap()
     await page.waitForFunction(() => document.querySelector('video')?.currentTime > 0.5)
     check('the imported film plays', media.playsOf('jf-native').length > 0)
+    await press(page, 'Back')
+    await page.waitForFunction(() => !document.querySelector('.app-shell').inert)
+    await page.goto(server.origin + '/app/browse?type=movie')
+    const scores = page.getByRole('status').filter({ hasText: 'Some scores are unavailable.' })
+    const cards = page.locator('.grid .title-card .name')
+    await cards.nth(1).waitFor()
+    pages.length = 0
+    await page.getByText('Scored 70+', { exact: true }).tap()
+    await scores.waitFor()
+    await shot('browse-scores-unavailable')
+    check('an incomplete first page offers retry without a false miss or automatic advance',
+      await button('Try again').isVisible() && !await button('Show more').count() &&
+      !await page.getByText('Nothing fits that.').count() && pages.join() === '1', pages)
+    rated = 1
+    await button('Try again').tap()
+    await cards.first().waitFor()
+    await shot('browse-scores-partial')
+    check('the first card stays visible when the next page needs retry',
+      (await cards.allTextContents()).join() === scored[0] && await scores.isVisible() &&
+      !await button('Show more').count() && pages.join() === '1,1,2', pages)
+    rated = 2
+    await button('Try again').tap()
+    await cards.nth(1).waitFor()
+    check('retry reads only the unconsumed page and clears the warning',
+      pages.join() === '1,1,2,2' && (await cards.allTextContents()).join() === scored.join() &&
+      !await scores.count() && !await button('Try again').count(), pages)
+    await shot('browse-scores-recovered')
     state.unreadable = true
     await page.goto(server.origin + '/app/browse')
     await page.getByText(/could not load/).waitFor()
@@ -237,9 +285,16 @@ export async function nativeAcquisition({ page, context, engine, check, shot }) 
     await browse.fill('Unlisted title')
     await page.getByText(/Nothing is called/).waitFor()
     check('a healthy miss has no warning', !await warning.count())
+    // This query has a cached degraded answer. Check the fresh answer too.
+    const healthy = page.waitForResponse(response => {
+      const url = new URL(response.url())
+      return url.pathname === '/api/catalog/search' && url.searchParams.get('q') === 'Attack on Titan'
+    })
     await browse.fill('Attack on Titan')
+    const answer = await (await healthy).json()
     await card.waitFor()
-    check('a healthy local match has no warning', !await warning.count())
+    await warning.waitFor({ state: 'hidden' })
+    check('a healthy local match has no warning', answer.degraded === false && !await warning.count())
     state.outage = true
     await browse.fill('Unlisted title')
     await page.getByText('Catalog search is temporarily unavailable. Try again in a moment.').waitFor()

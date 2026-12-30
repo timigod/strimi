@@ -400,10 +400,18 @@ async fn unreadable_catalog_distinguishes_title_failures_from_empty_results() {
     let person = json!({"mediaType":"person","id":3,"name":"Person"});
     for (results, broken, count) in [
         (json!([bad]), true, 0),
+        (json!([null]), true, 0),
+        (json!([{"id":2,"title":"Harbour"}]), true, 0),
+        (json!([{"mediaType":"person","id":3}]), true, 0),
+        (json!([person, null]), true, 0),
         (json!([person,{"mediaType":"tv","id":2}]), true, 0),
         (json!([]), false, 0),
         (json!([person]), false, 0),
-        (json!([bad, found("movie", 2, "Harbour")]), false, 1),
+        (
+            json!([null, person, bad, found("movie", 2, "Harbour")]),
+            false,
+            1,
+        ),
     ] {
         for path in ["discover/trending", "search"] {
             world.stand.answer(

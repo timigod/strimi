@@ -68,6 +68,7 @@ function Found(props: { words: string }): JSX.Element {
 interface Page {
   items: Card[]
   nextPage: number | null
+  degraded: boolean
 }
 
 function Shelves(props: { filters: string; change: (search: string) => void }): JSX.Element {
@@ -148,13 +149,20 @@ function Pages(props: { at: string }): JSX.Element {
     <>
       <Show when={page()} fallback={<Show when={!error()}><Waiting shape="grid" count={12} /></Show>}>
         {(value) => (
-          <Show when={value().items.length > 0 || value().nextPage} fallback={<p class="dim">Nothing fits that.</p>}>
+          <Show when={value().items.length > 0} fallback={!value().nextPage && !value().degraded && <p class="dim">Nothing fits that.</p>}>
             <div class="grid"><For each={value().items}>{(card) => <TitleCard card={card} />}</For></div>
           </Show>
         )}
       </Show>
       <Show when={error()}>{(words) => <Failed text={words()} retry={more} />}</Show>
-      <Show when={page()?.nextPage && !error()}><End seen={more} busy={busy()} /></Show>
+      <Show when={page()?.nextPage && !error()}>
+        <Show when={page()?.degraded} fallback={<End seen={more} busy={busy()} />}>
+          <div class="empty">
+            <p role="status">Some scores are unavailable.</p>
+            <button class="button" type="button" disabled={busy()} onClick={() => void more()}>Try again</button>
+          </div>
+        </Show>
+      </Show>
     </>
   )
 }

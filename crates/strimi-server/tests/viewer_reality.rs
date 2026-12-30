@@ -648,23 +648,29 @@ async fn owner_removal_blocks_active_viewer() {
     let w = World::start().await;
     let [owner, ada, _] = w.people().await;
     w.stand.add([film("one", "River", 1, 1)]);
-    w.watching("Ada", "one");
-    assert_eq!(
-        owner.post(REMOVE, movie(1)).await.1["error"]["code"],
-        "currently_playing"
-    );
-    w.run("UPDATE watch_leases SET revoked_at=unixepoch()");
-    w.stand
-        .sessions
-        .lock()
-        .unwrap()
-        .push(json!({"NowPlayingItem":{"Id":"one","Type":"Movie"}}));
-    assert_eq!(owner.post(REMOVE, movie(1)).await.0, 409);
     let mut force = movie(1);
     force["force"] = json!(true);
-    assert_eq!(ada.post(REMOVE, force.clone()).await.0, 403);
-    assert!(w.stand.calls_to("DELETE /jf/Items/one").is_empty());
+    w.watching("Ada", "one");
+    for upstream in [false, true] {
+        if upstream {
+            w.run("UPDATE watch_leases SET revoked_at=unixepoch()");
+            w.stand
+                .sessions
+                .lock()
+                .unwrap()
+                .push(json!({"NowPlayingItem":{"Id":"one","Type":"Movie"}}));
+        }
+        for request in [movie(1), force.clone()] {
+            let (status, body) = owner.post(REMOVE, request).await;
+            assert_eq!(status, 409);
+            assert_eq!(body["error"]["code"], "currently_playing");
+        }
+        assert_eq!(ada.post(REMOVE, force.clone()).await.0, 403);
+        assert!(w.stand.calls_to("DELETE /jf/Items/one").is_empty());
+    }
+    w.stand.sessions.lock().unwrap().clear();
     assert_eq!(owner.post(REMOVE, force).await.0, 200);
+    assert_eq!(w.stand.calls_to("DELETE /jf/Items/one").len(), 1);
 }
 
 async fn native(root: &Path) -> World {
@@ -2599,6 +2605,47 @@ async fn playable_on_disk_before_rescan() {
     )
     .unwrap();
     refuses_mixed_files(&w, &owner, "tv", &[&owned, &legacy]).await;
+}
+
+#[tokio::test]
+async fn movie_alternates_before_rescan_require_ownership() {
+    let dir = tempfile::tempdir().unwrap();
+    let w = native(dir.path()).await;
+    let [owner, ada, _] = w.people().await;
+    let folder = dir.path().join("movies/River [tmdbid-10]");
+    let owned = folder.join("River [tmdbid-10].mkv");
+    w.stand
+        .add([disk_item(film("river", "River", 10, 1), &owned)]);
+    let mkv = include_bytes!("../../strimi-acquire/tests/data/video.mkv").as_slice();
+    let webm = include_bytes!("../../strimi-acquire/tests/data/video.webm").as_slice();
+    fs::write(&owned, mkv).unwrap();
+    w.asked("Ada", "movie", 10, 10);
+    let db = Connection::open(w.app.config.data_dir.join("acquire.db")).unwrap();
+    db.execute_batch("INSERT INTO acquire_titles(media_type,tmdb_id,title,quality_profile,status,requested_by,created_at,updated_at)
+        VALUES('movie',10,'River','default','ready','Ada',1,1)").unwrap();
+    db.execute(
+        "INSERT INTO acquire_files VALUES('movie',10,0,0,?1,?2)",
+        params![owned.to_str(), mkv.len() as i64],
+    )
+    .unwrap();
+    let poster = folder.join("poster.JPG");
+    fs::write(&poster, b"poster").unwrap();
+    fs::create_dir(folder.join("Extras")).unwrap();
+    for (name, video) in [
+        ("Alternate.mkv", mkv),
+        ("Alternate.webm", webm),
+        ("Extras/Unknown", webm),
+    ] {
+        let alternate = folder.join(name);
+        fs::write(&alternate, video).unwrap();
+        assert_eq!(ada.post(REMOVE, movie(10)).await.0, 403);
+        refuses_mixed_files(&w, &owner, "movie", &[&owned, &alternate, &poster]).await;
+        fs::remove_file(alternate).unwrap();
+    }
+    let (status, body) = owner.post(REMOVE, movie(10)).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(!owned.exists());
+    assert_eq!(fs::read(poster).unwrap(), b"poster");
 }
 
 #[tokio::test]

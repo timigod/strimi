@@ -356,23 +356,24 @@ fn listing(answer: &Value, known: Option<MediaType>) -> Result<Listing> {
         .or(answer["total_pages"].as_i64());
     let rows = answer["results"].as_array().ok_or(UNAVAILABLE)?;
     let mut items = Vec::new();
-    let mut declared = false;
+    let mut people = 0;
     for row in rows {
-        let kind = row
-            .get("mediaType")
-            .or_else(|| row.get("media_type"))
-            .and_then(Value::as_str);
-        if kind.map_or(known, MediaType::parse).is_none() {
+        let Ok(raw) = serde_json::from_value::<Raw>(row.clone()) else {
             continue;
-        }
-        declared = true;
-        if let Ok(raw) = serde_json::from_value::<Raw>(row.clone())
-            && let Some(item) = raw.brief(known)
+        };
+        if raw.media_type.as_deref() == Some("person")
+            && raw.id.is_some_and(crate::media::is_tmdb_id)
+            && raw
+                .name
+                .as_deref()
+                .is_some_and(|name| !name.trim().is_empty())
         {
+            people += 1;
+        } else if let Some(item) = raw.brief(known) {
             items.push(item);
         }
     }
-    if declared && items.is_empty() {
+    if items.is_empty() && people != rows.len() {
         return Err(UNAVAILABLE);
     }
     Ok(Listing {

@@ -40,8 +40,9 @@ pub struct Removal {
     media_type: MediaType,
     tmdb_id: Option<i64>,
     item_id: Option<String>,
-    #[serde(default)]
-    force: bool,
+    // Accepted for older clients. Playback always protects a title.
+    #[serde(default, rename = "force")]
+    _force: bool,
 }
 
 pub async fn remove(
@@ -91,30 +92,24 @@ async fn take_out(
     };
     let title = named.or_else(|| item?.title);
     let _turn = title.map(|title| app.turns.title(title)).transpose()?;
-    let mut indexed = Vec::new();
-    let check_playback = !body.force || body.media_type == MediaType::Tv;
-    if check_playback || app.acquire.is_some() {
-        let scope = removal_scope(
-            app,
-            viewer,
-            title,
-            item.map(|i| i.id.as_str()),
-            body.media_type,
-            check_playback,
-        )
-        .await?;
-        if app.acquire.is_some() || body.media_type == MediaType::Tv {
-            if !shelf.complete
-                || (app.acquire.is_some() && scope.unverified)
-                || (app.acquire.is_none() && scope.grouped)
-            {
-                return Err(NOT_OWNED);
-            }
-            indexed = scope.files.into_iter().collect();
-        }
+    let scope = removal_scope(
+        app,
+        viewer,
+        title,
+        item.map(|i| i.id.as_str()),
+        body.media_type,
+    )
+    .await?;
+    if (app.acquire.is_some() || body.media_type == MediaType::Tv)
+        && (!shelf.complete
+            || (app.acquire.is_some() && scope.unverified)
+            || (app.acquire.is_none() && scope.grouped))
+    {
+        return Err(NOT_OWNED);
     }
     // First whoever would fetch it again, and last the note that it was wanted.
     let downloads = if let Some(native) = &app.acquire {
+        let indexed = scope.files.into_iter().collect();
         let removed = native.remove(title.ok_or(NOT_FOUND)?, indexed).await?;
         if !removed && item.is_some() {
             return Err(NOT_FOUND);
@@ -276,7 +271,6 @@ async fn removal_scope(
     title: Option<Title>,
     item: Option<&str>,
     kind: MediaType,
-    check_playback: bool,
 ) -> Result<Scope> {
     let up = app.require_upstream()?;
     let mut scope = Scope::default();
@@ -358,9 +352,6 @@ async fn removal_scope(
                 scope.unverified = true;
             }
         }
-    }
-    if !check_playback {
-        return Ok(scope);
     }
     let leases = app
         .db
@@ -488,7 +479,7 @@ pub async fn replace(
             return Err(NO_COPY);
         }
         let id = shelf.find(title).map(|i| i.id.as_str());
-        removal_scope(&app, &viewer, Some(title), id, title.media_type, true).await?;
+        removal_scope(&app, &viewer, Some(title), id, title.media_type).await?;
         let (sn, ep) = (
             body.season_number.unwrap_or_default(),
             body.episode_number.unwrap_or_default(),

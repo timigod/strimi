@@ -567,16 +567,18 @@ pub fn score_release(
     let seeders = release.seeders.unwrap_or_default().min(20).cast_signed();
     let priority = release.feed_priority.min(50).cast_signed();
     let points = resolution + source + codec + hdr + protocol + seeders - priority
-        + language_points(parsed, target);
+        + language_points(release, parsed, target);
     Score {
         points,
         rejected: None,
     }
 }
 
-fn language_points(parsed: &ParsedRelease, target: &Target) -> i32 {
+fn language_points(release: &Release, parsed: &ParsedRelease, target: &Target) -> i32 {
     let original = target.original_language.as_deref();
-    let first = parsed.languages.first().copied();
+    let first = release
+        .language
+        .or_else(|| parsed.languages.first().copied());
     // Both voices, which is what most people want of anime.
     let is_anime_dual = parsed.is_dual_audio
         && (target.is_anime || original == Some("ja"))
@@ -759,6 +761,7 @@ mod tests {
             peers: None,
             grabs: None,
             categories: Vec::new(),
+            language: None,
         }
     }
 
@@ -1158,6 +1161,11 @@ mod tests {
         let only = points("Movie.2019.GERMAN.1080p.BluRay.x264-GRP", &target);
         assert_eq!(plain - both, 700);
         assert_eq!(plain - only, 1200);
+        let mut tagged = release("Movie.2019.DUBLADO.1080p.BluRay.x264-GRP");
+        let parsed = parse(&tagged.title);
+        assert_eq!(score_release(&tagged, &parsed, &target, 1).points, plain);
+        tagged.language = Some("pt");
+        assert_eq!(score_release(&tagged, &parsed, &target, 1).points, only);
         assert!(
             both > 0 && only < 0,
             "the first is a last resort, the second is not"

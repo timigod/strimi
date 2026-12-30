@@ -105,6 +105,12 @@ impl Mock {
                         let items=if offset==0{"<item/>".repeat(100)}else{format!("<item><title>River.2020.1080p.WEB-DL</title><guid>good</guid><link>{url}/nzb2</link></item>")};
                         format!("<rss><channel><response total='101' offset='{offset}'/>{items}</channel></rss>")
                     }
+                    "/empty-id" if q.contains_key("tmdbid")=>"<rss><channel/></rss>".into(),
+                    "/refuse-id" if q.contains_key("tmdbid")=>"<error code='201' description='private detail'/>".into(),
+                    "/auth" | "/limit" | "/server"=>{
+                        let code=match uri.path(){"/auth"=>100,"/limit"=>500,_=>900};
+                        format!("<error code='{code}'/>")
+                    }
                     "/alternatives"=>{
                         let mut text=String::from("<rss><channel>");
                         for id in ["bad","good"]{
@@ -128,7 +134,7 @@ impl Mock {
                         xml+"</channel></rss>"
                     }
                     "/overlap"=>format!("<rss><channel><item><title>River.S01E03E04.1080p.WEB-DL.x264</title><guid>overlap</guid><enclosure url='{url}/overlap' length='2147483648'/></item></channel></rss>"),
-                    "/usenet"|"/torrent"=>{
+                    "/usenet"|"/torrent"|"/empty-id"|"/refuse-id"=>{
                         let tor=uri.path()=="/torrent";
                         let mut xml=String::from("<rss xmlns:x='urn:attr'><channel>");
                         let movie=q.get("t").is_some_and(|t|t=="movie");
@@ -1086,6 +1092,44 @@ async fn three_absences_release_capacity_and_allow_a_replacement_on_both_backend
             ),
             1
         );
+    }
+}
+
+#[tokio::test]
+async fn movie_dispatch_uses_text_only_when_needed_and_available() {
+    for path in ["empty-id", "refuse-id", "usenet", "auth", "limit", "server"] {
+        let d = tempdir().unwrap();
+        let m = Mock::new(d.path()).await;
+        let mut cfg = m.config(d.path());
+        cfg.feeds.truncate(1);
+        cfg.feeds[0].url = format!("{}/{path}", m.base).parse().unwrap();
+        let mut engine = AcquireEngine::with_clock(
+            Connection::open_in_memory().unwrap(),
+            cfg,
+            Catalogue,
+            m.clone(),
+            Arc::new(|| 100),
+        )
+        .unwrap();
+        engine.request_movie(10, "viewer").await.unwrap();
+        let report = engine.tick().await.unwrap();
+        let resting = matches!(path, "auth" | "limit" | "server");
+        let text = matches!(path, "empty-id" | "refuse-id");
+        assert_eq!(m.hits("tmdbid=10"), 1, "{path}");
+        assert_eq!(m.hits("q=River+2020"), usize::from(text), "{path}");
+        assert_eq!(engine.feed_health()[0]["resting"], resting, "{path}");
+        assert_eq!(report.feeds.answered, usize::from(!resting), "{path}");
+        assert_eq!(
+            report.feeds.failed,
+            usize::from(resting || path == "refuse-id"),
+            "{path}"
+        );
+        assert_eq!(report.submitted, usize::from(!resting), "{path}");
+        assert_eq!(m.hits("mode=addurl"), usize::from(!resting), "{path}");
+        if path == "refuse-id" {
+            assert_eq!(report.errors.len(), 1);
+            assert_eq!(report.errors[0].to_string(), "a feed refused: code 201");
+        }
     }
 }
 
