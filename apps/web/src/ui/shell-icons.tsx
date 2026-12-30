@@ -14,9 +14,9 @@ export const Connect = icon(() => <><rect x="3" y="5" width="18" height="12" rx=
 export const You = icon(() => <><circle cx="12" cy="8.2" r="3.7" /><path d="M4.8 20a7.3 7.3 0 0 1 14.4 0" /></>)
 export const Back = icon(() => <path d="m14.5 5-7 7 7 7" />)
 
-/** The S that a projector throws on the wall. */
+/** The sculpted cinema aperture thrown on the wall. */
 export const Mark = (): JSX.Element => (
-  <svg class="mark" viewBox="112 80 288 352" fill="none" stroke="currentColor" stroke-width="56" stroke-linecap="round" aria-hidden="true">
-    <path d="M354 153c-24-25-58-30-90-30-54 0-94 27-94 64 0 38 35 51 92 62 53 13 92 31 92 73 0 40-44 65-100 65-39 0-74-9-99-36" />
+  <svg class="mark" viewBox="0 0 32 26" fill="currentColor" aria-hidden="true">
+    <path d="M1 11.7V5.6C1 2.7 3 1 6 1h25c-4.7 2.8-13.5 4.9-26.2 7-2.5.4-3.8 1.5-3.8 3.7ZM1 14.3v6.1c0 2.9 2 4.6 5 4.6h25c-4.7-2.8-13.5-4.9-26.2-7-2.5-.4-3.8-1.5-3.8-3.7Z" />
   </svg>
 )
