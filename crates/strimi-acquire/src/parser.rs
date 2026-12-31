@@ -1051,6 +1051,38 @@ pub fn parse_for_episode(name: &str, episode_title: Option<&str>) -> ParsedRelea
     parsed
 }
 
+// Match the longest catalogue form first. Episode listings can add a
+// leading article and a part label that is absent from the release.
+fn episode_span(words: &[Word], title: &str) -> Option<std::ops::Range<usize>> {
+    let catalogue = title_words(title);
+    let mut short = catalogue.as_slice();
+    if short.last().is_some_and(|n| digits(n).is_some()) {
+        if matches!(short, [.., part, _] if part == "part") {
+            short = &short[..short.len() - 2];
+        } else if title.trim_end().ends_with(')') {
+            short = &short[..short.len() - 1];
+        }
+    }
+    for form in [catalogue.as_slice(), short] {
+        for candidate in [
+            form,
+            match form {
+                [first, rest @ ..] if matches!(first.as_str(), "the" | "a" | "an") => rest,
+                _ => &[],
+            },
+        ] {
+            if !candidate.is_empty()
+                && let Some(start) = words
+                    .windows(candidate.len())
+                    .position(|window| window.iter().map(|w| &w.text).eq(candidate))
+            {
+                return Some(start..start + candidate.len());
+            }
+        }
+    }
+    None
+}
+
 fn parse_words(
     name: &str,
     leading: Option<&str>,
@@ -1114,25 +1146,14 @@ fn parse_words(
         .unwrap_or(end);
     let ep_span = episode_title
         .filter(|_| marker.is_some())
-        .and_then(|ep_title| {
-            let ep_words = title_words(ep_title);
-            if ep_words.is_empty() || ep_words.len() > media_start.saturating_sub(tail_start) {
-                return None;
-            }
-            (tail_start..=media_start - ep_words.len()).find_map(|start| {
-                words[start..start + ep_words.len()]
-                    .iter()
-                    .zip(ep_words.iter())
-                    .all(|(word, expected)| word.text == *expected)
-                    .then_some(start..start + ep_words.len())
-            })
-        });
+        .and_then(|title| episode_span(words.get(tail_start..media_start)?, title))
+        .map(|span| tail_start + span.start..tail_start + span.end);
     // A film has no episode title slot. For TV, walk back from the first
     // media spec (or the group boundary) until unaccounted prose intervenes.
     let language_start = if marker.is_none() {
         tail_start
     } else {
-        (tail_start..media_start)
+        let suffix = (tail_start..media_start)
             .rfind(|&i| {
                 let word = words[i].text.as_str();
                 !(ep_span.as_ref().is_some_and(|span| span.contains(&i))
@@ -1143,7 +1164,20 @@ fn parse_words(
                     || release_language(&words, i, end).is_some()
                     || (ep_span.is_some() && word == "special"))
             })
-            .map_or(tail_start, |i| i + 1)
+            .map_or(tail_start, |i| i + 1);
+        // A title can end in a language ("Learning Italian"). When prose
+        // precedes the suffix, only a separate release label starts audio.
+        if suffix == tail_start {
+            suffix
+        } else {
+            (suffix..media_start)
+                .find(|&i| {
+                    words[i].uppercase
+                        || words[i].gap.ends_with('[')
+                        || ep_span.as_ref().is_some_and(|span| i >= span.end)
+                })
+                .unwrap_or(media_start)
+        }
     };
     let take = |end: usize| words[..end].iter().map(|word| word.text.clone()).collect();
 
@@ -1928,6 +1962,58 @@ mod tests {
             ),
         ] {
             assert_eq!(parse(name).languages, [expected], "{name}");
+        }
+    }
+
+    #[test]
+    fn episode_titles_and_part_labels_are_not_audio_metadata() {
+        for article in ["", "The ", "A ", "An "] {
+            for suffix in ["", " (1)", " (2)", " (Part 1)", " Part 1"] {
+                let title = format!("{article}Learning Italian{suffix}");
+                for raw in ["Learning.Italian", "LEARNING.ITALIAN"] {
+                    for (dub, expected) in [
+                        ("", vec![]),
+                        ("GERMAN.", vec!["de"]),
+                        ("FRENCH.DD.", vec!["fr"]),
+                    ] {
+                        let name = format!("Blue.S01E05.{raw}.{dub}1080p.WEB-DL");
+                        assert_eq!(
+                            parse_for_episode(&name, Some(&title)).languages,
+                            expected,
+                            "{title}: {name}"
+                        );
+                    }
+                }
+            }
+        }
+        for raw in [
+            "Learning.Italian",
+            "Speaking.French",
+            "The.German",
+            "German.Teacher",
+            "Spanish.Lessons",
+        ] {
+            for title in [None, Some("Pilot")] {
+                let name = format!("Blue.S01E05.{raw}.1080p.WEB-DL");
+                assert!(
+                    parse_for_episode(&name, title).languages.is_empty(),
+                    "{name}"
+                );
+            }
+        }
+        for spec in [
+            "GERMAN.1080p",
+            "GERMAN.DD.2160p",
+            "GERMAN.WEB",
+            "GERMAN.MULTI.1080p",
+            "GERMAN.DUAL.1080p",
+        ] {
+            let name = format!("Blue.S01E05.{spec}");
+            assert_eq!(
+                parse_for_episode(&name, Some("Pilot")).languages,
+                ["de"],
+                "{name}"
+            );
         }
     }
 
