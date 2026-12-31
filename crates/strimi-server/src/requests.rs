@@ -58,7 +58,7 @@ const BUSY: Error = Error::new(
     "title_busy",
     "This title is being updated. Try again in a moment.",
 );
-const NOT_ASKED: Error = Error::new(
+pub(crate) const NOT_ASKED: Error = Error::new(
     StatusCode::NOT_FOUND,
     "not_requested",
     "Nobody has asked for that title.",
@@ -193,6 +193,7 @@ pub struct Desk {
 
 #[derive(Clone, Debug)]
 pub struct Standing {
+    has_retry_target: bool,
     pub progress: Progress,
     pub requested_at: i64,
     pub done: i64,
@@ -782,12 +783,25 @@ impl Desk {
     /// How far along a title is, or none when nobody asked for it and nothing
     /// of it is on its way.
     pub fn standing(&self, title: Title, shelf: &Shelf, brief: Option<&Brief>) -> Option<Standing> {
-        self.with_library(
+        let standing = self.with_library(
             title,
             shelf.is_watchable(title),
             shelf.find(title).map_or(0, |item| item.episodes),
             brief,
-        )
+        )?;
+        if standing.progress.phase != Phase::Upcoming
+            && self.order(title).is_none()
+            && self.board.orders.is_some()
+            && self.absence_confirmed(title, shelf)
+            && self.asks.get(&title).is_some_and(|asks| {
+                let at = now();
+                asks.iter()
+                    .all(|(user, asked)| self.ask_expired(user, title, *asked, at))
+            })
+        {
+            return None;
+        }
+        Some(standing)
     }
 
     pub(crate) fn card_arrival(&self, card: &mut Value, title: Title, episodes: i64) {
@@ -887,6 +901,7 @@ impl Desk {
             progress.phase = Phase::Importing;
         }
         Some(Standing {
+            has_retry_target: !self.board.native || order.is_some() || unsent,
             progress,
             requested_at,
             done,
@@ -956,9 +971,7 @@ impl Desk {
             .collect()
     }
 
-    /// Whether a title was here, or was let go of, and is not coming. It no
-    /// longer waits for anybody.
-    fn is_gone(&self, user_id: &str, title: Title, shelf: &Shelf) -> bool {
+    fn absence_confirmed(&self, title: Title, shelf: &Shelf) -> bool {
         if !shelf.complete
             || !self.complete(title)
             || self.has_pending(title)
@@ -972,18 +985,27 @@ impl Desk {
             .film(title)
             .is_some_and(|film| !film.transfers.is_empty())
             || (self.show(title)).is_some_and(|show| !show.transfers.is_empty());
-        if on_disk || coming {
+        !on_disk && !coming
+    }
+
+    fn ask_expired(&self, user: &str, title: Title, asked_at: i64, at: i64) -> bool {
+        self.wishes
+            .get(&(user.to_owned(), title))
+            .is_some_and(Option::is_some)
+            || self.board.orders.is_some()
+                && self.order(title).is_none()
+                && at.saturating_sub(asked_at) > 10 * 60
+    }
+
+    /// Whether a title was here, or was let go of, and is not coming. It no
+    /// longer waits for anybody.
+    fn is_gone(&self, user_id: &str, title: Title, shelf: &Shelf) -> bool {
+        if !self.absence_confirmed(title, shelf) {
             return false;
         }
-        let told = self.wishes.get(&(user_id.to_owned(), title));
-        let was_ready = told.is_some_and(Option::is_some);
-        // Asked for a while ago, and the other program has never heard of it.
         let asks = self.asks.get(&title).into_iter().flatten();
         let asked_at = asks.map(|(_, at)| *at).max().unwrap_or(0);
-        let dropped = self.board.orders.is_some()
-            && self.order(title).is_none()
-            && now() - asked_at > 10 * 60;
-        was_ready || dropped
+        self.ask_expired(user_id, title, asked_at, now())
     }
 }
 
@@ -1204,10 +1226,11 @@ pub(crate) fn can_retry(standing: &Standing) -> bool {
     let progress = standing.progress;
     let missing =
         progress.phase == Phase::Ready && !progress.more && standing.done < standing.total;
-    matches!(
-        progress.phase,
-        Phase::Waiting | Phase::Stuck | Phase::Failed
-    ) || missing
+    standing.has_retry_target
+        && (matches!(
+            progress.phase,
+            Phase::Waiting | Phase::Stuck | Phase::Failed
+        ) || missing)
 }
 
 /// Existing playback and unfinished work can coexist. All actions use the
@@ -1794,6 +1817,9 @@ pub async fn retry(
         if standing.progress.phase == Phase::Upcoming {
             return Err(NOT_OUT);
         }
+        if !standing.has_retry_target {
+            return Err(NOT_ASKED);
+        }
         if !can_retry(&standing) {
             // It is on its way or here already, so there is nothing to look for.
             return Ok(Json(
@@ -1805,14 +1831,12 @@ pub async fn retry(
         if unsent {
             retry_pending(&app, &desk.board, title).await?;
         }
-        if !unsent || active_work {
-            if let Some(native) = &app.acquire {
-                if desk.order(title).is_some() {
-                    native.retry(title).await?;
-                }
-            } else {
-                look_again(&app, &desk, title, &standing).await?;
+        if let Some(native) = &app.acquire {
+            if !unsent || active_work && desk.order(title).is_some() {
+                native.retry(title).await?;
             }
+        } else if !unsent || active_work {
+            look_again(&app, &desk, title, &standing).await?;
         }
         // Only now, so that one that did not get through can be tried again.
         let mut looked = app
@@ -1990,6 +2014,13 @@ pub async fn cancel(
         }
         if !desk.may_cancel(&session, title) {
             return Err(NOT_YOURS);
+        }
+        if app.acquire.is_some()
+            && desk.order(title).is_none()
+            && desk.absence_confirmed(title, &shelf)
+        {
+            app.withdraw(title).await?;
+            return Ok(Json(json!({ "ok": true })));
         }
         let status = desk.order(title).map(|order| order.status);
         let fetched = desk.film(title).is_some() || desk.show(title).is_some();

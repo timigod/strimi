@@ -119,6 +119,67 @@ async fn stalled_status_keeps_the_last_poll_failure_until_recovery() {
 }
 
 #[tokio::test]
+async fn native_orphans_offer_a_real_request_and_never_fake_a_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = make_world(json!({"roots":roots(dir.path())})).await;
+    let [owner, ada, ben] = world.people().await;
+    tick(&owner).await;
+    world.asked("Ada", "tv", 10, 30);
+    world.run(
+        "INSERT INTO wishes (user_id, media_type, tmdb_id, created_at, done_at)
+               SELECT id, 'tv', 10, 1, 2 FROM users WHERE name='Ada'",
+    );
+    let tv = json!({"mediaType":"tv","tmdbId":10});
+    let detail = ada.ok("/api/catalog/tv/10").await;
+    assert_eq!(detail["request"]["canRequest"], true, "{detail}");
+    assert_eq!(detail["request"].get("phase"), Some(&Value::Null));
+    assert_eq!(detail["request"]["canRetry"], false);
+    let (status, reply) = ada.post("/api/requests/retry", tv.clone()).await;
+    assert_eq!(status, 404);
+    assert_eq!(reply["error"]["code"], "not_requested");
+    assert_eq!(ada.post(ASK, tv).await.0, 201);
+    assert!(ada.ok("/api/catalog/tv/10").await["request"]["phase"].is_string());
+
+    world.asked("Ada", "movie", 1, 601);
+    let detail = ada.ok("/api/catalog/movie/1").await;
+    assert_eq!(detail["request"]["canRequest"], true);
+    assert_eq!(detail["request"].get("phase"), Some(&Value::Null));
+    assert_eq!(ben.post("/api/requests/cancel", title(1)).await.0, 403);
+    let (status, reply) = ada.post("/api/requests/cancel", title(1)).await;
+    assert_eq!((status, reply), (200, json!({"ok":true})));
+    assert_eq!(
+        world.one::<i64>("SELECT count(*) FROM external_requesters WHERE tmdb_id=1"),
+        0
+    );
+}
+
+#[tokio::test]
+async fn recent_and_upcoming_asks_survive_reconciliation_without_an_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = make_world(json!({"roots":roots(dir.path())})).await;
+    let [owner, ada, _] = world.people().await;
+    tick(&owner).await;
+    world.asked("Ada", "movie", 8, 3600);
+    assert_eq!(
+        ada.ok("/api/catalog/movie/8").await["request"]["phase"],
+        "upcoming"
+    );
+    world.asked("Ben", "movie", 2, 3600);
+    world.asked("Ada", "movie", 2, 300);
+    let detail = ada.ok("/api/catalog/movie/2").await;
+    assert!(detail["request"]["phase"].is_string());
+    assert_eq!(detail["request"]["canRetry"], false);
+    let (status, reply) = ada.post("/api/requests/retry", title(2)).await;
+    assert_eq!(status, 404);
+    assert_eq!(reply["error"]["code"], "not_requested");
+    assert_eq!(owner.post("/api/requests/cancel", title(2)).await.0, 200);
+    assert_eq!(
+        world.one::<i64>("SELECT count(*) FROM external_requesters WHERE tmdb_id=2"),
+        0
+    );
+}
+
+#[tokio::test]
 async fn native_quota_attribution_retry_and_cancellation() {
     let dir = tempfile::tempdir().unwrap();
     let world = make_world(json!({"roots":roots(dir.path())})).await;

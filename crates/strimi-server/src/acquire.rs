@@ -358,7 +358,14 @@ impl Worker {
                 .request_tv(id, &seasons, &by)
                 .await
                 .map_err(internal)?,
-            Command::Retry(t) => self.engine.retry(kind(t), t.tmdb_id).map_err(internal)?,
+            Command::Retry(t) => {
+                self.engine
+                    .retry(kind(t), t.tmdb_id)
+                    .map_err(|err| match err {
+                        strimi_acquire::Error::NotFound(_) => requests::NOT_ASKED,
+                        other => internal(other),
+                    })?
+            }
             Command::Cancel(t) => {
                 let files = library::scan_files(
                     &self.cfg.roots,
@@ -367,7 +374,7 @@ impl Worker {
                 )
                 .map_err(internal)?;
                 let db = self.engine.connection();
-                if t.is_movie() {
+                let cancelled = if t.is_movie() {
                     let exists: bool = db.query_row(
                         "SELECT EXISTS(SELECT 1 FROM acquire_files WHERE media_type='movie' AND tmdb_id=?)",
                         [t.tmdb_id], |r| r.get(0),
@@ -375,7 +382,7 @@ impl Worker {
                     if exists || !files.is_empty() {
                         return Err(requests::ALREADY_HERE);
                     }
-                    self.engine.cancel(kind(t), t.tmdb_id).map_err(internal)?;
+                    self.engine.cancel(kind(t), t.tmdb_id)
                 } else {
                     // A new import in the middle of publication must finish indexing.
                     let publishing: bool = db.query_row(
@@ -387,9 +394,14 @@ impl Worker {
                         return Err(requests::ALREADY_HERE);
                     }
                     let occupied = files.values().map(|((_, _, sn), _)| *sn).collect();
-                    self.engine
-                        .cancel_refill(t.tmdb_id, &occupied)
-                        .map_err(internal)?;
+                    self.engine.cancel_refill(t.tmdb_id, &occupied)
+                };
+                // The order may have disappeared since the request snapshot.
+                match cancelled {
+                    Ok(()) => {}
+                    Err(strimi_acquire::Error::NotFound(_)) if files.is_empty() => {}
+                    Err(strimi_acquire::Error::NotFound(_)) => return Err(requests::ALREADY_HERE),
+                    Err(other) => return Err(internal(other)),
                 }
             }
             Command::RemoveTitle(t, paths) => return self.remove(t, paths),
