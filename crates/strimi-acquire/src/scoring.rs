@@ -1369,6 +1369,56 @@ mod tests {
     }
 
     #[test]
+    fn audio_layouts_preserve_dub_scores_and_upgrade_decisions() {
+        for audio in [
+            "DD 5 1",
+            "DD+5 1",
+            "DD+ 5 1",
+            "DD-5-1",
+            "DD 2 0",
+            "DD.5.1",
+            "DDP 5 1",
+            "DDP+5 1",
+            "AAC 2 0",
+            "AC 5 1",
+            "AC 2 0",
+            "EAC 5 1",
+            "E-AC-3 5 1",
+            "E-AC-3 2 0",
+            "E AC 3 5 1",
+            "PCM 5 1",
+            "PCM 2 0",
+            "LPCM 5 1",
+            "LPCM 2 0",
+            "MP3 2 0",
+            "DDP5.1",
+            "DDP5 1",
+            "DD5 1",
+            "AAC2 0",
+            "DDP5",
+            "DDP7.1",
+        ] {
+            for (languages, original, points) in [
+                ("GERMAN", "en", -365),
+                ("FRENCH", "en", -365),
+                ("SPANISH", "en", -365),
+                ("ENGLISH", "en", 835),
+                ("ENGLISH GERMAN", "en", 835),
+                ("GERMAN", "de", 835),
+                ("FRENCH", "fr", 835),
+            ] {
+                let mut target = film("River", 2020);
+                target.original_language = Some(original.into());
+                let name = format!("River 2020 {languages} {audio} 2160p WEB-DL H 265-GRP");
+                let candidate = evaluate(&release(&name), &target).unwrap();
+                assert_eq!(candidate.points, points, "{name} ({original})");
+                assert_eq!(candidate.eligible(false), points > 0, "{name} ({original})");
+                assert_eq!(candidate.eligible(true), points > 0, "{name} ({original})");
+            }
+        }
+    }
+
+    #[test]
     fn audio_layout_spacing_does_not_change_eligibility() {
         for codec in ["DD", "DDP", "AAC"] {
             for layout in ["2.0", "5.1", "7.1"] {

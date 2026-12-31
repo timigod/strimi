@@ -121,6 +121,8 @@ pub struct ParsedRelease {
 struct Word {
     text: String,
     uppercase: bool,
+    /// Part of an explicit audio spec, including separated channel digits.
+    audio: bool,
     /// What stood between this word and the one before.
     gap: String,
 }
@@ -131,8 +133,13 @@ impl Word {
         Self {
             text: text.to_lowercase(),
             uppercase,
+            audio: false,
             gap,
         }
+    }
+
+    fn is_technical(&self) -> bool {
+        self.audio || is_technical(&self.text)
     }
 
     fn number(&self) -> Option<u32> {
@@ -212,6 +219,14 @@ fn words(normalized: &str) -> Vec<Word> {
     }
     if !text.is_empty() {
         found.push(Word::new(text, gap));
+    }
+    let mut start = 0;
+    while start < found.len() {
+        let len = audio_spec_len(&found[start..], normalized.ends_with('+'));
+        for word in &mut found[start..start + len] {
+            word.audio = true;
+        }
+        start += len.max(1);
     }
     found
 }
@@ -310,7 +325,7 @@ fn release_language(words: &[Word], index: usize, end: usize) -> Option<&'static
         return None;
     }
     let word = &words[index];
-    if is_technical_in_company(&word.text) || is_technical(&word.text) {
+    if word.is_technical() || is_technical_in_company(&word.text) {
         return None;
     }
     if let Some(code) = release_language_tag(&word.text) {
@@ -325,7 +340,7 @@ fn release_language(words: &[Word], index: usize, end: usize) -> Option<&'static
         next.gap == "-"
             && next.text.len() == 2
             && next.text.bytes().all(|b| b.is_ascii_alphabetic())
-            && !is_technical(&next.text)
+            && !next.is_technical()
             && !is_technical_in_company(&next.text)
     });
     let next_to_audio = word.uppercase
@@ -384,14 +399,47 @@ fn codec_with_channels(word: &str) -> bool {
         .is_some_and(|stem| AUDIO.standalone.contains(&stem) || AUDIO.contextual.contains(&stem))
 }
 
-fn channel_suffix(words: &[Word], index: usize) -> bool {
-    index > 0
-        && matches!(words[index].text.as_str(), "0" | "1")
-        && words[index]
-            .gap
-            .chars()
-            .all(|c| c.is_whitespace() || matches!(c, '.' | '_' | '-'))
-        && codec_with_channels(&words[index - 1].text)
+fn audio_separator(word: &Word) -> bool {
+    word.gap
+        .chars()
+        .all(|c| c.is_whitespace() || matches!(c, '.' | '_' | '-' | '+'))
+}
+
+/// Read the codec and its layout together so title, episode and language
+/// boundaries all see the same span. A bare abbreviation can be title text.
+fn audio_spec_len(words: &[Word], trailing_plus: bool) -> usize {
+    let word = words[0].text.as_str();
+    let mut following = words[1..]
+        .iter()
+        .take_while(|w| audio_separator(w))
+        .map(|w| w.text.as_str());
+    let next = following.next();
+    let codec_len = match (word, next, following.next()) {
+        ("e", Some("ac"), Some("3")) | ("dts", Some("hd"), Some("ma")) => 3,
+        ("e", Some("ac3"), _) | ("ac" | "eac", Some("3"), _) | ("dts", Some("hd" | "ma"), _) => 2,
+        _ if AUDIO.standalone.contains(&word) || AUDIO.contextual.contains(&word) => 1,
+        _ if codec_with_channels(word) => return 1 + usize::from(matches!(next, Some("0" | "1"))),
+        _ => return 0,
+    };
+    if let [main, bass, ..] = &words[codec_len..]
+        && audio_separator(main)
+        && audio_separator(bass)
+        && channel_pair(&main.text, &bass.text)
+    {
+        return codec_len + 2;
+    }
+    let plus = words
+        .get(1)
+        .map_or(trailing_plus, |w| w.gap.starts_with('+'));
+    // In DD+5 the tokenizer puts the plus in the digit's gap.
+    if codec_len == 1 && plus && matches!(next, Some("1" | "2" | "5" | "6" | "7")) {
+        return 2;
+    }
+    if codec_len > 1 || plus || AUDIO.standalone.contains(&word) {
+        codec_len
+    } else {
+        0
+    }
 }
 
 /// Words that are never part of a title.
@@ -446,9 +494,6 @@ fn is_technical(word: &str) -> bool {
 /// Words that are technical only next to other technical words. `Cam`, `Web` and
 /// `German` all appear in titles.
 fn is_technical_in_company(word: &str) -> bool {
-    if AUDIO.contextual.contains(&word) {
-        return true;
-    }
     matches!(
         word,
         "web"
@@ -513,13 +558,13 @@ fn is_technical_in_company(word: &str) -> bool {
     )
 }
 
+fn channel_pair(main: &str, bass: &str) -> bool {
+    matches!((main, bass), ("5" | "7" | "6", "1") | ("2" | "1", "0"))
+}
+
 // Without a codec, require a conventional dotted layout.
-fn channel_pair(word: &str, next: &Word) -> bool {
-    next.gap == "."
-        && matches!(
-            (word, next.text.as_str()),
-            ("5" | "7" | "6", "1") | ("2" | "1", "0")
-        )
+fn dotted_layout(word: &str, next: &Word) -> bool {
+    next.gap == "." && channel_pair(word, &next.text)
 }
 
 fn technical_pair(word: &str, next: &Word) -> bool {
@@ -529,17 +574,15 @@ fn technical_pair(word: &str, next: &Word) -> bool {
             | ("web", "dl" | "rip")
             | ("blu", "ray")
             | ("10" | "8" | "12", "bit")
-            | ("e", "ac3")
     )
 }
 
 fn is_media_spec(words: &[Word], index: usize, end: usize) -> bool {
     let word = words[index].text.as_str();
-    (is_technical(word) && !matches!(word, "repack" | "proper"))
-        || channel_suffix(words, index)
+    (words[index].is_technical() && !matches!(word, "repack" | "proper"))
         || provider_id(words, index).is_some()
         || words.get(index + 1).is_some_and(|next| {
-            index + 1 < end && (technical_pair(word, next) || channel_pair(word, next))
+            index + 1 < end && (technical_pair(word, next) || dotted_layout(word, next))
         })
 }
 
@@ -565,7 +608,7 @@ fn technical(words: &[Word], end: usize, skip: Option<&std::ops::Range<usize>>) 
         let pair = next.is_some_and(|next| technical_pair(word, next));
         // Keep a title such as 2.0 (2018) intact outside technical company.
         let layout =
-            next.is_some_and(|next| channel_pair(word, next) && next_mark(index + 1, &marks));
+            next.is_some_and(|next| dotted_layout(word, next) && next_mark(index + 1, &marks));
         if layout {
             marks[index + 1] = true;
         }
@@ -576,8 +619,7 @@ fn technical(words: &[Word], end: usize, skip: Option<&std::ops::Range<usize>>) 
             && words[index].text.bytes().all(|b| b.is_ascii_alphabetic())
             && release_language(words, index - 1, end).is_some();
         let company = next_mark(index, &marks);
-        marks[index] = is_technical(word)
-            || channel_suffix(words, index)
+        marks[index] = words[index].is_technical()
             || provider_id(words, index).is_some()
             || pair
             || layout
@@ -1011,7 +1053,7 @@ fn parse_words(
     let tech_marks = technical(&words, end, None);
     let marker = find_marker(&words, &tech_marks);
     let first_technical = (1..words.len())
-        .find(|index| is_technical(&words[*index].text) || provider_id(&words, *index).is_some())
+        .find(|&index| words[index].is_technical() || provider_id(&words, index).is_some())
         .unwrap_or(words.len());
 
     // The last year before the technical part. `Blade.Runner.2049.2017` has two.
@@ -1537,6 +1579,94 @@ mod tests {
                     assert_eq!(parse(&name).languages, ["de", "fr"], "{name}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn audio_layouts_mark_the_whole_spec_across_separators() {
+        for codec in [
+            "DD",
+            "DD+",
+            "DDP",
+            "DDP+",
+            "AC",
+            "AC3",
+            "EAC",
+            "EAC3",
+            "E-AC-3",
+            "E AC 3",
+            "AAC",
+            "DTS",
+            "DTS-HD",
+            "DTS-HD MA",
+            "TRUEHD",
+            "ATMOS",
+            "PCM",
+            "LPCM",
+            "MP3",
+            "FLAC",
+            "OPUS",
+        ] {
+            for (channels, bass) in [(5, 1), (7, 1), (6, 1), (2, 0), (1, 0)] {
+                for gap in [" ", ".", "-", "_", "+"] {
+                    for separator in [" ", ".", "-", "_", "+"] {
+                        let audio = format!("{codec}{gap}{channels}{separator}{bass}");
+                        let tokens = words(&audio);
+                        let end = tokens.len();
+                        assert!(
+                            technical(&tokens, end, None).into_iter().all(|mark| mark),
+                            "{audio}"
+                        );
+                        assert!((0..end).all(|i| is_media_spec(&tokens, i, end)), "{audio}");
+                        for (language, code) in [("GERMAN", "de"), ("FRENCH", "fr")] {
+                            let name =
+                                format!("River 2020 {language} {audio} 2160p WEB-DL H 265-GRP");
+                            let parsed = parse(&name);
+                            assert_eq!(parsed.languages, [code], "{name}");
+                            assert_eq!(parsed.title_tokens, ["river"], "{name}");
+                            assert_eq!(parsed.episode_spec, EpisodeSpec::Movie, "{name}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn audio_layouts_end_titles_only_with_codec_evidence() {
+        assert_eq!(title("2.0 (2018)"), "2 0");
+        assert_eq!(title("Toy.Story.DD5.2019"), "toy story");
+        for audio in ["DD+", "DD+2", "DD+5", "DD+6", "DD+7", "DDP+5"] {
+            let tokens = words(audio);
+            assert!(tokens.iter().all(Word::is_technical), "{audio}");
+        }
+        for word in ["AC", "DD", "PCM", "EAC"] {
+            for tail in ["", " 2020", " 1080p", " S01E01"] {
+                let name = format!("River {word}{tail}");
+                assert_eq!(
+                    title(&name),
+                    format!("river {}", word.to_lowercase()),
+                    "{name}"
+                );
+            }
+        }
+        for audio in [
+            "DD+",
+            "DD 5 1",
+            "DD+5 1",
+            "AC 2 0",
+            "E-AC-3 5 1",
+            "DTS-HD 7 1",
+        ] {
+            let name = format!("Toy Story {audio} 2019");
+            assert_eq!(title(&name), "toy story", "{name}");
+            assert_eq!(parse(&name).year, Some(2019), "{name}");
+            let episode = format!("River S01E01 The German FRENCH {audio} 1080p");
+            assert_eq!(
+                parse_for_episode(&episode, Some("The German")).languages,
+                ["fr"],
+                "{episode}"
+            );
         }
     }
 
