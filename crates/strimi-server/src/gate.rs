@@ -26,6 +26,7 @@ use crate::{
 pub enum Kind {
     Playlist,
     Text,
+    /// Byte ranges of a segment or a complete original file.
     Segment,
     Font,
     Image,
