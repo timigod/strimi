@@ -31,6 +31,9 @@ const TOO_MANY: Error = Error::new(
 const GROUPS: &[(&str, f64)] = &[
     ("/passkeys/", 1.0),
     ("/session", 1.0),
+    ("/auth/device/start", 0.025),
+    ("/auth/device/approve", 0.025),
+    ("/auth/device/poll", 1.0),
     ("/requests", 1.0),
     ("/owner/media/remove", 0.25),
     ("/connect/quick-connect", 0.25),

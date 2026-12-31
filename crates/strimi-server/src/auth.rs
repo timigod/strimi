@@ -4,7 +4,7 @@ use axum::{
     Json,
     extract::State,
     http::{HeaderMap, HeaderValue, StatusCode, header},
-    response::{IntoResponse, Response},
+    response::{Html, IntoResponse, Response},
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
@@ -675,4 +675,187 @@ fn signed_out(app: &App) -> Result<Response> {
         .headers_mut()
         .insert(header::SET_COOKIE, app.cookie("", 0));
     Ok(response)
+}
+
+// Pending codes live for two minutes in this process. A restart cancels them.
+// Only the desktop has the independent secret needed to collect a session.
+#[derive(Default)]
+pub(crate) struct Pairings(std::sync::Mutex<Vec<Pairing>>);
+
+struct Pairing {
+    code: Vec<u8>,
+    poll: Vec<u8>,
+    label: String,
+    expires: i64,
+    approval: Option<Session>,
+}
+
+const PAIR_REFUSED: Error = Error::new(
+    StatusCode::UNAUTHORIZED,
+    "pairing_invalid",
+    "Start again on your desktop.",
+);
+
+impl Pairings {
+    fn live(&self, at: i64) -> std::sync::MutexGuard<'_, Vec<Pairing>> {
+        let mut entries = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        entries.retain(|entry| entry.expires > at);
+        entries
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Desktop {
+    device_name: String,
+}
+
+pub async fn device_start(
+    State(app): State<Arc<App>>,
+    Json(body): Json<Desktop>,
+) -> Result<Response> {
+    use subtle::ConstantTimeEq;
+    let label = crate::util::line(&body.device_name, devices::MAX_LABEL)
+        .ok_or_else(|| Error::bad_request("bad_device", "Name this desktop."))?;
+    let at = now();
+    let mut entries = app.pairings.live(at);
+    if entries.len() >= 256 {
+        return Err(Error::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "pairing_busy",
+            "Try again in a minute.",
+        ));
+    }
+    let (code, hash) = loop {
+        let n = u32::from_le_bytes(random_bytes());
+        if n >= 4_294_000_000 {
+            continue;
+        }
+        let code = format!("{:06}", n % 1_000_000);
+        let hash = sha256(code.as_bytes());
+        if !entries.iter().any(|e| bool::from(e.code.ct_eq(&hash))) {
+            break (code, hash);
+        }
+    };
+    let token = encode(&random_bytes::<32>());
+    let expires = at + HANDOFF_SECONDS;
+    entries.push(Pairing {
+        code: hash,
+        poll: sha256(token.as_bytes()),
+        label,
+        expires,
+        approval: None,
+    });
+    Ok((
+        StatusCode::CREATED,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({"code":code,"pollToken":token,"expiresAt":expires})),
+    )
+        .into_response())
+}
+
+pub async fn pair_page(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+) -> Result<Html<&'static str>> {
+    app.require_session(&headers).await?;
+    Ok(Html(include_str!("pair.html")))
+}
+
+pub async fn pair_form(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Html<&'static str>> {
+    if headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        != Some("application/x-www-form-urlencoded")
+        || !headers.contains_key(header::ORIGIN)
+    {
+        return Err(PAIR_REFUSED);
+    }
+    let code = url::form_urlencoded::parse(&body)
+        .find_map(|(name, value)| (name == "code").then(|| value.into_owned()))
+        .ok_or(PAIR_REFUSED)?;
+    device_approve(State(app), headers, Json(SignIn { code })).await?;
+    Ok(Html(
+        "<title>Strimi</title><p>Approved. Return to your desktop.</p>",
+    ))
+}
+
+pub async fn device_approve(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Json(body): Json<SignIn>,
+) -> Result<StatusCode> {
+    use subtle::ConstantTimeEq;
+    let session = app.require_session(&headers).await?;
+    let hash = sha256(body.code.as_bytes());
+    let mut entries = app.pairings.live(now());
+    let entry = entries
+        .iter_mut()
+        .find(|e| bool::from(e.code.ct_eq(&hash)) && e.approval.is_none())
+        .ok_or(PAIR_REFUSED)?;
+    entry.approval = Some(session);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Poll {
+    poll_token: String,
+}
+
+pub async fn device_poll(
+    State(app): State<Arc<App>>,
+    caller: Caller,
+    Json(body): Json<Poll>,
+) -> Result<Response> {
+    use subtle::ConstantTimeEq;
+    let hash = sha256(body.poll_token.as_bytes());
+    // Claim once before any upstream I/O. Never hold this lock across await.
+    let (pair, session) = {
+        let mut entries = app.pairings.live(now());
+        let index = entries
+            .iter()
+            .position(|e| bool::from(e.poll.ct_eq(&hash)))
+            .ok_or(PAIR_REFUSED)?;
+        let Some(session) = entries[index].approval.take() else {
+            return Ok(StatusCode::ACCEPTED.into_response());
+        };
+        (entries.swap_remove(index), session)
+    };
+    let tvs = app.counted_tvs(&session.user_id).await?;
+    let entry = app.db.write(move |db| {
+        let at = now();
+        let live: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions s JOIN users u ON u.id=s.user_id
+             WHERE s.id=?1 AND s.user_id=?2 AND s.revoked_at IS NULL AND s.expires_at>?3
+               AND s.revocation_epoch=?4 AND s.user_epoch=?5 AND u.revocation_epoch=?5 AND u.revoked_at IS NULL)",
+            params![session.id, session.user_id, at, session.epoch, session.user_epoch], |r| r.get(0))?;
+        if !live || pair.expires <= at { return Err(PAIR_REFUSED); }
+        match devices::enter(db, &session.user_id, &caller.desktop(pair.label), &tvs, "sign_in")? {
+            opened @ Entry::Open {..} => Ok(opened),
+            Entry::Full(_) => Err(Error::new(StatusCode::CONFLICT,"device_limit_reached","Remove a device and start again.")),
+        }
+    }).await?;
+    Ok(app.entered(entry))
+}
+
+#[test]
+fn pairing_expires_at_the_deadline() {
+    let pairs = Pairings::default();
+    pairs.live(0).push(Pairing {
+        code: vec![],
+        poll: vec![],
+        label: String::new(),
+        expires: 120,
+        approval: None,
+    });
+    assert_eq!(pairs.live(119).len(), 1);
+    assert!(pairs.live(120).is_empty());
 }
