@@ -99,6 +99,9 @@ pub struct ParsedRelease {
     pub hdr: Hdr,
     /// Two letter codes in the order they were named.
     pub languages: Vec<&'static str>,
+    // Unmatched prose can end with a language. Ranking must not assume
+    // original audio, but this is not evidence of a second track.
+    pub(crate) possible_dub: Option<&'static str>,
     pub is_dual_audio: bool,
     /// The first language named is neither English nor Japanese. `GERMAN.DL` is
     /// one of these, and so is `SWEDISH` alone.
@@ -121,6 +124,7 @@ pub struct ParsedRelease {
 struct Word {
     text: String,
     uppercase: bool,
+    scene_case: bool,
     /// Part of an explicit audio spec, including separated channel digits.
     audio: bool,
     /// What stood between this word and the one before.
@@ -131,8 +135,9 @@ impl Word {
     fn new(text: String, gap: String) -> Self {
         let uppercase = text.bytes().all(|b| b.is_ascii_uppercase());
         Self {
-            text: text.to_lowercase(),
             uppercase,
+            scene_case: text.bytes().skip(1).any(|b| b.is_ascii_uppercase()),
+            text: text.to_lowercase(),
             audio: false,
             gap,
         }
@@ -1150,6 +1155,7 @@ fn parse_words(
         .map(|span| tail_start + span.start..tail_start + span.end);
     // A film has no episode title slot. For TV, walk back from the first
     // media spec (or the group boundary) until unaccounted prose intervenes.
+    let mut possible_dub = None;
     let language_start = if marker.is_none() {
         tail_start
     } else {
@@ -1159,22 +1165,34 @@ fn parse_words(
                 !(ep_span.as_ref().is_some_and(|span| span.contains(&i))
                     || words[i].is_technical()
                     || is_technical_in_company(word)
+                    || is_audio_qualifier(word)
                     || AUDIO.contextual.contains(&word)
                     || locale_region(&words, i, end)
                     || release_language(&words, i, end).is_some()
                     || (ep_span.is_some() && word == "special"))
             })
             .map_or(tail_start, |i| i + 1);
-        // A title can end in a language ("Learning Italian"). When prose
-        // precedes the suffix, only a separate release label starts audio.
-        if suffix == tail_start {
+        if suffix == tail_start || ep_span.is_some() {
             suffix
         } else {
+            // Without a title match, distinguish explicit scene syntax from
+            // ambiguous prose such as "Learning Italian".
             (suffix..media_start)
                 .find(|&i| {
-                    words[i].uppercase
-                        || words[i].gap.ends_with('[')
-                        || ep_span.as_ref().is_some_and(|span| i >= span.end)
+                    let word = &words[i];
+                    let next = words.get(i + 1);
+                    let explicit = word.scene_case
+                        || word.gap.ends_with('[')
+                        || is_audio_qualifier(&word.text)
+                        || next.is_some_and(|n| {
+                            n.audio
+                                || is_audio_qualifier(&n.text)
+                                || AUDIO.contextual.contains(&n.text.as_str())
+                        });
+                    if !explicit && episode_title.is_some() && possible_dub.is_none() {
+                        possible_dub = release_language(&words, i, end);
+                    }
+                    explicit
                 })
                 .unwrap_or(media_start)
         }
@@ -1183,6 +1201,7 @@ fn parse_words(
 
     let mut parsed = ParsedRelease {
         title_tokens: take(title_end),
+        possible_dub,
         words_before_year: take(before_year),
         year: year_at
             .and_then(|index| words[index].number())
@@ -2014,6 +2033,35 @@ mod tests {
                 ["de"],
                 "{name}"
             );
+        }
+    }
+
+    #[test]
+    fn audio_labels_after_unmatched_prose_survive_scene_tags() {
+        for (tag, code) in [
+            ("German.DL", "de"),
+            ("German.Dubbed", "de"),
+            ("[German]", "de"),
+            ("Audio.german", "de"),
+            ("german.AAC", "de"),
+            ("German.AC3", "de"),
+            ("iTALiAN", "it"),
+            ("SPANiSH", "es"),
+            ("iTA", "it"),
+        ] {
+            let name = format!("Blue.S01E05.Der.Lehrer.{tag}.1080p.WEB-DL");
+            assert_eq!(parse(&name).languages, [code], "{name}");
+        }
+        for tag in [
+            "AMZN", "NF", "ATVP", "DSNP", "HMAX", "HDR", "HDR10", "DV", "INTERNAL", "UNCUT",
+            "REPACK", "PROPER", "DD51", "DDP51", "AC3", "AAC",
+        ] {
+            let name = format!("Alpha.S01E01.Der.Anfang.GERMAN.{tag}.WEB-DL.1080p");
+            assert_eq!(parse(&name).languages, ["de"], "{name}");
+        }
+        for suffix in ["German.Pilot", "Pilot.german"] {
+            let name = format!("Alpha.S01E01.{suffix}.1080p");
+            assert_eq!(parse_for_episode(&name, Some("Pilot")).languages, ["de"]);
         }
     }
 

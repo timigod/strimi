@@ -595,6 +595,9 @@ pub fn score_release(
 fn language_points(release: &Release, parsed: &ParsedRelease, target: &Target) -> i32 {
     let original = target.original_language.as_deref();
     let wanted = |lang: &str| lang == "en" || Some(lang) == original;
+    if parsed.possible_dub.is_some_and(|lang| !wanted(lang)) {
+        return -1000;
+    }
     let title_foreign_only =
         !parsed.languages.is_empty() && !parsed.languages.iter().any(|lang| wanted(lang));
     let first = if title_foreign_only {
@@ -1608,6 +1611,34 @@ mod tests {
         let sails = show("Black Sails", Wanted::Episode((1, 2)));
         let ep2 = release("Black.Sails.S01E02.II.1080p.BluRay.x264-GRP");
         assert_eq!(evaluate(&ep2, &sails).unwrap().points, plain_pts);
+    }
+
+    #[test]
+    fn translated_episode_prose_cannot_hide_a_dub() {
+        let mut target = show("Alpha", Wanted::Episode((1, 1)));
+        target.episode_map =
+            EpisodeMap::new([(1, 1)]).with_episode_titles([((1, 1), "The Teacher".into())]);
+        let plain = release("Alpha.S01E01.1080p.WEB-DL.x264-GRP");
+        for suffix in [
+            "Der.Lehrer.German.1080p.BluRay.x264-WvF",
+            "Le.Prof.French.1080p.BluRay.x264-GRP",
+            "Der.Lehrer.German.DL.1080p.WEB-DL",
+            "Der.Lehrer.German.Dubbed.1080p.WEB-DL",
+            "Il.Prof.iTALiAN.1080p.WEB-DL",
+            "GERMAN.AMZN.WEB-DL.1080p",
+            "Der.Anfang.German.1080p.WEB-DL",
+            "Pilot.German.1080p.WEB-DL",
+        ] {
+            let mut dub = release(&format!("Alpha.S01E01.{suffix}"));
+            dub.language = Some("en");
+            let ranked = rank_releases(&[dub.clone(), plain.clone()], &target);
+            assert_eq!(ranked[0].release.title, plain.title, "{suffix}");
+            let candidate = evaluate(&dub, &target).unwrap();
+            assert!(candidate.fallback_audio, "{suffix}");
+            if !suffix.contains("German.DL.") {
+                assert!(candidate.points < 0, "{suffix}");
+            }
+        }
     }
 
     #[test]
