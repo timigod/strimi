@@ -520,7 +520,7 @@ fn bmff(file: &mut File, size: u64, info: &mut Probe) -> Result<bool> {
                         continue;
                     }
                 }
-                let id = u16::from_be_bytes(header.read(file, offset)?);
+                let id = u16::from_be_bytes(header.read(file, offset)?) & 0x7fff;
                 let packed = [10, 5, 0].map(|shift| ((id >> shift) & 31) as u8 + 96);
                 info.audio(match id {
                     0x400..=0x7ffe => std::str::from_utf8(&packed).unwrap(),
@@ -635,7 +635,11 @@ mod language_tests {
             ("is", "ice isl"),
             ("mk", "mac mkd"),
             ("mi", "mao mri"),
-            ("ro", "rum ron"),
+            ("ro", "rum ron mo mol"),
+            ("he", "heb iw"),
+            ("yi", "yid ji"),
+            ("jv", "jav jw"),
+            ("mn", "mon drh"),
             ("sk", "slo slk"),
             ("bo", "tib bod"),
             ("cy", "wel cym"),
@@ -645,7 +649,7 @@ mod language_tests {
             ("tl", "fil tgl"),
             ("ar", "ara arb arz apc ajp"),
             ("ms", "may msa zsm"),
-            ("fa", "per fas pes prs"),
+            ("fa", "per fas pes prs drw tnf"),
             ("pt", "por pt-BR PT_br"),
             ("es", "spa es-419"),
             ("en", "eng EN_us"),
@@ -729,6 +733,43 @@ mod language_tests {
             }
         }
         [("film.mp4", mp4), ("film.mkv", plain), ("sub.mkv", sub)]
+    }
+
+    fn german_only(name: &str, data: &[u8]) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(name);
+        std::fs::write(&path, data).unwrap();
+        assert!(matches!(probe(&path, None, Some("en"), false, false),
+            Err(Error::NotImportable(reason)) if reason == "missing target language"));
+        probe(&path, None, Some("de"), false, false).unwrap();
+    }
+
+    #[test]
+    fn mdhd_padding_does_not_hide_german_audio() {
+        let [(name, mut mp4), ..] = fixtures("ger");
+        let offset = mp4.windows(4).rposition(|w| w == b"mdhd").unwrap() + 24;
+        assert_eq!(&mp4[offset..offset + 2], &0x1cb2u16.to_be_bytes());
+        mp4[offset..offset + 2].copy_from_slice(&0x9cb2u16.to_be_bytes());
+        german_only(name, &mp4);
+    }
+
+    #[test]
+    fn hdmv_lpcm_in_m2ts_obeys_the_audio_language_gate() {
+        let ts = include_bytes!("../tests/data/ger.ts");
+        let mut m2ts = Vec::new();
+        // Change the audio stream type in every repeated program map.
+        let mut maps = 0;
+        for mut packet in ts.as_chunks::<188>().0.iter().copied() {
+            if packet[27..33] == *b"\x0a\x04ger\0" {
+                assert_eq!(packet[22], 0x03);
+                packet[22] = 0x80;
+                maps += 1;
+            }
+            m2ts.extend_from_slice(&[0; 4]);
+            m2ts.extend_from_slice(&packet);
+        }
+        assert_eq!(maps, 4);
+        german_only("film.m2ts", &m2ts);
     }
 
     #[test]

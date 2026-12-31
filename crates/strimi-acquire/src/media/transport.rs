@@ -94,7 +94,7 @@ fn audio(kind: u8, mut descriptors: &[u8], info: &mut Probe) -> Option<()> {
         }
     }
     if !text
-        && (matches!(kind, 0x03 | 0x04 | 0x0f | 0x11 | 0x81..=0x87)
+        && (matches!(kind, 0x03 | 0x04 | 0x0f | 0x11 | 0x80..=0x87)
             || kind == 0x06 && private_audio)
     {
         info.audio = true;
@@ -202,7 +202,7 @@ mod tests {
     #[test]
     fn private_audio_needs_a_codec_and_text_cannot_grant_english() {
         let ger = b"\x0a\x04ger\0";
-        for kind in [3, 4, 15, 17, 129, 130, 131, 132, 133, 134, 135] {
+        for kind in [3, 4, 15, 17, 128, 129, 130, 131, 132, 133, 134, 135] {
             let mut probe = Probe::default();
             audio(kind, ger, &mut probe).unwrap();
             assert!(probe.tagged_audio && !probe.wanted_audio);
