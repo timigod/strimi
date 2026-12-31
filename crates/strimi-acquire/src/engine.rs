@@ -185,6 +185,7 @@ pub struct FeedCounts {
 }
 pub struct AcquireEngine<M, L> {
     workers: BTreeMap<i64, storage::Worker>,
+    worker_wait: std::time::Duration,
     retry_stalls: BTreeSet<i64>,
     db: Connection,
     cfg: AcquireConfig,
@@ -343,6 +344,7 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
         let cloud = cfg.debrid.clone().map(TorBoxClient::new).transpose()?;
         let engine = Self {
             workers: BTreeMap::new(),
+            worker_wait: std::time::Duration::from_millis(100),
             retry_stalls: BTreeSet::new(),
             db,
             cfg,
@@ -361,6 +363,13 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
         tx.commit()?;
         Ok(engine)
     }
+    /// Limit the time a scheduler tick can spend awaiting each import.
+    /// Single-step callers can wait for the worker without polling again.
+    pub fn with_worker_wait(mut self, wait: std::time::Duration) -> Self {
+        self.worker_wait = wait;
+        self
+    }
+
     pub fn feed_health(&self) -> Vec<serde_json::Value> {
         self.feeds.health()
     }

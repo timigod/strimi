@@ -211,9 +211,7 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
         // File transfer, hashing and cross-volume copies all run outside the
         // scheduler. Only the single writer can publish a finished batch.
         let worker = self.workers.get_mut(&j.id).expect("worker started");
-        let Ok(done) =
-            tokio::time::timeout(std::time::Duration::from_millis(100), &mut worker.0).await
-        else {
+        let Ok(done) = tokio::time::timeout(self.worker_wait, &mut worker.0).await else {
             return Ok(false);
         };
         self.workers.remove(&j.id);

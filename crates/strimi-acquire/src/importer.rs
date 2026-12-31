@@ -788,8 +788,111 @@ pub(crate) fn prepare(
 }
 
 #[cfg(test)]
+#[path = "../tests/support/avi.rs"]
+mod avi;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    fn check_publication(bytes: &[u8], ext: &str, original: &str, upgrade: bool, accepted: bool) {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let roots = MediaRoots {
+            movies_dir: dir.join("movies"),
+            tv_dir: dir.join("tv"),
+            staging_dir: dir.join("stage"),
+        };
+        let target = Target {
+            title: "River".into(),
+            year: Some(2020),
+            original_language: Some(original.into()),
+            wanted: Wanted::Movie,
+            ids: Default::default(),
+            aliases: vec![],
+            country: None,
+            is_anime: false,
+            profile: Default::default(),
+            episode_map: Default::default(),
+        };
+        let job = dir.join(format!("River.2020.2160p.{ext}"));
+        fs::write(&job, bytes).unwrap();
+        let metadata = Sidecars::default();
+        let folder = roots.movies_dir.join("River (2020)");
+        let old = folder.join("River (2020).mp4");
+        let nfo = folder.join("movie.nfo");
+        let sub = old.with_extension("en.srt");
+        let hd = include_bytes!("../tests/data/1920x1080.mp4");
+        let result = if upgrade {
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(&old, hd).unwrap();
+            fs::write(&nfo, "<movie/>").unwrap();
+            fs::write(&sub, "original subtitle").unwrap();
+            let mode = Preparation::Upgrade(Source::inspect(&old).unwrap());
+            prepare(&roots, dir, &job, &target, &metadata, None, mode).and_then(|batch| {
+                batch.manifest.install_upgrade()?;
+                Ok(())
+            })
+        } else {
+            import_completed(&roots, dir, &job, &target, &metadata).map(|_| ())
+        };
+        let dest = old.with_extension(ext);
+        if accepted {
+            result.unwrap();
+            assert_eq!(fs::read(dest).unwrap(), bytes);
+            assert!(!old.exists());
+        } else {
+            assert!(
+                matches!(result, Err(Error::NotImportable(ref reason)) if reason == "missing target language"),
+                "{original} {upgrade}: {result:?}"
+            );
+            assert!(!dest.exists());
+            if upgrade {
+                assert_eq!(fs::read(old).unwrap(), hd);
+                assert_eq!(fs::read(nfo).unwrap(), b"<movie/>");
+                assert_eq!(fs::read(sub).unwrap(), b"original subtitle");
+            }
+        }
+    }
+
+    #[test]
+    fn avi_info_before_or_after_movie_data_controls_import_and_replacement() {
+        for key in [b"IAS1", b"ILNG"] {
+            for late in [false, true] {
+                let german = avi::movie(key, b"ger\0", late);
+                let unknown = avi::movie(key, b"und\0", late);
+                for upgrade in [false, true] {
+                    check_publication(&german, "avi", "en", upgrade, false);
+                    check_publication(&german, "avi", "de", upgrade, true);
+                    check_publication(&unknown, "avi", "en", upgrade, true);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn preferred_and_new_member_languages_control_import_and_replacement() {
+        let mut bytes = include_bytes!("../tests/data/3840x1600-ger-engsub.mkv").to_vec();
+        let start = bytes
+            .windows(7)
+            .position(|w| w == b"\x22\xb5\x9c\x83ger")
+            .unwrap()
+            + 4;
+        for &(tag, original) in crate::languages::PREFERRED.iter().chain(&[
+            ("hnm", "zh"),
+            ("luh", "zh"),
+            ("sjc", "zh"),
+            ("cls", "sa"),
+            ("vsn", "sa"),
+        ]) {
+            bytes[start..start + 3].fill(0);
+            bytes[start..start + tag.len()].copy_from_slice(tag.as_bytes());
+            for upgrade in [false, true] {
+                check_publication(&bytes, "mkv", original, upgrade, true);
+                check_publication(&bytes, "mkv", "en", upgrade, false);
+            }
+        }
+    }
 
     #[test]
     fn movie_upgrades_recover_on_either_side_of_publication() {

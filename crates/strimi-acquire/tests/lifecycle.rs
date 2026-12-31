@@ -305,6 +305,9 @@ fn target() -> Target {
         episode_map: EpisodeMap::new([(1, 1), (1, 2), (1, 3), (2, 1)]),
     }
 }
+#[path = "support/avi.rs"]
+mod avi;
+
 struct Catalogue;
 impl Metadata for Catalogue {
     fn lookup(&self, _: MediaType, _: i64) -> BoxFuture<'_, Result<CatalogueTitle>> {
@@ -519,6 +522,7 @@ async fn restart_encrypted_failure_cloud_fallback_and_ready_while_remainder_down
             m.clone(),
         )
         .unwrap()
+        .with_worker_wait(IMPORT_WAIT)
     };
     let mut engine = open();
     engine.request_tv(10, &[1], "viewer").await.unwrap();
@@ -1363,6 +1367,7 @@ async fn scan_then_owned_source_retirement_then_language_retry_without_video() {
             Arc::new(move || t.load(Ordering::SeqCst)),
         )
         .unwrap()
+        .with_worker_wait(IMPORT_WAIT)
     };
     let mut engine = open();
     engine.request_tv(10, &[1], "viewer").await.unwrap();
@@ -1738,7 +1743,8 @@ async fn refill_searches_and_submits_only_missing_identities() {
         cfg.feeds.truncate(1);
         let mut engine =
             AcquireEngine::new(Connection::open_in_memory().unwrap(), cfg, River, m.clone())
-                .unwrap();
+                .unwrap()
+                .with_worker_wait(IMPORT_WAIT);
         for ep in native {
             engine
                 .connection()
@@ -1859,6 +1865,7 @@ fn frontier_engine(root: &Path, m: &Mock, clock: &Arc<AtomicI64>) -> AcquireEngi
         Arc::new(move || time.load(Ordering::SeqCst)),
     )
     .unwrap()
+    .with_worker_wait(IMPORT_WAIT)
 }
 
 #[tokio::test]
@@ -2149,7 +2156,8 @@ async fn cached_movie_goes_straight_to_uhd_or_falls_through_on_refusal() {
             Catalogue,
             m.clone(),
         )
-        .unwrap();
+        .unwrap()
+        .with_worker_wait(IMPORT_WAIT);
         engine.request_movie(10, "viewer").await.unwrap();
         let tick = engine.tick().await.unwrap();
         assert_eq!(tick.submitted, 1, "{tick:?}");
@@ -2205,6 +2213,7 @@ fn movie_engine(root: &Path, m: &Mock, clock: &Arc<AtomicI64>) -> AcquireEngine<
         Arc::new(move || t.load(Ordering::SeqCst)),
     )
     .unwrap()
+    .with_worker_wait(IMPORT_WAIT)
 }
 
 async fn fast_movie(
@@ -2213,12 +2222,12 @@ async fn fast_movie(
     clock: &Arc<AtomicI64>,
 ) -> AcquireEngine<Catalogue, Mock> {
     let mut engine = movie_engine(root, m, clock);
-    import_fast_movie(root, m, clock, &mut engine).await;
+    import_fast_movie(root, m, clock, &mut engine, HD).await;
     engine
 }
 
 // File preparation runs on a worker and can span several scheduler ticks.
-async fn movie_arrival(engine: &mut AcquireEngine<Catalogue, Mock>) -> TickReport {
+async fn movie_arrival(engine: &mut AcquireEngine<impl Metadata, Mock>) -> TickReport {
     for _ in 0..10 {
         let tick = engine.tick().await.unwrap();
         assert!(tick.errors.is_empty(), "{tick:?}");
@@ -2234,6 +2243,9 @@ async fn movie_arrival(engine: &mut AcquireEngine<Catalogue, Mock>) -> TickRepor
     panic!("movie preparation did not finish");
 }
 
+// Single-step fixtures observe the completed worker even on a busy host.
+// The cancellation test uses the normal scheduler deadline.
+const IMPORT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 const HD: &[u8] = include_bytes!("data/1920x1080.mp4");
 const UHD: &[u8] = include_bytes!("data/3840x1600.mkv");
 
@@ -2241,7 +2253,8 @@ async fn import_fast_movie(
     root: &Path,
     m: &Mock,
     clock: &AtomicI64,
-    engine: &mut AcquireEngine<Catalogue, Mock>,
+    engine: &mut AcquireEngine<impl Metadata, Mock>,
+    hd: &[u8],
 ) {
     engine.request_movie(10, "viewer").await.unwrap();
     let first = engine.tick().await.unwrap();
@@ -2263,7 +2276,7 @@ async fn import_fast_movie(
         db,
         "SELECT upgrade=0 AND size_bytes=8589934592 AND release_title LIKE '%1080p%' FROM acquire_transfers"
     ));
-    fs::write(root.join("done/job/River.2020.1080p.mp4"), HD).unwrap();
+    fs::write(root.join("done/job/River.2020.1080p.mp4"), hd).unwrap();
     m.completed.store(true, Ordering::SeqCst);
     let arrival = movie_arrival(engine).await;
     assert_eq!((arrival.imported, arrival.submitted), (1, 0), "{arrival:?}");
@@ -2274,7 +2287,7 @@ async fn import_fast_movie(
     clock.store(1001, Ordering::SeqCst);
 }
 
-fn ready_movie_path(engine: &AcquireEngine<Catalogue, Mock>) -> std::path::PathBuf {
+fn ready_movie_path(engine: &AcquireEngine<impl Metadata, Mock>) -> std::path::PathBuf {
     scalar::<String>(engine.connection(), "SELECT path FROM acquire_files").into()
 }
 
@@ -2385,43 +2398,94 @@ async fn english_subtitles_cannot_authorize_foreign_audio_on_import_or_upgrade()
         ),
     ] {
         for upgrade in [false, true] {
-            reject_foreign_movie(ext, dub, upgrade).await;
+            check_movie_language(ext, dub, upgrade, "en", false).await;
         }
     }
 }
 
-async fn reject_foreign_movie(ext: &str, dub: &[u8], upgrade: bool) {
+#[tokio::test]
+async fn avi_metadata_on_either_side_of_movie_data_controls_publication() {
+    for key in [b"IAS1", b"ILNG"] {
+        for late in [false, true] {
+            let dub = avi::movie(key, b"ger\0", late);
+            let untagged = avi::movie(key, b"und\0", late);
+            for upgrade in [false, true] {
+                check_movie_language("avi", &dub, upgrade, "en", false).await;
+                check_movie_language("avi", &dub, upgrade, "de", true).await;
+                check_movie_language("avi", &untagged, upgrade, "en", true).await;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn retired_track_language_matches_the_original_on_import_and_upgrade() {
+    let mut dub = include_bytes!("data/3840x1600-ger-engsub.mkv").to_vec();
+    let at = dub
+        .windows(7)
+        .position(|s| s == b"\x22\xb5\x9c\x83ger")
+        .unwrap()
+        + 4;
+    dub[at..at + 3].copy_from_slice(b"adp");
+    for upgrade in [false, true] {
+        check_movie_language("mkv", &dub, upgrade, "dz", true).await;
+        check_movie_language("mkv", &dub, upgrade, "en", false).await;
+    }
+}
+
+struct OriginalLanguage(&'static str);
+impl Metadata for OriginalLanguage {
+    fn lookup(&self, kind: MediaType, id: i64) -> BoxFuture<'_, Result<CatalogueTitle>> {
+        Box::pin(async move {
+            let mut entry = Catalogue.lookup(kind, id).await?;
+            entry.target.original_language = Some(self.0.into());
+            Ok(entry)
+        })
+    }
+}
+
+async fn check_movie_language(
+    ext: &str,
+    dub: &[u8],
+    upgrade: bool,
+    original: &'static str,
+    accept: bool,
+) {
     let dir = tempdir().unwrap();
     let root = dir.path();
     let m = Mock::new(root).await;
     let clock = Arc::new(AtomicI64::new(1000));
-    let mut engine = if upgrade {
-        fast_movie(root, &m, &clock).await
-    } else {
-        let mut cfg = cinema(root, &m);
-        cfg.feeds.truncate(1);
+    // Keep fallback feeds out of this test and inventory the actual HD
+    // source before requesting the upgrade. An edited file cannot be replaced.
+    let mut cfg = cinema(root, &m);
+    cfg.feeds.truncate(1);
+    if !upgrade {
         cfg.feeds[0].url = format!("{}/only-uhd", m.base).parse().unwrap();
-        let mut engine = AcquireEngine::new(
-            Connection::open_in_memory().unwrap(),
-            cfg,
-            Catalogue,
-            m.clone(),
-        )
-        .unwrap();
+    }
+    let t = clock.clone();
+    let mut engine = AcquireEngine::with_clock(
+        Connection::open_in_memory().unwrap(),
+        cfg,
+        OriginalLanguage(original),
+        m.clone(),
+        Arc::new(move || t.load(Ordering::SeqCst)),
+    )
+    .unwrap()
+    .with_worker_wait(IMPORT_WAIT);
+    if upgrade {
+        let mut english = HD.to_vec();
+        let at = english.windows(4).rposition(|w| w == b"mdhd").unwrap() + 24;
+        english[at..at + 2].copy_from_slice(&0x15c7u16.to_be_bytes());
+        import_fast_movie(root, &m, &clock, &mut engine, &english).await;
+    } else {
         engine.request_movie(10, "viewer").await.unwrap();
-        engine
-    };
+    }
     let snapshot = |path: &Path| (fs::metadata(path).unwrap().ino(), fs::read(path).unwrap());
     let preserved = upgrade.then(|| {
         let old = ready_movie_path(&engine);
         let subtitle = old.with_extension("en.srt");
         fs::write(&subtitle, SRT).unwrap();
         let paths = [old.clone(), old.with_file_name("movie.nfo"), subtitle];
-        assert_eq!(fs::read(&old).unwrap(), HD);
-        let mut english = HD.to_vec();
-        let at = english.windows(4).rposition(|w| w == b"mdhd").unwrap() + 24;
-        english[at..at + 2].copy_from_slice(&0x15c7u16.to_be_bytes());
-        fs::write(&old, english).unwrap();
         paths.map(|path| {
             let before = snapshot(&path);
             (path, before)
@@ -2442,6 +2506,15 @@ async fn reject_foreign_movie(ext: &str, dub: &[u8], upgrade: bool) {
         }
         assert!(tick.errors.is_empty(), "{tick:?}");
         tick = engine.tick().await.unwrap();
+    }
+    if accept {
+        assert_eq!(
+            (tick.failed, tick.imported, tick.upgraded),
+            (0, usize::from(!upgrade), usize::from(upgrade)),
+            "{tick:?}"
+        );
+        assert_eq!(fs::read(ready_movie_path(&engine)).unwrap(), dub);
+        return;
     }
     assert_eq!(
         (tick.failed, tick.imported, tick.upgraded),
@@ -2554,8 +2627,9 @@ async fn movie_upgrade_retires_old_subtitles_before_fetching_for_the_new_cut() {
         m.clone(),
         Arc::new(move || t.load(Ordering::SeqCst)),
     )
-    .unwrap();
-    import_fast_movie(root, &m, &clock, &mut engine).await;
+    .unwrap()
+    .with_worker_wait(IMPORT_WAIT);
+    import_fast_movie(root, &m, &clock, &mut engine, HD).await;
     let old = ready_movie_path(&engine);
     let stale = old.with_extension("en.srt");
     let legacy = old.with_extension("de.srt");

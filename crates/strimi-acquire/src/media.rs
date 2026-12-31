@@ -84,15 +84,11 @@ fn probe(
         .and_then(|s| s.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
-    let mut head = Vec::new();
-    if matches!(ext.as_str(), "ts" | "m2ts" | "avi") {
-        (&mut file).take(LIMIT).read_to_end(&mut head)?;
-    }
     let valid = match ext.as_str() {
         "mkv" | "webm" => matroska(&file, size, &mut info).is_some(),
         "mp4" | "m4v" | "mov" => bmff(&mut file, size, &mut info)?,
-        "ts" | "m2ts" => transport(&mut file, &head, size, &mut info)?,
-        "avi" => avi(&head, size, &mut info),
+        "ts" | "m2ts" => transport(&mut file, size, &mut info)?,
+        "avi" => avi::probe(&mut file, size, &mut info)?,
         _ => false,
     };
     if !valid || !info.video {
@@ -342,10 +338,6 @@ fn matroska(file: &File, size: u64, probe: &mut Probe) -> Option<()> {
         .then_some(())
 }
 
-fn contains(data: &[u8], pattern: &[u8]) -> bool {
-    data.windows(pattern.len()).any(|w| w == pattern)
-}
-
 // Read only atom headers and fixed-size fields. A long film's sample tables
 // can be much larger than the probe budget, before the next audio track.
 #[derive(Clone, Copy)]
@@ -535,79 +527,7 @@ fn bmff(file: &mut File, size: u64, info: &mut Probe) -> Result<bool> {
 mod transport;
 use transport::transport;
 
-fn riff_chunks(mut bytes: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
-    std::iter::from_fn(move || {
-        let tag = bytes.get(..4)?;
-        let len = u32::from_le_bytes(bytes.get(4..8)?.try_into().ok()?) as usize;
-        let body = bytes.get(8..8 + len)?;
-        bytes = bytes.get(8 + len + len % 2..).unwrap_or_default();
-        Some((tag, body))
-    })
-}
-
-fn avi(bytes: &[u8], size: u64, info: &mut Probe) -> bool {
-    let Some((_, headers)) = riff_chunks(bytes.get(12..).unwrap_or_default())
-        .find(|(tag, body)| *tag == b"LIST" && body.starts_with(b"hdrl"))
-    else {
-        return false;
-    };
-    // RIFF INFO can also name each audio stream (IAS1..IAS9).
-    let metadata = riff_chunks(&bytes[12..])
-        .find(|(tag, body)| *tag == b"LIST" && body.starts_with(b"INFO"))
-        .map_or(&[][..], |(_, body)| &body[4..]);
-    let mut number = 0;
-    for (tag, body) in riff_chunks(&headers[4..]) {
-        match tag {
-            b"avih" if body.len() >= 40 => {
-                let value = |i| u32::from_le_bytes(body[i..i + 4].try_into().unwrap());
-                info.duration = Some(f64::from(value(0)) * f64::from(value(16)) / 1e6);
-                info.dimensions
-                    .get_or_insert((value(32).into(), value(36).into()));
-            }
-            b"LIST" if body.starts_with(b"strl") => {
-                let mut stream = riff_chunks(&body[4..]);
-                let Some((_, header)) = stream.find(|(id, _)| *id == b"strh") else {
-                    continue;
-                };
-                if header.starts_with(b"auds") {
-                    // AVISTREAMHEADER.wLanguage is a Windows LANGID, not a
-                    // text label. Never borrow the language of a text stream.
-                    let id = header
-                        .get(14..16)
-                        .map_or(0, |b| u16::from_le_bytes([b[0], b[1]]));
-                    number += 1;
-                    let code = crate::languages::avi(id);
-                    let named = |key: &[u8]| {
-                        let (_, value) = riff_chunks(metadata).find(|(k, _)| *k == key)?;
-                        language(std::str::from_utf8(value).ok()?.trim_end_matches('\0'))
-                    };
-                    let tag = language(code)
-                        .or_else(|| named(format!("IAS{number}").as_bytes()))
-                        .or_else(|| named(b"ILNG"));
-                    info.audio(tag.as_deref().unwrap_or("und"));
-                } else if header.starts_with(b"vids") && !info.video {
-                    info.video = true;
-                    if let Some((_, format)) = stream.find(|(id, _)| *id == b"strf")
-                        && format.len() >= 40
-                    {
-                        let width = i32::from_le_bytes(format[4..8].try_into().unwrap());
-                        let height = i32::from_le_bytes(format[8..12].try_into().unwrap());
-                        info.dimensions = Some((width.max(0) as u64, height.unsigned_abs().into()));
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    bytes.len() > 64
-        && bytes.starts_with(b"RIFF")
-        && &bytes[8..12] == b"AVI "
-        && u64::from(u32::from_le_bytes(bytes[4..8].try_into().unwrap())) + 8 <= size
-        && [b"hdrl", b"avih", b"strh", b"movi"]
-            .iter()
-            .all(|t| contains(bytes, *t))
-        && (contains(bytes, b"00dc") || contains(bytes, b"00db"))
-}
+mod avi;
 
 #[cfg(test)]
 mod language_tests {
@@ -662,14 +582,15 @@ mod language_tests {
 
     #[test]
     fn every_registered_member_passes_only_its_family_with_english_subtitles() {
-        use crate::languages::{ISO, MEMBERS};
+        use crate::languages::{ISO, MEMBERS, PREFERRED};
         assert_eq!(ISO.len(), 184 + 20);
-        assert_eq!(MEMBERS.len(), 439);
+        assert_eq!(MEMBERS.len(), 444);
+        assert_eq!(PREFERRED.len(), 112);
         assert_eq!(
             MEMBERS.iter().filter(|(_, parent)| *parent == "ar").count(),
             28
         );
-        for table in [ISO, MEMBERS] {
+        for table in [ISO, MEMBERS, PREFERRED] {
             assert!(table.windows(2).all(|rows| rows[0].0 < rows[1].0));
             for &(code, canonical) in table {
                 assert_eq!(language(code), language(canonical), "{code}");
@@ -682,7 +603,7 @@ mod language_tests {
             .windows(7)
             .position(|w| w == b"\x22\xb5\x9c\x83ger")
             .unwrap();
-        for &(member, parent) in MEMBERS {
+        for &(member, parent) in MEMBERS.iter().chain(PREFERRED) {
             let mut data = original.to_vec();
             // Keep the EBML element size unchanged for two-letter subtags.
             data[at + 4..at + 7].fill(0);

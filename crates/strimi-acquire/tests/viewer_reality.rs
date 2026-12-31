@@ -272,11 +272,11 @@ impl Rig {
             Arc::new(move || clock.load(SeqCst)),
         )
         .unwrap()
+        .with_worker_wait(std::time::Duration::from_secs(10))
     }
     fn job(&self) -> PathBuf {
         self.dir.path().join("done/job")
     }
-    // The scheduler deliberately leaves file work running after 100 ms.
     // Observe the first outcome, advancing only to the next eligible poll.
     async fn import_outcome(&self, engine: &mut Engine) -> strimi_acquire::engine::TickReport {
         for _ in 0..10 {

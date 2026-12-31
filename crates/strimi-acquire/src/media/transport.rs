@@ -1,6 +1,6 @@
 //! MPEG-TS program-specific information. M2TS prefixes each packet with
 //! four arrival-time bytes. Neither PES stream IDs nor subtitles identify audio.
-use super::{File, LIMIT, Probe, Read, Result, Seek, SeekFrom};
+use super::{File, LIMIT, Probe, Read, Result, Seek};
 use std::collections::HashMap;
 
 fn word(bytes: &[u8]) -> u16 {
@@ -116,7 +116,11 @@ fn program_map(section: &[u8], info: &mut Probe) -> Option<()> {
     Some(())
 }
 
-pub(super) fn transport(file: &mut File, head: &[u8], size: u64, info: &mut Probe) -> Result<bool> {
+pub(super) fn transport(file: &mut File, size: u64, info: &mut Probe) -> Result<bool> {
+    let mut head = [0; 3 * 192];
+    let n = size.min(head.len() as u64) as usize;
+    let head = &mut head[..n];
+    file.read_exact(head)?;
     let Some(stride) = [188usize, 192].into_iter().find(|&n| {
         size.is_multiple_of(n as u64)
             && head.len() >= 3 * n
@@ -124,21 +128,22 @@ pub(super) fn transport(file: &mut File, head: &[u8], size: u64, info: &mut Prob
     }) else {
         return Ok(false);
     };
-    let mut tail = vec![];
-    if size > LIMIT {
-        let n = stride as u64;
-        file.seek(SeekFrom::Start(size - LIMIT / n * n))?;
-        file.take(LIMIT).read_to_end(&mut tail)?;
-    }
+    let mut buffer = vec![0; LIMIT as usize / stride * stride];
     let mut first = None;
     let mut programs = HashMap::new();
     let mut valid = true;
     // Find all PAT entries first, including when the first PMT precedes
-    // the first PAT in a recording. Never stitch across the unsampled gap.
+    // the first PAT in a recording. A new map can appear anywhere. Keep
+    // partially assembled tables across packet-aligned buffer boundaries.
     for pat in [true, false] {
-        for part in [head, tail.as_slice()] {
-            let mut sections = HashMap::<u16, Sections>::new();
-            for frame in part.chunks_exact(stride) {
+        file.rewind()?;
+        let mut left = size;
+        let mut sections = HashMap::<u16, Sections>::new();
+        while left > 0 {
+            let n = left.min(buffer.len() as u64) as usize;
+            file.read_exact(&mut buffer[..n])?;
+            left -= n as u64;
+            for frame in buffer[..n].chunks_exact(stride) {
                 let packet = &frame[stride - 188..];
                 if packet[0] != 0x47 || packet[1] & 0x80 != 0 || packet[3] & 0x30 == 0 {
                     return Ok(false);
@@ -260,5 +265,30 @@ mod tests {
             )
             .unwrap();
         assert_eq!(count, 2);
+    }
+}
+
+#[test]
+fn program_maps_between_large_runs_of_padding_still_count() {
+    let ts = include_bytes!("../../tests/data/ger.ts");
+    for (ext, prefix) in [("ts", 0), ("m2ts", 4)] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(format!("film.{ext}"));
+        let mut filler = vec![0; prefix];
+        filler.extend([0x47, 0x1f, 0xff, 0x10]);
+        filler.resize(prefix + 188, 0xff);
+        let padding = filler.repeat(12_000);
+        let mut bytes = padding.clone();
+        for packet in ts.as_chunks::<188>().0 {
+            bytes.extend(&filler[..prefix]);
+            bytes.extend(packet);
+        }
+        bytes.extend(&padding);
+        std::fs::write(&path, bytes).unwrap();
+        super::probe(&path, None, Some("de"), false, false).unwrap();
+        assert!(
+            matches!(super::probe(&path, None, Some("en"), false, false),
+            Err(super::Error::NotImportable(reason)) if reason == "missing target language")
+        );
     }
 }
