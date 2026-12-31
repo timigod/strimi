@@ -527,13 +527,31 @@ fn v06_unlabelled_foreign_only_audio_rejected_while_dual_audio_and_english_pass(
         );
     }
     let und = replace_tag(VIDEO, b"eng", b"und");
-    for data in [
-        VIDEO,
-        &und,
-        include_bytes!("data/dual.mkv"),
-        include_bytes!("data/subtitled.mkv"),
-    ] {
+    for data in [VIDEO, &und, include_bytes!("data/dual.mkv")] {
         movie(data, "mkv", film.clone()).unwrap();
+    }
+    let subtitled = include_bytes!("data/subtitled.mkv");
+    let mixed = replace_tag(include_bytes!("data/dual.mkv"), b"eng", b"und");
+    for original in [None, Some("und"), Some("en"), Some("ja")] {
+        let mut target = film.clone();
+        target.original_language = original.map(String::from);
+        for data in [subtitled.as_slice(), &mixed] {
+            assert!(
+                matches!(movie(data, "mkv", target.clone()), Err(Error::NotImportable(s)) if s == "missing target language")
+            );
+        }
+        movie(&und, "mkv", target.clone()).unwrap();
+        movie(VIDEO, "mkv", target).unwrap();
+    }
+    for (original, tag) in [
+        ("ja", b"jpn"),
+        ("fr", b"fre"),
+        ("es", b"spa"),
+        ("de", b"ger"),
+    ] {
+        let mut target = film.clone();
+        target.original_language = Some(original.into());
+        movie(&replace_tag(subtitled, b"rus", tag), "mkv", target).unwrap();
     }
     let mut foreign = film;
     foreign.original_language = Some("pl".into());

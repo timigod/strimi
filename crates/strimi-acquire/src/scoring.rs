@@ -1428,6 +1428,91 @@ mod tests {
     }
 
     #[test]
+    fn selection_and_upgrade_use_the_whole_release_metadata_span() {
+        let english = film("River", 2020);
+        let mut german = english.clone();
+        german.original_language = Some("de".into());
+        let check = |name: &str| {
+            let mut item = release(name);
+            item.language = Some("en");
+            let dub =
+                evaluate(&item, &english).unwrap_or_else(|reason| panic!("{name}: {reason:?}"));
+            assert!(!dub.eligible(false) && !dub.eligible(true), "{name}");
+            item.language = None;
+            for (item, target) in [
+                (&item, &german),
+                (&release(&name.replace("GERMAN", "ENGLISH")), &english),
+            ] {
+                let candidate = evaluate(item, target).unwrap();
+                assert!(
+                    candidate.eligible(false) && candidate.eligible(true),
+                    "{name}"
+                );
+            }
+        };
+        let mut layouts = 0;
+        for codec in [
+            "DD",
+            "DD+",
+            "DDP",
+            "DDP+",
+            "AC",
+            "AC3",
+            "EAC",
+            "EAC3",
+            "E-AC-3",
+            "E-AC3",
+            "AAC",
+            "DTS",
+            "DTS-HD",
+            "DTS-HD MA",
+            "TRUEHD",
+            "ATMOS",
+            "PCM",
+            "LPCM",
+            "MP3",
+            "FLAC",
+            "OPUS",
+            "",
+        ] {
+            for (main, bass) in [(1, 0), (2, 0), (5, 1), (6, 1), (7, 1)] {
+                for gap in ["", " ", ".", "-", "+", "_"] {
+                    if codec.is_empty() && !gap.is_empty() {
+                        continue;
+                    }
+                    for sep in [" ", ".", "-", "+", "_"] {
+                        for suffix in ["", "CH", " ch"] {
+                            let audio = format!("{codec}{gap}{main}{sep}{bass}{suffix}");
+                            check(&format!("River.2020.GERMAN.{audio}.2160p.WEB-DL.x264-GRP"));
+                            check(&format!("River.2020.2160p.GERMAN.{audio}.WEB-DL.x264-GRP"));
+                            layouts += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(layouts, 9525);
+        for tail in [
+            "GERMAN DD",
+            "WEB-DL GERMAN DD-GRP",
+            "GERMAN OPUS",
+            "GERMAN AC",
+            "GERMAN EAC",
+            "GERMAN PCM",
+            "GERMAN MP3",
+            "GERMAN WEB DD",
+            "GERMAN DV DD",
+            "GERMAN BD DD",
+            "GERMAN HD DD",
+            "GERMAN 5.1 DD",
+            "GERMAN Studio Edition DD",
+        ] {
+            check(&format!("River.2020.2160p.{tail}"));
+            check(&format!("River.2020.{tail}.2160p"));
+        }
+    }
+
+    #[test]
     fn audio_layouts_preserve_dub_scores_and_upgrade_decisions() {
         for audio in [
             "DD 5 1",

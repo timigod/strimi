@@ -14,12 +14,20 @@ struct Probe {
     video: bool,
     dimensions: Option<(u64, u64)>,
     audio: bool,
-    accessible: bool,
+    tagged_audio: bool,
+    wanted_audio: bool,
+    original: Option<&'static str>,
     duration: Option<f64>,
 }
-fn english(code: &str) -> bool {
-    let base = code.split(['-', '_']).next().unwrap_or_default();
-    base.eq_ignore_ascii_case("eng") || base.eq_ignore_ascii_case("en")
+fn language(code: &str) -> Option<&'static str> {
+    let base = code.split(['-', '_']).next()?.trim().to_ascii_lowercase();
+    if !matches!(base.len(), 2 | 3) {
+        return None;
+    }
+    // Normalize both the two and three letter forms, including older
+    // bibliographic codes used in Matroska.
+    crate::parser::feed_language(&base)
+        .or_else(|| isolang::Language::from_639_3(&base).map(|l| l.to_639_3()))
 }
 impl Probe {
     fn is_uhd(&self) -> bool {
@@ -30,7 +38,10 @@ impl Probe {
 
     fn audio(&mut self, code: &str) {
         self.audio = true;
-        self.accessible |= code.is_empty() || code.eq_ignore_ascii_case("und") || english(code);
+        if let Some(tag) = language(code).filter(|tag| *tag != "und") {
+            self.tagged_audio = true;
+            self.wanted_audio |= tag == "en" || Some(tag) == self.original;
+        }
     }
 }
 
@@ -44,12 +55,11 @@ pub(crate) fn validate(
         .episode_map
         .runtime_seconds
         .map(|n| f64::from(n) * count as f64);
-    let original = target.original_language.as_deref().unwrap_or("und");
-    let english_target = english(original) || matches!(original, "" | "und");
+    let original = target.original_language.as_deref().unwrap_or("en");
     probe(
         path,
         expected,
-        english_target,
+        Some(original),
         target.episode_map.silent,
         require_uhd,
     )
@@ -58,7 +68,7 @@ pub(crate) fn validate(
 /// Identify an unindexed video without imposing import language or audio
 /// requirements. An unreadable file cannot prove that a folder is empty.
 pub fn contains_video(path: &Path) -> Result<bool> {
-    match probe(path, None, false, true, false) {
+    match probe(path, None, None, true, false) {
         Ok(()) => Ok(true),
         Err(Error::NotImportable(_)) => Ok(false),
         Err(error) => Err(error),
@@ -68,13 +78,16 @@ pub fn contains_video(path: &Path) -> Result<bool> {
 fn probe(
     path: &Path,
     expected: Option<f64>,
-    english_target: bool,
+    original: Option<&str>,
     silent: bool,
     require_uhd: bool,
 ) -> Result<()> {
     let mut file = File::open(path)?;
     let size = file.metadata()?.len();
-    let mut info = Probe::default();
+    let mut info = Probe {
+        original: original.and_then(language),
+        ..Probe::default()
+    };
     let ext = path
         .extension()
         .and_then(|s| s.to_str())
@@ -100,7 +113,7 @@ fn probe(
     if !info.audio && !silent {
         return Err(Error::NotImportable("missing audio".into()));
     }
-    if info.audio && english_target && !info.accessible {
+    if original.is_some() && info.tagged_audio && !info.wanted_audio {
         return Err(Error::NotImportable("missing target language".into()));
     }
     if expected.is_some_and(|want| {
@@ -202,13 +215,6 @@ fn tracks(data: &[u8], info: &mut Probe) -> Option<()> {
             continue;
         }
         let track = fields(entry)?;
-        let code = std::str::from_utf8(
-            field(&track, 0x22b59d)
-                .or_else(|| field(&track, 0x22b59c))
-                .unwrap_or(b"und"),
-        )
-        .ok()?
-        .trim_end_matches('\0');
         let codec = field(&track, 0x86)?;
         match unsigned(field(&track, 0x83)?)? {
             1 if codec.starts_with(b"V_") && !info.video => {
@@ -221,8 +227,16 @@ fn tracks(data: &[u8], info: &mut Probe) -> Option<()> {
                     ))
                 });
             }
-            2 if codec.starts_with(b"A_") => info.audio(code),
-            17 if codec.starts_with(b"S_") => info.accessible |= english(code),
+            2 if codec.starts_with(b"A_") => {
+                let code = std::str::from_utf8(
+                    field(&track, 0x22b59d)
+                        .or_else(|| field(&track, 0x22b59c))
+                        .unwrap_or(b"und"),
+                )
+                .ok()?
+                .trim_end_matches('\0');
+                info.audio(code);
+            }
             _ => {}
         }
     }
@@ -440,77 +454,73 @@ fn bmff(file: &mut File, size: u64, info: &mut Probe) -> Result<bool> {
         let handler = media.child(file, b"hdlr")?.read::<4>(file, 8)?;
         let header = media.child(file, b"mdhd")?;
         let (seconds, offset) = header.timing(file)?;
-        let lang = u16::from_be_bytes(header.read(file, offset)?);
-        let code = [10, 5, 0].map(|shift| ((lang >> shift) & 31) as u8 + 96);
-        let code = if lang == 0 {
-            "und"
-        } else {
-            std::str::from_utf8(&code).unwrap()
-        };
-        match &handler {
-            b"vide" | b"soun" => {
-                let table = media.child(file, b"minf")?.child(file, b"stbl")?;
-                let desc = table.child(file, b"stsd")?;
-                if u32::from_be_bytes(desc.read(file, 4)?) == 0 || desc.end - desc.start < 16 {
+        if matches!(&handler, b"vide" | b"soun") {
+            let table = media.child(file, b"minf")?.child(file, b"stbl")?;
+            let desc = table.child(file, b"stsd")?;
+            if u32::from_be_bytes(desc.read(file, 4)?) == 0 || desc.end - desc.start < 16 {
+                return Ok(false);
+            }
+            for a in table
+                .children(file)?
+                .iter()
+                .filter(|a| matches!(&a.tag, b"stco" | b"co64"))
+            {
+                let count = u32::from_be_bytes(a.read(file, 4)?);
+                if count == 0 {
+                    continue;
+                }
+                let last = u64::from(count - 1);
+                let at = if &a.tag == b"stco" {
+                    u64::from(u32::from_be_bytes(a.read(file, 8 + last * 4)?))
+                } else {
+                    u64::from_be_bytes(a.read(file, 8 + last * 8)?)
+                };
+                if !atoms
+                    .iter()
+                    .any(|m| &m.tag == b"mdat" && (m.start..m.end).contains(&at))
+                {
                     return Ok(false);
                 }
-                for a in table
-                    .children(file)?
-                    .iter()
-                    .filter(|a| matches!(&a.tag, b"stco" | b"co64"))
-                {
-                    let count = u32::from_be_bytes(a.read(file, 4)?);
-                    if count == 0 {
-                        continue;
-                    }
-                    let last = u64::from(count - 1);
-                    let at = if &a.tag == b"stco" {
-                        u64::from(u32::from_be_bytes(a.read(file, 8 + last * 4)?))
-                    } else {
-                        u64::from_be_bytes(a.read(file, 8 + last * 8)?)
-                    };
-                    if !atoms
-                        .iter()
-                        .any(|m| &m.tag == b"mdat" && (m.start..m.end).contains(&at))
-                    {
-                        return Ok(false);
-                    }
-                }
-                if &handler == b"vide" {
-                    if !info.video {
-                        // Skip the version, flags and entry count. Offsets are
-                        // relative to the visual sample entry payload.
-                        let entries = Atom {
-                            start: desc.start + 8,
-                            ..desc
-                        };
-                        if let Some(entry) = entries.children(file)?.first()
-                            && matches!(
-                                &entry.tag,
-                                b"avc1"
-                                    | b"hvc1"
-                                    | b"hev1"
-                                    | b"dvh1"
-                                    | b"dvhe"
-                                    | b"mp4v"
-                                    | b"vp09"
-                                    | b"av01"
-                            )
-                            && entry.end - entry.start >= 28
-                        {
-                            let width = u16::from_be_bytes(entry.read(file, 24)?);
-                            let height = u16::from_be_bytes(entry.read(file, 26)?);
-                            info.dimensions = Some((width.into(), height.into()));
-                        }
-                    }
-                    info.video = true;
-                    info.duration = seconds.or(duration);
-                } else {
-                    info.audio(code);
-                }
             }
-            b"subt" | b"sbtl" | b"text" | b"clcp" => info.accessible |= english(code),
-            _ => {}
+            if &handler == b"vide" {
+                if !info.video {
+                    // Skip the version, flags and entry count. Offsets are
+                    // relative to the visual sample entry payload.
+                    let entries = Atom {
+                        start: desc.start + 8,
+                        ..desc
+                    };
+                    if let Some(entry) = entries.children(file)?.first()
+                        && matches!(
+                            &entry.tag,
+                            b"avc1"
+                                | b"hvc1"
+                                | b"hev1"
+                                | b"dvh1"
+                                | b"dvhe"
+                                | b"mp4v"
+                                | b"vp09"
+                                | b"av01"
+                        )
+                        && entry.end - entry.start >= 28
+                    {
+                        let width = u16::from_be_bytes(entry.read(file, 24)?);
+                        let height = u16::from_be_bytes(entry.read(file, 26)?);
+                        info.dimensions = Some((width.into(), height.into()));
+                    }
+                }
+                info.video = true;
+                info.duration = seconds.or(duration);
+            } else {
+                let lang = u16::from_be_bytes(header.read(file, offset)?);
+                let code = [10, 5, 0].map(|shift| ((lang >> shift) & 31) as u8 + 96);
+                let code = if lang == 0 {
+                    "und"
+                } else {
+                    std::str::from_utf8(&code).unwrap()
+                };
+                info.audio(code);
+            }
         }
     }
     Ok(true)
@@ -626,7 +636,7 @@ fn dolby_vision_sample_entries_report_mp4_dimensions() {
     for codec in [b"dvh1", b"dvhe", b"xxxx"] {
         data[tag..tag + 4].copy_from_slice(codec);
         std::fs::write(&path, &data).unwrap();
-        let result = probe(&path, None, true, false, true);
+        let result = probe(&path, None, Some("en"), false, true);
         assert_eq!(result.is_ok(), codec != b"xxxx", "{codec:?}: {result:?}");
     }
 }
@@ -642,8 +652,8 @@ fn upgrades_require_measured_frame_dimensions() {
         ] {
             let path =
                 Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/data/{size}.{ext}"));
-            probe(&path, None, true, false, false).unwrap();
-            let result = probe(&path, None, true, false, true);
+            probe(&path, None, Some("en"), false, false).unwrap();
+            let result = probe(&path, None, Some("en"), false, true);
             assert_eq!(result.is_ok(), uhd, "{size}.{ext}: {result:?}");
         }
     }
@@ -672,13 +682,16 @@ fn upgrades_require_measured_frame_dimensions() {
 fn containers_require_video_and_complete_payload() {
     for ext in ["mkv", "mp4", "ts", "avi"] {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/data/video.{ext}"));
-        probe(&path, None, true, false, false).unwrap();
+        probe(&path, None, Some("en"), false, false).unwrap();
         let data = std::fs::read(&path).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let bad = dir.path().join(path.file_name().unwrap());
         for part in [&data[..4], &data[..data.len() - 1], b"oops"] {
             std::fs::write(&bad, part).unwrap();
-            assert!(probe(&bad, None, true, false, false).is_err(), "{ext}");
+            assert!(
+                probe(&bad, None, Some("en"), false, false).is_err(),
+                "{ext}"
+            );
         }
     }
 }
@@ -738,7 +751,7 @@ mod matroska_tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("film.mkv");
         fs::write(&path, data).unwrap();
-        probe(&path, runtime, true, false, false)
+        probe(&path, runtime, Some("en"), false, false)
     }
 
     #[test]
@@ -774,7 +787,7 @@ mod matroska_tests {
         file.write_all_at(&head, 0).unwrap();
         file.write_all_at(&tail, head.len() as u64 + padding)
             .unwrap();
-        probe(&path, Some(7200.0), true, false, false).unwrap();
+        probe(&path, Some(7200.0), Some("en"), false, false).unwrap();
     }
 
     #[test]

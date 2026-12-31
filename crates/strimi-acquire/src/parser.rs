@@ -394,46 +394,74 @@ static AUDIO: LazyLock<AudioCodecs<'static>> = LazyLock::new(|| {
     serde_json::from_str(include_str!("audio_codecs.json")).expect("valid audio formats")
 });
 
-fn codec_with_channels(word: &str) -> bool {
-    word.strip_suffix(|c: char| c.is_ascii_digit())
-        .is_some_and(|stem| AUDIO.standalone.contains(&stem) || AUDIO.contextual.contains(&stem))
-}
-
 fn audio_separator(word: &Word) -> bool {
     word.gap
         .chars()
         .all(|c| c.is_whitespace() || matches!(c, '.' | '_' | '-' | '+'))
 }
 
-/// Read the codec and its layout together so title, episode and language
-/// boundaries all see the same span. A bare abbreviation can be title text.
+fn channel_pair(main: &str, bass: &str) -> bool {
+    matches!((main, bass), ("5" | "7" | "6", "1") | ("2" | "1", "0"))
+}
+
+/// The first digit can be attached to the last codec component. Consume the
+/// same layout and optional channel unit regardless of how the codec was split.
+fn layout_len(words: &[Word], attached: Option<&str>) -> usize {
+    let offset = usize::from(attached.is_none());
+    let Some(bass) = words.get(offset).filter(|w| audio_separator(w)) else {
+        return 0;
+    };
+    let main = attached.unwrap_or_else(|| &words[0].text);
+    let digit = bass.text.strip_suffix("ch").unwrap_or(&bass.text);
+    if !channel_pair(main, digit) {
+        return 0;
+    }
+    let unit = digit == bass.text
+        && words
+            .get(offset + 1)
+            .is_some_and(|w| audio_separator(w) && w.text == "ch");
+    offset + 1 + usize::from(unit)
+}
+
+fn codec_stem(word: &str) -> (&str, Option<&str>) {
+    match word.strip_suffix(['1', '2', '5', '6', '7']) {
+        Some(stem) => (stem, Some(&word[stem.len()..])),
+        None => (word, None),
+    }
+}
+
+/// Recognise the longest codec first. Only its final component can carry
+/// a channel digit. Bare abbreviations such as DD can still be title words.
 fn audio_spec_len(words: &[Word], trailing_plus: bool) -> usize {
     let word = words[0].text.as_str();
     let mut following = words[1..]
         .iter()
         .take_while(|w| audio_separator(w))
-        .map(|w| w.text.as_str());
-    let next = following.next();
-    let codec_len = match (word, next, following.next()) {
-        ("e", Some("ac"), Some("3")) | ("dts", Some("hd"), Some("ma")) => 3,
-        ("e", Some("ac3"), _) | ("ac" | "eac", Some("3"), _) | ("dts", Some("hd" | "ma"), _) => 2,
-        _ if AUDIO.standalone.contains(&word) || AUDIO.contextual.contains(&word) => 1,
-        _ if codec_with_channels(word) => return 1 + usize::from(matches!(next, Some("0" | "1"))),
+        .map(|w| codec_stem(&w.text));
+    let (stem, attached) = codec_stem(word);
+    let (codec_len, attached) = match (word, following.next(), following.next()) {
+        ("e", Some(("ac", None)), Some(("3", digit)))
+        | ("dts", Some(("hd", None)), Some(("ma", digit))) => (3, digit),
+        ("e", Some(("ac3", digit)), _)
+        | ("ac" | "eac", Some(("3", digit)), _)
+        | ("dts", Some(("hd" | "ma", digit)), _) => (2, digit),
+        _ if AUDIO.standalone.contains(&stem) || AUDIO.contextual.contains(&stem) => (1, attached),
         _ => return 0,
     };
-    if let [main, bass, ..] = &words[codec_len..]
-        && audio_separator(main)
-        && audio_separator(bass)
-        && channel_pair(&main.text, &bass.text)
-    {
-        return codec_len + 2;
+    let tail = &words[codec_len..];
+    let layout = layout_len(tail, attached);
+    if attached.is_some() || (layout > 0 && audio_separator(&tail[0])) {
+        return codec_len + layout;
     }
-    let plus = words
-        .get(1)
+    let plus = tail
+        .first()
         .map_or(trailing_plus, |w| w.gap.starts_with('+'));
-    // In DD+5 the tokenizer puts the plus in the digit's gap.
-    if codec_len == 1 && plus && matches!(next, Some("1" | "2" | "5" | "6" | "7")) {
-        return 2;
+    if plus
+        && tail
+            .first()
+            .is_some_and(|w| matches!(w.text.as_str(), "1" | "2" | "5" | "6" | "7"))
+    {
+        return codec_len + 1;
     }
     if codec_len > 1 || plus || AUDIO.standalone.contains(&word) {
         codec_len
@@ -446,7 +474,6 @@ fn audio_spec_len(words: &[Word], trailing_plus: bool) -> usize {
 fn is_technical(word: &str) -> bool {
     resolution(word).is_some()
         || AUDIO.standalone.contains(&word)
-        || codec_with_channels(word)
         || matches!(
             word,
             "x264"
@@ -558,15 +585,6 @@ fn is_technical_in_company(word: &str) -> bool {
     )
 }
 
-fn channel_pair(main: &str, bass: &str) -> bool {
-    matches!((main, bass), ("5" | "7" | "6", "1") | ("2" | "1", "0"))
-}
-
-// Without a codec, require a conventional dotted layout.
-fn dotted_layout(word: &str, next: &Word) -> bool {
-    next.gap == "." && channel_pair(word, &next.text)
-}
-
 fn technical_pair(word: &str, next: &Word) -> bool {
     matches!(
         (word, next.text.as_str()),
@@ -582,55 +600,42 @@ fn is_media_spec(words: &[Word], index: usize, end: usize) -> bool {
     (words[index].is_technical() && !matches!(word, "repack" | "proper"))
         || provider_id(words, index).is_some()
         || words.get(index + 1).is_some_and(|next| {
-            index + 1 < end && (technical_pair(word, next) || dotted_layout(word, next))
+            index + 1 < end
+                && (technical_pair(word, next) || layout_len(&words[index..end], None) > 0)
         })
 }
 
 /// Marks every technical word. A doubtful one counts when what follows it does,
 /// or when nothing follows it.
-fn technical(words: &[Word], end: usize, skip: Option<&std::ops::Range<usize>>) -> Vec<bool> {
+fn technical(words: &[Word], end: usize) -> Vec<bool> {
     let mut marks = vec![false; words.len()];
-    let next_mark = |index: usize, marks: &[bool]| -> bool {
-        let mut cursor = index + 1;
-        if let Some(span) = skip
-            && span.contains(&cursor)
-        {
-            cursor = span.end;
-        }
-        cursor >= end || marks.get(cursor).copied().unwrap_or(false)
-    };
+    let next_mark = |index: usize, marks: &[bool]| index + 1 >= end || marks[index + 1];
     let mut audio_follows = false;
-    for index in (0..words.len()).rev() {
-        if skip.is_some_and(|span| span.contains(&index)) {
-            continue;
-        }
+    for index in (0..end).rev() {
         let word = words[index].text.as_str();
         let next = words.get(index + 1);
         let pair = next.is_some_and(|next| technical_pair(word, next));
         // Keep a title such as 2.0 (2018) intact outside technical company.
-        let layout =
-            next.is_some_and(|next| dotted_layout(word, next) && next_mark(index + 1, &marks));
+        let length = layout_len(&words[index..end], None);
+        let layout = index > 0 && length > 0 && next_mark(index + length - 1, &marks);
         if layout {
-            marks[index + 1] = true;
+            marks[index..index + length].fill(true);
         }
         let locale_region = index > 0
-            && index < end
             && words[index].gap == "-"
             && words[index].text.len() == 2
             && words[index].text.bytes().all(|b| b.is_ascii_alphabetic())
             && release_language(words, index - 1, end).is_some();
-        let company = next_mark(index, &marks);
+        let company = next_mark(index, &marks) || audio_follows;
         marks[index] = words[index].is_technical()
             || provider_id(words, index).is_some()
             || pair
             || layout
             || (company && is_technical_in_company(word))
-            || ((company || audio_follows)
-                && (locale_region || release_language(words, index, end).is_some()));
+            || (company && (locale_region || release_language(words, index, end).is_some()));
         // Bare codecs can link a language to a media spec without ending a
         // title themselves: "German DD 1080p" versus "River DD 1080p".
-        audio_follows =
-            index + 1 < end && (company || audio_follows) && AUDIO.contextual.contains(&word);
+        audio_follows = company && AUDIO.contextual.contains(&word);
     }
     marks
 }
@@ -995,7 +1000,7 @@ fn release_group(name: &str, leading: Option<&str>) -> Option<String> {
             && !before.ends_with(' ');
         let word = group.to_ascii_lowercase();
         let taken = is_technical(&word)
-            || matches!(word.as_str(), "dl" | "rip" | "ray")
+            || matches!(word.as_str(), "dl" | "rip" | "ray" | "0ch" | "1ch")
             || season_and_episodes(&word).is_some()
             || season_word(&word).is_some()
             || after_letter(&word, "e").is_some();
@@ -1054,7 +1059,7 @@ fn parse_words(
                 .is_some_and(|group| group.eq_ignore_ascii_case(&word.text))
     }));
     let end = words.len() - group_words;
-    let tech_marks = technical(&words, end, None);
+    let tech_marks = technical(&words, end);
     let marker = find_marker(&words, &tech_marks);
     let first_technical = (1..words.len())
         .find(|&index| words[index].is_technical() || provider_id(&words, index).is_some())
@@ -1113,10 +1118,29 @@ fn parse_words(
                 .then_some(start..start + ep_words.len())
         })
     });
-    let tech_marks = if ep_span.is_some() {
-        technical(&words, end, ep_span.as_ref())
+    // Technical adjacency helps find an unmarked title boundary. Once the
+    // boundary is known, language applies to the entire metadata span.
+    let has_media = (tail_start..end).any(|i| {
+        !ep_span.as_ref().is_some_and(|span| span.contains(&i))
+            && (is_media_spec(&words, i, end)
+                || AUDIO.contextual.contains(&words[i].text.as_str())
+                || is_technical_in_company(&words[i].text))
+    });
+    let language_start = if has_media {
+        // Without a catalogue match, keep an unrecognised episode title
+        // before the first media spec. A leading tag starts metadata itself.
+        if marker.is_some()
+            && ep_span.is_none()
+            && release_language(&words, tail_start, end).is_none()
+        {
+            (tail_start..media_start)
+                .find(|&i| tech_marks[i])
+                .unwrap_or(media_start)
+        } else {
+            tail_start
+        }
     } else {
-        tech_marks
+        end
     };
     let take = |end: usize| words[..end].iter().map(|word| word.text.clone()).collect();
 
@@ -1140,8 +1164,8 @@ fn parse_words(
         &mut parsed,
         &words,
         &tech_marks,
-        tail_start,
-        end,
+        tail_start..end,
+        language_start,
         ep_span.as_ref(),
     );
     // Only a standalone label or technical marker is evidence about tracks.
@@ -1168,8 +1192,8 @@ fn read_technical(
     parsed: &mut ParsedRelease,
     words: &[Word],
     technical: &[bool],
-    from: usize,
-    end: usize,
+    metadata: std::ops::Range<usize>,
+    language_start: usize,
     skip: Option<&std::ops::Range<usize>>,
 ) {
     let mut wide = false;
@@ -1190,11 +1214,28 @@ fn read_technical(
             None => {}
         }
     }
-    for index in from..end {
-        if skip.is_some_and(|span| span.contains(&index)) || !technical[index] {
+    let end = metadata.end;
+    for index in metadata {
+        if skip.is_some_and(|span| span.contains(&index)) {
             continue;
         }
         let word = words[index].text.as_str();
+        // A region in PT-BR is not a second language. Format markers
+        // such as DV and TS also have unrelated two-letter ISO codes.
+        let region = index > 0
+            && words[index].gap == "-"
+            && Language::from_639_1(&words[index - 1].text).is_some()
+            && word.len() == 2;
+        if index >= language_start
+            && !region
+            && let Some(language) = release_language(words, index, end)
+            && !parsed.languages.contains(&language)
+        {
+            parsed.languages.push(language);
+        }
+        if !technical[index] {
+            continue;
+        }
         let next = words.get(index + 1).map(|word| word.text.as_str());
         if matches!(word, "uhd" | "4k") {
             wide = true;
@@ -1223,18 +1264,6 @@ fn read_technical(
                 parsed.hdr = Hdr::Hdr10;
             }
             _ => {}
-        }
-        // A region in PT-BR is not a second language. Format markers
-        // such as DV and TS also have unrelated two-letter ISO codes.
-        let region = index > 0
-            && words[index].gap == "-"
-            && Language::from_639_1(&words[index - 1].text).is_some()
-            && word.len() == 2;
-        if !region
-            && let Some(language) = release_language(words, index, end)
-            && !parsed.languages.contains(&language)
-        {
-            parsed.languages.push(language);
         }
         // `DL` means two languages, except in `WEB-DL`. `Multi Subs` is not audio.
         let after_web = index > 0 && words[index - 1].text == "web";
@@ -1299,7 +1328,7 @@ pub fn is_sample(name: &str) -> bool {
     if is_site {
         return true;
     }
-    let technical = technical(&words, words.len(), None);
+    let technical = technical(&words, words.len());
     if let Some(marker) = find_episode(&words, &technical) {
         // Supplemental material can occur after technical tokens, codecs, or
         // release groups. Inspect the complete post-episode region.
@@ -1618,7 +1647,7 @@ mod tests {
                         let tokens = words(&audio);
                         let end = tokens.len();
                         assert!(
-                            technical(&tokens, end, None).into_iter().all(|mark| mark),
+                            technical(&tokens, end).into_iter().all(|mark| mark),
                             "{audio}"
                         );
                         assert!((0..end).all(|i| is_media_spec(&tokens, i, end)), "{audio}");
@@ -1632,6 +1661,49 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn joined_codec_components_and_channel_units_form_one_spec() {
+        for codec in ["E-AC-3", "E-AC3", "DDP", "DD ", "DTS-HD MA"] {
+            for layout in [
+                "5.1CH", "5 1ch", "5.1 ch", "5-1", "7+1", "2_0", "6.1", "1.0",
+            ] {
+                let audio = format!("{codec}{layout}");
+                assert!(words(&audio).iter().all(|w| w.audio), "{audio}");
+                assert_eq!(title(&format!("River.{audio}.2160p")), "river", "{audio}");
+            }
+        }
+        for name in [
+            "River.GERMAN.WEB.DD.2160p",
+            "River.GERMAN.DD-GRP",
+            "River.S01E01.Pilot.GERMAN.1080p",
+            "River.2020.GERMAN.OPUS",
+            "River.2020.GERMAN.7-1CH",
+            "River.2020.GERMAN.5.1.DD",
+        ] {
+            assert_eq!(parse(name).languages, ["de"], "{name}");
+        }
+        for name in ["The.French.Chef.S01E01.1080p", "German.Lesson.2019.1080p"] {
+            assert!(parse(name).languages.is_empty(), "{name}");
+        }
+        for episode in ["French Onion Soup", "The German", "REPACK The German"] {
+            for (before, after, expected) in [
+                ("", "", vec![]),
+                ("GERMAN.Special.", "", vec!["de"]),
+                ("", "FRENCH.Special.", vec!["fr"]),
+            ] {
+                let name = format!(
+                    "River.S01E01.{before}{}.{after}DD 5.1CH.2160p-GER",
+                    episode.replace(' ', ".")
+                );
+                assert_eq!(
+                    parse_for_episode(&name, Some(episode)).languages,
+                    expected,
+                    "{name}"
+                );
             }
         }
     }
@@ -1805,7 +1877,7 @@ mod tests {
                 let tokens = words(&name);
                 let end = tokens.len();
                 assert_eq!(
-                    technical(&tokens, end, None),
+                    technical(&tokens, end),
                     [false, true, true, false],
                     "{name}"
                 );
