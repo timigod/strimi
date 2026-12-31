@@ -1,4 +1,4 @@
 {
-  "standalone": ["ddp", "aac", "dts", "flac", "opus", "truehd"],
-  "contextual": ["dd", "ac", "eac", "pcm", "lpcm", "mp3"]
+  "standalone": ["ddp", "aac", "dts", "flac", "opus", "truehd", "ac3", "eac3", "dtshd", "atmos"],
+  "contextual": ["dd", "ac", "eac", "pcm", "lpcm", "mp3", "ddplus"]
 }

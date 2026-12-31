@@ -24,7 +24,7 @@ fn english(code: &str) -> bool {
 impl Probe {
     fn is_uhd(&self) -> bool {
         self.dimensions.is_some_and(|(width, height)| {
-            width > 0 && height > 0 && (width >= 3200 || height >= 1800)
+            width > 0 && ((width >= 3200 && height >= 1200) || height >= 1800)
         })
     }
 
@@ -487,7 +487,14 @@ fn bmff(file: &mut File, size: u64, info: &mut Probe) -> Result<bool> {
                         if let Some(entry) = entries.children(file)?.first()
                             && matches!(
                                 &entry.tag,
-                                b"avc1" | b"hvc1" | b"hev1" | b"mp4v" | b"vp09" | b"av01"
+                                b"avc1"
+                                    | b"hvc1"
+                                    | b"hev1"
+                                    | b"dvh1"
+                                    | b"dvhe"
+                                    | b"mp4v"
+                                    | b"vp09"
+                                    | b"av01"
                             )
                             && entry.end - entry.start >= 28
                         {
@@ -611,6 +618,20 @@ fn avi(bytes: &[u8], size: u64, info: &mut Probe) -> bool {
 }
 
 #[test]
+fn dolby_vision_sample_entries_report_mp4_dimensions() {
+    let mut data = include_bytes!("../tests/data/3840x2160.mp4").to_vec();
+    let tag = data.windows(4).position(|part| part == b"vp09").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("movie.mp4");
+    for codec in [b"dvh1", b"dvhe", b"xxxx"] {
+        data[tag..tag + 4].copy_from_slice(codec);
+        std::fs::write(&path, &data).unwrap();
+        let result = probe(&path, None, true, false, true);
+        assert_eq!(result.is_ok(), codec != b"xxxx", "{codec:?}: {result:?}");
+    }
+}
+
+#[test]
 fn upgrades_require_measured_frame_dimensions() {
     for ext in ["mkv", "mp4"] {
         for (size, uhd) in [
@@ -629,6 +650,9 @@ fn upgrades_require_measured_frame_dimensions() {
     for (dimensions, uhd) in [
         (None, false),
         (Some((3199, 1799)), false),
+        (Some((3840, 1080)), false),
+        (Some((3200, 1199)), false),
+        (Some((3200, 1200)), true),
         (Some((3200, 1600)), true),
         (Some((2500, 1800)), true),
         (Some((0, 2160)), false),

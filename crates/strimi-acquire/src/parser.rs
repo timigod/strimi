@@ -379,10 +379,26 @@ static AUDIO: LazyLock<AudioCodecs<'static>> = LazyLock::new(|| {
     serde_json::from_str(include_str!("audio_codecs.json")).expect("valid audio formats")
 });
 
+fn codec_with_channels(word: &str) -> bool {
+    word.strip_suffix(|c: char| c.is_ascii_digit())
+        .is_some_and(|stem| AUDIO.standalone.contains(&stem) || AUDIO.contextual.contains(&stem))
+}
+
+fn channel_suffix(words: &[Word], index: usize) -> bool {
+    index > 0
+        && matches!(words[index].text.as_str(), "0" | "1")
+        && words[index]
+            .gap
+            .chars()
+            .all(|c| c.is_whitespace() || matches!(c, '.' | '_' | '-'))
+        && codec_with_channels(&words[index - 1].text)
+}
+
 /// Words that are never part of a title.
 fn is_technical(word: &str) -> bool {
     resolution(word).is_some()
         || AUDIO.standalone.contains(&word)
+        || codec_with_channels(word)
         || matches!(
             word,
             "x264"
@@ -416,10 +432,6 @@ fn is_technical(word: &str) -> bool {
                 | "hdr10plus"
                 | "hlg"
                 | "dovi"
-                | "ac3"
-                | "eac3"
-                | "dtshd"
-                | "atmos"
                 | "repack"
                 | "proper"
                 | "hdcam"
@@ -489,7 +501,6 @@ fn is_technical_in_company(word: &str) -> bool {
             | "sdr"
             | "raw"
             | "raws"
-            | "ddplus"
             | "dd51"
             | "ddp51"
             | "aac51"
@@ -502,22 +513,13 @@ fn is_technical_in_company(word: &str) -> bool {
     )
 }
 
-// The final digit belongs to the channel layout, even when the codec
-// and the first channel digit share a word.
+// Without a codec, require a conventional dotted layout.
 fn channel_pair(word: &str, next: &Word) -> bool {
-    if next.gap != "." || !matches!(next.text.as_str(), "0" | "1") {
-        return false;
-    }
-    let Some(stem) = word.strip_suffix(['1', '2', '5', '6', '7']) else {
-        return false;
-    };
-    if stem.is_empty() {
-        return matches!(
+    next.gap == "."
+        && matches!(
             (word, next.text.as_str()),
             ("5" | "7" | "6", "1") | ("2" | "1", "0")
-        );
-    }
-    AUDIO.standalone.contains(&stem) || AUDIO.contextual.contains(&stem)
+        )
 }
 
 fn technical_pair(word: &str, next: &Word) -> bool {
@@ -534,6 +536,7 @@ fn technical_pair(word: &str, next: &Word) -> bool {
 fn is_media_spec(words: &[Word], index: usize, end: usize) -> bool {
     let word = words[index].text.as_str();
     (is_technical(word) && !matches!(word, "repack" | "proper"))
+        || channel_suffix(words, index)
         || provider_id(words, index).is_some()
         || words.get(index + 1).is_some_and(|next| {
             index + 1 < end && (technical_pair(word, next) || channel_pair(word, next))
@@ -574,6 +577,7 @@ fn technical(words: &[Word], end: usize, skip: Option<&std::ops::Range<usize>>) 
             && release_language(words, index - 1, end).is_some();
         let company = next_mark(index, &marks);
         marks[index] = is_technical(word)
+            || channel_suffix(words, index)
             || provider_id(words, index).is_some()
             || pair
             || layout
@@ -1645,6 +1649,28 @@ mod tests {
         assert_eq!(key("Spider-Man"), key("Spiderman"));
         assert_ne!(key("House"), key("House of the Dragon"));
         assert_ne!(key("進撃の巨人"), key("東京"));
+    }
+
+    #[test]
+    fn codec_channel_digits_belong_to_the_media_spec_even_before_a_year() {
+        let movie = parse("Toy.Story.DD5.2019");
+        assert_eq!(movie.title_tokens, ["toy", "story"]);
+        assert_eq!(movie.year, Some(2019));
+
+        for codec in AUDIO.standalone.iter().chain(&AUDIO.contextual) {
+            for layout in ["2-0", "5 1", "6_1", "7.1"] {
+                let name = format!("Movie.{codec}{layout}.2019");
+                let tokens = words(&name);
+                let end = tokens.len();
+                assert_eq!(
+                    technical(&tokens, end, None),
+                    [false, true, true, false],
+                    "{name}"
+                );
+                assert!(is_media_spec(&tokens, 1, end), "{name}");
+                assert!(is_media_spec(&tokens, 2, end), "{name}");
+            }
+        }
     }
 
     #[test]

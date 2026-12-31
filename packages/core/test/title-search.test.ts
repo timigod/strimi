@@ -23,7 +23,7 @@ it('finds full initials and runs of at least three initials', () => {
   expect(titleSearch('É:2')('Été: 2020')).toBe(true)
   expect(titleSearch('ao')('Attack on Titan')).toBe(false)
   expect(titleSearch('a.')('Attack')).toBe(false)
-  expect(titleSearch('a.t')('Attack on Titan')).toBe(false)
+  expect(titleSearch('a.t')('Army on Titan')).toBe(false)
   expect(titleSearch('𐐨T')('𐐨 One Two')).toBe(false)
   expect(titleSearch('𐐨T')('𐐨 Two')).toBe(true)
   expect(titleSearch('𐐨T')('𐐨 Two Three')).toBe(false)
@@ -47,6 +47,13 @@ it('matches punctuation inside a word', () => {
   expect(titleSearch('abc')('A.b:cd')).toBe(true)
   expect(titleSearch('bcd')('A.b:cd')).toBe(true)
   expect(titleSearch('ab')('A ... B C')).toBe(false)
+})
+
+it('matches two letters at the start of a compact word', () => {
+  expect(titleSearch('ma')('The Matrix')).toBe(true)
+  expect(titleSearch('br')('Breaking Bad')).toBe(true)
+  expect(titleSearch('a.t')('Attack on Titan')).toBe(true)
+  expect(titleSearch('et')('Pokémon Detective Pikachu')).toBe(false)
 })
 
 it('matches complete short words, collapsed spaces and numbered sequels', () => {

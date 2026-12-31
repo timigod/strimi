@@ -1347,6 +1347,28 @@ mod tests {
     }
 
     #[test]
+    fn foreign_audio_with_joined_channel_counts_never_qualifies_for_upgrades() {
+        let target = film("River", 2020);
+        for audio in [
+            "GERMAN DDP5 1",
+            "GERMAN DD5 1",
+            "GERMAN DD5_1",
+            "GERMAN AAC2 0",
+            "GERMAN AAC2-0",
+            "GERMAN DDP5",
+            "FRENCH DDP5 1",
+            "GERMAN DDP7.1",
+        ] {
+            let mut item = release(&format!("River.2020.{audio}.2160p.WEB-DL.x264"));
+            item.language = Some("en");
+            let candidate = evaluate(&item, &target).unwrap();
+            assert_eq!(candidate.resolution, Resolution::Uhd2160);
+            assert!(candidate.points < 0, "{audio}");
+            assert!(!candidate.eligible(true), "{audio}");
+        }
+    }
+
+    #[test]
     fn audio_layout_spacing_does_not_change_eligibility() {
         for codec in ["DD", "DDP", "AAC"] {
             for layout in ["2.0", "5.1", "7.1"] {
