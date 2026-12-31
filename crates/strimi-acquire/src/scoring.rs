@@ -1369,6 +1369,65 @@ mod tests {
     }
 
     #[test]
+    fn audio_codecs_keep_dub_tags_for_selection_and_upgrades() {
+        let codecs = [
+            "DD", "DD+", "DDP", "AC", "AC3", "EAC", "EAC3", "E-AC-3", "AAC", "DTS", "PCM", "LPCM",
+            "MP3", "FLAC", "OPUS", "TRUEHD",
+        ];
+        let layouts = [
+            "", " 5.1", " 2.0", " 7.1", ".5.1", ".2.0", ".7.1", " 5 1", " 2 0", " 7 1", "-5-1",
+            "-2-0",
+        ];
+        let joined = [
+            "DD5", "DDP5", "DD5 1", "DDP5 1", "DD+5 1", "DDP5.1", "DDP7.1", "AAC2 0", "DD2.0",
+            "AAC2.0",
+        ];
+        let audio_specs = codecs
+            .into_iter()
+            .flat_map(|codec| layouts.map(|layout| format!("{codec}{layout}")))
+            .chain(joined.map(String::from));
+        let english = film("River", 2020);
+        for audio in audio_specs {
+            for (tag, code) in [("GERMAN", "de"), ("FRENCH", "fr"), ("ENGLISH", "en")] {
+                for (name, resolution, wanted, unwanted) in [
+                    (
+                        format!("River 2020 {tag} {audio} 2160p WEB-DL H 265-GRP"),
+                        Resolution::Uhd2160,
+                        835,
+                        -365,
+                    ),
+                    (
+                        format!("River.2020.{tag}.{audio}.1080p.BluRay-GRP"),
+                        Resolution::Hd1080,
+                        725,
+                        -475,
+                    ),
+                ] {
+                    let item = release(&name);
+                    assert_eq!(parse(&name).languages, [code], "{name}");
+                    if code != "en" {
+                        let dub = evaluate(&item, &english).unwrap();
+                        assert_eq!(dub.points, unwanted, "{name}");
+                        assert!(!dub.eligible(false), "{name}");
+                        assert!(!dub.eligible(true), "{name}");
+                    }
+                    let mut original = english.clone();
+                    original.original_language = Some(code.into());
+                    let candidate = evaluate(&item, &original).unwrap();
+                    assert_eq!(candidate.resolution, resolution, "{name}");
+                    assert_eq!(candidate.points, wanted, "{name}");
+                    assert!(candidate.eligible(false), "{name}");
+                    assert_eq!(
+                        candidate.eligible(true),
+                        resolution == Resolution::Uhd2160,
+                        "{name}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn audio_layouts_preserve_dub_scores_and_upgrade_decisions() {
         for audio in [
             "DD 5 1",

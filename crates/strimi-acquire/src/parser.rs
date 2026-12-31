@@ -599,6 +599,7 @@ fn technical(words: &[Word], end: usize, skip: Option<&std::ops::Range<usize>>) 
         }
         cursor >= end || marks.get(cursor).copied().unwrap_or(false)
     };
+    let mut audio_follows = false;
     for index in (0..words.len()).rev() {
         if skip.is_some_and(|span| span.contains(&index)) {
             continue;
@@ -623,10 +624,13 @@ fn technical(words: &[Word], end: usize, skip: Option<&std::ops::Range<usize>>) 
             || provider_id(words, index).is_some()
             || pair
             || layout
-            || (company
-                && (is_technical_in_company(word)
-                    || locale_region
-                    || release_language(words, index, end).is_some()));
+            || (company && is_technical_in_company(word))
+            || ((company || audio_follows)
+                && (locale_region || release_language(words, index, end).is_some()));
+        // Bare codecs can link a language to a media spec without ending a
+        // title themselves: "German DD 1080p" versus "River DD 1080p".
+        audio_follows =
+            index + 1 < end && (company || audio_follows) && AUDIO.contextual.contains(&word);
     }
     marks
 }
@@ -1640,7 +1644,15 @@ mod tests {
             let tokens = words(audio);
             assert!(tokens.iter().all(Word::is_technical), "{audio}");
         }
-        for word in ["AC", "DD", "PCM", "EAC"] {
+        for (name, expected) in [
+            ("AC DC Live", "ac dc live"),
+            ("DD.2019", "dd"),
+            ("MP3.Mera.Pehla.Pyaar", "mp3 mera pehla pyaar"),
+            ("Project.Opus", "project opus"),
+        ] {
+            assert_eq!(title(name), expected, "{name}");
+        }
+        for word in ["AC", "DD", "PCM", "EAC", "MP3", "OPUS"] {
             for tail in ["", " 2020", " 1080p", " S01E01"] {
                 let name = format!("River {word}{tail}");
                 assert_eq!(
