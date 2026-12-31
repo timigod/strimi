@@ -489,28 +489,45 @@ async fn missing_scores_are_retryable_across_the_catalog_home_and_library() {
     };
     let mode = Arc::new(AtomicUsize::new(0));
     let state = mode.clone();
-    let bridge = Router::new().route("/internal/ratings/batch", post(move || {
-        let mode = state.load(Ordering::SeqCst);
-        async move {
-            let reply = match mode {
-                0 => return "garbage".into_response(),
-                1 => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-                2 => {
-                    tokio::time::sleep(Duration::from_secs(4)).await;
-                    json!({"complete":true, "ratings":{}})
-                },
-                3 => json!({"complete":true,"degraded":true,"ratings":{}}),
-                4 => json!({"complete":true,"inFlight":true,"ratings":{}}),
-                5 => json!({"complete":false,"ratings":{}}),
-                6 => json!({"complete":true,"ratings":{"movie:1":"broken"}}),
-                7 => json!({"complete":false,"ratings":{"movie:1":{"metacritic":80}}}),
-                8 => json!({"complete":true,"ratings":{"movie:1":null}}),
-                _ => json!({"complete":true,"ratings":{"movie:1":{"metacritic":80,"rottenTomatoes":90}}}),
-            };
-            // Closing each socket makes the stopped listener a real connection failure.
-            ([(header::CONNECTION, "close")], axum::Json(reply)).into_response()
-        }
-    }));
+    let bridge = Router::new().route(
+        "/internal/ratings/batch",
+        post(move || {
+            let mode = state.load(Ordering::SeqCst);
+            async move {
+                let reply = match mode {
+                    0 => return "garbage".into_response(),
+                    1 => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                    2 => {
+                        tokio::time::sleep(Duration::from_secs(4)).await;
+                        json!({"complete":true, "ratings":{}})
+                    }
+                    3 => json!({"complete":true,"degraded":true,"ratings":{}}),
+                    4 => json!({"complete":true,"inFlight":true,"ratings":{}}),
+                    5 => json!({"complete":false,"ratings":{}}),
+                    6 => json!({"complete":true,"ratings":{"movie:1":"broken"}}),
+                    7 => json!({"complete":false,"ratings":{"movie:1":{"metacritic":80}}}),
+                    8 => json!({"complete":true,"ratings":{"movie:1":null}}),
+                    10 => json!({"ratings":{"movie:1":{"metacritic":null,"rottenTomatoes":null}}}),
+                    11 => json!({"ratings":{"movie:1":{"metacritic":null,"rottenTomatoes":90}}}),
+                    12 => json!({"complete":true,"ratings":{}}),
+                    13 => json!({"ratings":{}}),
+                    _ => {
+                        let mut reply = match mode {
+                            14 => json!({"complete":true,"degraded":true}),
+                            15 => json!({"complete":false}),
+                            16 => json!({"inFlight":true}),
+                            17 => json!({"inFlight":1}),
+                            _ => json!({"complete":true,"inFlight":0}),
+                        };
+                        reply["ratings"] = json!({"movie:1":{"metacritic":80,"rottenTomatoes":90}});
+                        reply
+                    }
+                };
+                // Closing each socket makes the stopped listener a real connection failure.
+                ([(header::CONNECTION, "close")], axum::Json(reply)).into_response()
+            }
+        }),
+    );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
     let serving = tokio::spawn(async move { axum::serve(listener, bridge).await.unwrap() });
@@ -533,12 +550,12 @@ async fn missing_scores_are_retryable_across_the_catalog_home_and_library() {
             .answer("GET /tmdb/discover/movie", 200, rows.clone());
         world.stand.answer("GET /tmdb/search/multi", 200, rows);
         let [_, ada, _] = world.people().await;
-        for case in 0..=10 {
+        for case in 0..=18 {
             if !configured && case != 0 {
                 break;
             }
             mode.store(case, Ordering::SeqCst);
-            if case == 10 {
+            if case == 18 {
                 serving.abort();
                 while !serving.is_finished() {
                     tokio::task::yield_now().await;
@@ -562,13 +579,32 @@ async fn missing_scores_are_retryable_across_the_catalog_home_and_library() {
                 assert_eq!(card["tmdbId"], 1, "{case}: {page}");
                 assert_eq!(
                     page["ratingsUnavailable"],
-                    configured && !matches!(case, 8 | 9),
+                    configured && !matches!(case, 8..=11),
                     "{case}: {page}"
                 );
                 assert_eq!(
                     card["ratings"]["score"],
-                    if case == 9 { json!(84) } else { Value::Null },
+                    if matches!(case, 9 | 14..=17) {
+                        json!(84)
+                    } else {
+                        Value::Null
+                    },
                     "{case}: {page}"
+                );
+            }
+            if (10..=17).contains(&case) {
+                let filtered = ada.ok("/api/catalog/browse?type=movie&minScore=70").await;
+                assert_eq!(filtered["ratingsUnavailable"], case >= 12);
+                assert_eq!(
+                    filtered["items"].as_array().unwrap().len(),
+                    usize::from(case >= 14)
+                );
+                mode.store(9, Ordering::SeqCst);
+                let reopened = ada.ok("/api/catalog/movie/1").await;
+                assert_eq!(reopened["ratingsUnavailable"], false);
+                assert_eq!(
+                    reopened["ratings"]["score"],
+                    if case >= 12 { json!(84) } else { Value::Null }
                 );
             }
             assert_eq!(browse["degraded"], false);

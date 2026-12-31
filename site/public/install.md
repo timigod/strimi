@@ -193,7 +193,9 @@ Return HTTP 200 with a JSON object keyed by media type and TMDB ID inside `ratin
 
 Send `metacritic` and `rottenTomatoes` as numbers from 0 to 100, or `null` for a missing score. The optional `score` can also be a number or `null`. Strimi calculates its own score from 65% Metacritic and 35% Rotten Tomatoes when both are present.
 
-The three flags are optional. Set `complete` to true only when missing titles have no scores. Set `degraded` to true for a partial result and `inFlight` to true while lookups are unfinished. Use booleans for all three. Strimi also accepts a nonnegative whole number for `inFlight` from older bridges.
+Include every requested title, even when both scores are `null`. A missing title makes the batch incomplete.
+
+The three flags are optional. Set `complete` to false or `degraded` to true for a partial result. Set `inFlight` to true while lookups are unfinished. Use booleans for all three. Strimi also accepts a nonnegative whole number for `inFlight` from older bridges.
 
 `strimi-server probe --json` checks the bridge with `{"items":[],"budgetMs":2000}`. Return the same response format with an empty `ratings` object.
 

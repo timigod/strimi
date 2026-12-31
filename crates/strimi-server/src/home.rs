@@ -27,8 +27,8 @@ use crate::{
 const TICKS_PER_MS: i64 = 10_000;
 const HERO: usize = 6;
 const NEWEST: usize = 32;
-/// The first page does not wait longer than this for scores.
-const PATIENCE: Duration = Duration::from_millis(1_200);
+/// How long to wait for one batch of scores.
+const RATINGS_BATCH_TIMEOUT: Duration = Duration::from_millis(1_200);
 
 fn image(item: &LibraryItem, kind: &str, width: u32) -> String {
     format!("/api/library/image/{}?kind={kind}&w={width}", item.id)
@@ -189,7 +189,7 @@ pub async fn home(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Jso
             ended: false,
         })
     });
-    let (ratings, complete) = app.rating_page(asks.collect(), PATIENCE).await;
+    let (ratings, complete) = app.rating_page(asks.collect(), RATINGS_BATCH_TIMEOUT).await;
 
     let hero: Vec<Value> = heroes
         .iter()
@@ -276,7 +276,7 @@ pub async fn library(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<
         })
     });
     let ((ratings, complete), ()) = tokio::join!(
-        app.rating_page(asks.collect(), PATIENCE),
+        app.rating_page(asks.collect(), RATINGS_BATCH_TIMEOUT),
         app.library_aliases(items.iter().filter_map(LibraryItem::title).collect())
     );
     let items: Vec<Value> = items

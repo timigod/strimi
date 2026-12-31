@@ -180,7 +180,7 @@ impl Bridges {
     }
 }
 
-/// `complete` says whether a title that is missing really has no scores.
+/// Scores to display, and whether this batch needs no further lookup.
 type Scores = (HashMap<Title, Rating>, bool);
 
 async fn ratings_batch(
@@ -223,13 +223,16 @@ async fn ask_bridge(remote: &Remote, asks: &[Ask], budget: Duration) -> Option<S
     let rows = answer.body["ratings"].as_object()?;
     let mut valid = true;
     let found = asks.iter().filter_map(|ask| {
-        let row = rows.get(&ask.title.key())?;
+        let Some(row) = rows.get(&ask.title.key()) else {
+            valid = false;
+            return None;
+        };
         if row.is_null() {
             return None;
         }
         if !row.is_object()
             || !["metacritic", "rottenTomatoes"].iter().all(|key| {
-                row[*key].is_null()
+                row.get(*key).is_some_and(Value::is_null)
                     || row[*key]
                         .as_f64()
                         .is_some_and(|v| (0.0..=100.0).contains(&v))
@@ -246,7 +249,7 @@ async fn ask_bridge(remote: &Remote, asks: &[Ask], budget: Duration) -> Option<S
     });
     let found = found.collect();
     let complete = valid
-        && answer.body["complete"] == true
+        && answer.body.get("complete").is_none_or(|v| v == true)
         && answer.body.get("degraded").is_none_or(|v| v == false)
         && answer
             .body
@@ -310,8 +313,8 @@ impl App {
         self.bridges.ratings_provider().is_some()
     }
 
-    /// The scores of these titles, as far as they are known in time. A page
-    /// never waits longer than `budget` for them.
+    /// The scores of these titles, as far as they are known in time. Each batch
+    /// gets its own deadline, including on a cold library scan.
     pub async fn ratings(&self, asks: Vec<Ask>, budget: Duration) -> HashMap<Title, Rating> {
         self.rating_page(asks, budget).await.0
     }
@@ -332,32 +335,35 @@ impl App {
                 None => {}
             }
         }
-        let mut resolved = unknown.is_empty();
-        let truncated = unknown.len() > MOST_RATINGS;
-        unknown.truncate(MOST_RATINGS);
-        if !unknown.is_empty() && !budget.is_zero() {
-            let answer = match &self.bridges.ratings {
-                Some(remote) => ask_bridge(remote, &unknown, budget).await,
-                None => ask_mdblist(self, &unknown, budget).await,
-            };
-            if let Some((answer, complete)) = answer {
-                resolved = complete
-                    || unknown
-                        .iter()
-                        .all(|ask| answer.get(&ask.title).and_then(|r| r.score).is_some());
-                for ask in &unknown {
-                    let rating = answer.get(&ask.title).copied().unwrap_or_default();
-                    if rating.score.is_some() || complete && !rating.is_empty() {
-                        self.caches.ratings.put_for(ask.title, rating, RATED);
-                    } else if complete {
-                        self.caches.ratings.put_for(ask.title, rating, UNRATED);
-                    }
-                }
-                found.extend(answer);
+        // The bridge limit is per request. Commit each healthy batch before
+        // advancing so retries skip it even if a later request fails.
+        let mut resolved = true;
+        for batch in unknown.chunks(MOST_RATINGS) {
+            if budget.is_zero() {
+                resolved = false;
+                break;
             }
+            let answer = match &self.bridges.ratings {
+                Some(remote) => ask_bridge(remote, batch, budget).await,
+                None => ask_mdblist(self, batch, budget).await,
+            };
+            let Some((answer, complete)) = answer else {
+                resolved = false;
+                break;
+            };
+            if complete {
+                for ask in batch {
+                    let rating = answer.get(&ask.title).copied().unwrap_or_default();
+                    let ttl = if rating.is_empty() { UNRATED } else { RATED };
+                    self.caches.ratings.put_for(ask.title, rating, ttl);
+                }
+            }
+            // Flagged values can still be displayed, but must be retried.
+            resolved &= complete;
+            found.extend(answer);
         }
         found.retain(|_, rating| !rating.is_empty());
-        (found, resolved && !truncated)
+        (found, resolved)
     }
 }
 

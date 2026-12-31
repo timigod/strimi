@@ -180,7 +180,9 @@ function Pages(props: { at: string }): JSX.Element {
       <Show when={error()}>{(words) => <Failed text={words()} retry={page()?.missing.length ? retryScores : more} />}</Show>
       <Show when={page()?.nextPage && !error()}>
         <Show when={page()?.degraded} fallback={<End seen={more} busy={busy()} />}>
-          <ScoreNotice retry={more} busy={busy()} />
+          <Show when={page()?.ratingsUnavailable} fallback={<Failed text="Could not load more titles from the catalog." retry={more} />}>
+            <ScoreNotice retry={more} busy={busy()} />
+          </Show>
         </Show>
       </Show>
     </>

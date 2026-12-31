@@ -105,7 +105,8 @@ function Page(props: { retry: () => Promise<void>; title: Hub; place: Playable |
       <div class="page">
         <div class="about">
           <Show when={props.title.overview}><p class="overview">{props.title.overview}</p></Show>
-          <Show when={props.title.ratingsUnavailable && props.title.ratings?.score == null} fallback={<Scores title={props.title} />}>
+          <Scores title={props.title} />
+          <Show when={props.title.ratingsUnavailable}>
             <ScoreNotice title retry={props.retry} />
           </Show>
         </div>
