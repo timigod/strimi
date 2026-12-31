@@ -766,6 +766,10 @@ pub async fn probe(config: Config) -> Value {
     }
     match crate::remote::client() {
         Ok(client) => {
+            let bridges = crate::bridges::Bridges::new(&config.services, &client);
+            if let Some(result) = bridges.probe_ratings().await {
+                record("Ratings bridge", result);
+            }
             if let Some(catalog) = crate::app::find_catalog(&config.services, &client, native) {
                 let name = if catalog.is_direct() {
                     "TMDB search"

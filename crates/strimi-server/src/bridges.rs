@@ -130,6 +130,19 @@ impl Bridges {
         }
     }
 
+    pub(crate) async fn probe_ratings(&self) -> Option<Result<(), String>> {
+        let remote = self.ratings.as_ref()?;
+        let result = ratings_batch(remote, &[], Duration::from_secs(2)).await;
+        Some(match result {
+            Err(_) => Err("no_response".into()),
+            Ok(answer) if !answer.status.is_success() => {
+                Err(format!("http_{}", answer.status.as_u16()))
+            }
+            Ok(answer) if !answer.body["ratings"].is_object() => Err("invalid_response".into()),
+            Ok(_) => Ok(()),
+        })
+    }
+
     /// Where scores come from, by the name the app is told.
     pub fn ratings_provider(&self) -> Option<&'static str> {
         match (&self.ratings, &self.mdblist) {
@@ -154,7 +167,11 @@ impl Bridges {
 /// `complete` says whether a title that is missing really has no scores.
 type Scores = (HashMap<Title, Rating>, bool);
 
-async fn ask_bridge(remote: &Remote, asks: &[Ask], budget: Duration) -> Option<Scores> {
+async fn ratings_batch(
+    remote: &Remote,
+    asks: &[Ask],
+    budget: Duration,
+) -> std::result::Result<Answer, Silence> {
     let items: Vec<Value> = asks
         .iter()
         .map(|ask| {
@@ -170,7 +187,7 @@ async fn ask_bridge(remote: &Remote, asks: &[Ask], budget: Duration) -> Option<S
         })
         .collect();
     let body = json!({ "items": items, "budgetMs": budget.as_millis() as u64 });
-    let answer = remote
+    remote
         .send(
             Method::POST,
             "internal/ratings/batch",
@@ -179,7 +196,10 @@ async fn ask_bridge(remote: &Remote, asks: &[Ask], budget: Duration) -> Option<S
             budget,
         )
         .await
-        .ok()?;
+}
+
+async fn ask_bridge(remote: &Remote, asks: &[Ask], budget: Duration) -> Option<Scores> {
+    let answer = ratings_batch(remote, asks, budget).await.ok()?;
     if !answer.status.is_success() {
         eprintln!("the ratings bridge answered {}", answer.status);
         return None;

@@ -350,3 +350,65 @@ fn invalid_configuration_is_private_read_only_and_distinct_from_no_services() {
         assert_eq!(dir.path().read_dir().unwrap().count(), 0);
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ratings_probe_checks_the_empty_batch_without_disclosing_the_service() {
+    use axum::{
+        Json,
+        http::{HeaderMap, StatusCode},
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new().fallback(
+        |method: Method, uri: Uri, headers: HeaderMap, Json(body): Json<Value>| async move {
+            assert_eq!(method, Method::POST);
+            assert_eq!(headers["x-strimi-bridge-secret"], "private-marker");
+            assert_eq!(body, json!({"items":[],"budgetMs":2000}));
+            match uri.path() {
+                "/ok/internal/ratings/batch" => (
+                    StatusCode::OK,
+                    r#"{"complete":true,"degraded":false,"inFlight":0,"ratings":{}}"#,
+                ),
+                "/bad/internal/ratings/batch" => (StatusCode::OK, "private-marker"),
+                "/shape/internal/ratings/batch" => (StatusCode::OK, "{}"),
+                "/slow/internal/ratings/batch" => {
+                    tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+                    (StatusCode::OK, r#"{"ratings":{}}"#)
+                }
+                _ => (StatusCode::BAD_GATEWAY, "private-marker"),
+            }
+        },
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    for (route, reason) in [
+        ("ok", None),
+        ("bad", Some("invalid_response")),
+        ("shape", Some("invalid_response")),
+        ("failed", Some("http_502")),
+        ("slow", Some("no_response")),
+        ("gone", Some("no_response")),
+    ] {
+        if route == "gone" {
+            server.abort();
+        }
+        let output = Command::new(env!("CARGO_BIN_EXE_strimi-server"))
+            .env_clear()
+            .args(["probe", "--json"])
+            .env("STRIMI_RATINGS_BRIDGE_URL", format!("{base}/{route}/"))
+            .env("STRIMI_BRIDGE_SECRET", "private-marker")
+            .output()
+            .unwrap();
+        for bytes in [&output.stdout, &output.stderr] {
+            let text = String::from_utf8_lossy(bytes);
+            assert!(!text.contains("private-marker") && !text.contains(&base));
+        }
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            output.status.success(),
+            reason.is_none(),
+            "{route}: {report}"
+        );
+        assert_eq!(report["checks"][0]["name"], "Ratings bridge");
+        assert_eq!(report["checks"][0]["reason"], json!(reason));
+    }
+}

@@ -152,6 +152,28 @@ Open **Connect** in Strimi. On compatible apps, enter the TV's six-digit Quick C
 
 Infuse uses a username and password. Generating or resetting credentials in Connect changes the media server password immediately, even before TV sign-in. Strimi uses the existing username. Viewing saved credentials leaves the password unchanged. Other apps using the old password may need to sign in again.
 
+## Ratings bridge
+
+To show a combined score, set `STRIMI_RATINGS_BRIDGE_URL` to the private bridge base URL and `STRIMI_BRIDGE_SECRET` to the shared secret. Pass both settings to the Strimi container.
+
+Strimi sends JSON to `POST /internal/ratings/batch` with the secret in the `x-strimi-bridge-secret` header.
+
+```json
+{"items":[{"mediaType":"movie","id":603,"ended":false,"released":"1999-03-30"}],"budgetMs":2000}
+```
+
+Each item has a `mediaType` of `movie` or `tv`, a numeric TMDB `id` and an `ended` flag. Strimi includes `released` when it knows the date. The time budget is in milliseconds and varies by request.
+
+Return HTTP 200 with a JSON object keyed by media type and TMDB ID inside `ratings`.
+
+```json
+{"complete":true,"degraded":false,"inFlight":0,"ratings":{"movie:603":{"metacritic":87,"rottenTomatoes":91}}}
+```
+
+Send both scores as numbers from 0 to 100. Strimi combines 65% Metacritic and 35% Rotten Tomatoes when both are present. Set `complete` to true only when missing titles have no scores. Use `degraded` to flag a partial result and `inFlight` to count unfinished lookups.
+
+`strimi-server probe --json` checks the bridge with `{"items":[],"budgetMs":2000}`. Return the same response format with an empty `ratings` object.
+
 ## Requests
 
 In playback-only mode, use **Tell me** on missing catalog titles for arrival alerts. **Add to Strimi** requires Seerr or built-in requests. A TMDB key alone enables catalog search. Requests submitted directly through the API can stay pending until the title arrives.
