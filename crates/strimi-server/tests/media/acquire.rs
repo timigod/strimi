@@ -718,7 +718,7 @@ async fn movie_upgrade(remove: bool) {
         (
             "upgrade",
             "2160p",
-            include_bytes!("../../../strimi-acquire/tests/data/dual.mkv").as_slice(),
+            include_bytes!("../../../strimi-acquire/tests/data/3840x2160.mkv").as_slice(),
         ),
     ] {
         fs::create_dir_all(storage.join(id)).unwrap();
@@ -769,7 +769,13 @@ async fn movie_upgrade(remove: bool) {
     let mut item = film("harbour", "Harbour", 7, 1);
     item["Path"] = json!(path);
     world.stand.add([item]);
-    let arrived = tick(&owner).await;
+    let mut arrived = tick(&owner).await;
+    for _ in 1..10 {
+        if arrived["imported"] != 0 {
+            break;
+        }
+        arrived = tick(&owner).await;
+    }
     assert_eq!(arrived["imported"], 1, "{arrived}");
     assert_eq!(fs::read(&path).unwrap(), VIDEO);
     let stamps = || {
@@ -855,7 +861,7 @@ async fn movie_upgrade(remove: bool) {
     assert_eq!(done["imported"], 0);
     assert_eq!(
         fs::read(&path).unwrap(),
-        include_bytes!("../../../strimi-acquire/tests/data/dual.mkv")
+        include_bytes!("../../../strimi-acquire/tests/data/3840x2160.mkv")
     );
     assert_eq!(stamps(), initial);
     assert_eq!(arrivals(), 1);

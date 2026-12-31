@@ -12,6 +12,7 @@ const LIMIT: u64 = 2 * 1024 * 1024;
 #[derive(Default)]
 struct Probe {
     video: bool,
+    dimensions: Option<(u64, u64)>,
     audio: bool,
     accessible: bool,
     duration: Option<f64>,
@@ -21,33 +22,56 @@ fn english(code: &str) -> bool {
     base.eq_ignore_ascii_case("eng") || base.eq_ignore_ascii_case("en")
 }
 impl Probe {
+    fn is_uhd(&self) -> bool {
+        self.dimensions.is_some_and(|(width, height)| {
+            width > 0 && height > 0 && (width >= 3200 || height >= 1800)
+        })
+    }
+
     fn audio(&mut self, code: &str) {
         self.audio = true;
         self.accessible |= code.is_empty() || code.eq_ignore_ascii_case("und") || english(code);
     }
 }
 
-pub(crate) fn validate(path: &Path, target: &crate::scoring::Target, count: usize) -> Result<()> {
+pub(crate) fn validate(
+    path: &Path,
+    target: &crate::scoring::Target,
+    count: usize,
+    require_uhd: bool,
+) -> Result<()> {
     let expected = target
         .episode_map
         .runtime_seconds
         .map(|n| f64::from(n) * count as f64);
     let original = target.original_language.as_deref().unwrap_or("und");
     let english_target = english(original) || matches!(original, "" | "und");
-    probe(path, expected, english_target, target.episode_map.silent)
+    probe(
+        path,
+        expected,
+        english_target,
+        target.episode_map.silent,
+        require_uhd,
+    )
 }
 
 /// Identify an unindexed video without imposing import language or audio
 /// requirements. An unreadable file cannot prove that a folder is empty.
 pub fn contains_video(path: &Path) -> Result<bool> {
-    match probe(path, None, false, true) {
+    match probe(path, None, false, true, false) {
         Ok(()) => Ok(true),
         Err(Error::NotImportable(_)) => Ok(false),
         Err(error) => Err(error),
     }
 }
 
-fn probe(path: &Path, expected: Option<f64>, english_target: bool, silent: bool) -> Result<()> {
+fn probe(
+    path: &Path,
+    expected: Option<f64>,
+    english_target: bool,
+    silent: bool,
+    require_uhd: bool,
+) -> Result<()> {
     let mut file = File::open(path)?;
     let size = file.metadata()?.len();
     let mut info = Probe::default();
@@ -69,6 +93,9 @@ fn probe(path: &Path, expected: Option<f64>, english_target: bool, silent: bool)
     };
     if !valid || !info.video {
         return Err(Error::NotImportable("invalid video container".into()));
+    }
+    if require_uhd && !info.is_uhd() {
+        return Err(Error::NotImportable("not uhd resolution".into()));
     }
     if !info.audio && !silent {
         return Err(Error::NotImportable("missing audio".into()));
@@ -184,7 +211,16 @@ fn tracks(data: &[u8], info: &mut Probe) -> Option<()> {
         .trim_end_matches('\0');
         let codec = field(&track, 0x86)?;
         match unsigned(field(&track, 0x83)?)? {
-            1 if codec.starts_with(b"V_") => info.video = true,
+            1 if codec.starts_with(b"V_") && !info.video => {
+                info.video = true;
+                info.dimensions = field(&track, 0xe0).and_then(|video| {
+                    let pixels = fields(video)?;
+                    Some((
+                        unsigned(field(&pixels, 0xb0)?)?,
+                        unsigned(field(&pixels, 0xba)?)?,
+                    ))
+                });
+            }
             2 if codec.starts_with(b"A_") => info.audio(code),
             17 if codec.starts_with(b"S_") => info.accessible |= english(code),
             _ => {}
@@ -441,6 +477,25 @@ fn bmff(file: &mut File, size: u64, info: &mut Probe) -> Result<bool> {
                     }
                 }
                 if &handler == b"vide" {
+                    if !info.video {
+                        // Skip the version, flags and entry count. Offsets are
+                        // relative to the visual sample entry payload.
+                        let entries = Atom {
+                            start: desc.start + 8,
+                            ..desc
+                        };
+                        if let Some(entry) = entries.children(file)?.first()
+                            && matches!(
+                                &entry.tag,
+                                b"avc1" | b"hvc1" | b"hev1" | b"mp4v" | b"vp09" | b"av01"
+                            )
+                            && entry.end - entry.start >= 28
+                        {
+                            let width = u16::from_be_bytes(entry.read(file, 24)?);
+                            let height = u16::from_be_bytes(entry.read(file, 26)?);
+                            info.dimensions = Some((width.into(), height.into()));
+                        }
+                    }
                     info.video = true;
                     info.duration = seconds.or(duration);
                 } else {
@@ -500,17 +555,50 @@ fn transport(file: &mut File, head: &[u8], size: u64, info: &mut Probe) -> Resul
     }
     Ok(true)
 }
+fn riff_chunks(mut bytes: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
+    std::iter::from_fn(move || {
+        let tag = bytes.get(..4)?;
+        let len = u32::from_le_bytes(bytes.get(4..8)?.try_into().ok()?) as usize;
+        let body = bytes.get(8..8 + len)?;
+        bytes = bytes.get(8 + len + len % 2..).unwrap_or_default();
+        Some((tag, body))
+    })
+}
+
 fn avi(bytes: &[u8], size: u64, info: &mut Probe) -> bool {
-    info.video = contains(bytes, b"vids");
-    if contains(bytes, b"auds") {
-        info.audio("und");
-    }
-    if let Some(i) = bytes.windows(4).position(|w| w == b"avih")
-        && let Some(header) = bytes.get(i + 8..i + 28)
-    {
-        let micros = u32::from_le_bytes(header[..4].try_into().unwrap());
-        let frames = u32::from_le_bytes(header[16..].try_into().unwrap());
-        info.duration = Some(f64::from(micros) * f64::from(frames) / 1e6);
+    let Some((_, headers)) = riff_chunks(bytes.get(12..).unwrap_or_default())
+        .find(|(tag, body)| *tag == b"LIST" && body.starts_with(b"hdrl"))
+    else {
+        return false;
+    };
+    for (tag, body) in riff_chunks(&headers[4..]) {
+        match tag {
+            b"avih" if body.len() >= 40 => {
+                let value = |i| u32::from_le_bytes(body[i..i + 4].try_into().unwrap());
+                info.duration = Some(f64::from(value(0)) * f64::from(value(16)) / 1e6);
+                info.dimensions
+                    .get_or_insert((value(32).into(), value(36).into()));
+            }
+            b"LIST" if body.starts_with(b"strl") => {
+                let mut stream = riff_chunks(&body[4..]);
+                let Some((_, header)) = stream.find(|(id, _)| *id == b"strh") else {
+                    continue;
+                };
+                if header.starts_with(b"auds") {
+                    info.audio("und");
+                } else if header.starts_with(b"vids") && !info.video {
+                    info.video = true;
+                    if let Some((_, format)) = stream.find(|(id, _)| *id == b"strf")
+                        && format.len() >= 40
+                    {
+                        let width = i32::from_le_bytes(format[4..8].try_into().unwrap());
+                        let height = i32::from_le_bytes(format[8..12].try_into().unwrap());
+                        info.dimensions = Some((width.max(0) as u64, height.unsigned_abs().into()));
+                    }
+                }
+            }
+            _ => {}
+        }
     }
     bytes.len() > 64
         && bytes.starts_with(b"RIFF")
@@ -523,16 +611,50 @@ fn avi(bytes: &[u8], size: u64, info: &mut Probe) -> bool {
 }
 
 #[test]
+fn upgrades_require_measured_frame_dimensions() {
+    for ext in ["mkv", "mp4"] {
+        for (size, uhd) in [
+            ("1280x720", false),
+            ("1920x1080", false),
+            ("3840x1600", true),
+            ("3840x2160", true),
+        ] {
+            let path =
+                Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/data/{size}.{ext}"));
+            probe(&path, None, true, false, false).unwrap();
+            let result = probe(&path, None, true, false, true);
+            assert_eq!(result.is_ok(), uhd, "{size}.{ext}: {result:?}");
+        }
+    }
+    for (dimensions, uhd) in [
+        (None, false),
+        (Some((3199, 1799)), false),
+        (Some((3200, 1600)), true),
+        (Some((2500, 1800)), true),
+        (Some((0, 2160)), false),
+    ] {
+        assert_eq!(
+            Probe {
+                dimensions,
+                ..Default::default()
+            }
+            .is_uhd(),
+            uhd
+        );
+    }
+}
+
+#[test]
 fn containers_require_video_and_complete_payload() {
     for ext in ["mkv", "mp4", "ts", "avi"] {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/data/video.{ext}"));
-        probe(&path, None, true, false).unwrap();
+        probe(&path, None, true, false, false).unwrap();
         let data = std::fs::read(&path).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let bad = dir.path().join(path.file_name().unwrap());
         for part in [&data[..4], &data[..data.len() - 1], b"oops"] {
             std::fs::write(&bad, part).unwrap();
-            assert!(probe(&bad, None, true, false).is_err(), "{ext}");
+            assert!(probe(&bad, None, true, false, false).is_err(), "{ext}");
         }
     }
 }
@@ -592,7 +714,7 @@ mod matroska_tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("film.mkv");
         fs::write(&path, data).unwrap();
-        probe(&path, runtime, true, false)
+        probe(&path, runtime, true, false, false)
     }
 
     #[test]
@@ -628,7 +750,7 @@ mod matroska_tests {
         file.write_all_at(&head, 0).unwrap();
         file.write_all_at(&tail, head.len() as u64 + padding)
             .unwrap();
-        probe(&path, Some(7200.0), true, false).unwrap();
+        probe(&path, Some(7200.0), true, false, false).unwrap();
     }
 
     #[test]

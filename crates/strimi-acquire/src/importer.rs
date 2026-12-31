@@ -197,6 +197,8 @@ pub(crate) struct Manifest {
     #[serde(default)]
     superseded: Option<Source>,
     #[serde(default)]
+    verified_uhd: bool,
+    #[serde(default)]
     old_nfo: Option<Source>,
     pub result: ImportResult,
     #[serde(default)]
@@ -265,6 +267,11 @@ impl Manifest {
         }
         let same_path = old.path == *dest;
         let installed = video.same(dest);
+        // A hold saved by an older importer has no frame-size evidence.
+        // An interrupted swap that already installed the video must finish.
+        if !installed && !self.verified_uhd {
+            return Err(Error::NotImportable("not uhd resolution".into()));
+        }
         if (!installed && (!video.same(&video.path) || !old.same(&old.path)))
             || (!same_path && old.path.try_exists()? && !old.same(&old.path))
             || (!metadata.same(nfo)
@@ -582,6 +589,7 @@ pub(crate) fn prepare(
     budget: Option<u64>,
     mode: Preparation,
 ) -> Result<Batch> {
+    let require_uhd = matches!(mode, Preparation::Upgrade(_));
     let (earlier, superseded) = match mode {
         Preparation::Initial(earlier) => (earlier, None),
         Preparation::Upgrade(old) if target.wanted == Wanted::Movie => (vec![], Some(old)),
@@ -669,7 +677,7 @@ pub(crate) fn prepare(
         let keys = matches_target(&parsed, &ProviderIds::default(), &check)
             .map_err(|_| invalid())?
             .episodes;
-        crate::media::validate(&path, target, keys.len().max(1))?;
+        crate::media::validate(&path, target, keys.len().max(1), require_uhd)?;
         if keys.iter().any(|k| !seen.insert(*k)) {
             return Err(invalid());
         }
@@ -751,6 +759,7 @@ pub(crate) fn prepare(
     directory(&folder)?;
     let mut manifest = Manifest {
         superseded,
+        verified_uhd: require_uhd,
         title_id: target.ids.tmdb,
         ..Default::default()
     };
@@ -807,8 +816,15 @@ mod tests {
                 .unwrap();
                 let text = serde_json::to_string(&batch.manifest).unwrap();
                 batch.keep();
-                let journal: Manifest = serde_json::from_str(&text).unwrap();
+                let mut journal: Manifest = serde_json::from_str(&text).unwrap();
                 assert_eq!(fs::read(&old).unwrap(), b"original");
+                assert!(matches!(
+                    journal.install_upgrade(),
+                    Err(Error::NotImportable(_))
+                ));
+                assert_eq!(fs::read(&old).unwrap(), b"original");
+                assert_eq!(fs::read(&nfo).unwrap(), b"<movie/>");
+                journal.verified_uhd = true;
                 if interrupted {
                     let part = &journal.private[0].0.path;
                     if old == dest {

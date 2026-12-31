@@ -2210,6 +2210,9 @@ async fn movie_arrival(engine: &mut AcquireEngine<Catalogue, Mock>) -> TickRepor
     panic!("movie preparation did not finish");
 }
 
+const HD: &[u8] = include_bytes!("data/1920x1080.mp4");
+const UHD: &[u8] = include_bytes!("data/3840x1600.mkv");
+
 async fn import_fast_movie(
     root: &Path,
     m: &Mock,
@@ -2236,11 +2239,7 @@ async fn import_fast_movie(
         db,
         "SELECT upgrade=0 AND size_bytes=8589934592 AND release_title LIKE '%1080p%' FROM acquire_transfers"
     ));
-    fs::write(
-        root.join("done/job/River.2020.1080p.mp4"),
-        include_bytes!("data/video.mp4"),
-    )
-    .unwrap();
+    fs::write(root.join("done/job/River.2020.1080p.mp4"), HD).unwrap();
     m.completed.store(true, Ordering::SeqCst);
     let arrival = movie_arrival(engine).await;
     assert_eq!((arrival.imported, arrival.submitted), (1, 0), "{arrival:?}");
@@ -2278,7 +2277,72 @@ async fn movie_upgrade_refuses_foreign_first_dubs_after_clean_uhd_disappears() {
         "SELECT status='ready' AND NOT upgrade_pending FROM acquire_titles"
     ));
     assert_eq!(ready_movie_path(&engine), old);
-    assert_eq!(fs::read(old).unwrap(), include_bytes!("data/video.mp4"));
+    assert_eq!(fs::read(old).unwrap(), HD);
+}
+
+#[tokio::test]
+async fn mislabeled_upgrades_preserve_the_working_movie_and_sidecars() {
+    for ext in ["mkv", "mp4"] {
+        for size in ["1280x720", "1920x1080", "3840x1600", "3840x2160"] {
+            let dir = tempdir().unwrap();
+            let root = dir.path();
+            let m = Mock::new(root).await;
+            let clock = Arc::new(AtomicI64::new(1000));
+            let mut engine = fast_movie(root, &m, &clock).await;
+            let old = ready_movie_path(&engine);
+            let nfo = old.with_file_name("movie.nfo");
+            let subtitle = old.with_extension("en.srt");
+            fs::write(&subtitle, SRT).unwrap();
+            let snapshot = || {
+                [&old, &nfo, &subtitle]
+                    .map(|file| (fs::metadata(file).unwrap().ino(), fs::read(file).unwrap()))
+            };
+            let before = snapshot();
+            assert_eq!(before[0].1, HD);
+            assert_eq!(engine.tick().await.unwrap().submitted, 1);
+            fs::create_dir(root.join("done/upgrade")).unwrap();
+            let bytes = fs::read(
+                Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/data/{size}.{ext}")),
+            )
+            .unwrap();
+            fs::write(
+                root.join(format!("done/upgrade/River.2020.2160p.{ext}")),
+                &bytes,
+            )
+            .unwrap();
+            m.cloud_ready.store(true, Ordering::SeqCst);
+            let mut tick = engine.tick().await.unwrap();
+            for _ in 1..10 {
+                if tick.failed + tick.upgraded != 0 {
+                    break;
+                }
+                tick = engine.tick().await.unwrap();
+            }
+            if size.starts_with("3840") {
+                assert_eq!(tick.upgraded, 1, "{size}.{ext}: {tick:?}");
+                assert_eq!(fs::read(ready_movie_path(&engine)).unwrap(), bytes);
+            } else {
+                assert_eq!(
+                    (tick.failed, tick.upgraded),
+                    (1, 0),
+                    "{size}.{ext}: {tick:?}"
+                );
+                assert_eq!(
+                    scalar::<String>(
+                        engine.connection(),
+                        "SELECT error FROM acquire_transfers WHERE upgrade=1"
+                    ),
+                    "not uhd resolution"
+                );
+                assert_eq!(ready_movie_path(&engine), old);
+                assert_eq!(snapshot(), before);
+                assert!(scalar::<bool>(
+                    engine.connection(),
+                    "SELECT status='ready' AND upgrade_pending FROM acquire_titles"
+                ));
+            }
+        }
+    }
 }
 
 #[tokio::test]
@@ -2316,7 +2380,7 @@ async fn movie_upgrade_retires_old_subtitles_before_fetching_for_the_new_cut() {
     assert_eq!(m.hits("languages=en"), 1);
     assert_eq!(engine.tick().await.unwrap().submitted, 1);
     fs::create_dir(root.join("done/upgrade")).unwrap();
-    fs::write(root.join("done/upgrade/River.2020.2160p.mkv"), VIDEO).unwrap();
+    fs::write(root.join("done/upgrade/River.2020.2160p.mkv"), UHD).unwrap();
     m.cloud_ready.store(true, Ordering::SeqCst);
     m.indexed.store(false, Ordering::SeqCst);
     let swap = movie_arrival(&mut engine).await;
@@ -2387,7 +2451,7 @@ async fn movie_upgrade_expires_while_stalled_even_during_backoff() {
         0
     );
     assert_eq!(ready_movie_path(&engine), old);
-    assert_eq!(fs::read(old).unwrap(), include_bytes!("data/video.mp4"));
+    assert_eq!(fs::read(old).unwrap(), HD);
 }
 
 #[tokio::test]
@@ -2429,7 +2493,7 @@ async fn fast_movie_stays_ready_across_a_restart_and_a_long_playback_hold() {
     ));
     fs::create_dir(root.join("done/upgrade")).unwrap();
     let source = root.join("done/upgrade/River.2020.2160p.mkv");
-    fs::write(&source, VIDEO).unwrap();
+    fs::write(&source, UHD).unwrap();
     m.cloud_ready.store(true, Ordering::SeqCst);
     m.streaming.store(true, Ordering::SeqCst);
     for now in [1603, 2604, 87400] {
@@ -2447,7 +2511,7 @@ async fn fast_movie_stays_ready_across_a_restart_and_a_long_playback_hold() {
             ),
             "holding"
         );
-        assert_eq!(fs::read(&old).unwrap(), include_bytes!("data/video.mp4"));
+        assert_eq!(fs::read(&old).unwrap(), HD);
         assert!(!old.with_extension("mkv").exists());
         drop(engine);
         engine = movie_engine(root, &m, &clock);
@@ -2462,7 +2526,7 @@ async fn fast_movie_stays_ready_across_a_restart_and_a_long_playback_hold() {
     assert_eq!(m.hits("refresh"), 2);
     assert!(!old.exists());
     let new = old.with_extension("mkv");
-    assert_eq!(fs::read(&new).unwrap(), VIDEO);
+    assert_eq!(fs::read(&new).unwrap(), UHD);
     assert!(scalar::<bool>(
         engine.connection(),
         "SELECT status='ready' AND NOT upgrade_pending AND created_at=1000 AND requested_by='viewer' FROM acquire_titles"
@@ -2473,7 +2537,7 @@ async fn fast_movie_stays_ready_across_a_restart_and_a_long_playback_hold() {
     );
     assert_eq!(
         scalar::<i64>(engine.connection(), "SELECT size_bytes FROM acquire_files"),
-        VIDEO.len() as i64
+        UHD.len() as i64
     );
     assert_eq!(engine.tick().await.unwrap().imported, 0);
     assert!(!source.exists());
@@ -2637,7 +2701,7 @@ async fn an_unrelated_copy_cannot_be_replaced_after_a_hold() {
     let old = ready_movie_path(&engine);
     assert_eq!(engine.tick().await.unwrap().submitted, 1);
     fs::create_dir(root.join("done/upgrade")).unwrap();
-    fs::write(root.join("done/upgrade/River.2020.2160p.mkv"), VIDEO).unwrap();
+    fs::write(root.join("done/upgrade/River.2020.2160p.mkv"), UHD).unwrap();
     m.cloud_ready.store(true, Ordering::SeqCst);
     m.streaming.store(true, Ordering::SeqCst);
     engine.tick().await.unwrap();
