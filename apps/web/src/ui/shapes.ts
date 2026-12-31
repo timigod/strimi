@@ -123,6 +123,11 @@ export interface Going {
   progress?: number
 }
 
+export interface LibraryAnswer {
+  items: Card[]
+  ratingsUnavailable: boolean
+}
+
 export interface HomeAnswer {
   ratingsUnavailable: boolean
   hero: HeroCard[]

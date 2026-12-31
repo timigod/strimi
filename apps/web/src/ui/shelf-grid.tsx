@@ -6,13 +6,14 @@ import { go } from '../router.ts'
 import { capabilities, kept } from '../store.ts'
 import { Empty, Failed, TitleCard, Waiting } from './cards.tsx'
 import { useApi } from './data.ts'
-import type { Card, Kind } from './shapes.ts'
+import { ScoreNotice } from './score-notice.tsx'
+import type { Kind, LibraryAnswer } from './shapes.ts'
 
 const KINDS = [['all', 'Everything'], ['movie', 'Movies'], ['tv', 'Shows']] as const satisfies (readonly ['all' | Kind, string])[]
 
 /** Everything in the library, to look through. */
 export function ShelfGrid(props: { search?: boolean }): JSX.Element {
-  const library = useApi<{ items: Card[] }>(() => '/library/items')
+  const library = useApi<LibraryAnswer>(() => '/library/items')
   const [kind, setKind] = createSignal<'all' | Kind>('all')
   const [text, setText] = createSignal('')
   const shown = createMemo(() => {
@@ -38,6 +39,7 @@ export function ShelfGrid(props: { search?: boolean }): JSX.Element {
               <input class="input" type="search" enterkeyhint="search" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck={false} maxlength="100" aria-label="Find in the library" placeholder="Find in the library" value={text()} onInput={(event) => setText(event.currentTarget.value)} />
             </Show>
           </div>
+          <Show when={value().ratingsUnavailable}><ScoreNotice retry={library.refresh} /></Show>
           <div class="grid"><For each={shown()} fallback={
             <Show when={text().trim() && capabilities()?.catalog.available} fallback={<p class="dim nothing">Nothing here is called that.</p>}>
               <button type="button" class="button nothing" onClick={searchAll}>Search all of Strimi for "{text().trim()}"</button>

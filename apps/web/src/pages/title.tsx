@@ -19,7 +19,7 @@ import { share as portion } from '../ui/parts.tsx'
 import { VideoProblem } from '../ui/video-problem.tsx'
 import { play } from '../ui/play.ts'
 import { send } from '../ui/share.ts'
-import type { Card, Diary, Hub, Kind, NextAnswer, Season, SeasonAnswer } from '../ui/shapes.ts'
+import type { Card, Diary, Hub, Kind, LibraryAnswer, NextAnswer, Season, SeasonAnswer } from '../ui/shapes.ts'
 import { toast } from '../ui/toasts.tsx'
 import { Reviews } from './reviews.tsx'
 import '../styles/title.css'
@@ -40,7 +40,7 @@ const NO_REQUEST: Hub['request'] = {
 }
 
 /** A page about something in the library that no catalog tells more about. */
-function fromLibrary(card: Card, about: Playable | undefined, playableItemId: string | null, nextGap: NextAnswer['nextGap']): Hub {
+function fromLibrary(card: Card, ratingsUnavailable: boolean, about: Playable | undefined, playableItemId: string | null, nextGap: NextAnswer['nextGap']): Hub {
   const itemId = card.itemId ?? null
   return {
     mediaType: card.mediaType ?? 'movie', tmdbId: card.tmdbId ?? 0, title: card.title, year: card.year ? String(card.year) : null, released: null,
@@ -48,7 +48,7 @@ function fromLibrary(card: Card, about: Playable | undefined, playableItemId: st
     backdropUrl: itemId && `/api/library/image/${itemId}?kind=Backdrop&w=1280`, posterUrl: card.posterUrl ?? null, trailerKey: null, cast: [], ratings: card.ratings ?? null,
     ...(card.addedBy && { addedBy: card.addedBy }),
     library: { available: true, itemId, playableItemId, nextGap: nextGap ?? null, partial: card.partial ?? false, readyEpisodes: card.readyEpisodes ?? null, totalEpisodes: card.totalEpisodes ?? null, seasons: [] },
-    ratingsUnavailable: false, request: NO_REQUEST, diarySummary: null,
+    ratingsUnavailable, request: NO_REQUEST, diarySummary: null,
   }
 }
 
@@ -57,14 +57,14 @@ export default function TitlePage(): JSX.Element {
   const inCatalog = () => at.kind !== 'item' && capabilities()?.catalog.available
   const hub = useApi<Hub>(() => (inCatalog() ? `/catalog/${at.kind}/${at.id}` : undefined))
   // The library knows less, and answers when the catalog cannot.
-  const library = useApi<{ items: Card[] }>(() => (capabilities() && (!inCatalog() || hub.error) ? '/library/items' : undefined))
+  const library = useApi<LibraryAnswer>(() => (capabilities() && (!inCatalog() || hub.error) ? '/library/items' : undefined))
   const card = () => library.value?.items.find((one) => (at.kind === 'item' ? one.itemId === at.id : one.mediaType === at.kind && String(one.tmdbId) === at.id))
   const next = useApi<NextAnswer>(() => (card()?.mediaType === 'tv' ? `/library/shows/${card()?.itemId}/next` : undefined))
   const playableId = () => (hub.value ? hub.value.library.playableItemId : card()?.mediaType === 'tv' ? next.value?.itemId : card()?.itemId)
   const place = useApi<Playable>(() => (playableId() ? `/titles/${playableId()}` : undefined))
   const title = createMemo((): Hub | undefined => {
     const found = card()
-    return hub.value ?? (found && fromLibrary(found, place.value, playableId() ?? null, next.value?.nextGap))
+    return hub.value ?? (found && fromLibrary(found, library.value?.ratingsUnavailable ?? false, place.value, playableId() ?? null, next.value?.nextGap))
   })
   every(8_000, hub.refresh, () => ['queued', 'searching', 'downloading', 'importing', 'stuck'].includes(hub.value?.request.phase ?? ''))
   const isGone = () => !title() && (hub.error ?? library.error ?? (library.value && 'This title is not here any more.'))
@@ -72,7 +72,7 @@ export default function TitlePage(): JSX.Element {
   onCleanup(() => setHeading(undefined))
   return (
     <Show when={title()} fallback={<div class="page">{isGone() ? <Failed text={String(isGone())} retry={() => Promise.all([hub.refresh(), library.refresh()])} /> : <Waiting shape="rows" count={3} />}</div>}>
-      {(one) => <Page title={one()} place={place.value} retry={hub.refresh} />}
+      {(one) => <Page title={one()} place={place.value} retry={hub.value ? hub.refresh : library.refresh} />}
     </Show>
   )
 }

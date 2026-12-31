@@ -21,16 +21,13 @@ for (const engine of [chromium, webkit]) {
       for (const theme of ['dark', 'light']) {
         const label = [engine.name(), size, theme, 'ratings'].join('-')
         await t.test(label, async (t) => {
-          const server = await startStrimi({ mediaOrigin: media.origin, more: others.env })
-          t.after(() => server.stop())
-          const context = await browser.newContext({
-            viewport, hasTouch: size === 'phone', isMobile: size === 'phone', colorScheme: theme,
-          })
-          t.after(() => context.close())
-          const [name, value] = (await server.signIn('Test Ratings', 'jf-ratings')).split('=')
-          await context.addCookies([{ name, value, url: server.origin, httpOnly: true }])
-          // Different titles keep each lookup cold even after the preceding recovery.
+          // A fresh server keeps scores cold after each recovery. Leave the catalog
+          // off for library views so the card opens a library-sourced title.
+          const { STRIMI_RATINGS_BRIDGE_URL, STRIMI_BRIDGE_SECRET } = others.env
           for (const [view, route, title, score] of [
+            ['library', '/library', 'Harbor Lights', 87],
+            ['library-title', '/library', 'Harbor Lights', 87],
+            ['library-unconfigured', '/library', 'Harbor Lights'],
             ['film', '/title/movie/9021', 'The Glass Meadow', 77],
             ['show', '/title/tv/9101', 'Night Ferry', 87],
             ['search', '/browse', 'The Cartographer', 84],
@@ -38,6 +35,17 @@ for (const engine of [chromium, webkit]) {
             ['browse', '/browse', 'Orbit of Small Things', 89],
           ]) {
             await t.test(view, async (t) => {
+              const library = route === '/library'
+              const more = library ? { STRIMI_RATINGS_BRIDGE_URL, STRIMI_BRIDGE_SECRET } : others.env
+              const unconfigured = view === 'library-unconfigured'
+              const server = await startStrimi({ mediaOrigin: media.origin, more: unconfigured ? {} : more })
+              t.after(() => server.stop())
+              const context = await browser.newContext({
+                viewport, hasTouch: size === 'phone', isMobile: size === 'phone', colorScheme: theme,
+              })
+              t.after(() => context.close())
+              const [name, value] = (await server.signIn('Test Ratings', 'jf-ratings')).split('=')
+              await context.addCookies([{ name, value, url: server.origin, httpOnly: true }])
               const page = await context.newPage()
               t.after(() => page.close())
               const errors = []
@@ -57,18 +65,35 @@ for (const engine of [chromium, webkit]) {
                 await found
                 await page.waitForFunction(() => document.querySelectorAll('.grid .title-card').length === 1)
               }
-              const detail = route.startsWith('/title')
+              const libraryResponse = () => page.waitForResponse(server.origin + '/api/library/items')
+              if (unconfigured) {
+                await card(title).waitFor()
+                assert.equal(await notice.count(), 0)
+                await card(title).click()
+                await page.getByRole('heading', { name: title, exact: true }).waitFor()
+                assert.equal(await notice.count(), 0)
+                assert.deepEqual(errors, [])
+                return
+              }
+              if (view === 'library-title') {
+                await notice.getByText('Some scores are unavailable.', { exact: true }).waitFor()
+                await Promise.all([libraryResponse(), card(title).click()])
+                await page.waitForURL(server.origin + '/app/title/movie/9001')
+              }
+              const detail = route.startsWith('/title') || view === 'library-title'
               const badge = detail ? page.locator('.scores .score') : card(title).locator('.score')
               const text = detail ? 'Scores are unavailable right now.' : 'Some scores are unavailable.'
               await notice.getByText(text, { exact: true }).waitFor()
               await retry.waitFor()
+              if (library) assert.match(server.errors.join(''), /ratings bridge answered 503/)
               assert.equal(await page.locator('html').getAttribute('data-theme'), theme)
               assert.equal(await badge.count(), 0)
               if (detail) {
                 await page.getByRole('heading', { name: title, exact: true }).waitFor()
                 await page.locator('.title-head .poster img').waitFor()
-                assert.ok(await page.locator('.overview').isVisible())
-                for (const action of view === 'film' ? ['Add to Strimi', 'Share', 'Seen it'] : ['Share', 'Watch S1 E1']) {
+                await page.locator('.overview').waitFor()
+                const actions = view === 'film' ? ['Add to Strimi', 'Share', 'Seen it'] : ['Share', library ? 'Watch' : 'Watch S1 E1']
+                for (const action of actions) {
                   await button(action).click({ trial: true })
                 }
                 if (view === 'show') await page.locator('.episode').first().click({ trial: true })
@@ -90,7 +115,8 @@ for (const engine of [chromium, webkit]) {
               const document = await page.evaluateHandle(() => window.document)
               const calls = others.requests.length
               others.ratings.available = true
-              await retry.click()
+              const [response] = await Promise.all([library && libraryResponse(), retry.click()])
+              if (response) assert.equal((await response.json()).ratingsUnavailable, false)
               await badge.waitFor()
               await notice.waitFor({ state: 'detached' })
               assert.equal(await badge.textContent(), String(score))

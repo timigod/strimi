@@ -473,7 +473,7 @@ async fn requests_catalog_lists_the_three_episodes_already_here() {
 }
 
 #[tokio::test]
-async fn missing_scores_are_retryable_across_the_catalog_and_home() {
+async fn missing_scores_are_retryable_across_the_catalog_home_and_library() {
     use axum::{
         Router,
         http::{StatusCode, header},
@@ -545,17 +545,19 @@ async fn missing_scores_are_retryable_across_the_catalog_and_home() {
                 }
             }
             world.app.caches.ratings.clear();
-            let (title, browse, search, home) = tokio::join!(
+            let (title, browse, search, home, library) = tokio::join!(
                 ada.ok("/api/catalog/movie/1"),
                 ada.ok("/api/catalog/browse?type=movie"),
                 ada.ok("/api/catalog/search?q=Harbor"),
-                ada.ok("/api/home")
+                ada.ok("/api/home"),
+                ada.ok("/api/library/items")
             );
             for (page, card) in [
                 (&title, &title),
                 (&browse, &browse["items"][0]),
                 (&search, &search["items"][0]),
                 (&home, &home["recentlyAdded"][0]),
+                (&library, &library["items"][0]),
             ] {
                 assert_eq!(card["tmdbId"], 1, "{case}: {page}");
                 assert_eq!(

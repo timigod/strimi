@@ -248,7 +248,7 @@ pub async fn library(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<
     let session = app.require_session(&headers).await?;
     let viewer = app.viewer(&session)?;
     let Some(upstream) = &app.upstream else {
-        return Ok(Json(json!({ "items": [] })));
+        return Ok(Json(json!({ "items": [], "ratingsUnavailable": false })));
     };
     let query = [
         ("recursive", "true"),
@@ -275,8 +275,8 @@ pub async fn library(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<
             ended: false,
         })
     });
-    let (ratings, ()) = tokio::join!(
-        app.ratings(asks.collect(), PATIENCE),
+    let ((ratings, complete), ()) = tokio::join!(
+        app.rating_page(asks.collect(), PATIENCE),
         app.library_aliases(items.iter().filter_map(LibraryItem::title).collect())
     );
     let items: Vec<Value> = items
@@ -289,7 +289,9 @@ pub async fn library(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<
             card
         })
         .collect();
-    Ok(Json(json!({ "items": items })))
+    Ok(Json(
+        json!({ "items": items, "ratingsUnavailable": !complete }),
+    ))
 }
 
 pub async fn seasons(
