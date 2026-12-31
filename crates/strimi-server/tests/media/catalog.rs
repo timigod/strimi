@@ -439,3 +439,35 @@ async fn unreadable_catalog_distinguishes_title_failures_from_empty_results() {
         }
     }
 }
+
+#[tokio::test]
+async fn requests_catalog_lists_the_three_episodes_already_here() {
+    let world = World::with(|config, around| {
+        config.services.requests = around.service("seerr");
+    })
+    .await;
+    world.stand.add(show("road", "Long Road", 4, 2, 3));
+    world.stand.answer(
+        "GET /seerr/api/v1/request",
+        200,
+        json!({"results":[],"pageInfo":{"results":0}}),
+    );
+    world.stand.answer(
+        "GET /seerr/api/v1/tv/4",
+        200,
+        json!({
+            "id":4,"name":"Long Road","firstAirDate":"2025-03-01",
+            "seasons":[{"seasonNumber":1,"name":"Season 1","episodeCount":3,"airDate":"2025-03-01"}]
+        }),
+    );
+    let [_, ada, _] = world.people().await;
+    let hub = ada.ok("/api/catalog/tv/4").await;
+    let season = &hub["library"]["seasons"][0];
+    assert_eq!(season["availableCount"], 3, "{hub}");
+    assert_eq!(season["status"], "available");
+    let list = ada.ok("/api/library/shows/road/seasons/1").await;
+    assert_eq!(
+        each(&list["episodes"], "itemId"),
+        ["road-e1", "road-e2", "road-e3"]
+    );
+}

@@ -740,15 +740,14 @@ impl App {
         Ok(detail)
     }
 
-    /// A direct catalog cannot see episodes already playable outside the worker.
+    /// The viewer's playable episodes count with any catalog.
     pub async fn seasons_here(
         &self,
         viewer: &Viewer,
         title: Title,
         shelf: &Shelf,
     ) -> HashMap<i64, i64> {
-        let direct = self.catalog.as_ref().is_some_and(Catalog::is_direct);
-        if title.is_movie() || !direct {
+        if title.is_movie() {
             return HashMap::new();
         }
         let (Some(upstream), Some(item)) = (&self.upstream, shelf.find(title)) else {
