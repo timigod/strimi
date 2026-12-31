@@ -9,7 +9,7 @@ use std::{
 };
 use strimi_acquire::{
     feeds::{FeedSet, MovieQuery, TvQuery},
-    transfers::{SabnzbdClient, TorBoxClient, TransferStatus},
+    transfers::{Priority, SabnzbdClient, TorBoxClient, TransferStatus},
     types::ProviderIds,
 };
 
@@ -30,6 +30,34 @@ async fn serve(answer: impl Fn(&str, Query) -> String + Send + Sync + 'static) -
 }
 
 #[tokio::test]
+async fn add_refusals_do_not_classify_releases_by_diagnostic_text() {
+    let base = serve(|_, q| {
+        assert_eq!(q["mode"], "addurl");
+        json!({"status":false, "error":q["nzbname"]}).to_string()
+    })
+    .await;
+    let client = SabnzbdClient::new(
+        serde_json::from_value(json!({"url":base,"api_key":"test","complete_dir":"/done"}))
+            .unwrap(),
+    )
+    .unwrap();
+    for message in [
+        "Invalid NZB file",
+        "Invalid URL",
+        "Empty NZB",
+        "Abgebrochen",
+        "",
+    ] {
+        let result = client
+            .add_url("file", message, "movie", Priority::Normal)
+            .await;
+        assert!(
+            matches!(result, Err(strimi_acquire::Error::Refused { detail, .. }) if detail == "command failed")
+        );
+    }
+}
+
+#[tokio::test]
 async fn mixed_history_keeps_coverage_but_never_discards_an_owned_error() {
     let base = serve(|path, q| {
         assert_eq!(q["mode"], "history");
@@ -42,10 +70,12 @@ async fn mixed_history_keeps_coverage_but_never_discards_an_owned_error() {
         }
         let failed: Value = serde_json::from_str(include_str!("wire/sab-failed.json")).unwrap();
         rows[19] = failed["history"]["slots"][0].clone();
+        rows[19]["incomplete"] = json!(true);
         rows[18] = rows[19].clone();
         rows[18]["nzo_id"] = json!("translated");
         rows[18]["fail_message"] = json!("Abgebrochen - https://sabnzbd.org/not-complete");
         rows[17] = rows[19].clone();
+        rows[17]["incomplete"] = json!(false);
         rows[17]["nzo_id"] = json!("generic");
         rows[17]["fail_message"] = json!("disk full");
         if q["limit"] == "0" {

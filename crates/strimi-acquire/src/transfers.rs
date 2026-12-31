@@ -104,16 +104,6 @@ impl SabnzbdClient {
             .query(args);
         let v: Value = http::json(SAB, req).await?;
         if v["status"] == false || !v["error"].is_null() {
-            if mode == "addurl"
-                && v["error"].as_str().is_some_and(|s| {
-                    matches!(
-                        s.trim().to_ascii_lowercase().as_str(),
-                        "invalid nzb" | "invalid nzb file" | "invalid url" | "empty nzb"
-                    )
-                })
-            {
-                return Err(Error::NotImportable("invalid release".into()));
-            }
             return Err(Error::refused(SAB, "command failed"));
         }
         Ok(v)
@@ -319,19 +309,13 @@ fn sab_slot(v: &Value, id: &str) -> Result<Transfer> {
             .flat_map(|s| s.split(','))
             .any(|s| s.trim().eq_ignore_ascii_case(token))
     };
+    let flag = |value: &Value| value == true || value == 1 || value == "1" || value == "true";
     let encrypted =
-        v["encrypted"] == true || state == "encrypted" || has("encrypted") || has("password");
-    let incomplete = v["incomplete"] == true
+        flag(&v["encrypted"]) || state == "encrypted" || has("encrypted") || has("password");
+    let incomplete = flag(&v["incomplete"])
         || matches!(state.as_str(), "incomplete" | "not-complete")
         || has("not-complete")
-        || has("incomplete")
-        || v["fail_message"].as_str().is_some_and(|s| {
-            s.trim()
-                .to_ascii_lowercase()
-                .starts_with("aborted, cannot be completed")
-                || s.split_whitespace()
-                    .any(|word| word == "https://sabnzbd.org/not-complete")
-        });
+        || has("incomplete");
     let status = if encrypted || incomplete || state == "failed" {
         let reason = if encrypted {
             "encrypted"
@@ -608,6 +592,69 @@ impl TorBoxClient {
         )
         .await?;
         Ok(())
+    }
+}
+
+#[test]
+fn sab_diagnostics_never_decide_transfer_state() {
+    for status in [
+        "Downloading",
+        "Queued",
+        "Paused",
+        "Grabbing",
+        "Fetching",
+        "Propagating",
+        "Verifying",
+        "Repairing",
+        "Extracting",
+        "Moving",
+        "Running",
+        "Completed",
+        "Failed",
+    ] {
+        let expected = match status {
+            "Downloading" | "Fetching" => TransferStatus::Downloading,
+            "Verifying" | "Repairing" | "Extracting" | "Moving" | "Running" => {
+                TransferStatus::Extracting
+            }
+            "Completed" => TransferStatus::Completed {
+                path: "file".into(),
+            },
+            "Failed" => TransferStatus::Failed {
+                reason: "failed".into(),
+                encrypted: false,
+                incomplete: false,
+            },
+            _ => TransferStatus::Queued,
+        };
+        for message in [
+            "",
+            "Abgebrochen",
+            "Aborted, cannot be completed was the old warning. Retry succeeded",
+            "Aborted, cannot be completed",
+            "Not encrypted",
+            "https://sabnzbd.org/not-complete",
+        ] {
+            let row = json!({"status":status, "storage":"file", "incomplete":false, "fail_message":message});
+            assert_eq!(
+                sab_slot(&row, "a").unwrap().status,
+                expected,
+                "{status}: {message}"
+            );
+        }
+    }
+    for flag in [json!(true), json!(1), json!("1"), json!("true")] {
+        for key in ["incomplete", "encrypted"] {
+            let row = json!({"status":"Downloading", (key):flag});
+            assert_eq!(
+                sab_slot(&row, "a").unwrap().status,
+                TransferStatus::Failed {
+                    reason: key.into(),
+                    encrypted: key == "encrypted",
+                    incomplete: key == "incomplete"
+                }
+            );
+        }
     }
 }
 

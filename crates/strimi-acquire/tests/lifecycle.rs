@@ -43,6 +43,7 @@ struct Mock {
     frontier: Arc<AtomicBool>,
     cloud_ready: Arc<AtomicBool>,
     dubs_only: Arc<AtomicBool>,
+    sab_row: Arc<Mutex<Option<Value>>>,
     present: Vec<EpisodeKey>,
 }
 impl Mock {
@@ -65,6 +66,7 @@ impl Mock {
             frontier: Default::default(),
             cloud_ready: Default::default(),
             dubs_only: Default::default(),
+            sab_row: Default::default(),
             present: vec![],
         };
         let state = service.clone();
@@ -190,7 +192,7 @@ impl Mock {
                     }
                     "/api" if state.frontier.load(Ordering::SeqCst)=>match q["mode"].as_str(){
                         "addurl"=>json!({"status":true,"nzo_ids":[q["name"].chars().last().unwrap().to_string()]}).to_string(),
-                        "queue" if !q.contains_key("name")=>json!({"queue":{"noofslots":1,"slots":[{"nzo_id":"3","status":"Failed","fail_message":"Aborted, cannot be completed - https://sabnzbd.org/not-complete"}]}}).to_string(),
+                        "queue" if !q.contains_key("name")=>json!({"queue":{"noofslots":1,"slots":[{"nzo_id":"3","status":"Failed","incomplete":true,"fail_message":"Aborted, cannot be completed - https://sabnzbd.org/not-complete"}]}}).to_string(),
                         "history" if !q.contains_key("name")=>json!({"history":{"noofslots":2,"slots":[
                             {"nzo_id":"4","status":"Completed","storage":root.join("done/four")},
                             {"nzo_id":"12","status":"Completed","storage":root.join("done/twelve")}
@@ -201,8 +203,13 @@ impl Mock {
                         "addurl" if q["name"].ends_with("/bad")=>{status=StatusCode::GONE;String::new()}
                         "addurl"=>{*state.label.lock().unwrap()=q["nzbname"].clone();json!({"status":true,"nzo_ids":[if q["name"].ends_with('2'){"two"}else if q["name"].ends_with('3'){"three"}else if q["name"].ends_with('4'){"four"}else if q["name"].ends_with('5'){"five"}else{"one"}]}).to_string()},
                         _ if q.get("name").is_some_and(|name|name=="delete") && state.fail_delete.load(Ordering::SeqCst)=>{status=StatusCode::SERVICE_UNAVAILABLE;String::new()}
+                        mode @ ("queue" | "history") if !q.contains_key("name") && state.sab_row.lock().unwrap().is_some()=>{
+                            let row = state.sab_row.lock().unwrap().clone().unwrap();
+                            let rows = if (mode == "history") == (row["status"] == "Completed") { vec![row] } else { vec![] };
+                            json!({(mode):{"noofslots":rows.len(),"slots":rows}}).to_string()
+                        }
                         "queue" if !q.contains_key("name") && state.label.lock().unwrap().contains("2160p")=>json!({"queue":{"noofslots":1,"slots":[{"nzo_id":"three","status":"Downloading"}]}}).to_string(),
-                        "queue" if !q.contains_key("name")=>json!({"queue":{"noofslots":3,"slots":[{"nzo_id":"one","filename":state.label.lock().unwrap().clone(),"status":"Paused","labels":["ENCRYPTED"]},{"nzo_id":"two","status":"Downloading"},{"nzo_id":"stale","status":"Paused","fail_message":"Aborted, cannot be completed - https://sabnzbd.org/not-complete"}]}}).to_string(),
+                        "queue" if !q.contains_key("name")=>json!({"queue":{"noofslots":3,"slots":[{"nzo_id":"one","filename":state.label.lock().unwrap().clone(),"status":"Paused","labels":["ENCRYPTED"]},{"nzo_id":"two","status":"Downloading"},{"nzo_id":"stale","status":"Paused","incomplete":true,"fail_message":"Aborted, cannot be completed - https://sabnzbd.org/not-complete"}]}}).to_string(),
                         "history" if state.cloud_ready.load(Ordering::SeqCst)=>json!({"history":{"noofslots":1,"slots":[{"nzo_id":"three","status":"Completed","storage":root.join("done/upgrade")}]}}).to_string(),
                         "history" if state.completed.load(Ordering::SeqCst)=>json!({"history":{"noofslots":1,"slots":[{"nzo_id":"two","status":"Completed","storage":root.join("done/job")}]}}).to_string(),
                         "history"=>json!({"history":{"noofslots":0,"slots":[]}}).to_string(),
@@ -2278,6 +2285,74 @@ async fn movie_upgrade_refuses_foreign_first_dubs_after_clean_uhd_disappears() {
     ));
     assert_eq!(ready_movie_path(&engine), old);
     assert_eq!(fs::read(old).unwrap(), HD);
+}
+
+#[tokio::test]
+async fn sab_prose_cannot_change_cleanup_replacement_or_import() {
+    for status in ["Downloading", "Completed", "Failed"] {
+        for message in [
+            "",
+            "Abgebrochen",
+            "Aborted, cannot be completed was the old warning. Retry succeeded",
+            "Aborted, cannot be completed",
+            "Not encrypted",
+        ] {
+            let dir = tempdir().unwrap();
+            let root = dir.path();
+            let m = Mock::new(root).await;
+            let clock = Arc::new(AtomicI64::new(1000));
+            let mut engine = movie_engine(root, &m, &clock);
+            engine.request_movie(10, "viewer").await.unwrap();
+            assert_eq!(engine.tick().await.unwrap().submitted, 1);
+            fs::write(root.join("done/job/River.2020.1080p.mp4"), HD).unwrap();
+            *m.sab_row.lock().unwrap() = Some(json!({
+                "nzo_id":"two", "status":status, "incomplete":false,
+                "storage":root.join("done/job"), "fail_message":message
+            }));
+            let tick = if status == "Completed" {
+                movie_arrival(&mut engine).await
+            } else {
+                engine.tick().await.unwrap()
+            };
+            let failed = usize::from(status == "Failed");
+            assert!(tick.errors.is_empty(), "{tick:?}");
+            assert_eq!(
+                (tick.failed, tick.submitted),
+                (failed, failed),
+                "{status} {message}: {tick:?}"
+            );
+            assert_eq!(tick.imported, usize::from(status == "Completed"));
+            assert_eq!(m.hits("del_files=1"), failed);
+            assert_eq!(m.hits("mode=addurl"), 1 + failed);
+            assert_eq!(m.hits("createtorrent"), 0);
+            let db = engine.connection();
+            assert_eq!(
+                scalar::<i64>(db, "SELECT count(*) FROM acquire_blocklist"),
+                failed as i64
+            );
+            let expected = match status {
+                "Failed" => {
+                    assert_eq!(
+                        scalar::<String>(db, "SELECT reason FROM acquire_blocklist"),
+                        "failed"
+                    );
+                    "failed"
+                }
+                "Completed" => {
+                    assert_eq!(fs::read(ready_movie_path(&engine)).unwrap(), HD);
+                    "completed"
+                }
+                _ => "downloading",
+            };
+            assert_eq!(
+                scalar::<String>(
+                    db,
+                    "SELECT status FROM acquire_transfers WHERE remote_id='two'"
+                ),
+                expected
+            );
+        }
+    }
 }
 
 #[tokio::test]
