@@ -1,0 +1,203 @@
+namespace strimi
+
+test "server addresses preserve a prefix and reject embedded credentials" {
+    assert base_url(" Media.EXAMPLE.test/screen/// ") == "https://media.example.test/screen"
+    assert base_url("http://localhost:8096/") == "http://localhost:8096"
+    assert base_url("https://a@b.example") == ""
+    assert base_url("file:///tmp/movie") == ""
+    assert base_url("https://a.example/?q=1") == ""
+    assert server.search("A & B").path == "/api/catalog/search?q=A%20%26%20B"
+}
+
+test "desktop approval needs a final session cookie" {
+    assert server.auth(Reply { status: 202 }) is .Waiting
+    assert server.auth(Reply { status: 200 }) is .Refused
+    assert server.auth(Reply { status: 401, cookie: "strimi_session=fixture" }) is .Refused
+    assert server.auth(Reply { status: 204, cookie: "strimi_session=fixture" }) is .SignedIn(_)
+    assert server.code(" ABC ").body == r#"{"code":"ABC"}"#
+}
+
+test "original leases retain generation and final progress" {
+    let json = std.json.Value.parse(r#"{"leaseId":"L","generation":3,"title":"Film","resumeMs":2500,"durationMs":40000,"directUrl":"/stream/v1/example"}"#)?
+    let .Some(l) = server.parse(json) else { assert false; return }
+    assert l.resume == 2500 && l.generation == 3
+    let stopped = std.json.Value.parse(server.stop(l, 9876).body)?
+    assert number(stopped, "generation") == 3
+    assert number(prop(stopped, "progress"), "positionMs") == 9876
+    assert server.parse(std.json.Value.parse(r#"{"leaseId":"L","generation":1,"directUrl":"https://outside.test/"}"#)?) is .None
+    assert server.parse(std.json.Value.parse(r#"{"masterUrl":"/stream/v1/example"}"#)?) is .None
+}
+
+test "direct server login and playback events use escaped JSON and ticks" {
+    let req = jelly.login("A \"B\"", "fixture")
+    assert req.path == "/Users/AuthenticateByName"
+    assert text(std.json.Value.parse(req.body)?, "Username") == "A \"B\""
+    let result = std.json.Value.parse(r#"{"User":{"Id":"42"},"AccessToken":"fixture"}"#)?
+    assert jelly.identity(result) == .Some(("42", "fixture"))
+    assert jelly.identity(.Null) is .None
+    assert jelly.stream("a/b") == "/Videos/a%2Fb/stream?static=true"
+    let sent = jelly.report(.Stopped, "42", 123, true)
+    assert sent.path == "/Sessions/Playing/Stopped"
+    assert number(std.json.Value.parse(sent.body)?, "PositionTicks") == 1230000
+}
+
+test "folder scan excludes unrelated sidecars and follows nested directories" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("Harbor.MKV")?
+        std.sys.write_text(file, "")?
+        std.sys.write_text(dir.join("Harbor.en.ass")?, "")?
+        std.sys.write_text(dir.join("Harbor.srt")?, "")?
+        std.sys.write_text(dir.join("Harbor 2.vtt")?, "")?
+        std.sys.Fs.make_dir_all(dir.join("Season")?)?
+        std.sys.write_text(dir.join("Season/One.webm")?, "")?
+        assert local.scan(dir.path())?.len() == 2
+        assert local.scan(file)?.len() == 1
+        assert local.subtitles(file).len() == 2
+        assert !local.video("Film.mp4.bak")
+    }
+}
+
+test "private database survives reopen and forget removes the server" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = store.init(dir.join("private")?)
+        assert !db.is_empty()
+        assert (std.sys.Fs.stat(db)?.mode & 511u16) == 384u16
+        let address = "https://example.test"
+        assert store.remember(db, store.Server { url: address.clone(), token: "fixture" })
+        assert store.cache(db, address, "a", "Harbor")
+        assert store.save(db, "A 'movie'.mkv", 5432)
+        assert store.saved(db).len() == 1
+        assert store.forget(db, address)
+        assert store.saved(db).is_empty()
+        assert store.resume(db, "A 'movie'.mkv") == 5432
+    }
+}
+
+test "seek and track changes leave only resume state after exit" {
+    let s = player.State { running: true, duration: 50000, position: 500 }
+    player.apply(mut s, .Pause)
+    player.apply(mut s, .Seek(51000))
+    assert s.paused && s.position == 50000
+    player.apply(mut s, .Seek(12345))
+    player.apply(mut s, .Audio(2))
+    player.apply(mut s, .Subtitle(4))
+    assert s.audio == 2 && s.sub == 4
+    player.apply(mut s, .Exit)
+    player.apply(mut s, .Seek(5))
+    assert !s.running && !s.paused && s.audio == 0 && s.sub == 0 && s.position == 12345
+}
+
+test "native playback loads a movie and seeks while paused" {
+    provide { std.sys.Host, player.Mpv } {
+        let file = std.os.env("STRIMI_TEST_VIDEO") ?? return
+        assert player.Mpv.open(std.bytes.of_str(file), [], 0, true)
+        defer player.Mpv.close()
+        let state = player.State {}
+        let requested = false
+        let pixels = Vec.filled<u8>(640 * 360 * 4, 0)
+        for _ in 0..500u64 {
+            let result = player.Mpv.sample(mut state.position, mut state.duration,
+                mut state.paused, mut state.audio, mut state.sub)
+            assert result == 0 || result == 1
+            assert player.Mpv.frame(mut pixels)
+            if !requested && result == 1 && state.position > 0 {
+                assert player.command("cycle", "pause")
+                let audio = player.tracks(false)
+                let subs = player.tracks(true)
+                assert audio.len() == 2 && audio[1].label.contains("fra")
+                assert subs.len() == 2 && subs[0].id == 0 && subs[1].id == 1
+                assert player.command("aid", "2")
+                assert player.command("sid", "1")
+                assert player.command("seek", "1.5")
+                requested = true
+            }
+            if requested && state.paused && state.position >= 1400 && state.position <= 1600 && state.audio == 2 && state.sub == 1 { return }
+            std.time.sleep(std.time.millis(10))
+        }
+        assert false
+    }
+}
+
+test "loopback server collects a desktop session and ends a signed original lease" {
+    provide { std.sys.Host, Native, player.Mpv } {
+        let base = std.os.env("STRIMI_TEST_ORIGIN") ?? return
+        assert base.starts_with("http://127.0.0.1:")
+        let code = std.os.env("STRIMI_TEST_CODE") ?? ""
+        let item = std.os.env("STRIMI_TEST_ITEM") ?? ""
+        let login = send(base, "", server.code(code))
+        assert login.status == 204 && !login.cookie.is_empty()
+        let browser = store.Server { url: base.clone(), token: login.cookie.clone() }
+        let start = send(base, "", server.start("Test desktop"))
+        assert start.status == 201
+        let poll = server.poll(text(start.data, "pollToken"))
+        assert send(base, "", poll).status == 202
+        assert api(browser, server.approve(text(start.data, "code"))).status == 204
+        let signed = send(base, "", poll)
+        assert signed.status == 200 && !signed.cookie.is_empty()
+        assert send(base, "", poll).status == 401
+        let desktop = store.Server { url: base.clone(), token: signed.cookie.clone() }
+        let home = api(desktop, server.home())
+        assert home.ok() && prop(home.data, "recentlyAdded").len() > 0
+        let listing = api(desktop, server.library())
+        assert listing.ok() && prop(listing.data, "items").len() > 0
+        assert api(desktop, server.detail(item)).ok()
+        let response = api(desktop, server.lease(item))
+        let .Some(l) = server.parse(response.data) else { assert false; return }
+        assert api(desktop, server.heartbeat(l)).ok()
+        let path = "$base${l.path}"
+        assert_decodes(path, "")
+        assert api(desktop, server.progress(l, 4000, false)).ok()
+        assert api(desktop, server.stop(l, 5200)).ok()
+        assert !api(desktop, server.heartbeat(l)).ok()
+        assert api(desktop, server.logout()).ok()
+        assert api(desktop, server.home()).status == 401
+    }
+}
+
+test "loopback direct library plays without a server lease" {
+    provide { std.sys.Host, Native, player.Mpv } {
+        let base = std.os.env("STRIMI_TEST_JELLYFIN") ?? return
+        assert base.starts_with("http://127.0.0.1:")
+        let auth = send(base, jelly.header("desktop", ""), jelly.login("Test viewer", "fixture"))
+        assert auth.ok()
+        let .Some(pair) = jelly.identity(auth.data) else { assert false; return }
+        let source = store.Server { url: base.clone(), user: pair.0.clone(), token: pair.1.clone(), device: "desktop" }
+        assert api(source, jelly.views()).ok()
+        let s = State { source: source.clone(), page: .Home }
+        refresh(mut s)
+        assert s.items.len() == 2 && s.items[0].position == 1200
+        s.page = .Search
+        s.input = "A & B"
+        refresh(mut s)
+        assert s.items.len() == 1 && s.items[0].name == "A & B"
+        select_title(mut s, 0)
+        assert s.selected.id == "42" && s.selected.duration == 3000
+        assert api(source, jelly.report(.Start, "42", 0, false)).ok()
+        let path = "$base${jelly.stream("42")}"
+        let header = "X-Emby-Token: ${source.token}"
+        assert_decodes(path, header)
+        assert api(source, jelly.report(.Progress, "42", 1000, true)).ok()
+        assert api(source, jelly.report(.Stopped, "42", 1400, true)).ok()
+        assert api(source, jelly.logout()).ok()
+    }
+}
+
+fn assert_decodes(path: str, header: str) needs { std.sys.Clock, player.Mpv } {
+    assert player.Mpv.open(std.bytes.of_str(path), std.bytes.of_str(header), 0, true)
+    defer player.Mpv.close()
+    let state = player.State {}
+    let pixels = Vec.filled<u8>(640 * 360 * 4, 0)
+    for _ in 0..500u64 {
+        let result = player.Mpv.sample(mut state.position, mut state.duration,
+            mut state.paused, mut state.audio, mut state.sub)
+        assert result == 0 || result == 1
+        assert player.Mpv.frame(mut pixels)
+        if state.position > 0 { break }
+        std.time.sleep(std.time.millis(10))
+    }
+    assert state.position > 0
+}
