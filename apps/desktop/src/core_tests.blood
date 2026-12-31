@@ -201,3 +201,15 @@ fn assert_decodes(path: str, header: str) needs { std.sys.Clock, player.Mpv } {
     }
     assert state.position > 0
 }
+
+test "typing updates a field before another key or submit in the same turn" {
+    let s = State { page: .Local }
+    let cmds = ui.Cmds.new<Msg>()
+    queue(mut s, .Input("a"), mut cmds)
+    assert s.input == "a" && s.pending.is_empty()
+    queue(mut s, .Input("a movie.mkv"), mut cmds)
+    queue(mut s, .Open, mut cmds)
+    assert s.input == "a movie.mkv" && s.pending.len() == 1
+    queue(mut s, .Address("https://local.test"), mut cmds)
+    assert s.address == "https://local.test" && s.pending.len() == 1
+}

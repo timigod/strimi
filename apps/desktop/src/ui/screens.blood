@@ -30,6 +30,8 @@ struct State {
     source: store.Server = store.Server {}
     items: Vec<Title> = []
     selected: Title = Title {}
+    series: Title = Title {}
+    episode: u64 = 0
     episodes: Vec<Title> = []
     seasons: Vec<i64> = []
     next: Title = Title {}
@@ -130,6 +132,7 @@ fn detail(s: State, mut v: ui.View<Msg>) {
     } else if s.selected.kind != "tv" {
         button(mut v, if s.selected.position > 0 { "Resume" } else { "Play" }, .Play, true)
     }
+    if s.selected.kind != "tv" { return }
     for n in s.seasons { button(mut v, "Season $n", .Season(n)) }
     for i in 0..s.episodes.len() {
         card(mut v, "episode$i", s.episodes[i].name, "Play episode", .Select(i))
@@ -156,7 +159,7 @@ fn hud(s: State, mut v: ui.View<Msg>) {
         if !s.next.id.is_empty() { button(mut v, "Next episode", .Next) }
     }
     v.row("tracks", ui.Box { gap: 12.0 }) { mut v =>
-        button(mut v, "Audio ${p.audio}", .Audio)
+        button(mut v, if p.audio > 0 { "Audio ${p.audio}" } else { "Audio" }, .Audio)
         button(mut v, if p.sub > 0 { "Subtitles ${p.sub}" } else { "Subtitles off" }, .Subtitle)
         button(mut v, "Full screen", .Fullscreen)
     }
@@ -181,7 +184,7 @@ fn draw(_id: u64, s: State, mut v: ui.View<Msg>) {
         v.row("top", ui.Box { align: .Center, gap: 16.0 }) { mut v =>
             label(mut v, "brand", "Strimi", 26.0, 0xF59E0B)
             v.space()
-            if s.page != .Front { button(mut v, if s.page == .Player { "Stop" } else { "Back" }, .Back) }
+            if s.page != .Front { button(mut v, if !s.tracks.is_empty() { "Close" } else if s.page == .Player { "Stop" } else { "Back" }, .Back) }
         }
         if !s.notice.is_empty() { label(mut v, "notice", s.notice, 15.0, 0xF59E0B) }
         v.scroll("content", ui.Box { h: .Fill, gap: 16.0 }) { mut v =>

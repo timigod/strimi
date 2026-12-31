@@ -72,6 +72,7 @@ fn select_title(mut s: State, index: u64) needs { Native, std.sys.Fs } {
     s.selected = s.items[index].clone()
     s.previous = s.page
     s.page = .Detail
+    s.series = Title {}
     s.seasons.clear()
     s.episodes.clear()
     if s.selected.id.is_empty() { return }
@@ -81,6 +82,7 @@ fn select_title(mut s: State, index: u64) needs { Native, std.sys.Fs } {
     }
     let direct = !s.source.user.is_empty()
     let series = s.selected.kind == "tv"
+    if series { s.series = s.selected.clone() }
     let req = if series {
         if direct { jelly.episodes(s.selected.id) } else { server.seasons(s.selected.id) }
     } else if direct { jelly.detail(s.source.user, s.selected.id) } else { server.detail(s.selected.id) }

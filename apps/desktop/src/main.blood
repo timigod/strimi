@@ -7,15 +7,20 @@ fn windows(s: State, mut shell: ui.app.Shell<u64, Msg>) {
 }
 
 fn queue(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
-    s.pending.push(move msg)
+    // The runner can deliver several keystrokes before returning to the effect loop.
+    // Each field must see its latest value when the next key arrives.
+    match move msg {
+        .Address(value) => { s.address = move value; s.notice = "" }
+        .Input(value) => { s.input = move value; s.notice = "" }
+        other => s.pending.push(move other)
+    }
 }
 
 fn update(mut s: State, move msg: Msg) needs { Native, player.Mpv, std.sys.Fs, std.sys.Random } {
     if !(msg is .Tick) { s.notice = "" }
     match move msg {
         .Tick => tick(mut s)
-        .Address(value) => s.address = move value
-        .Input(value) => s.input = move value
+        .Address(_) | .Input(_) => {}
         .Go(page) => {
             s.page = page
             s.input = ""
@@ -55,6 +60,7 @@ fn update(mut s: State, move msg: Msg) needs { Native, player.Mpv, std.sys.Fs, s
             s.next = Title {}
             if s.page == .Detail && i < s.episodes.len() {
                 s.selected = s.episodes[i].clone()
+                s.episode = i
                 if i+1 < s.episodes.len() { s.next = s.episodes[i+1].clone() }
                 play(mut s)
             } else { select_title(mut s, i) }
@@ -93,12 +99,20 @@ fn update(mut s: State, move msg: Msg) needs { Native, player.Mpv, std.sys.Fs, s
             stop_playback(mut s)
             s.selected = s.next.clone()
             s.next = Title {}
+            if !s.source.user.is_empty() && s.episode + 1 < s.episodes.len() {
+                s.episode += 1
+                if s.episode + 1 < s.episodes.len() { s.next = s.episodes[s.episode + 1].clone() }
+            }
             play(mut s)
         }
         .Back => {
             if !s.tracks.is_empty() { s.tracks.clear() }
             else if s.playback.running { stop_playback(mut s) }
-            else if s.page == .Detail { s.page = s.previous }
+            else if s.page == .Detail {
+                if !s.series.id.is_empty() && s.selected.id != s.series.id {
+                    s.selected = s.series.clone()
+                } else { s.page = s.previous }
+            }
             else {
                 s = State { db: s.db.clone(), saved: s.saved.clone() }
             }
