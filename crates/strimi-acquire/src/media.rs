@@ -1,6 +1,6 @@
 //! Bounded structural probe. Read track metadata, container boundaries
 //! and timestamps, skipping bulk payload by offset. This does not decode video.
-use crate::{Error, Result};
+use crate::{Error, Result, languages::language};
 use std::{
     fs::File,
     io::{Read, Seek, SeekFrom},
@@ -20,62 +20,6 @@ struct Probe {
     duration: Option<f64>,
 }
 
-// Container tags use ISO codes, not the names and abbreviations in release feeds.
-// Preserve explicit codes even when the language table has no two-letter form.
-fn language(code: &str) -> Option<String> {
-    let base = code.split(['-', '_']).next()?.trim();
-    if !matches!(base.len(), 2 | 3) || !base.bytes().all(|b| b.is_ascii_alphabetic()) {
-        return None;
-    }
-    let base = base.to_ascii_lowercase();
-    if matches!(base.as_str(), "und" | "zxx" | "mis" | "mul")
-        || matches!(base.as_bytes(), [b'q', b'a'..=b't', _])
-    {
-        return None;
-    }
-
-    // ISO 639-2 bibliographic forms and retired identifiers. The standard
-    // terminology forms use the same codes as ISO 639-3.
-    let iso = match base.as_str() {
-        "alb" => "sq",
-        "arm" => "hy",
-        "baq" => "eu",
-        "bur" => "my",
-        "chi" => "zh",
-        "cze" => "cs",
-        "dut" => "nl",
-        "fre" => "fr",
-        "geo" => "ka",
-        "ger" => "de",
-        "gre" => "el",
-        "ice" => "is",
-        "mac" => "mk",
-        "mao" => "mi",
-        "may" => "ms",
-        "per" => "fa",
-        "rum" => "ro",
-        "slo" => "sk",
-        "tib" => "bo",
-        "wel" => "cy",
-        "scc" => "sr",
-        "scr" => "hr",
-        "hbs" => "sh",
-        other => isolang::Language::from_639_3(other)
-            .and_then(|language| language.to_639_1())
-            .unwrap_or(other),
-    };
-    let canonical = match iso {
-        "cn" | "cmn" | "yue" | "wuu" | "nan" | "hak" | "gan" | "hsn" | "lzh" => "zh",
-        "nb" | "nn" => "no",
-        "fil" => "tl",
-        "arb" | "arz" | "apc" => "ar",
-        "zsm" => "ms",
-        "pes" | "prs" => "fa",
-        other => other,
-    };
-    Some(canonical.to_owned())
-}
-
 impl Probe {
     fn is_uhd(&self) -> bool {
         self.dimensions.is_some_and(|(width, height)| {
@@ -87,10 +31,7 @@ impl Probe {
         self.audio = true;
         if let Some(tag) = language(code) {
             self.tagged_audio = true;
-            self.wanted_audio |= tag == "en"
-                || self.original.as_deref() == Some(tag.as_str())
-                || (self.original.as_deref() == Some("sh")
-                    && matches!(tag.as_str(), "sr" | "hr" | "bs"));
+            self.wanted_audio |= tag == "en" || self.original.as_deref() == Some(tag.as_str());
         }
     }
 }
@@ -144,13 +85,13 @@ fn probe(
         .unwrap_or_default()
         .to_ascii_lowercase();
     let mut head = Vec::new();
-    if matches!(ext.as_str(), "ts" | "avi") {
+    if matches!(ext.as_str(), "ts" | "m2ts" | "avi") {
         (&mut file).take(LIMIT).read_to_end(&mut head)?;
     }
     let valid = match ext.as_str() {
-        "mkv" => matroska(&file, size, &mut info).is_some(),
+        "mkv" | "webm" => matroska(&file, size, &mut info).is_some(),
         "mp4" | "m4v" | "mov" => bmff(&mut file, size, &mut info)?,
-        "ts" => transport(&mut file, &head, size, &mut info)?,
+        "ts" | "m2ts" => transport(&mut file, &head, size, &mut info)?,
         "avi" => avi(&head, size, &mut info),
         _ => false,
     };
@@ -562,66 +503,38 @@ fn bmff(file: &mut File, size: u64, info: &mut Probe) -> Result<bool> {
                 info.video = true;
                 info.duration = seconds.or(duration);
             } else {
-                let lang = u16::from_be_bytes(header.read(file, offset)?);
-                let code = [10, 5, 0].map(|shift| ((lang >> shift) & 31) as u8 + 96);
-                let code = if lang == 0 {
-                    "und"
-                } else {
-                    std::str::from_utf8(&code).unwrap()
-                };
-                info.audio(code);
+                // A meaningful extended BCP 47 tag supersedes the legacy field.
+                let extended = media
+                    .children(file)?
+                    .into_iter()
+                    .find(|a| &a.tag == b"elng");
+                if let Some(atom) = extended
+                    && (5..=260).contains(&(atom.end - atom.start))
+                {
+                    let mut bytes = vec![0; (atom.end - atom.start - 4) as usize];
+                    file.read_exact_at(&mut bytes, atom.start + 4)?;
+                    if let Ok(tag) = std::str::from_utf8(&bytes)
+                        && let Some(code) = language(tag.trim_end_matches('\0'))
+                    {
+                        info.audio(&code);
+                        continue;
+                    }
+                }
+                let id = u16::from_be_bytes(header.read(file, offset)?);
+                let packed = [10, 5, 0].map(|shift| ((id >> shift) & 31) as u8 + 96);
+                info.audio(match id {
+                    0x400..=0x7ffe => std::str::from_utf8(&packed).unwrap(),
+                    _ => crate::languages::quicktime(id),
+                });
             }
         }
     }
     Ok(true)
 }
 
-fn transport(file: &mut File, head: &[u8], size: u64, info: &mut Probe) -> Result<bool> {
-    if !size.is_multiple_of(188) || size < 3 * 188 {
-        return Ok(false);
-    }
-    let mut tail = vec![];
-    if size > LIMIT {
-        file.seek(SeekFrom::Start(size - LIMIT / 188 * 188))?;
-        file.take(LIMIT).read_to_end(&mut tail)?;
-    }
-    let mut first = None;
-    for packet in head
-        .as_chunks::<188>()
-        .0
-        .iter()
-        .chain(tail.as_chunks::<188>().0)
-    {
-        if packet[0] != 0x47 || packet[1] & 0x80 != 0 || packet[3] & 0x30 == 0 {
-            return Ok(false);
-        }
-        if packet[1] & 0x40 != 0 && packet[3] & 0x10 != 0 {
-            let start = if packet[3] & 0x20 == 0 {
-                4
-            } else {
-                5 + packet[4] as usize
-            };
-            match packet.get(start..start + 4) {
-                Some([0, 0, 1, 0xe0..=0xef]) => {
-                    info.video = true;
-                    if let Some(p) = packet.get(start..start + 14)
-                        && p[7] & 0x80 != 0
-                    {
-                        let pts = (u64::from(p[9] & 14) << 29)
-                            | (u64::from(u16::from_be_bytes([p[10], p[11]]) >> 1) << 15)
-                            | u64::from(u16::from_be_bytes([p[12], p[13]]) >> 1);
-                        let origin = *first.get_or_insert(pts);
-                        info.duration =
-                            Some((pts.wrapping_sub(origin) % (1 << 33)) as f64 / 90000.0);
-                    }
-                }
-                Some([0, 0, 1, 0xc0..=0xdf | 0xbd]) => info.audio("und"),
-                _ => {}
-            }
-        }
-    }
-    Ok(true)
-}
+mod transport;
+use transport::transport;
+
 fn riff_chunks(mut bytes: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
     std::iter::from_fn(move || {
         let tag = bytes.get(..4)?;
@@ -638,6 +551,11 @@ fn avi(bytes: &[u8], size: u64, info: &mut Probe) -> bool {
     else {
         return false;
     };
+    // RIFF INFO can also name each audio stream (IAS1..IAS9).
+    let metadata = riff_chunks(&bytes[12..])
+        .find(|(tag, body)| *tag == b"LIST" && body.starts_with(b"INFO"))
+        .map_or(&[][..], |(_, body)| &body[4..]);
+    let mut number = 0;
     for (tag, body) in riff_chunks(&headers[4..]) {
         match tag {
             b"avih" if body.len() >= 40 => {
@@ -652,7 +570,21 @@ fn avi(bytes: &[u8], size: u64, info: &mut Probe) -> bool {
                     continue;
                 };
                 if header.starts_with(b"auds") {
-                    info.audio("und");
+                    // AVISTREAMHEADER.wLanguage is a Windows LANGID, not a
+                    // text label. Never borrow the language of a text stream.
+                    let id = header
+                        .get(14..16)
+                        .map_or(0, |b| u16::from_le_bytes([b[0], b[1]]));
+                    number += 1;
+                    let code = crate::languages::avi(id);
+                    let named = |key: &[u8]| {
+                        let (_, value) = riff_chunks(metadata).find(|(k, _)| *k == key)?;
+                        language(std::str::from_utf8(value).ok()?.trim_end_matches('\0'))
+                    };
+                    let tag = language(code)
+                        .or_else(|| named(format!("IAS{number}").as_bytes()))
+                        .or_else(|| named(b"ILNG"));
+                    info.audio(tag.as_deref().unwrap_or("und"));
                 } else if header.starts_with(b"vids") && !info.video {
                     info.video = true;
                     if let Some((_, format)) = stream.find(|(id, _)| *id == b"strf")
@@ -707,14 +639,11 @@ mod language_tests {
             ("sk", "slo slk"),
             ("bo", "tib bod"),
             ("cy", "wel cym"),
-            ("sr", "scc srp"),
-            ("hr", "scr hrv"),
-            ("bs", "bos"),
-            ("sh", "hbs"),
+            ("sh", "scc srp scr hrv bos hbs cnr"),
             ("zh", "cn chi zho cmn yue wuu nan hak gan hsn lzh zh-CN"),
             ("no", "nor nb nob nn nno"),
             ("tl", "fil tgl"),
-            ("ar", "ara arb arz apc"),
+            ("ar", "ara arb arz apc ajp"),
             ("ms", "may msa zsm"),
             ("fa", "per fas pes prs"),
             ("pt", "por pt-BR PT_br"),
@@ -724,6 +653,43 @@ mod language_tests {
             for tag in aliases.split_whitespace() {
                 assert_eq!(language(tag).as_deref(), Some(canonical), "{tag}");
             }
+        }
+    }
+
+    #[test]
+    fn every_registered_member_passes_only_its_family_with_english_subtitles() {
+        use crate::languages::{ISO, MEMBERS};
+        assert_eq!(ISO.len(), 184 + 20);
+        assert_eq!(MEMBERS.len(), 439);
+        assert_eq!(
+            MEMBERS.iter().filter(|(_, parent)| *parent == "ar").count(),
+            28
+        );
+        for table in [ISO, MEMBERS] {
+            assert!(table.windows(2).all(|rows| rows[0].0 < rows[1].0));
+            for &(code, canonical) in table {
+                assert_eq!(language(code), language(canonical), "{code}");
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sub.mkv");
+        let original = include_bytes!("../tests/data/3840x1600-ger-engsub.mkv");
+        let at = original
+            .windows(7)
+            .position(|w| w == b"\x22\xb5\x9c\x83ger")
+            .unwrap();
+        for &(member, parent) in MEMBERS {
+            let mut data = original.to_vec();
+            // Keep the EBML element size unchanged for two-letter subtags.
+            data[at + 4..at + 7].fill(0);
+            data[at + 4..at + 4 + member.len()].copy_from_slice(member.as_bytes());
+            std::fs::write(&path, data).unwrap();
+            probe(&path, None, Some(parent), false, true).unwrap();
+            assert!(
+                matches!(probe(&path, None, Some("en"), false, true),
+                Err(Error::NotImportable(reason)) if reason == "missing target language"),
+                "{member}"
+            );
         }
     }
 
@@ -792,9 +758,7 @@ mod language_tests {
             ("nob nno nor", "no"),
             ("fil tgl", "tl"),
             ("jpn", "ja"),
-            ("scc srp", "sr sh"),
-            ("scr hrv", "hr sh"),
-            ("bos", "bs sh"),
+            ("scc srp scr hrv bos cnr", "sr hr bs sh"),
             ("ara arb arz apc", "ar"),
             ("zzz", "zzz"),
             ("und zxx mis mul qaa qtz eng", "*"),
@@ -1072,5 +1036,44 @@ mod matroska_tests {
                 "{reason}"
             );
         }
+    }
+}
+
+#[test]
+fn quicktime_ids_and_extended_language_precedence() {
+    use crate::languages::quicktime;
+    for id in (0..=94).chain(128..=151) {
+        assert!(language(quicktime(id)).is_some(), "{id}");
+    }
+    for (id, expected) in [
+        (0, "en"),
+        (1, "fr"),
+        (2, "de"),
+        (95, "und"),
+        (151, "nn"),
+        (0x7fff, "und"),
+    ] {
+        assert_eq!(quicktime(id), expected);
+    }
+    let mut bytes = include_bytes!("../tests/data/3840x1600.mp4").to_vec();
+    let at = |key: &[u8]| bytes.windows(4).rposition(|b| b == key).unwrap();
+    let mdhd = at(b"mdhd");
+    let parents = [at(b"moov"), at(b"trak"), at(b"mdia")];
+    // This fixture keeps the moov after mdat, so sample offsets stay valid.
+    assert!(at(b"mdat") < parents[0]);
+    let extended = b"\0\0\0\x12elng\0\0\0\0de-DE\0";
+    for tag in parents {
+        let size = u32::from_be_bytes(bytes[tag - 4..tag].try_into().unwrap());
+        bytes[tag - 4..tag].copy_from_slice(&(size + extended.len() as u32).to_be_bytes());
+    }
+    bytes[mdhd + 24..mdhd + 26].fill(0);
+    bytes.splice(mdhd - 4..mdhd - 4, extended.iter().copied());
+    let dir = tempfile::tempdir().unwrap();
+    for ext in ["mov", "mp4", "m4v"] {
+        let path = dir.path().join(format!("film.{ext}"));
+        std::fs::write(&path, &bytes).unwrap();
+        probe(&path, None, Some("de"), false, true).unwrap();
+        assert!(matches!(probe(&path, None, Some("en"), false, true),
+            Err(Error::NotImportable(reason)) if reason == "missing target language"));
     }
 }

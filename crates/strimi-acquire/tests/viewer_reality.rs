@@ -484,6 +484,46 @@ fn replace_tag(bytes: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
 }
 
 #[test]
+fn every_container_obeys_the_same_audio_gate() {
+    let ts = include_bytes!("data/ger.ts");
+    let m2ts: Vec<_> = ts
+        .as_chunks::<188>()
+        .0
+        .iter()
+        .flat_map(|p| [0; 4].into_iter().chain(p.iter().copied()))
+        .collect();
+    let mov = include_bytes!("data/3840x1600-ger-engsub.mov");
+    let mut avi = include_bytes!("data/video.avi").to_vec();
+    let at = avi.windows(4).position(|part| part == b"auds").unwrap();
+    avi[at + 14..at + 16].copy_from_slice(&0x0407u16.to_le_bytes());
+    let mut webm = include_bytes!("data/video.webm").to_vec();
+    let at = webm
+        .windows(7)
+        .rposition(|part| part == b"\x22\xb5\x9c\x83und")
+        .unwrap();
+    webm[at + 4..at + 7].copy_from_slice(b"ger");
+    let mkv = include_bytes!("data/3840x1600-ger-engsub.mkv");
+    for (data, ext) in [
+        (mov.as_slice(), "mov"),
+        (mov, "mp4"),
+        (mov, "m4v"),
+        (ts, "ts"),
+        (&m2ts, "m2ts"),
+        (&avi, "avi"),
+        (&webm, "webm"),
+        (mkv, "mkv"),
+    ] {
+        let mut film = target(Wanted::Movie);
+        assert!(
+            matches!(movie(data, ext, film.clone()), Err(Error::NotImportable(s)) if s == "missing target language"),
+            "{ext}"
+        );
+        film.original_language = Some("de".into());
+        movie(data, ext, film).unwrap_or_else(|e| panic!("{ext}: {e}"));
+    }
+}
+
+#[test]
 fn v05_silent_video_only_and_truncated_media_rejected() {
     let silent = include_bytes!("data/silent.mkv");
     let film = target(Wanted::Movie);

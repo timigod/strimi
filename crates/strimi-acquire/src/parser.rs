@@ -12,8 +12,8 @@ use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
 use crate::types::ProviderIds;
 
-pub const VIDEO_EXTENSIONS: &[&str] = &["mkv", "mp4", "m4v", "mov", "avi", "ts"];
-const OTHER_EXTENSIONS: &[&str] = &["wmv", "webm", "nzb", "torrent", "srt", "ass"];
+pub const VIDEO_EXTENSIONS: &[&str] = &["mkv", "mp4", "m4v", "mov", "avi", "ts", "m2ts", "webm"];
+const OTHER_EXTENSIONS: &[&str] = &["wmv", "nzb", "torrent", "srt", "ass"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub enum Resolution {

@@ -2374,78 +2374,100 @@ async fn sab_prose_cannot_change_cleanup_replacement_or_import() {
 
 #[tokio::test]
 async fn english_subtitles_cannot_authorize_foreign_audio_on_import_or_upgrade() {
-    let dub = include_bytes!("data/3840x1600-ger-engsub.mkv");
-    for upgrade in [false, true] {
-        let dir = tempdir().unwrap();
-        let root = dir.path();
-        let m = Mock::new(root).await;
-        let clock = Arc::new(AtomicI64::new(1000));
-        let mut engine = if upgrade {
-            fast_movie(root, &m, &clock).await
-        } else {
-            let mut cfg = cinema(root, &m);
-            cfg.feeds.truncate(1);
-            cfg.feeds[0].url = format!("{}/only-uhd", m.base).parse().unwrap();
-            let mut engine = AcquireEngine::new(
-                Connection::open_in_memory().unwrap(),
-                cfg,
-                Catalogue,
-                m.clone(),
-            )
-            .unwrap();
-            engine.request_movie(10, "viewer").await.unwrap();
-            engine
-        };
-        let snapshot = |path: &Path| (fs::metadata(path).unwrap().ino(), fs::read(path).unwrap());
-        let preserved = upgrade.then(|| {
-            let old = ready_movie_path(&engine);
-            let subtitle = old.with_extension("en.srt");
-            fs::write(&subtitle, SRT).unwrap();
-            let paths = [old.clone(), old.with_file_name("movie.nfo"), subtitle];
-            assert_eq!(fs::read(&old).unwrap(), HD);
-            paths.map(|path| {
-                let before = snapshot(&path);
-                (path, before)
-            })
-        });
-        assert_eq!(engine.tick().await.unwrap().submitted, 1);
-        fs::create_dir(root.join("done/upgrade")).unwrap();
-        fs::write(root.join("done/upgrade/River.2020.2160p.mkv"), dub).unwrap();
-        m.cloud_ready.store(true, Ordering::SeqCst);
-        let mut tick = engine.tick().await.unwrap();
-        for _ in 1..10 {
-            if tick.failed + tick.imported + tick.upgraded != 0 {
-                break;
-            }
-            assert!(tick.errors.is_empty(), "{tick:?}");
-            tick = engine.tick().await.unwrap();
+    for (ext, dub) in [
+        (
+            "mkv",
+            include_bytes!("data/3840x1600-ger-engsub.mkv").as_slice(),
+        ),
+        (
+            "mov",
+            include_bytes!("data/3840x1600-ger-engsub.mov").as_slice(),
+        ),
+    ] {
+        for upgrade in [false, true] {
+            reject_foreign_movie(ext, dub, upgrade).await;
         }
-        assert_eq!(
-            (tick.failed, tick.imported, tick.upgraded),
-            (1, 0, 0),
-            "{tick:?}"
-        );
-        let db = engine.connection();
-        assert_eq!(
-            scalar::<String>(
-                db,
-                "SELECT error FROM acquire_transfers WHERE remote_id='three'"
-            ),
-            "missing target language"
-        );
-        assert_eq!(
-            scalar::<i64>(db, "SELECT count(*) FROM acquire_files"),
-            i64::from(upgrade)
-        );
-        if let Some(files) = preserved {
-            assert_eq!(ready_movie_path(&engine), files[0].0);
-            assert!(scalar::<bool>(
-                db,
-                "SELECT status='ready' FROM acquire_titles"
-            ));
-            for (path, before) in files {
-                assert_eq!(snapshot(&path), before);
-            }
+    }
+}
+
+async fn reject_foreign_movie(ext: &str, dub: &[u8], upgrade: bool) {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let m = Mock::new(root).await;
+    let clock = Arc::new(AtomicI64::new(1000));
+    let mut engine = if upgrade {
+        fast_movie(root, &m, &clock).await
+    } else {
+        let mut cfg = cinema(root, &m);
+        cfg.feeds.truncate(1);
+        cfg.feeds[0].url = format!("{}/only-uhd", m.base).parse().unwrap();
+        let mut engine = AcquireEngine::new(
+            Connection::open_in_memory().unwrap(),
+            cfg,
+            Catalogue,
+            m.clone(),
+        )
+        .unwrap();
+        engine.request_movie(10, "viewer").await.unwrap();
+        engine
+    };
+    let snapshot = |path: &Path| (fs::metadata(path).unwrap().ino(), fs::read(path).unwrap());
+    let preserved = upgrade.then(|| {
+        let old = ready_movie_path(&engine);
+        let subtitle = old.with_extension("en.srt");
+        fs::write(&subtitle, SRT).unwrap();
+        let paths = [old.clone(), old.with_file_name("movie.nfo"), subtitle];
+        assert_eq!(fs::read(&old).unwrap(), HD);
+        let mut english = HD.to_vec();
+        let at = english.windows(4).rposition(|w| w == b"mdhd").unwrap() + 24;
+        english[at..at + 2].copy_from_slice(&0x15c7u16.to_be_bytes());
+        fs::write(&old, english).unwrap();
+        paths.map(|path| {
+            let before = snapshot(&path);
+            (path, before)
+        })
+    });
+    assert_eq!(engine.tick().await.unwrap().submitted, 1);
+    fs::create_dir(root.join("done/upgrade")).unwrap();
+    fs::write(
+        root.join(format!("done/upgrade/River.2020.2160p.{ext}")),
+        dub,
+    )
+    .unwrap();
+    m.cloud_ready.store(true, Ordering::SeqCst);
+    let mut tick = engine.tick().await.unwrap();
+    for _ in 1..10 {
+        if tick.failed + tick.imported + tick.upgraded != 0 {
+            break;
+        }
+        assert!(tick.errors.is_empty(), "{tick:?}");
+        tick = engine.tick().await.unwrap();
+    }
+    assert_eq!(
+        (tick.failed, tick.imported, tick.upgraded),
+        (1, 0, 0),
+        "{tick:?}"
+    );
+    let db = engine.connection();
+    assert_eq!(
+        scalar::<String>(
+            db,
+            "SELECT error FROM acquire_transfers WHERE remote_id='three'"
+        ),
+        "missing target language"
+    );
+    assert_eq!(
+        scalar::<i64>(db, "SELECT count(*) FROM acquire_files"),
+        i64::from(upgrade)
+    );
+    if let Some(files) = preserved {
+        assert_eq!(ready_movie_path(&engine), files[0].0);
+        assert!(scalar::<bool>(
+            db,
+            "SELECT status='ready' FROM acquire_titles"
+        ));
+        for (path, before) in files {
+            assert_eq!(snapshot(&path), before);
         }
     }
 }
