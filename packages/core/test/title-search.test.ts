@@ -93,3 +93,19 @@ it('allows one edit within long words including a swapped first pair', () => {
     ['abcde', 'abdcx'], ['abcde', 'acbxd'], ['abcde', 'abbec'], ['abcd', 'axdc'],
   ] as const) expect(titleSearch(query)(title), query).toBe(false)
 })
+
+it('the displayed year can accompany a title or alias', () => {
+  for (const [query, name, year] of [
+    ['parasite 2019', 'Parasite', '2019'],
+    ['matrix 1999', 'The Matrix', '1999'],
+    ['amelie (2001)', 'Amélie', '2001'],
+    ['se7en 1995', 'Se7en', '1995'],
+    ['godfather 1974', 'The Godfather Part II', '1974'],
+  ] as const) {
+    const matches = titleSearch(query)
+    expect(matches(name, year)).toBe(true)
+    expect(matches(name, null)).toBe(false)
+    expect(matches(name, '2020')).toBe(false)
+    expect(matches('River', year)).toBe(false)
+  }
+})

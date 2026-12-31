@@ -1,6 +1,11 @@
-const plain = (text: string): string => text.normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase()
-  .replaceAll('’', "'").replace(/(?<!\S)&(?!\S)/gu, 'and')
-const compact = (word: string): string => word.replace(/[^\p{L}\p{N}]/gu, '')
+function plain(text: string): string {
+  return text.normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase()
+    .replaceAll('’', "'").replace(/(?<!\S)&(?!\S)/gu, 'and')
+}
+
+function compact(word: string): string {
+  return word.replace(/[^\p{L}\p{N}]/gu, '')
+}
 
 function numeral(word: string): string {
   if (/\D/u.test(word)) return word
@@ -25,21 +30,21 @@ function typo(a: string[], b: string[]): boolean {
 }
 
 /** Prepare the query once for the whole shelf. */
-export function titleSearch(query: string): (title: string) => boolean {
+export function titleSearch(query: string): (title: string, year?: string | null) => boolean {
   const normalized = plain(query)
   const joined = compact(normalized)
   const words = Array.from(normalized.matchAll(/\S+/gu), ([word]) => {
     const token = compact(word)
     return { word, token, letters: Array.from(token), number: numeral(token) }
   })
-  return (title) => {
+  return (title, year) => {
     const name = plain(title)
     if (Array.from(joined).length >= 4 && compact(name).includes(joined)) return true
     const parts = Array.from(name.matchAll(/\S+/gu), ([part]) => compact(part))
     const runs = Array.from(name.matchAll(/[\p{L}\p{N}]+/gu), ([part]) => part)
     const initials = runs.map(part => Array.from(part)[0]).join('')
     return words.every(({ word, token, letters, number }) => {
-      if (runs.some(part => numeral(part) === number)) return true
+      if (token === year || runs.some(part => numeral(part) === number)) return true
       if (letters.length === 2) return initials === token
         || runs.some(part => part.startsWith(token)) || parts.some(part => part.startsWith(token))
       if (name.includes(word)) return true

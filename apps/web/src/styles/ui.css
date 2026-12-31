@@ -68,6 +68,7 @@
   }
   .score[data-tier='great'] { background: #f2a65a; color: #1d1003; }
   .score[data-tier='low'] { color: #b3aaa0; }
+  .poster:has(.score) .art-words { margin-bottom: 32px; }
   .poster .score { position: absolute; left: 7px; bottom: 7px; z-index: 1; }
 
   .grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 22px 12px; }

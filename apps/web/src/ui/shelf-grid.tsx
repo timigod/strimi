@@ -18,7 +18,7 @@ export function ShelfGrid(props: { search?: boolean }): JSX.Element {
   const [text, setText] = createSignal('')
   const shown = createMemo(() => {
     const matches = text() ? titleSearch(text()) : undefined
-    return library.value?.items.filter((card) => (kind() === 'all' || card.mediaType === kind()) && (!matches || matches(card.title) || card.aliases?.some(matches))) ?? []
+    return library.value?.items.filter((card) => (kind() === 'all' || card.mediaType === kind()) && (!matches || matches(card.title, card.year?.toString()) || card.aliases?.some(alias => matches(alias, card.year?.toString())))) ?? []
   })
   const searchAll = () => {
     kept.set('search', text().trim())
