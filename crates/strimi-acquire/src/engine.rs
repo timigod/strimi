@@ -288,8 +288,7 @@ impl Dispatch {
             return None;
         }
         let c = crate::scoring::evaluate(r, target).ok()?;
-        if c.points <= 0
-            || self.upgrade && (c.resolution != Resolution::Uhd2160 || c.fallback_audio)
+        if !c.eligible(self.upgrade)
             || c.episodes
                 .iter()
                 .any(|(sn, ep)| *sn != self.season || !self.missing.contains(ep))

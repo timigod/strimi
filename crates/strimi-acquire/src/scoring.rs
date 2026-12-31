@@ -698,6 +698,13 @@ pub struct Candidate {
     pub points: i32,
 }
 
+impl Candidate {
+    pub(crate) fn eligible(&self, upgrade: bool) -> bool {
+        self.points > 0
+            && (!upgrade || self.resolution == Resolution::Uhd2160 && !self.fallback_audio)
+    }
+}
+
 /// The fence and the score together.
 pub fn evaluate(release: &Release, target: &Target) -> Result<Candidate, RejectReason> {
     let parsed = parse(&release.title);
@@ -1336,6 +1343,31 @@ mod tests {
             let mut r = release(&format!("River.S01E01.1080p.WEB-DL.{end}"));
             r.size_bytes = None;
             assert_eq!(evaluate(&r, &tv).is_ok(), ok);
+        }
+    }
+
+    #[test]
+    fn audio_layout_spacing_does_not_change_eligibility() {
+        for codec in ["DD", "DDP", "AAC"] {
+            for layout in ["2.0", "5.1", "7.1"] {
+                for gap in ["", "."] {
+                    for (languages, original, eligible) in [
+                        ("GERMAN", "en", false),
+                        ("GERMAN.FRENCH", "en", false),
+                        ("ENGLISH", "en", true),
+                        ("GERMAN", "de", true),
+                    ] {
+                        let mut target = film("River", 2020);
+                        target.original_language = Some(original.into());
+                        let name = format!(
+                            "River.2020.{languages}.{codec}{gap}{layout}.2160p.WEB-DL.x264"
+                        );
+                        let candidate = evaluate(&release(&name), &target).unwrap();
+                        assert_eq!(candidate.eligible(false), eligible, "{name} ({original})");
+                        assert_eq!(candidate.eligible(true), eligible, "{name} ({original})");
+                    }
+                }
+            }
         }
     }
 

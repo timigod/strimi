@@ -125,7 +125,16 @@ impl Mock {
                         } else {
                             ("HINDI.DUAL",format!("magnet:?xt=urn:btih:{HASH}"))
                         };
-                        format!("<rss xmlns:x='urn:attr'><channel><item><title>River.2020.2160p.{audio}.WEB-DL.x264</title><guid>{audio}</guid><enclosure url='{link}' length='{}'/><x:attr name='seeders' value='7'/></item></channel></rss>",20*GIB)
+                        let mut xml = String::from("<rss xmlns:x='urn:attr'><channel>");
+                        for codec in ["DD","DDP","AAC"] {
+                            for layout in ["2.0","5.1","7.1"] {
+                                for gap in ["","."] {
+                                    let name = format!("GERMAN.FRENCH.{codec}{gap}{layout}");
+                                    xml += &format!("<item><title>River.2020.2160p.{name}.WEB-DL.x264</title><guid>{name}</guid><enclosure url='{link}' length='{}'/><x:attr name='seeders' value='7'/></item>",20*GIB);
+                                }
+                            }
+                        }
+                        xml + &format!("<item><title>River.2020.2160p.{audio}.WEB-DL.x264</title><guid>{audio}</guid><enclosure url='{link}' length='{}'/><x:attr name='seeders' value='7'/></item></channel></rss>",20*GIB)
                     }
                     "/cinema"|"/magnets"|"/large"|"/unknown"|"/only-uhd"|"/only-hd"=>{
                         let mut xml=String::from("<rss xmlns:x='urn:attr'><channel>");

@@ -367,9 +367,22 @@ pub(crate) fn feed_language(value: &str) -> Option<&'static str> {
         .or_else(|| release_language_tag(&tag))
 }
 
+#[derive(serde::Deserialize)]
+struct AudioCodecs<'a> {
+    #[serde(borrow)]
+    standalone: Vec<&'a str>,
+    #[serde(borrow)]
+    contextual: Vec<&'a str>,
+}
+
+static AUDIO: LazyLock<AudioCodecs<'static>> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("audio_codecs.json")).expect("valid audio formats")
+});
+
 /// Words that are never part of a title.
 fn is_technical(word: &str) -> bool {
     resolution(word).is_some()
+        || AUDIO.standalone.contains(&word)
         || matches!(
             word,
             "x264"
@@ -403,19 +416,9 @@ fn is_technical(word: &str) -> bool {
                 | "hdr10plus"
                 | "hlg"
                 | "dovi"
-                | "aac"
                 | "ac3"
                 | "eac3"
-                | "ddp"
-                | "ddp5"
-                | "dd5"
-                | "aac2"
-                | "aac5"
-                | "flac"
-                | "opus"
-                | "dts"
                 | "dtshd"
-                | "truehd"
                 | "atmos"
                 | "repack"
                 | "proper"
@@ -431,6 +434,9 @@ fn is_technical(word: &str) -> bool {
 /// Words that are technical only next to other technical words. `Cam`, `Web` and
 /// `German` all appear in titles.
 fn is_technical_in_company(word: &str) -> bool {
+    if AUDIO.contextual.contains(&word) {
+        return true;
+    }
     matches!(
         word,
         "web"
@@ -483,50 +489,55 @@ fn is_technical_in_company(word: &str) -> bool {
             | "sdr"
             | "raw"
             | "raws"
-            | "dd"
             | "ddplus"
-            | "dd2"
-            | "ddp2"
-            | "ddp7"
-            | "dd7"
             | "dd51"
             | "ddp51"
             | "aac51"
             | "ma"
             | "hd"
-            | "lpcm"
-            | "pcm"
             | "2ch"
             | "6ch"
             | "8ch"
-            | "mp3"
             | "vp9"
+    )
+}
+
+// The final digit belongs to the channel layout, even when the codec
+// and the first channel digit share a word.
+fn channel_pair(word: &str, next: &Word) -> bool {
+    if next.gap != "." || !matches!(next.text.as_str(), "0" | "1") {
+        return false;
+    }
+    let Some(stem) = word.strip_suffix(['1', '2', '5', '6', '7']) else {
+        return false;
+    };
+    if stem.is_empty() {
+        return matches!(
+            (word, next.text.as_str()),
+            ("5" | "7" | "6", "1") | ("2" | "1", "0")
+        );
+    }
+    AUDIO.standalone.contains(&stem) || AUDIO.contextual.contains(&stem)
+}
+
+fn technical_pair(word: &str, next: &Word) -> bool {
+    matches!(
+        (word, next.text.as_str()),
+        ("h" | "x", "264" | "265")
+            | ("web", "dl" | "rip")
+            | ("blu", "ray")
+            | ("10" | "8" | "12", "bit")
+            | ("e", "ac3")
     )
 }
 
 fn is_media_spec(words: &[Word], index: usize, end: usize) -> bool {
     let word = words[index].text.as_str();
-    if is_technical(word) && !matches!(word, "repack" | "proper") {
-        return true;
-    }
-    if provider_id(words, index).is_some() {
-        return true;
-    }
-    let next = words.get(index + 1).filter(|_| index + 1 < end);
-    next.is_some_and(|next| {
-        matches!(
-            (word, next.text.as_str()),
-            ("h" | "x", "264" | "265")
-                | ("web", "dl" | "rip")
-                | ("blu", "ray")
-                | ("10" | "8" | "12", "bit")
-                | ("e", "ac3")
-        ) || (next.gap == "."
-            && matches!(
-                (word, next.text.as_str()),
-                ("5" | "7" | "6", "1") | ("2" | "1", "0")
-            ))
-    })
+    (is_technical(word) && !matches!(word, "repack" | "proper"))
+        || provider_id(words, index).is_some()
+        || words.get(index + 1).is_some_and(|next| {
+            index + 1 < end && (technical_pair(word, next) || channel_pair(word, next))
+        })
 }
 
 /// Marks every technical word. A doubtful one counts when what follows it does,
@@ -548,27 +559,13 @@ fn technical(words: &[Word], end: usize, skip: Option<&std::ops::Range<usize>>) 
         }
         let word = words[index].text.as_str();
         let next = words.get(index + 1);
-        // `H.264`, `WEB-DL`, `Blu-Ray`, `10-bit` and `E-AC3` are one technical token each.
-        let pair = next.is_some_and(|next| {
-            matches!(
-                (word, next.text.as_str()),
-                ("h" | "x", "264" | "265")
-                    | ("web", "dl" | "rip")
-                    | ("blu", "ray")
-                    | ("10" | "8" | "12", "bit")
-                    | ("e", "ac3")
-            )
-        });
-        // Audio channel layouts (`5.1`, `7.1`, `2.0`) only count with a dot separator
-        // in technical company so film titles like `2.0 (2018)` stay intact.
-        let channel_pair = next.is_some_and(|next| {
-            next.gap == "."
-                && matches!(
-                    (word, next.text.as_str()),
-                    ("5" | "7" | "6", "1") | ("2" | "1", "0")
-                )
-                && next_mark(index + 1, &marks)
-        });
+        let pair = next.is_some_and(|next| technical_pair(word, next));
+        // Keep a title such as 2.0 (2018) intact outside technical company.
+        let layout =
+            next.is_some_and(|next| channel_pair(word, next) && next_mark(index + 1, &marks));
+        if layout {
+            marks[index + 1] = true;
+        }
         let locale_region = index > 0
             && index < end
             && words[index].gap == "-"
@@ -579,7 +576,7 @@ fn technical(words: &[Word], end: usize, skip: Option<&std::ops::Range<usize>>) 
         marks[index] = is_technical(word)
             || provider_id(words, index).is_some()
             || pair
-            || channel_pair
+            || layout
             || (company
                 && (is_technical_in_company(word)
                     || locale_region
@@ -1521,6 +1518,21 @@ mod tests {
                 parsed.languages
             );
             assert!(parsed.foreign_first_dl, "{tag}");
+        }
+    }
+
+    #[test]
+    fn audio_layouts_keep_the_language_in_technical_company() {
+        for codec in [
+            "DD", "DDP", "AAC", "AC", "EAC", "DTS", "PCM", "LPCM", "FLAC", "OPUS", "MP3", "TRUEHD",
+        ] {
+            for layout in ["1.0", "2.0", "5.1", "6.1", "7.1"] {
+                for gap in ["", "."] {
+                    let name =
+                        format!("River.2020.GERMAN.FRENCH.{codec}{gap}{layout}.2160p.WEB-DL.x264");
+                    assert_eq!(parse(&name).languages, ["de", "fr"], "{name}");
+                }
+            }
         }
     }
 
