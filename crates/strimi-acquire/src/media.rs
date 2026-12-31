@@ -16,19 +16,66 @@ struct Probe {
     audio: bool,
     tagged_audio: bool,
     wanted_audio: bool,
-    original: Option<&'static str>,
+    original: Option<String>,
     duration: Option<f64>,
 }
-fn language(code: &str) -> Option<&'static str> {
-    let base = code.split(['-', '_']).next()?.trim().to_ascii_lowercase();
-    if !matches!(base.len(), 2 | 3) {
+
+// Container tags use ISO codes, not the names and abbreviations in release feeds.
+// Preserve explicit codes even when the language table has no two-letter form.
+fn language(code: &str) -> Option<String> {
+    let base = code.split(['-', '_']).next()?.trim();
+    if !matches!(base.len(), 2 | 3) || !base.bytes().all(|b| b.is_ascii_alphabetic()) {
         return None;
     }
-    // Normalize both the two and three letter forms, including older
-    // bibliographic codes used in Matroska.
-    crate::parser::feed_language(&base)
-        .or_else(|| isolang::Language::from_639_3(&base).map(|l| l.to_639_3()))
+    let base = base.to_ascii_lowercase();
+    if matches!(base.as_str(), "und" | "zxx" | "mis" | "mul")
+        || matches!(base.as_bytes(), [b'q', b'a'..=b't', _])
+    {
+        return None;
+    }
+
+    // ISO 639-2 bibliographic forms and retired identifiers. The standard
+    // terminology forms use the same codes as ISO 639-3.
+    let iso = match base.as_str() {
+        "alb" => "sq",
+        "arm" => "hy",
+        "baq" => "eu",
+        "bur" => "my",
+        "chi" => "zh",
+        "cze" => "cs",
+        "dut" => "nl",
+        "fre" => "fr",
+        "geo" => "ka",
+        "ger" => "de",
+        "gre" => "el",
+        "ice" => "is",
+        "mac" => "mk",
+        "mao" => "mi",
+        "may" => "ms",
+        "per" => "fa",
+        "rum" => "ro",
+        "slo" => "sk",
+        "tib" => "bo",
+        "wel" => "cy",
+        "scc" => "sr",
+        "scr" => "hr",
+        "hbs" => "sh",
+        other => isolang::Language::from_639_3(other)
+            .and_then(|language| language.to_639_1())
+            .unwrap_or(other),
+    };
+    let canonical = match iso {
+        "cn" | "cmn" | "yue" | "wuu" | "nan" | "hak" | "gan" | "hsn" | "lzh" => "zh",
+        "nb" | "nn" => "no",
+        "fil" => "tl",
+        "arb" | "arz" | "apc" => "ar",
+        "zsm" => "ms",
+        "pes" | "prs" => "fa",
+        other => other,
+    };
+    Some(canonical.to_owned())
 }
+
 impl Probe {
     fn is_uhd(&self) -> bool {
         self.dimensions.is_some_and(|(width, height)| {
@@ -38,9 +85,12 @@ impl Probe {
 
     fn audio(&mut self, code: &str) {
         self.audio = true;
-        if let Some(tag) = language(code).filter(|tag| *tag != "und") {
+        if let Some(tag) = language(code) {
             self.tagged_audio = true;
-            self.wanted_audio |= tag == "en" || Some(tag) == self.original;
+            self.wanted_audio |= tag == "en"
+                || self.original.as_deref() == Some(tag.as_str())
+                || (self.original.as_deref() == Some("sh")
+                    && matches!(tag.as_str(), "sr" | "hr" | "bs"));
         }
     }
 }
@@ -625,6 +675,163 @@ fn avi(bytes: &[u8], size: u64, info: &mut Probe) -> bool {
             .iter()
             .all(|t| contains(bytes, *t))
         && (contains(bytes, b"00dc") || contains(bytes, b"00db"))
+}
+
+#[cfg(test)]
+mod language_tests {
+    use super::*;
+    use crate::scoring::{Target, Wanted};
+
+    #[test]
+    fn iso_codes_and_catalogue_aliases_share_a_canonical_language() {
+        for entry in isolang::languages() {
+            if let Some(short) = entry.to_639_1() {
+                assert_eq!(language(entry.to_639_3()), language(short), "{short}");
+            }
+        }
+        for (canonical, aliases) in [
+            ("sq", "alb sqi"),
+            ("hy", "arm hye"),
+            ("eu", "baq eus"),
+            ("my", "bur mya"),
+            ("cs", "cze ces"),
+            ("nl", "dut nld"),
+            ("fr", "fre fra"),
+            ("ka", "geo kat"),
+            ("de", "ger deu"),
+            ("el", "gre ell"),
+            ("is", "ice isl"),
+            ("mk", "mac mkd"),
+            ("mi", "mao mri"),
+            ("ro", "rum ron"),
+            ("sk", "slo slk"),
+            ("bo", "tib bod"),
+            ("cy", "wel cym"),
+            ("sr", "scc srp"),
+            ("hr", "scr hrv"),
+            ("bs", "bos"),
+            ("sh", "hbs"),
+            ("zh", "cn chi zho cmn yue wuu nan hak gan hsn lzh zh-CN"),
+            ("no", "nor nb nob nn nno"),
+            ("tl", "fil tgl"),
+            ("ar", "ara arb arz apc"),
+            ("ms", "may msa zsm"),
+            ("fa", "per fas pes prs"),
+            ("pt", "por pt-BR PT_br"),
+            ("es", "spa es-419"),
+            ("en", "eng EN_us"),
+        ] {
+            for tag in aliases.split_whitespace() {
+                assert_eq!(language(tag).as_deref(), Some(canonical), "{tag}");
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_codes_never_fall_back_to_untagged_audio() {
+        for tag in [
+            "", "a", "123", "z9", "english", "und", "zxx", "mis", "mul", "qaa", "qrs", "qtz",
+        ] {
+            assert_eq!(language(tag), None, "{tag}");
+        }
+        for tag in ["zz", "zzz", "qua", "qz", "qt", "ace", "ast", "sai"] {
+            assert_eq!(language(tag).as_deref(), Some(tag), "{tag}");
+        }
+    }
+
+    // Change only the audio language in the 3840x1600 fixtures. The last
+    // Matroska fixture has a separate English subtitle track.
+    fn fixtures(tag: &str) -> [(&'static str, Vec<u8>); 3] {
+        let mut mp4 = include_bytes!("../tests/data/3840x1600.mp4").to_vec();
+        let mut plain = include_bytes!("../tests/data/3840x1600.mkv").to_vec();
+        let mut sub = include_bytes!("../tests/data/3840x1600-ger-engsub.mkv").to_vec();
+        // The second version-zero media header belongs to the audio track.
+        let offset = mp4.windows(4).rposition(|w| w == b"mdhd").unwrap() + 24;
+        assert_eq!(&mp4[offset..offset + 2], &0x55c4u16.to_be_bytes());
+        let packed = tag.bytes().fold(0u16, |n, b| (n << 5) | u16::from(b - 96));
+        mp4[offset..offset + 2].copy_from_slice(&packed.to_be_bytes());
+        for (data, original) in [(&mut plain, b"und"), (&mut sub, b"ger")] {
+            let at = data
+                .windows(7)
+                .rposition(|w| w.starts_with(b"\x22\xb5\x9c\x83") && &w[4..] == original)
+                .unwrap();
+            if tag.is_empty() {
+                // Replace the language element with an equal-sized EBML Void.
+                data[at..at + 7].copy_from_slice(b"\xec\x85\0\0\0\0\0");
+            } else {
+                data[at + 4..at + 7].copy_from_slice(tag.as_bytes());
+            }
+        }
+        [("film.mp4", mp4), ("film.mkv", plain), ("sub.mkv", sub)]
+    }
+
+    #[test]
+    fn imports_and_uhd_upgrades_require_english_or_original_audio_regardless_of_subtitles() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut target = Target {
+            title: "River".into(),
+            ids: Default::default(),
+            aliases: vec![],
+            year: Some(2020),
+            country: None,
+            original_language: None,
+            is_anime: false,
+            profile: Default::default(),
+            wanted: Wanted::Movie,
+            episode_map: Default::default(),
+        };
+        for (tags, originals) in [
+            ("rum ron", "ro"),
+            ("per fas pes prs", "fa"),
+            ("slo slk", "sk"),
+            ("ice isl", "is"),
+            ("may msa zsm", "ms"),
+            ("ger deu", "de"),
+            ("fre fra", "fr"),
+            ("chi zho cmn yue", "cn zh"),
+            ("nob nno nor", "no"),
+            ("fil tgl", "tl"),
+            ("jpn", "ja"),
+            ("scc srp", "sr sh"),
+            ("scr hrv", "hr sh"),
+            ("bos", "bs sh"),
+            ("ara arb arz apc", "ar"),
+            ("zzz", "zzz"),
+            ("und zxx mis mul qaa qtz eng", "*"),
+            ("", "*"),
+        ] {
+            for tag in tags.split(' ') {
+                for (file, data) in fixtures(tag) {
+                    let path = dir.path().join(file);
+                    std::fs::write(&path, data).unwrap();
+                    for original in [
+                        "en", "ja", "cn", "zh", "no", "tl", "ro", "fa", "sk", "is", "ms", "de",
+                        "fr", "sr", "hr", "bs", "sh", "ar", "zzz",
+                    ] {
+                        target.original_language = Some(original.into());
+                        let wanted =
+                            originals == "*" || originals.split_whitespace().any(|o| o == original);
+                        for upgrade in [false, true] {
+                            let result = validate(&path, &target, 1, upgrade);
+                            let accepted = match result {
+                                Ok(()) => true,
+                                Err(Error::NotImportable(reason))
+                                    if reason == "missing target language" =>
+                                {
+                                    false
+                                }
+                                other => panic!("{file} {tag}: {other:?}"),
+                            };
+                            assert_eq!(
+                                accepted, wanted,
+                                "{file} {tag} {original} upgrade={upgrade}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[test]

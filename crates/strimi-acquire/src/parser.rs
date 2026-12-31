@@ -605,6 +605,14 @@ fn is_media_spec(words: &[Word], index: usize, end: usize) -> bool {
         })
 }
 
+fn locale_region(words: &[Word], index: usize, end: usize) -> bool {
+    index > 0
+        && words[index].gap == "-"
+        && words[index].text.len() == 2
+        && words[index].text.bytes().all(|b| b.is_ascii_alphabetic())
+        && release_language(words, index - 1, end).is_some()
+}
+
 /// Marks every technical word. A doubtful one counts when what follows it does,
 /// or when nothing follows it.
 fn technical(words: &[Word], end: usize) -> Vec<bool> {
@@ -621,21 +629,20 @@ fn technical(words: &[Word], end: usize) -> Vec<bool> {
         if layout {
             marks[index..index + length].fill(true);
         }
-        let locale_region = index > 0
-            && words[index].gap == "-"
-            && words[index].text.len() == 2
-            && words[index].text.bytes().all(|b| b.is_ascii_alphabetic())
-            && release_language(words, index - 1, end).is_some();
-        let company = next_mark(index, &marks) || audio_follows;
+        let company = next_mark(index, &marks);
+        let contextual = is_technical_in_company(word);
         marks[index] = words[index].is_technical()
             || provider_id(words, index).is_some()
             || pair
             || layout
-            || (company && is_technical_in_company(word))
-            || (company && (locale_region || release_language(words, index, end).is_some()));
-        // Bare codecs can link a language to a media spec without ending a
-        // title themselves: "German DD 1080p" versus "River DD 1080p".
-        audio_follows = company && AUDIO.contextual.contains(&word);
+            || (company && contextual)
+            || ((company || audio_follows)
+                && (locale_region(words, index, end)
+                    || release_language(words, index, end).is_some()));
+        // A bare codec can connect a language to metadata through WEB or DV.
+        // It cannot turn title words such as Vision or Max into metadata.
+        audio_follows =
+            (company || audio_follows) && (contextual || AUDIO.contextual.contains(&word));
     }
     marks
 }
@@ -1105,42 +1112,38 @@ fn parse_words(
     let media_start = (tail_start..end)
         .find(|&index| is_media_spec(&words, index, end))
         .unwrap_or(end);
-    let ep_span = episode_title.and_then(|ep_title| {
-        let ep_words = title_words(ep_title);
-        if ep_words.is_empty() || ep_words.len() > media_start.saturating_sub(tail_start) {
-            return None;
-        }
-        (tail_start..=media_start - ep_words.len()).find_map(|start| {
-            words[start..start + ep_words.len()]
-                .iter()
-                .zip(ep_words.iter())
-                .all(|(word, expected)| word.text == *expected)
-                .then_some(start..start + ep_words.len())
-        })
-    });
-    // Technical adjacency helps find an unmarked title boundary. Once the
-    // boundary is known, language applies to the entire metadata span.
-    let has_media = (tail_start..end).any(|i| {
-        !ep_span.as_ref().is_some_and(|span| span.contains(&i))
-            && (is_media_spec(&words, i, end)
-                || AUDIO.contextual.contains(&words[i].text.as_str())
-                || is_technical_in_company(&words[i].text))
-    });
-    let language_start = if has_media {
-        // Without a catalogue match, keep an unrecognised episode title
-        // before the first media spec. A leading tag starts metadata itself.
-        if marker.is_some()
-            && ep_span.is_none()
-            && release_language(&words, tail_start, end).is_none()
-        {
-            (tail_start..media_start)
-                .find(|&i| tech_marks[i])
-                .unwrap_or(media_start)
-        } else {
-            tail_start
-        }
+    let ep_span = episode_title
+        .filter(|_| marker.is_some())
+        .and_then(|ep_title| {
+            let ep_words = title_words(ep_title);
+            if ep_words.is_empty() || ep_words.len() > media_start.saturating_sub(tail_start) {
+                return None;
+            }
+            (tail_start..=media_start - ep_words.len()).find_map(|start| {
+                words[start..start + ep_words.len()]
+                    .iter()
+                    .zip(ep_words.iter())
+                    .all(|(word, expected)| word.text == *expected)
+                    .then_some(start..start + ep_words.len())
+            })
+        });
+    // A film has no episode title slot. For TV, walk back from the first
+    // media spec (or the group boundary) until unaccounted prose intervenes.
+    let language_start = if marker.is_none() {
+        tail_start
     } else {
-        end
+        (tail_start..media_start)
+            .rfind(|&i| {
+                let word = words[i].text.as_str();
+                !(ep_span.as_ref().is_some_and(|span| span.contains(&i))
+                    || words[i].is_technical()
+                    || is_technical_in_company(word)
+                    || AUDIO.contextual.contains(&word)
+                    || locale_region(&words, i, end)
+                    || release_language(&words, i, end).is_some()
+                    || (ep_span.is_some() && word == "special"))
+            })
+            .map_or(tail_start, |i| i + 1)
     };
     let take = |end: usize| words[..end].iter().map(|word| word.text.clone()).collect();
 
@@ -1721,6 +1724,9 @@ mod tests {
             ("DD.2019", "dd"),
             ("MP3.Mera.Pehla.Pyaar", "mp3 mera pehla pyaar"),
             ("Project.Opus", "project opus"),
+            ("Double.Vision.DD.1080p", "double vision dd"),
+            ("Hot.Web.DD.1080p", "hot web dd"),
+            ("Mad.Max.DD.1080p", "mad max dd"),
         ] {
             assert_eq!(title(name), expected, "{name}");
         }
@@ -1884,6 +1890,44 @@ mod tests {
                 assert!(is_media_spec(&tokens, 1, end), "{name}");
                 assert!(is_media_spec(&tokens, 2, end), "{name}");
             }
+        }
+    }
+
+    #[test]
+    fn episode_prose_breaks_the_language_suffix_even_without_an_exact_title() {
+        for (name, episode) in [
+            ("The.French.Chef.S01E01.French.Onion.Soup.1080p", None),
+            ("River.S01E01E02.French.Kiss.1080p.WEB.h264-GRP", None),
+            (
+                "River.S01E01.French.Kiss.Part.1.1080p.WEB.h264-GRP",
+                Some("French Kiss (1)"),
+            ),
+            (
+                "River.S01E01.German.and.Japanese.Food.1080p.WEB.h264-GRP",
+                Some("German & Japanese Food"),
+            ),
+            ("River.S01E01.REPACK.The.German.1080p", Some("The German")),
+            ("River.S01E01.French.Onion.Soup-GRP", None),
+            ("River.S01E01.French.Onion.Soup.1080p", Some("Soup")),
+        ] {
+            let parsed = parse_for_episode(name, episode);
+            assert!(parsed.languages.is_empty(), "{name}: {parsed:?}");
+        }
+        for (name, expected) in [
+            ("River.2020.GERMAN-GRP", "de"),
+            ("River (2020) [German]", "de"),
+            ("River.2020.VOSTFR", "fr"),
+            ("River.S01E01.GERMAN-GRP", "de"),
+            ("River.S01E01.Pilot.GERMAN", "de"),
+            ("River.S01E01.Pilot.GERMAN.1080p", "de"),
+            ("River.S01E01.GERMAN.DD.5.1.1080p", "de"),
+            ("River.S01E01.French.Kiss.GERMAN.WEB.DD-GRP", "de"),
+            (
+                "River.S01E01.French.Kiss.1080p.GERMAN.Studio.Edition-GRP",
+                "de",
+            ),
+        ] {
+            assert_eq!(parse(name).languages, [expected], "{name}");
         }
     }
 
