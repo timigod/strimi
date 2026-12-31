@@ -289,7 +289,7 @@ impl Dispatch {
         }
         let c = crate::scoring::evaluate(r, target).ok()?;
         if c.points <= 0
-            || self.upgrade && c.resolution != Resolution::Uhd2160
+            || self.upgrade && (c.resolution != Resolution::Uhd2160 || c.fallback_audio)
             || c.episodes
                 .iter()
                 .any(|(sn, ep)| *sn != self.season || !self.missing.contains(ep))
@@ -680,6 +680,32 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
             WHERE status IN ('queued','downloading','extracting','submitting','reconciling','verifying')
             AND coalesce(last_progress_at,created_at)<=?", [now.saturating_sub(STALL_SECONDS)])?;
         let mut jobs = self.jobs()?;
+        // Stop expired downloads before retry backoff can hide a stalled job.
+        // Held and published imports still need their playback and indexing checks.
+        for j in &mut jobs {
+            if j.upgrade
+                && matches!(
+                    j.status.as_str(),
+                    "queued"
+                        | "downloading"
+                        | "extracting"
+                        | "submitting"
+                        | "reconciling"
+                        | "stalled"
+                )
+                && self.upgrade_expired(j.tmdb, now)?
+            {
+                let tx = self.db.transaction()?;
+                tx.execute(
+                    "UPDATE acquire_transfers SET status='stopping',updated_at=? WHERE id=?",
+                    params![now, j.id],
+                )?;
+                Self::end_upgrade(&tx, j.tmdb)?;
+                tx.commit()?;
+                self.workers.remove(&j.id);
+                j.status = "stopping".into();
+            }
+        }
         // A renamed transfer is still ours while parked or awaiting publication.
         let owned = jobs
             .iter()
@@ -958,12 +984,8 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
             .query_map(params![now,bulk,upgrades_allowed],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,bool>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
         let mut searches = vec![];
         for (name, id, upgrade) in rows {
-            if upgrade
-                && db::get(&self.db, &format!("upgrade_until:{id}"))?
-                    .and_then(|v| v.parse::<i64>().ok())
-                    .is_none_or(|until| now >= until)
-            {
-                self.end_upgrade(id)?;
+            if upgrade && self.upgrade_expired(id, now)? {
+                Self::end_upgrade(&self.db, id)?;
                 continue;
             }
             let kind = name.parse()?;
@@ -1286,8 +1308,14 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
             exhausted,
         })
     }
-    fn end_upgrade(&self, id: i64) -> Result<()> {
-        self.db.execute("UPDATE acquire_titles SET upgrade_pending=0,next_search=0 WHERE media_type='movie' AND tmdb_id=?", [id])?;
+    fn upgrade_expired(&self, id: i64, now: i64) -> Result<bool> {
+        Ok(db::get(&self.db, &format!("upgrade_until:{id}"))?
+            .and_then(|v| v.parse::<i64>().ok())
+            .is_none_or(|until| now >= until))
+    }
+
+    fn end_upgrade(db: &Connection, id: i64) -> Result<()> {
+        db.execute("UPDATE acquire_titles SET upgrade_pending=0,next_search=0 WHERE media_type='movie' AND tmdb_id=?", [id])?;
         Ok(())
     }
 
@@ -1387,7 +1415,7 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
                     if exhausted {
                         let key = format!("upgrade_miss:{}", s.id);
                         if db::get(&self.db, &key)?.is_some() {
-                            self.end_upgrade(s.id)?;
+                            Self::end_upgrade(&self.db, s.id)?;
                             continue;
                         }
                         db::put(&self.db, &key, "1", now)?;

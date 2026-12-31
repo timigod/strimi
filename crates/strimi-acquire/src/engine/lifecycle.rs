@@ -291,13 +291,20 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
         }
         // Until this transaction commits, recovery sees a held journal and
         // rechecks playback before completing either half of a swap.
-        manifest.install_upgrade()?;
+        let old = manifest.install_upgrade()?;
         let tx = self.db.transaction()?;
-        tx.execute(
-            "DELETE FROM acquire_subtitles WHERE path IN
-            (SELECT path FROM acquire_files WHERE media_type='movie' AND tmdb_id=?)",
-            [j.tmdb],
-        )?;
+        {
+            let mut stmt = tx.prepare(
+                "DELETE FROM acquire_subtitles WHERE path=?
+                 RETURNING lang,status,metadata -> 'installed'",
+            )?;
+            let mut rows = stmt.query([old.to_string_lossy()])?;
+            while let Some(row) = rows.next()? {
+                if row.get::<_, String>(1)? == "ready" {
+                    crate::subtitles::retire(old, &row.get::<_, String>(0)?, row.get(2)?)?;
+                }
+            }
+        }
         tx.execute(
             "DELETE FROM acquire_files WHERE media_type='movie' AND tmdb_id=?",
             [j.tmdb],
@@ -480,17 +487,31 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
                 languages: vec![lang.clone()],
                 ..self.cfg.subtitles.clone()
             };
-            let (state, next) = match ensure_subtitles(video, &meta, &cfg).await {
+            let (state, next, installed) = match ensure_subtitles(video, &meta, &cfg).await {
                 Err(e) => {
                     report.errors.push(e);
-                    ("retry", now + 60)
+                    ("retry", now + 60, None)
                 }
-                Ok(_) if crate::subtitles::present(video, &lang) => ("ready", i64::MAX),
-                _ => ("missing", now + DAY),
+                Ok(files) if crate::subtitles::present(video, &lang) => {
+                    // A file already on disk satisfies this request but is not ours.
+                    let installed = files
+                        .first()
+                        .map(|p| importer::Source::inspect(p))
+                        .transpose()?;
+                    ("ready", i64::MAX, installed)
+                }
+                _ => ("missing", now + DAY, None),
             };
             self.db.execute(
-                "UPDATE acquire_subtitles SET status=?,next_check_at=? WHERE path=? AND lang=?",
-                params![state, next, path, lang],
+                "UPDATE acquire_subtitles SET status=?,next_check_at=?,
+                 metadata=json_set(metadata,'$.installed',json(?)) WHERE path=? AND lang=?",
+                params![
+                    state,
+                    next,
+                    serde_json::json!(installed).to_string(),
+                    path,
+                    lang
+                ],
             )?;
         }
         Ok(())

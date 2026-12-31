@@ -243,7 +243,7 @@ impl Manifest {
     }
     /// Only replace the recorded copy, never a file that appeared during a
     /// hold. The journal survives each rename and the cross-extension unlink.
-    pub fn install_upgrade(&self) -> Result<()> {
+    pub fn install_upgrade(&self) -> Result<&Path> {
         let old = self.superseded.as_ref().ok_or_else(invalid)?;
         let [(video, dest), (metadata, nfo)] = self.private.as_slice() else {
             return Err(invalid());
@@ -302,7 +302,8 @@ impl Manifest {
                 return Err(invalid());
             }
         }
-        self.discard_staging()
+        self.discard_staging()?;
+        Ok(&old.path)
     }
 
     pub fn recover_publication(&self) -> Result<()> {

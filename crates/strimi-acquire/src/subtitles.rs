@@ -4,7 +4,7 @@ use crate::{
     Error, Result,
     config::SubtitleConfig,
     http,
-    importer::atomic_write,
+    importer::{Source, atomic_write},
     types::{BoxFuture, EpisodeKey, ProviderIds, Secret, ServiceUrl},
 };
 use reqwest::Client;
@@ -442,6 +442,32 @@ pub(crate) fn present(video: &Path, lang: &str) -> bool {
                 .is_some_and(|k| k == *ext || (k == "ass" && *ext == "ssa"))
     })
 }
+
+pub(crate) fn retire(video: &Path, lang: &str, installed: Option<String>) -> Result<()> {
+    if lang.len() != 2 || !lang.bytes().all(|b| b.is_ascii_lowercase()) {
+        return Ok(());
+    }
+    let paths = ["ass", "srt", "vtt"].map(|ext| video.with_extension(format!("{lang}.{ext}")));
+    if let Some(receipt) = installed {
+        let file: Option<Source> = serde_json::from_str(&receipt)
+            .map_err(|_| Error::Internal("invalid subtitle receipt".into()))?;
+        if let Some(file) = file
+            && paths.contains(&file.path)
+        {
+            file.retire()?;
+        }
+    } else {
+        // Older ready rows recorded only the language. Leave ambiguous sets alone.
+        let mut files = paths.iter().filter_map(|path| Source::inspect(path).ok());
+        if let Some(file) = files.next()
+            && files.next().is_none()
+        {
+            file.retire()?;
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn needs_timed_dialogue() {
     for bad in [
