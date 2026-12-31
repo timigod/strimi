@@ -1,0 +1,70 @@
+namespace strimi.server
+
+pub fn code(value: str) -> strimi.Request {
+    strimi.post("/api/session", "{\"code\":${strimi.quote(value.trim())}}")
+}
+pub fn start(name: str) -> strimi.Request {
+    strimi.post("/api/auth/device/start", "{\"deviceName\":${strimi.quote(name)}}")
+}
+pub fn poll(token: str) -> strimi.Request {
+    strimi.post("/api/auth/device/poll", "{\"pollToken\":${strimi.quote(token)}}")
+}
+pub fn approve(value: str) -> strimi.Request {
+    strimi.post("/api/auth/device/approve", "{\"code\":${strimi.quote(value)}}")
+}
+pub fn logout() -> strimi.Request { strimi.Request { path: "/api/session", method: "DELETE" } }
+pub fn home() -> strimi.Request { strimi.Request { path: "/api/home" } }
+pub fn library() -> strimi.Request { strimi.Request { path: "/api/library/items" } }
+pub fn browse() -> strimi.Request { strimi.Request { path: "/api/catalog/browse?type=trending" } }
+pub fn search(q: str) -> strimi.Request {
+    strimi.Request { path: "/api/catalog/search?q=${strimi.component(q)}" }
+}
+pub fn detail(id: str) -> strimi.Request { strimi.Request { path: "/api/titles/${strimi.component(id)}" } }
+pub fn seasons(id: str) -> strimi.Request {
+    strimi.Request { path: "/api/library/shows/${strimi.component(id)}/seasons" }
+}
+pub fn episodes(id: str, season: i64) -> strimi.Request {
+    strimi.Request { path: "/api/library/shows/${strimi.component(id)}/seasons/$season" }
+}
+pub fn request(kind: str, id: i64) -> strimi.Request {
+    strimi.post("/api/requests", "{\"mediaType\":${strimi.quote(kind)},\"tmdbId\":$id}")
+}
+pub fn activity() -> strimi.Request { strimi.Request { path: "/api/requests/activity" } }
+pub fn lease(id: str) -> strimi.Request {
+    strimi.post("/api/watch/leases", "{\"itemId\":${strimi.quote(id)},\"directPlay\":true}")
+}
+
+pub enum Auth { Waiting, SignedIn(str), Refused }
+pub fn auth(reply: strimi.Reply) -> Auth {
+    if reply.status == 202 { return .Waiting }
+    if reply.ok() && reply.cookie.starts_with("strimi_session=") { return .SignedIn(reply.cookie.clone()) }
+    .Refused
+}
+
+pub struct Lease {
+    id: str = ""
+    generation: i64 = 0
+    path: str = ""
+    title: str = ""
+    resume: i64 = 0
+    duration: i64 = 0
+}
+
+pub fn parse(v: std.json.Value) -> Option<Lease> {
+    let path = strimi.text(v, "directUrl")
+    let id = strimi.text(v, "leaseId")
+    let gen = strimi.number(v, "generation")
+    if !path.starts_with("/stream/v1/") || path.contains("..") || id.is_empty() || gen < 1 { return .None }
+    .Some(Lease { id: move id, path: move path, generation: gen, title: strimi.text(v, "title"),
+        resume: strimi.number(v, "resumeMs"), duration: strimi.number(v, "durationMs") })
+}
+
+fn reference(l: Lease) -> str { "\"leaseId\":${strimi.quote(l.id)},\"generation\":${l.generation}" }
+pub fn heartbeat(l: Lease) -> strimi.Request { strimi.post("/api/watch/heartbeat", "{${reference(l)}}") }
+pub fn progress(l: Lease, pos: i64, paused: bool) -> strimi.Request {
+    strimi.post("/api/watch/progress", "{${reference(l)},\"title\":${strimi.quote(l.title)},\"positionMs\":$pos,\"durationMs\":${l.duration},\"paused\":$paused}")
+}
+pub fn stop(l: Lease, pos: i64) -> strimi.Request {
+    strimi.post("/api/watch/stop", "{${reference(l)},\"progress\":${progress(l, pos, true).body}}")
+}
+pub fn revoke(l: Lease) -> strimi.Request { strimi.post("/api/watch/leases/${strimi.component(l.id)}/revoke", "{}") }

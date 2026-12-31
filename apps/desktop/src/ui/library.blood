@@ -1,0 +1,150 @@
+namespace strimi
+
+fn title(v: std.json.Value, section: str) -> Title {
+    let direct = !text(v, "Id").is_empty()
+    if direct {
+        return Title { id: text(v, "Id"), name: text(v, "Name"), section: section.clone(),
+            kind: if text(v, "Type") == "Series" { "tv" } else { text(v, "Type") },
+            summary: text(v, "Overview"), position: number(prop(v, "UserData"), "PlaybackPositionTicks") / 10000,
+            duration: number(v, "RunTimeTicks") / 10000 }
+    }
+    let name = text(v, "title")
+    let episode = number(v, "episodeNumber")
+    let kind = text(v, "mediaType")
+    Title { id: text(v, "itemId"), section: section.clone(),
+        name: if name.is_empty() { text(v, "name") } else { move name },
+        kind: if episode > 0 || !text(v, "seriesId").is_empty() { "episode" } else { move kind },
+        status: text(v, "message"), tmdb: number(v, "tmdbId"), summary: text(v, "overview"),
+        position: std.num.max<i64>(number(v, "positionMs"), number(v, "resumeMs")),
+        duration: number(v, "durationMs") }
+}
+
+fn append(mut rows: Vec<Title>, items: std.json.Value, section: str) {
+    if !(items.kind() is .Array) { return }
+    for i in 0..items.len() {
+        let item = items.at(i) ?? continue
+        let t = title(item, section)
+        if !t.name.is_empty() { rows.push(move t) }
+    }
+}
+
+fn api(source: store.Server, req: Request) -> Reply needs { Native } {
+    let header = if source.user.is_empty() { "Cookie: ${source.token}" }
+        else { jelly.header(source.device, source.token) }
+    send(source.url, header, req)
+}
+
+fn refresh(mut s: State) needs { Native } {
+    let direct = !s.source.user.is_empty()
+    let req = match s.page {
+        .Search => if direct { jelly.items(s.input) } else { server.search(s.input) }
+        .Browse => server.browse()
+        .Requests => server.activity()
+        .Home => if direct { jelly.resume() } else { server.home() }
+        _ => if direct { jelly.items("") } else { server.library() }
+    }
+    s.items.clear()
+    let reply = api(s.source, req)
+    if !reply.ok() {
+        s.notice = if reply.status == 401 { "Sign in again to view this library." } else { "Could not load titles. Try again." }
+        return
+    }
+    if s.page == .Home {
+        if direct {
+            append(mut s.items, prop(reply.data, "Items"), "Continue Watching")
+            let latest = api(s.source, jelly.latest())
+            if !latest.ok() { s.notice = "Could not load new titles." }
+            append(mut s.items, latest.data, "Recently Added")
+        } else {
+            append(mut s.items, prop(reply.data, "continueWatching"), "Continue Watching")
+            append(mut s.items, prop(reply.data, "nextUp"), "Next Up")
+            append(mut s.items, prop(reply.data, "recentlyAdded"), "Recently Added")
+        }
+    } else {
+        let section = match s.page { .Search => "Results", .Browse => "Trending", .Requests => "Requests", _ => "Library" }
+        append(mut s.items, prop(reply.data, if direct { "Items" } else { "items" }), section)
+        if s.items.is_empty() && s.page == .Search { s.notice = "No titles found. Try another name." }
+    }
+}
+
+fn select_title(mut s: State, index: u64) needs { Native, std.sys.Fs } {
+    if index >= s.items.len() { return }
+    s.selected = s.items[index].clone()
+    s.previous = s.page
+    s.page = .Detail
+    s.seasons.clear()
+    s.episodes.clear()
+    if s.selected.id.is_empty() { return }
+    if s.source.url.is_empty() {
+        s.selected.position = store.resume(s.db, s.selected.id)
+        return
+    }
+    let direct = !s.source.user.is_empty()
+    let series = s.selected.kind == "tv"
+    let req = if series {
+        if direct { jelly.episodes(s.selected.id) } else { server.seasons(s.selected.id) }
+    } else if direct { jelly.detail(s.source.user, s.selected.id) } else { server.detail(s.selected.id) }
+    let r = api(s.source, req)
+    if !r.ok() { s.notice = "Could not load the details. Try again."; return }
+    if series && direct { append(mut s.episodes, prop(r.data, "Items"), "Episodes") }
+    else if series {
+        let seasons = prop(r.data, "seasons")
+        for i in 0..seasons.len() {
+            let season = seasons.at(i) ?? continue
+            s.seasons.push(number(season, "seasonNumber"))
+        }
+    } else if direct { s.selected = title(r.data, "") }
+    else {
+        s.selected.position = number(r.data, "resumeMs")
+        s.selected.summary = text(r.data, "overview")
+        s.selected.duration = number(r.data, "runtimeMs")
+    }
+    if !store.cache(s.db, s.source.url, s.selected.id, s.selected.name) { s.notice = "Could not save this title on this computer." }
+}
+
+fn signed_in(mut s: State) needs { Native, std.sys.Fs } {
+    s.input = ""
+    s.pairing = ""
+    s.code = ""
+    s.page = .Home
+    if !store.remember(s.db, s.source) { s.notice = "Signed in for this visit only." }
+    s.saved = store.saved(s.db)
+    refresh(mut s)
+}
+
+fn connect(mut s: State, pair: bool) needs { Native, std.sys.Fs, std.sys.Random } {
+    let url = base_url(s.address)
+    if url.is_empty() { s.notice = "Enter a server address."; return }
+    s.source = store.Server { url: url.clone() }
+    if s.page == .Jellyfin {
+        let device = std.Uuid.v4() ?? return
+        let buf = Vec.filled<u8>(4096, 0)
+        let n = Native.password(mut buf)
+        if n == 0 { s.notice = "Password entry cancelled or unavailable."; return }
+        let secret = std.text.from_utf8_slice(buf.view_of()[0..n]) ?? return
+        let r = send(url, jelly.header(device.text(), ""), jelly.login(s.input, secret))
+        if r.ok() && jelly.identity(r.data) is .Some(pairing) {
+            s.source.user = pairing.0.clone()
+            s.source.token = pairing.1.clone()
+            s.source.device = device.text()
+            signed_in(mut s)
+            return
+        }
+    } else if pair {
+        let r = send(url, "", server.start("Strimi Desktop"))
+        if r.ok() && text(r.data, "code").len() == 6 && !text(r.data, "pollToken").is_empty() {
+            s.page = .Pair
+            s.code = text(r.data, "code")
+            s.pairing = text(r.data, "pollToken")
+            return
+        }
+    } else {
+        let r = send(url, "", server.code(s.input))
+        if server.auth(r) is .SignedIn(value) {
+            s.source.token = value.clone()
+            signed_in(mut s)
+            return
+        }
+    }
+    s.notice = "Could not sign in. Check the address and try again."
+}

@@ -1,0 +1,62 @@
+namespace strimi
+
+pub extern service Native {
+    fn request(method: [u8], url: [u8], header: [u8], body: [u8], mut out: [u8], mut cookie: [u8], mut status: i32) -> u64 = "strimi_request"
+    fn protect(dir: [u8], file: [u8]) -> bool = "strimi_protect"
+    fn pick(folder: bool, mut out: [u8]) -> u64 = "strimi_pick"
+    fn password(mut out: [u8]) -> u64 = "strimi_password"
+}
+
+pub struct Request {
+    path: str
+    body: str = ""
+    method: str = "GET"
+}
+
+pub fn post(path: str, body: str) -> Request {
+    Request { path: path.clone(), method: "POST", body: body.clone() }
+}
+
+pub struct Reply {
+    status: i32 = 0
+    cookie: str = ""
+    data: std.json.Value = .Null
+}
+
+pub fn Reply.ok(r: Reply) -> bool { r.status >= 200 && r.status < 300 }
+
+pub fn base_url(input: str) -> str {
+    let raw = input.trim()
+    if raw.is_empty() { return "" }
+    let url = if raw.contains("://") { raw.clone() } else { "https://$raw" }
+    let parsed = std.url.parse(url) ?? return ""
+    if (parsed.scheme != "https" && parsed.scheme != "http") || !parsed.userinfo.is_empty()
+        || parsed.host.is_empty() || parsed.query.is_some() || parsed.fragment.is_some() { return "" }
+    let end = parsed.text.len()
+    while end > 0 && parsed.text.byte(end - 1) == 47 { end -= 1 }
+    parsed.text[0..end].clone()
+}
+
+pub fn component(value: str) -> str {
+    let out = ""
+    std.url.encode_component(mut out, value)
+    move out
+}
+
+pub fn prop(v: std.json.Value, key: str) -> std.json.Value { v.get(key) ?? .Null }
+pub fn text(v: std.json.Value, key: str) -> str { prop(v, key).as_str() ?? "" }
+pub fn number(v: std.json.Value, key: str) -> i64 { prop(v, key).as_i64() ?? 0 }
+pub fn quote(s: str) -> str { std.json.encode(s) }
+
+pub fn send(base: str, header: str, req: Request) -> Reply needs { Native } {
+    if base.is_empty() || !req.path.starts_with("/") { return Reply {} }
+    let out = Vec.filled<u8>(8388608, 0)
+    let cookie = Vec.filled<u8>(256, 0)
+    let status = 0i32
+    let n = Native.request(std.bytes.of_str(req.method), std.bytes.of_str("$base${req.path}"),
+        std.bytes.of_str(header), std.bytes.of_str(req.body), mut out, mut cookie, mut status)
+    let end = 0u64
+    while end < cookie.len() && cookie[end] != 0 { end += 1 }
+    Reply { status, cookie: std.text.from_utf8_slice(cookie.view_of()[0..end]) ?? "",
+        data: std.json.Value.parse_bytes(out.view_of()[0..n]) ?? .Null }
+}

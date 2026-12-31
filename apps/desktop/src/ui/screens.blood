@@ -1,0 +1,216 @@
+namespace strimi
+
+@derive(Copy, Eq)
+enum Page { Front, Connect, Jellyfin, Local, Pair, Home, Library, Browse, Search, Requests, Detail, Player }
+enum Msg {
+    Go(Page), Address(str), Input(str), Pick(bool), Open, SignIn, Pair, Tick, Refresh,
+    Saved(u64), Forget(u64), Select(u64), Season(i64), Play, Request, Pause, Seek(i64),
+    Skip(i64), Audio, Subtitle, Track(i64), Next, Back, Fullscreen
+}
+struct Title {
+    id: str = ""
+    name: str = ""
+    kind: str = ""
+    tmdb: i64 = 0
+    status: str = ""
+    summary: str = ""
+    section: str = ""
+    position: i64 = 0
+    duration: i64 = 0
+}
+struct State {
+    frame: ui.ImageId = ui.ImageId { raw: 0u32 }
+    page: Page = .Front
+    previous: Page = .Home
+    address: str = ""
+    input: str = ""
+    notice: str = ""
+    db: str = ""
+    saved: Vec<store.Server> = []
+    source: store.Server = store.Server {}
+    items: Vec<Title> = []
+    selected: Title = Title {}
+    episodes: Vec<Title> = []
+    seasons: Vec<i64> = []
+    next: Title = Title {}
+    lease: server.Lease = server.Lease {}
+    playback: player.State = player.State {}
+    tracks: Vec<player.Track> = []
+    subtitles: bool = false
+    pairing: str = ""
+    code: str = ""
+    ticks: u64 = 0
+    sidecars: Vec<str> = []
+    pending: Vec<Msg> = []
+}
+
+fn ink(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+fn label(mut v: ui.View<Msg>, key: str, value: str, size: f32, color: u32) {
+    let style = v.style(ui.Style { color: .Some(ink(color)), font: ui.Font.sized(size, ui.FACE_SEMIBOLD) })
+    v.text(key, value, style)
+}
+fn button(mut v: ui.View<Msg>, name: str, move msg: Msg, primary: bool = false) {
+    let style = v.style(ui.Style {
+        bg: .Some(ink(if primary { 0xF59E0B } else { 0x242429 }))
+        hover_bg: .Some(ink(if primary { 0xFFB63C } else { 0x34343B }))
+        color: .Some(ink(if primary { 0x0B0B0D } else { 0xF5F5F7 }))
+        radius: 10.0, pad: ui.Insets.xy(18.0, 14.0), font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD)
+    })
+    v.button_box(name, name, .Hug, .Fixed(48.0), style, move msg)
+}
+fn input(mut v: ui.View<Msg>, name: str, value: str, address: bool) {
+    label(mut v, name, name, 14.0, 0xBDBDC7)
+    let spec = ui.FieldSpec { h: .Fixed(48.0) }
+    if address { v.field("address", name, value, spec, { move x => .Address(move x) }) }
+    else { v.field("input", name, value, spec, { move x => .Input(move x) }) }
+}
+fn card(mut v: ui.View<Msg>, key: str, name: str, hint: str, move msg: Msg) {
+    let style = v.style(ui.Style { bg: .Some(ink(0x141418)), hover_bg: .Some(ink(0x242429)),
+        radius: 14.0, pad: ui.Insets.xy(24.0, 18.0) })
+    v.row(key, ui.Box { gap: 16.0, align: .Center, style }) { mut v =>
+        v.col("copy", ui.Box { gap: 6.0 }) { mut v =>
+            label(mut v, "title", name, 19.0, 0xF5F5F7)
+            if !hint.is_empty() { label(mut v, "hint", hint, 14.0, 0xA6A6B2) }
+        }
+        label(mut v, "arrow", "›", 24.0, 0xF59E0B)
+    }
+    v.on_click(move msg)
+}
+fn front(s: State, mut v: ui.View<Msg>) {
+    label(mut v, "headline", "Where do you want to watch from?", 30.0, 0xF5F5F7)
+    for i in 0..s.saved.len() {
+        v.row_ix(i, ui.Box { gap: 12.0, align: .Center }) { mut v =>
+            card(mut v, "saved", s.saved[i].url, "", .Saved(i))
+            button(mut v, "Forget", .Forget(i))
+        }
+    }
+    card(mut v, "server", "Strimi server", "Sign in with a code or approve in your browser", .Go(.Connect))
+    card(mut v, "direct", "Jellyfin server", "Sign in with your username and password", .Go(.Jellyfin))
+    card(mut v, "file", "On this computer", "Open a video or browse a folder", .Go(.Local))
+    v.row("quick", ui.Box { gap: 12.0 }) { mut v =>
+        button(mut v, "Open file", .Pick(false), true)
+        button(mut v, "Open folder", .Pick(true))
+    }
+    v.key(.Char { ch: 'o' }, ui.Mods { cmd: true }, .Pick(false))
+    v.key(.Char { ch: 'o' }, ui.Mods { ctrl: true }, .Pick(false))
+}
+fn shelf(s: State, mut v: ui.View<Msg>) {
+    v.row("tabs", ui.Box { gap: 10.0 }) { mut v =>
+        if !s.source.url.is_empty() {
+            button(mut v, "Home", .Go(.Home), s.page == .Home)
+            button(mut v, "Library", .Go(.Library), s.page == .Library)
+            if s.source.user.is_empty() { button(mut v, "Browse", .Go(.Browse), s.page == .Browse) }
+            button(mut v, "Search", .Go(.Search), s.page == .Search)
+            if s.source.user.is_empty() { button(mut v, "Requests", .Go(.Requests), s.page == .Requests) }
+        } else { label(mut v, "local", "On this computer", 26.0, 0xF5F5F7) }
+    }
+    if s.page == .Search {
+        input(mut v, "Search films and shows", s.input, false)
+        button(mut v, "Find titles", .Refresh, true)
+        v.key(.Enter, ui.Mods {}, .Refresh)
+    }
+    if s.items.is_empty() && s.page != .Search && s.notice.is_empty() { v.label("No titles here yet.") }
+    for i in 0..s.items.len() {
+        let t = s.items[i]
+        if i == 0 || s.items[i-1].section != t.section {
+            label(mut v, "section$i", t.section, 23.0, 0xF5F5F7)
+        }
+        let hint = if !t.status.is_empty() { t.status.clone() }
+            else if t.position > 0 { "Resume at ${stamp(t.position)}" }
+            else if t.id.is_empty() { "Available to request" } else { "" }
+        card(mut v, "title$i", t.name, hint, .Select(i))
+    }
+}
+fn detail(s: State, mut v: ui.View<Msg>) {
+    label(mut v, "title", s.selected.name, 31.0, 0xF5F5F7)
+    if !s.selected.summary.is_empty() { v.label(s.selected.summary) }
+    if s.selected.id.is_empty() {
+        if !s.selected.status.is_empty() { v.label(s.selected.status) }
+        else if s.selected.tmdb > 0 { button(mut v, "Request", .Request, true) }
+    } else if s.selected.kind != "tv" {
+        button(mut v, if s.selected.position > 0 { "Resume" } else { "Play" }, .Play, true)
+    }
+    for n in s.seasons { button(mut v, "Season $n", .Season(n)) }
+    for i in 0..s.episodes.len() {
+        card(mut v, "episode$i", s.episodes[i].name, "Play episode", .Select(i))
+    }
+}
+fn stamp(ms: i64) -> str {
+    let secs = ms / 1000 % 60
+    let pad = if secs < 10 { "0" } else { "" }
+    "${ms / 60000}:$pad$secs"
+}
+fn hud(s: State, mut v: ui.View<Msg>) {
+    let p = s.playback
+    label(mut v, "title", s.selected.name, 32.0, 0xF5F5F7)
+    if !s.frame.is_none() { v.image("video", ui.Size.new(440.0, 247.5), s.frame) }
+    else { v.spacer("air", .Fill, .Fixed(54.0)) }
+    label(mut v, "time", "${stamp(p.position)} / ${stamp(p.duration)}", 20.0, 0xF59E0B)
+    ui.kit.slider(mut v, "timeline", "Seek", p.position.to_f32(),
+        ui.kit.SliderSpec { max: p.duration.to_f32(), width: 640.0, disabled: p.duration <= 0 }, .Dark,
+        { x => .Seek(x.to_i64()) })
+    v.row("play", ui.Box { gap: 12.0 }) { mut v =>
+        button(mut v, "Back 10s", .Skip(-10000))
+        button(mut v, if p.paused { "Play" } else { "Pause" }, .Pause, true)
+        button(mut v, "Forward 10s", .Skip(10000))
+        if !s.next.id.is_empty() { button(mut v, "Next episode", .Next) }
+    }
+    v.row("tracks", ui.Box { gap: 12.0 }) { mut v =>
+        button(mut v, "Audio ${p.audio}", .Audio)
+        button(mut v, if p.sub > 0 { "Subtitles ${p.sub}" } else { "Subtitles off" }, .Subtitle)
+        button(mut v, "Full screen", .Fullscreen)
+    }
+    if !s.tracks.is_empty() {
+        label(mut v, "choose", if s.subtitles { "Choose subtitles" } else { "Choose audio" }, 18.0, 0xF5F5F7)
+        for track in s.tracks {
+            button(mut v, track.label, .Track(track.id), track.id == (if s.subtitles { p.sub } else { p.audio }))
+        }
+    }
+    v.key(.Space, ui.Mods {}, .Pause)
+    v.key(.Left, ui.Mods {}, .Skip(-10000))
+    v.key(.Right, ui.Mods {}, .Skip(10000))
+    v.key(.Char { ch: 'a' }, ui.Mods {}, .Audio)
+    v.key(.Char { ch: 's' }, ui.Mods {}, .Subtitle)
+    v.key(.Char { ch: 'f' }, ui.Mods {}, .Fullscreen)
+    if !s.next.id.is_empty() { v.key(.Char { ch: 'n' }, ui.Mods {}, .Next) }
+}
+
+fn draw(_id: u64, s: State, mut v: ui.View<Msg>) {
+    let root = v.style(ui.Style { bg: .Some(ink(0x0B0B0D)), pad: ui.Insets.xy(54.0, 36.0) })
+    v.col("root", ui.Box { h: .Fill, gap: 30.0, style: root }) { mut v =>
+        v.row("top", ui.Box { align: .Center, gap: 16.0 }) { mut v =>
+            label(mut v, "brand", "Strimi", 26.0, 0xF59E0B)
+            v.space()
+            if s.page != .Front { button(mut v, if s.page == .Player { "Stop" } else { "Back" }, .Back) }
+        }
+        if !s.notice.is_empty() { label(mut v, "notice", s.notice, 15.0, 0xF59E0B) }
+        v.scroll("content", ui.Box { h: .Fill, gap: 16.0 }) { mut v =>
+            match s.page {
+                .Front => front(s, mut v)
+                .Connect | .Jellyfin => {
+                    input(mut v, "Server address", s.address, true)
+                    input(mut v, if s.page == .Connect { "One-time code" } else { "Username" }, s.input, false)
+                    v.row("actions", ui.Box { gap: 12.0 }) { mut v =>
+                        button(mut v, "Sign in", .SignIn, true)
+                        if s.page == .Connect { button(mut v, "Use browser approval", .Pair) }
+                    }
+                    v.key(.Enter, ui.Mods {}, .SignIn)
+                }
+                .Pair => {
+                    label(mut v, "pair", "Approve this code on your signed-in device", 22.0, 0xF5F5F7)
+                    v.label("${s.source.url}/api/auth/device/approve/browser")
+                    label(mut v, "digits", s.code, 48.0, 0xF59E0B)
+                }
+                .Local => {
+                    input(mut v, "File or folder path", s.input, false)
+                    button(mut v, "Open", .Open, true)
+                    v.key(.Enter, ui.Mods {}, .Open)
+                }
+                .Home | .Library | .Browse | .Search | .Requests => shelf(s, mut v)
+                .Detail => detail(s, mut v)
+                .Player => hud(s, mut v)
+            }
+        }
+    }
+    v.key(.Escape, ui.Mods {}, .Back)
+}

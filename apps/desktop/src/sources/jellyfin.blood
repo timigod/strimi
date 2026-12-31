@@ -1,0 +1,35 @@
+namespace strimi.jelly
+
+pub fn header(device: str, token: str) -> str {
+    let client = "Authorization: MediaBrowser Client=\"Strimi\", Device=\"Desktop\", DeviceId=\"$device\", Version=\"0.1\""
+    if token.is_empty() { return move client }
+    "$client, Token=\"$token\""
+}
+
+pub fn login(name: str, password: str) -> strimi.Request {
+    strimi.post("/Users/AuthenticateByName", "{\"Username\":${strimi.quote(name)},\"Pw\":${strimi.quote(password)}}")
+}
+pub fn identity(v: std.json.Value) -> Option<(str, str)> {
+    let id = strimi.text(strimi.prop(v, "User"), "Id")
+    let token = strimi.text(v, "AccessToken")
+    if id.is_empty() || token.is_empty() || token.contains("\"") || token.contains("\r") || token.contains("\n") { return .None }
+    .Some((move id, move token))
+}
+pub fn views() -> strimi.Request { strimi.Request { path: "/UserViews" } }
+pub fn resume() -> strimi.Request { strimi.Request { path: "/UserItems/Resume?MediaTypes=Video" } }
+pub fn latest() -> strimi.Request { strimi.Request { path: "/Items/Latest?IncludeItemTypes=Movie,Episode" } }
+pub fn items(query: str) -> strimi.Request {
+    strimi.Request { path: "/Items?Recursive=true&IncludeItemTypes=Movie,Series&SearchTerm=${strimi.component(query)}" }
+}
+pub fn episodes(id: str) -> strimi.Request { strimi.Request { path: "/Shows/${strimi.component(id)}/Episodes" } }
+pub fn detail(user: str, id: str) -> strimi.Request {
+    strimi.Request { path: "/Users/${strimi.component(user)}/Items/${strimi.component(id)}" }
+}
+pub fn stream(id: str) -> str { "/Videos/${strimi.component(id)}/stream?static=true" }
+pub fn logout() -> strimi.Request { strimi.post("/Sessions/Logout", "{}") }
+pub enum Event { Start, Progress, Stopped }
+pub fn report(event: Event, id: str, position: i64, paused: bool) -> strimi.Request {
+    let suffix = match event { .Start => "", .Progress => "/Progress", .Stopped => "/Stopped" }
+    let ticks = std.num.clamp<i64>(position, 0, 922337203685477) * 10000
+    strimi.post("/Sessions/Playing$suffix", "{\"ItemId\":${strimi.quote(id)},\"PositionTicks\":$ticks,\"IsPaused\":$paused,\"PlayMethod\":\"DirectPlay\"}")
+}

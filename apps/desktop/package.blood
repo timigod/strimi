@@ -1,0 +1,17 @@
+Package {
+    name: "strimi"
+    toolchain: "0.0.29"
+    entry: "strimi.main"
+    src: "src"
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+    ]
+    ffi: .Some { value: Ffi {
+        symbols: ["strimi_*"]
+        common: Link { c_sources: ["native/strimi_mpv.c", "native/transport.c"], libs: ["curl"] }
+        linux: Link { c_sources: ["native/dialogs.c"], libs: ["dl"] }
+        macos: Link { c_sources: ["native/dialogs.m"], c_flags: ["-fobjc-arc"], frameworks: ["AppKit"] }
+    } }
+}

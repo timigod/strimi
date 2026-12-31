@@ -1,0 +1,148 @@
+namespace strimi
+
+fn windows(s: State, mut shell: ui.app.Shell<u64, Msg>) {
+    shell.window(1, "Strimi", 960.0, 680.0)
+    if s.page == .Pair { shell.every("approval", std.time.millis(2000), .Tick) }
+    if s.playback.running { shell.every("playback", std.time.millis(500), .Tick) }
+}
+
+fn queue(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
+    s.pending.push(move msg)
+}
+
+fn update(mut s: State, move msg: Msg) needs { Native, player.Mpv, std.sys.Fs, std.sys.Random } {
+    if !(msg is .Tick) { s.notice = "" }
+    match move msg {
+        .Tick => tick(mut s)
+        .Address(value) => s.address = move value
+        .Input(value) => s.input = move value
+        .Go(page) => {
+            s.page = page
+            s.input = ""
+            if page == .Search { s.items.clear() }
+            if page is .Home | .Library | .Browse | .Requests { refresh(mut s) }
+        }
+        .SignIn => connect(mut s, false)
+        .Pair => connect(mut s, true)
+        .Saved(i) => {
+            if i < s.saved.len() {
+                s.source = s.saved[i].clone()
+                s.page = .Home
+                refresh(mut s)
+            }
+        }
+        .Forget(i) => {
+            if i >= s.saved.len() { return }
+            let saved = s.saved[i].clone()
+            let req = if saved.user.is_empty() { server.logout() } else { jelly.logout() }
+            let r = api(saved, req)
+            if !r.ok() && r.status != 401 { s.notice = "Sign out on the server to end the remote session." }
+            if !store.forget(s.db, saved.url) { s.notice = "Could not forget this server." }
+            s.saved = store.saved(s.db)
+        }
+        .Pick(folder) => {
+            let buf = Vec.filled<u8>(8192, 0)
+            let n = Native.pick(folder, mut buf)
+            if n == 0 { s.page = .Local; return }
+            open_local(mut s, std.text.from_utf8_slice(buf.view_of()[0..n]) ?? "")
+        }
+        .Open => {
+            let path = s.input.trim()
+            open_local(mut s, path)
+        }
+        .Refresh => refresh(mut s)
+        .Select(i) => {
+            s.next = Title {}
+            if s.page == .Detail && i < s.episodes.len() {
+                s.selected = s.episodes[i].clone()
+                if i+1 < s.episodes.len() { s.next = s.episodes[i+1].clone() }
+                play(mut s)
+            } else { select_title(mut s, i) }
+        }
+        .Season(n) => {
+            let r = api(s.source, server.episodes(s.selected.id, n))
+            s.episodes.clear()
+            if !r.ok() { s.notice = "Could not load the episodes." }
+            append(mut s.episodes, prop(r.data, "episodes"), "Episodes")
+        }
+        .Request => {
+            let r = api(s.source, server.request(s.selected.kind, s.selected.tmdb))
+            s.notice = if r.ok() { "Requested." } else { "Could not request this title." }
+        }
+        .Play => play(mut s)
+        .Pause => {
+            if player.command("cycle", "pause") { player.apply(mut s.playback, .Pause) }
+        }
+        .Audio => choose(mut s, false)
+        .Subtitle => choose(mut s, true)
+        .Track(id) => {
+            let key = if s.subtitles { "sid" } else { "aid" }
+            if player.command(key, if id == 0 { "no" } else { "$id" }) {
+                player.apply(mut s.playback, if s.subtitles { .Subtitle(id) } else { .Audio(id) })
+            } else { s.notice = "Could not switch tracks." }
+            s.tracks.clear()
+        }
+        .Fullscreen => { let _ = player.command("cycle", "fullscreen") }
+        .Skip(delta) => {
+            let pos = s.playback.position + delta
+            seek(mut s, pos)
+        }
+        .Seek(ms) => seek(mut s, ms)
+        .Next => {
+            if s.next.id.is_empty() { return }
+            stop_playback(mut s)
+            s.selected = s.next.clone()
+            s.next = Title {}
+            play(mut s)
+        }
+        .Back => {
+            if !s.tracks.is_empty() { s.tracks.clear() }
+            else if s.playback.running { stop_playback(mut s) }
+            else if s.page == .Detail { s.page = s.previous }
+            else {
+                s = State { db: s.db.clone(), saved: s.saved.clone() }
+            }
+        }
+    }
+}
+
+fn choose(mut s: State, subtitles: bool) needs { player.Mpv } {
+    if s.subtitles == subtitles && !s.tracks.is_empty() { s.tracks.clear(); return }
+    s.subtitles = subtitles
+    s.tracks = player.tracks(subtitles)
+    if s.tracks.is_empty() { s.notice = "No audio tracks found." }
+}
+
+fn seek(mut s: State, ms: i64) needs { player.Mpv } {
+    player.apply(mut s.playback, .Seek(ms))
+    if !player.command("seek", "${s.playback.position.to_f64() / 1000.0}") {
+        s.notice = "Could not seek in this file."
+    }
+}
+
+fn run() -> u8 needs { std.sys.Clock, ui.WindowHost, Native, player.Mpv, std.sys.Fs, std.sys.Env, std.sys.Random } {
+    let args = std.os.args()
+    if args.contains("--headless-render") { return render_fixture(args) }
+    let home = std.os.env("HOME") ?? return 1u8
+    let db = store.init("$home/.strimi-desktop")
+    let s = State { db: db.clone() }
+    if !db.is_empty() { s.saved = store.saved(db) }
+    else { s.notice = "Could not open your private library." }
+    if args.len() > 0 && !args[0].starts_with("-") { open_local(mut s, args[0]) }
+    defer stop_playback(mut s)
+    let runner = ui.app.Runner.open<u64, Msg>()
+    defer runner.close()
+    while runner.next(mut s, windows, draw, queue) {
+        if runner.has_open_error(1) { return 2u8 }
+        while !s.pending.is_empty() {
+            let msg = s.pending.remove(0) ?? break
+            update(mut s, move msg)
+            runner.invalidate_all()
+        }
+    }
+    if runner.has_open_error(1) { 2u8 } else { 0u8 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Native, player.Mpv, ui.WindowHost } { run() }
+}

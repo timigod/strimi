@@ -1,0 +1,131 @@
+namespace strimi
+
+fn save_place(mut s: State, stop: bool) needs { Native, std.sys.Fs } {
+    let pos = s.playback.position
+    let paused = s.playback.paused
+    let ok = if s.source.url.is_empty() {
+        store.save(s.db, s.selected.id, pos)
+    } else if !s.source.user.is_empty() {
+        let event = if stop { jelly.Event.Stopped } else { jelly.Event.Progress }
+        api(s.source, jelly.report(event, s.selected.id, pos, paused)).ok()
+    } else if stop {
+        let saved = api(s.source, server.stop(s.lease, pos)).ok()
+        if !saved { let _ = api(s.source, server.revoke(s.lease)) }
+        saved
+    } else {
+        api(s.source, server.progress(s.lease, pos, paused)).ok()
+    }
+    if !ok { s.notice = "Could not save your place." }
+}
+
+fn stop_playback(mut s: State) needs { Native, player.Mpv, std.sys.Fs } {
+    if !s.playback.running { return }
+    player.Mpv.close()
+    save_place(mut s, true)
+    s.selected.position = s.playback.position
+    player.apply(mut s.playback, .Exit)
+    s.lease = server.Lease {}
+    s.sidecars.clear()
+    s.tracks.clear()
+    s.page = .Detail
+}
+
+fn play(mut s: State) needs { Native, player.Mpv, std.sys.Fs } {
+    let path = s.selected.id.clone()
+    if path.is_empty() { return }
+    let header = ""
+    let start = s.selected.position
+    let duration = s.selected.duration
+    if s.source.url.is_empty() {
+        start = store.resume(s.db, path)
+        s.sidecars = local.subtitles(path)
+    } else if !s.source.user.is_empty() {
+        let info = api(s.source, jelly.detail(s.source.user, path))
+        if !info.ok() { s.notice = "Could not load this video."; return }
+        start = number(prop(info.data, "UserData"), "PlaybackPositionTicks") / 10000
+        path = "${s.source.url}${jelly.stream(path)}"
+        header = "X-Emby-Token: ${s.source.token}"
+    } else {
+        let r = api(s.source, server.lease(path))
+        let .Some(l) = server.parse(r.data) else {
+            s.notice = "This server did not offer the original file."
+            return
+        }
+        start = l.resume
+        duration = l.duration
+        path = "${s.source.url}${l.path}"
+        s.lease = l.clone()
+        s.next = title(prop(r.data, "nextEpisode"), "")
+    }
+    if !player.Mpv.open(std.bytes.of_str(path), std.bytes.of_str(header), start, false) {
+        if !s.lease.id.is_empty() { let _ = api(s.source, server.revoke(s.lease)) }
+        s.lease = server.Lease {}
+        s.notice = "Could not start the player."
+        return
+    }
+    s.playback = player.State { running: true, position: start, duration }
+    if !s.source.user.is_empty() {
+        if !api(s.source, jelly.report(.Start, s.selected.id, start, false)).ok() { s.notice = "Playback sync is unavailable." }
+    }
+    s.ticks = 0
+    s.page = .Player
+}
+
+fn tick(mut s: State) needs { Native, player.Mpv, std.sys.Fs } {
+    if s.page == .Pair {
+        let r = send(s.source.url, "", server.poll(s.pairing))
+        match server.auth(r) {
+            .Waiting => {}
+            .SignedIn(token) => { s.source.token = token.clone(); signed_in(mut s) }
+            .Refused => {
+                s.pairing = ""
+                s.code = ""
+                s.page = .Connect
+                s.notice = if r.status == 409 { "Remove a device and start again." } else { "Approval ended. Start again." }
+            }
+        }
+        return
+    }
+    if !s.playback.running { return }
+    let p = s.playback.clone()
+    let result = player.Mpv.sample(mut p.position, mut p.duration, mut p.paused, mut p.audio, mut p.sub)
+    s.playback = move p
+    if result < 0 || result >= 2 {
+        if result == 2 {
+            s.playback.position = if s.source.url.is_empty() { 0 } else { s.playback.duration }
+        }
+        stop_playback(mut s)
+        if result < 0 { s.notice = "Could not play this file." }
+        return
+    }
+    if result == 1 && !s.sidecars.is_empty() {
+        for file in s.sidecars {
+            if !player.command("sub-add", file) { s.notice = "Could not load a subtitle file." }
+        }
+        s.sidecars.clear()
+    }
+    s.ticks += 1
+    if s.ticks % 20 == 0 { save_place(mut s, false) }
+    if !s.lease.id.is_empty() && s.ticks % 60 == 0 {
+        let r = api(s.source, server.heartbeat(s.lease))
+        if !r.ok() {
+            stop_playback(mut s)
+            s.notice = "The server ended playback. Open the title again."
+        }
+    }
+}
+
+fn open_local(mut s: State, path: str) needs { Native, player.Mpv, std.sys.Fs } {
+    let files = local.scan(path) ?? []
+    if files.is_empty() { s.notice = "No videos found. Choose another file or folder."; return }
+    s.source = store.Server {}
+    s.items.clear()
+    s.page = .Library
+    for file in files {
+        s.items.push(Title { id: file.clone(), name: std.path.file_name(file) ?? file.clone(), section: "Videos" })
+    }
+    if files.len() == 1 && local.video(path) {
+        select_title(mut s, 0)
+        play(mut s)
+    }
+}

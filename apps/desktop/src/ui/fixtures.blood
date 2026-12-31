@@ -1,0 +1,46 @@
+namespace strimi
+
+// Offscreen runs never open the personal database, network or saved server.
+fn render_fixture(args: Vec<str>) -> u8 needs { ui.WindowHost, std.sys.Clock, player.Mpv } {
+    let s = State {}
+    if args.contains("--home") {
+        s.page = .Home
+        s.source.url = "https://example.test"
+        s.items = [
+            Title { name: "Harbor Lights", id: "1", position: 1512000, section: "Continue Watching" },
+            Title { name: "Northbound", id: "2", position: 318000, section: "Continue Watching" },
+            Title { name: "The Crossing", id: "3", section: "Recently Added" },
+            Title { name: "A Quiet Summer", id: "4", section: "Recently Added" }
+        ]
+    }
+    if args.contains("--player") {
+        s.page = .Player
+        s.selected.name = "Harbor Lights"
+        s.playback = player.State { position: 1512000, duration: 3899000, audio: 1, sub: 2 }
+        s.next = Title { name: "The Crossing", id: "3" }
+    }
+    let window = ui.Window.open(960.0, 680.0, "Strimi", .Dark, .Standard {})
+    if !window.is_open() { return 2u8 }
+    defer window.close()
+    if s.page == .Player && args.contains("--sample") {
+        let sample = std.bytes.of_str("artifacts/check.mkv")
+        if !player.Mpv.open(sample, [], 0, true) { return 3u8 }
+        defer player.Mpv.close()
+        let p = player.State {}
+        let pixels = Vec.filled<u8>(640 * 360 * 4, 0)
+        for _ in 0..500u64 {
+            let result = player.Mpv.sample(mut p.position, mut p.duration, mut p.paused, mut p.audio, mut p.sub)
+            if result < 0 || !player.Mpv.frame(mut pixels) { return 4u8 }
+            if result == 1 && p.position >= 250 {
+                s.frame = window.upload_image(pixels, 640, 360)
+                break
+            }
+            std.time.sleep(std.time.millis(10))
+        }
+        if s.frame.is_none() { return 5u8 }
+    }
+    let scene = ui.Scene.new<Msg>(960.0, 680.0)
+    window.run_with(mut scene, mut s, 16, { state, mut v => draw(1, state, mut v) },
+        { mut _state, move _message, move cmds => move cmds })
+    0u8
+}
