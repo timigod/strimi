@@ -135,11 +135,27 @@ impl Bridges {
         let result = ratings_batch(remote, &[], Duration::from_secs(2)).await;
         Some(match result {
             Err(_) => Err("no_response".into()),
-            Ok(answer) if !answer.status.is_success() => {
+            Ok(answer) if answer.status != StatusCode::OK => {
                 Err(format!("http_{}", answer.status.as_u16()))
             }
-            Ok(answer) if !answer.body["ratings"].is_object() => Err("invalid_response".into()),
-            Ok(_) => Ok(()),
+            Ok(answer) => {
+                let body = answer.body;
+                let empty_batch = body["ratings"]
+                    .as_object()
+                    .is_some_and(|rows| rows.is_empty());
+                let flags = ["complete", "degraded"]
+                    .iter()
+                    .all(|key| body.get(key).is_none_or(Value::is_boolean));
+                // Older bridges report the number of pending lookups.
+                let pending = body
+                    .get("inFlight")
+                    .is_none_or(|v| v.is_boolean() || v.is_u64());
+                if empty_batch && flags && pending {
+                    Ok(())
+                } else {
+                    Err("invalid_response".into())
+                }
+            }
         })
     }
 

@@ -367,8 +367,36 @@ async fn ratings_probe_checks_the_empty_batch_without_disclosing_the_service() {
             match uri.path() {
                 "/ok/internal/ratings/batch" => (
                     StatusCode::OK,
-                    r#"{"complete":true,"degraded":false,"inFlight":0,"ratings":{}}"#,
+                    r#"{"complete":true,"degraded":false,"inFlight":false,"ratings":{}}"#,
                 ),
+                "/minimal/internal/ratings/batch" => (StatusCode::OK, r#"{"ratings":{}}"#),
+                "/legacy/internal/ratings/batch" => {
+                    (StatusCode::OK, r#"{"ratings":{},"inFlight":0}"#)
+                }
+                "/accepted/internal/ratings/batch" => (StatusCode::ACCEPTED, r#"{"ratings":{}}"#),
+                "/complete/internal/ratings/batch" => {
+                    (StatusCode::OK, r#"{"ratings":{},"complete":"wrong"}"#)
+                }
+                "/pending/internal/ratings/batch" => {
+                    (StatusCode::OK, r#"{"ratings":{},"inFlight":{}}"#)
+                }
+                "/negative/internal/ratings/batch" => {
+                    (StatusCode::OK, r#"{"ratings":{},"inFlight":-1}"#)
+                }
+                "/degraded/internal/ratings/batch" => {
+                    (StatusCode::OK, r#"{"ratings":{},"degraded":17}"#)
+                }
+                "/array/internal/ratings/batch" => (StatusCode::OK, r#"{"ratings":[]}"#),
+                "/badrow/internal/ratings/batch" => {
+                    (StatusCode::OK, r#"{"ratings":{"bad":"not a score"}}"#)
+                }
+                "/unexpected/internal/ratings/batch" => (
+                    StatusCode::OK,
+                    r#"{"ratings":{"movie:603":{"score":null}}}"#,
+                ),
+                "/null/internal/ratings/batch" => {
+                    (StatusCode::OK, r#"{"ratings":{},"complete":null}"#)
+                }
                 "/bad/internal/ratings/batch" => (StatusCode::OK, "private-marker"),
                 "/shape/internal/ratings/batch" => (StatusCode::OK, "{}"),
                 "/slow/internal/ratings/batch" => {
@@ -382,6 +410,17 @@ async fn ratings_probe_checks_the_empty_batch_without_disclosing_the_service() {
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     for (route, reason) in [
         ("ok", None),
+        ("minimal", None),
+        ("legacy", None),
+        ("accepted", Some("http_202")),
+        ("complete", Some("invalid_response")),
+        ("pending", Some("invalid_response")),
+        ("negative", Some("invalid_response")),
+        ("degraded", Some("invalid_response")),
+        ("array", Some("invalid_response")),
+        ("badrow", Some("invalid_response")),
+        ("unexpected", Some("invalid_response")),
+        ("null", Some("invalid_response")),
         ("bad", Some("invalid_response")),
         ("shape", Some("invalid_response")),
         ("failed", Some("http_502")),

@@ -180,17 +180,20 @@ Return HTTP 200 with a JSON object keyed by media type and TMDB ID inside `ratin
 {
   "complete": true,
   "degraded": false,
-  "inFlight": 0,
+  "inFlight": false,
   "ratings": {
     "movie:603": {
-      "metacritic": 87,
-      "rottenTomatoes": 91
+      "score": null,
+      "metacritic": null,
+      "rottenTomatoes": null
     }
   }
 }
 ```
 
-Send both scores as numbers from 0 to 100. Strimi combines 65% Metacritic and 35% Rotten Tomatoes when both are present. Set `complete` to true only when missing titles have no scores. Use `degraded` to flag a partial result and `inFlight` to count unfinished lookups.
+Send `metacritic` and `rottenTomatoes` as numbers from 0 to 100, or `null` for a missing score. The optional `score` can also be a number or `null`. Strimi calculates its own score from 65% Metacritic and 35% Rotten Tomatoes when both are present.
+
+The three flags are optional. Set `complete` to true only when missing titles have no scores. Set `degraded` to true for a partial result and `inFlight` to true while lookups are unfinished. Use booleans for all three. Strimi also accepts a nonnegative whole number for `inFlight` from older bridges.
 
 `strimi-server probe --json` checks the bridge with `{"items":[],"budgetMs":2000}`. Return the same response format with an empty `ratings` object.
 
