@@ -87,8 +87,8 @@ for (const gone of ['Docker or a coding agent', 'instead of five services', 'Str
 // Five sections, one headline each, and every headline is about what is under it.
 const HEADLINES = {
   friends: 'Friends get in with a link.',
-  requests: 'They ask for a title. It shows up.',
-  tv: 'On the TV with a six-digit code.',
+  requests: 'Friends ask for a title. It shows up.',
+  tv: 'Watch on TV with a six-digit code.',
   small: 'One small program.',
   install: 'Install it.',
 }

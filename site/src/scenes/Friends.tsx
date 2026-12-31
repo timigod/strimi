@@ -5,8 +5,8 @@ import { Icon, Mark, Phone, Poster, TabBar, useStory } from './parts.tsx'
 
 /** What the three lines beside the phone say, in the order somebody lives them. */
 export const STEPS = [
-  'Make a link that works once.',
-  'They join with their face, fingerprint or screen lock. There is no password.',
+  'Create a one-time invite link.',
+  'They sign in with their face, fingerprint, or screen lock. No password.',
   'Remove someone and they are signed out at once.',
 ] as const
 type Step = 0 | 1 | 2

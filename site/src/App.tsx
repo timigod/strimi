@@ -61,16 +61,16 @@ export function App() {
 
         <section id="requests" class="bounds pair turned">
           <div class="words">
-            <h2><span class="line">They ask for a title.</span> <span class="line">It shows up.</span></h2>
-            <p>The first episode plays while the rest of the season is still arriving.</p>
+            <h2><span class="line">Friends ask for a title.</span> <span class="line">It shows up.</span></h2>
+            <p>The first episode plays while the rest of the season arrives.</p>
           </div>
           <Request />
         </section>
 
         <section id="tv" class="bounds pair">
           <div class="words">
-            <h2>On the TV with <span class="whole">a six-digit code.</span></h2>
-            <p>Strimi plays through a free app on Apple TV, LG, Samsung, Google TV, Fire TV, Roku and Xbox.</p>
+            <h2>Watch on TV with <span class="whole">a six-digit code.</span></h2>
+            <p>Strimi plays through a free app on Apple TV, LG, Samsung, Google TV, Fire TV, Roku, and Xbox.</p>
           </div>
           <Tv />
         </section>
@@ -83,9 +83,9 @@ export function App() {
           <p class="measured"><a href={SCORECARD}>How the numbers were measured</a></p>
           <dl class="specs">
             <div><dt>Media server</dt><dd>Jellyfin, or any server that speaks its API.</dd></div>
-            <div><dt>Privacy</dt><dd>The browser never gets your media server's address or its key.</dd></div>
-            <div><dt>Requests</dt><dd>Optional. Through Seerr, Radarr and Sonarr, or built in with the sources you connect.</dd></div>
-            <div><dt>Disk cleanup</dt><dd>Optional. It <a href="/install#disk-cleanup">only previews</a> until you switch deletion on.</dd></div>
+            <div><dt>Privacy</dt><dd>The browser never sees your media server's address or API key.</dd></div>
+            <div><dt>Requests</dt><dd>Optional. Use Seerr, Radarr, and Sonarr, or built-in requests with your own sources.</dd></div>
+            <div><dt>Disk cleanup</dt><dd>Optional. <a href="/install#disk-cleanup">Previews only</a> until you turn deletion on.</dd></div>
           </dl>
         </section>
 
