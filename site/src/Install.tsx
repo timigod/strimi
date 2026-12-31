@@ -16,7 +16,7 @@ async function put(text: string): Promise<void> {
   }
 }
 
-function Copy({ text, what, primary = false }: { text: string; what: string; primary?: boolean }) {
+function Copy({ text, what }: { text: string; what: string }) {
   const [copied, setCopied] = useState(false)
   const copy = async (): Promise<void> => {
     await put(text)
@@ -24,7 +24,7 @@ function Copy({ text, what, primary = false }: { text: string; what: string; pri
     setTimeout(() => setCopied(false), 2000)
   }
   return (
-    <button type="button" class={`button copy${primary ? ' primary' : ''}`} onClick={() => void copy()}>
+    <button type="button" class="button copy" onClick={() => void copy()}>
       {/* Both words keep their room, so the button never changes size. */}
       <span data-on={!copied || undefined} aria-hidden={copied}>{what}</span>
       <span data-on={copied || undefined} aria-hidden={!copied}>Copied</span>
@@ -52,9 +52,10 @@ function Command({ text, name }: { text: string; name: string }) {
   )
 }
 
-const VIEWS = [['agent', 'Use a coding agent'], ['self', 'Manual setup']] as const
+const VIEWS = [['agent', 'With a coding agent'], ['self', 'By hand']] as const
 type View = (typeof VIEWS)[number][0]
 
+/** Two ways through the same Docker Compose setup: an agent follows the guide, or you run its three commands. */
 export function Install() {
   const [view, setView] = useState<View>('agent')
   const move = (event: KeyboardEvent): void => {
@@ -71,31 +72,31 @@ export function Install() {
         ))}
       </div>
       <div role="tabpanel" id="panel-agent" aria-labelledby="tab-agent" hidden={view !== 'agent'}>
-        <p>Paste this prompt into a coding agent that has access to your server.</p>
-        <blockquote>{PROMPT}</blockquote>
-        <Copy text={PROMPT} what="Copy prompt" primary />
-        <p class="more">The agent will follow the <a href="/install">full installation guide</a> and ask for any details it needs.</p>
+        <p>Paste this into a coding agent on your server.</p>
+        <div class="command prompt">
+          <blockquote>{PROMPT}</blockquote>
+          <Copy text={PROMPT} what="Copy prompt" />
+        </div>
       </div>
       <div role="tabpanel" id="panel-self" aria-labelledby="tab-self" hidden={view !== 'self'}>
         <ol class="steps">
           <li>
             <h3>Download the config files</h3>
-            <p>Start in a fresh folder. You need Docker Compose, curl, and OpenSSL, with ports 80 and 443 open.</p>
+            <p>Start in a fresh folder, with curl, OpenSSL, and ports 80 and 443 open.</p>
             <Command name="Download config files" text={__SETUP__.download} />
           </li>
           <li>
             <h3>Create a private settings file</h3>
-            <p>Run this once, then edit <code>.env</code>. Set both addresses and replace <code>REPLACE_ME</code> with a key from <strong>Dashboard</strong>, <strong>API Keys</strong> in Jellyfin.</p>
+            <p>Then edit <code>.env</code>. Set both addresses and replace <code>REPLACE_ME</code> with a key from <strong>Dashboard</strong>, <strong>API Keys</strong> in Jellyfin.</p>
             <Command name="Create settings" text={__SETUP__.settings} />
           </li>
           <li>
             <h3>Start Strimi and create the owner account</h3>
-            <p>Replace <code>USER_ID</code> with your Jellyfin user ID. <a href="/install#find-your-user-id">Find your user ID</a></p>
-            <p>Open your public address, choose <strong>Use a code instead</strong>, and enter the code within 15 minutes. Then add a passkey under <strong>You</strong>, <strong>Devices</strong>.</p>
+            <p>Replace <code>USER_ID</code> with <a href="/install#find-your-user-id">your Jellyfin user ID</a>.</p>
             <Command name="Start Strimi" text={__SETUP__.owner} />
+            <p>Open your address, choose <strong>Use a code instead</strong>, and enter the code within 15 minutes.</p>
           </li>
         </ol>
-        <p class="more">The <a href="/install">full installation guide</a> covers TV connections, requests, disk cleanup, backups, and restores.</p>
       </div>
     </div>
   )

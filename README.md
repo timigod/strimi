@@ -1,4 +1,4 @@
-<p align="center"><a href="https://strimi.org"><img src="site/public/og.png" alt="Strimi. Your own streaming service, in one lightweight binary." width="840"></a></p>
+<p align="center"><a href="https://strimi.org"><img src="site/public/og.png" alt="Strimi. Your own streaming service." width="840"></a></p>
 
 # Strimi
 

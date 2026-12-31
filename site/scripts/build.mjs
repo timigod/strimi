@@ -18,8 +18,12 @@ const IMAGE = setting('VITE_IMAGE', 'ghcr.io/timigod/strimi')
 const fill = (text) => text.replaceAll('{{SITE}}', SITE).replaceAll('{{REPO}}', REPO).replaceAll('{{IMAGE}}', IMAGE)
 
 const { shellGzipBytes, server: measured } = JSON.parse(read('../bench/baselines/scorecard.json'))
-const SHELL_KIB = (shellGzipBytes.total / 1024).toFixed(1)
-const BINARY_MIB = measured.binaryMiB.toFixed(1)
+const MEASURED = {
+  binaryMiB: measured.binaryMiB.toFixed(1),
+  idleMiB: measured.idleRssMiB.toFixed(1),
+  startMs: measured.coldStartMs.median.toFixed(0),
+  shellKiB: (shellGzipBytes.total / 1024).toFixed(1),
+}
 
 const installation = guide(fill(read('public', 'install.md')))
 const shared = {
@@ -31,7 +35,7 @@ const shared = {
   publicPath: '/assets',
   assetNames: '[name]-[hash]',
   loader: { '.webp': 'file', '.woff2': 'file' },
-  define: { __SETUP__: JSON.stringify(installation.commands), __SITE__: JSON.stringify(SITE), __REPO__: JSON.stringify(REPO), __IMAGE__: JSON.stringify(IMAGE), __SHELL_KIB__: JSON.stringify(SHELL_KIB), __BINARY_MIB__: JSON.stringify(BINARY_MIB) },
+  define: { __SETUP__: JSON.stringify(installation.commands), __SITE__: JSON.stringify(SITE), __REPO__: JSON.stringify(REPO), __IMAGE__: JSON.stringify(IMAGE), __MEASURED__: JSON.stringify(MEASURED) },
   logLevel: 'warning',
 }
 
@@ -64,6 +68,7 @@ mkdirSync(join(dist, 'install'))
 const instructions = fill(read('src/install.html'))
   .replace('<!--font-->', parts['<!--font-->'])
   .replace('<!--css-->', parts['<!--css-->'])
+  .replace('<!--contents-->', () => installation.contents)
   .replace('<!--guide-->', () => installation.html)
 writeFileSync(join(dist, 'install/index.html'), instructions)
 

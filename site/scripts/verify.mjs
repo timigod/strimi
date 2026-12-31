@@ -1,6 +1,6 @@
 /**
  * Builds the page and looks at it the way people will: Chromium and WebKit, a desk and four phones, dark
- * and light. Every scene is worked by hand, and pictures of all of it go to out/screenshots.
+ * and light. Every scene is worked by hand, and pictures of every state go to out/screenshots.
  *
  * `npm run verify -- webkit` looks with one of them only.
  */
@@ -74,28 +74,51 @@ for (const paragraph of ['After the grace period,', 'Remove a friend to end']) {
 for (const part of ['<link rel="canonical"', 'type="text/markdown" href="/install.md"', 'property="og:image"', 'name="twitter:card" content="summary_large_image"', '<h1>'])
   check(html.includes(part), `index.html has no ${part}`)
 
-// The home page sells. The fine print is in the guide, and stays there.
-const HOME = html.replace(/<(script|style)[^>]*>.*?<\/\1>/gs, ' ').replace(/<[^>]+>/g, ' ')
+// The home page says what Strimi does. The fine print is in the guide, and stays there.
+const HOME = html.replace(/<(script|style)[^>]*>.*?<\/\1>/gs, ' ').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ')
 for (const caveat of ['before 2021', '2021 or later', 'TMDB ID', 'post-credits', 'five-slot', 'device slot', 'admin API', 'gzip', 'RFC', 'manually linked', 'Tell me', 'cannot identify'])
   check(!HOME.includes(caveat), `The home page has fine print: "${caveat}"`)
 for (const [caveat, where] of Object.entries({ 'made before 2021': markdown, 'five counted device slots': markdown, 'private admin API': markdown, 'cannot identify the audio language': markdown, 'short post-credits scenes': readme, 'TMDB ID': readme }))
   check(where.includes(caveat), `The guide or README lost "${caveat}"`)
 check(!/\bin (\w+ )?minutes\b/i.test(HOME), 'The home page promises a time')
-// Four sections, one headline each, and numbers that come from the benchmarks.
+// Lines that were tried and thrown out. None of them comes back.
+for (const gone of ['Docker or a coding agent', 'instead of five services', 'Strimi includes none', 'not a password', 'lightweight binary'])
+  check(!HOME.includes(gone), `The home page says "${gone}" again`)
+// Five sections, one headline each, and every headline is about what is under it.
 const HEADLINES = {
-  share: 'Share your library, not a password.',
-  requests: 'One binary instead of five services.',
-  watch: 'Fast in any browser. Guided setup on every TV.',
-  install: 'Deploy with Docker or a coding agent.',
+  friends: 'Friends get in with a link.',
+  requests: 'They ask for a title. It shows up.',
+  tv: 'On the TV with a six-digit code.',
+  small: 'One small program.',
+  install: 'Install it.',
 }
 const sections = [...html.matchAll(/<section id="([^"]+)".*?<h2>(.+?)<\/h2>/gs)].map(([, id, text]) => [id, text.replace(/<[^>]+>/g, '')])
 check(JSON.stringify(sections) === JSON.stringify(Object.entries(HEADLINES)), `The sections are ${JSON.stringify(sections)}`)
-check((html.match(/<h2>/g) ?? []).length === 4, 'There is a headline too many')
-const places = [...(/<nav aria-label="On this page">(.*?)<\/nav>/s.exec(html)?.[1] ?? '').matchAll(/href="#([^"]+)"/g)].map(([, id]) => id)
-check(places.join() === Object.keys(HEADLINES).join(), `The header leads to ${places.join()}`)
+check((html.match(/<h2>/g) ?? []).length === sections.length, 'There is a headline too many')
+// A line under a headline has to carry a fact. No section gets a second paragraph in another color.
+for (const [id, most] of Object.entries({ friends: 0, requests: 1, tv: 1, small: 1, install: 2 })) {
+  const words = new RegExp(`<section id="${id}".*?</section>`, 's').exec(html)?.[0].match(/<div class="words">.*?<\/div>/s)?.[0] ?? ''
+  const lines = (words.match(/<p[ >]/g) ?? []).length + (id === 'small' ? 1 : 0)
+  check(lines <= most, `#${id} has ${lines} lines under its headline`)
+}
+// The numbers come from the benchmarks.
 const { shellGzipBytes, server: measured } = JSON.parse(read('../bench/baselines/scorecard.json'))
-for (const fact of [`${(shellGzipBytes.total / 1024).toFixed(1)} KiB web app shell`, `${measured.binaryMiB.toFixed(1)} MiB Rust binary`])
+for (const fact of [`${measured.binaryMiB.toFixed(1)} MiB The whole program`, `${measured.idleRssMiB.toFixed(1)} MiB Memory when idle`, `${measured.coldStartMs.median.toFixed(0)} ms To start`, `${(shellGzipBytes.total / 1024).toFixed(1)} KiB First visit download`])
   check(HOME.includes(fact), `The home page does not say "${fact}"`)
+// What the scenes say is what the app and the server say.
+const said = (path, words) => check(readFileSync(join(root, '..', path), 'utf8').includes(words), `${path} no longer says "${words}"`)
+said('apps/web/src/pages/invite.tsx', 'You are invited')
+said('apps/web/src/pages/invite.tsx', 'Join with a passkey')
+said('apps/web/src/pages/invite.tsx', 'You sign in with your face, your finger or your screen lock. There is no password.')
+said('apps/web/src/pages/manage.tsx', 'It works once, and is only shown now.')
+said('apps/web/src/pages/manage.tsx', 'no longer has access')
+said('apps/web/src/pages/title.tsx', 'episodes are ready')
+said('apps/web/src/pages/title.tsx', 'Add to Strimi')
+said('apps/web/src/ui/connecting.tsx', 'It is signed in')
+said('crates/strimi-server/src/connect_guides.json', '"label": "Enter your 6-digit code"')
+said('crates/strimi-server/src/connect_guides.json', '"button": "Sign in this device"')
+said('crates/strimi-server/src/connect_guides.json', 'Strimi plays through a free app on your TV.')
+for (const name of ['Hannah', 'Claire', 'Sam']) check(HOME.includes(name) || read('src/scenes/Friends.tsx').includes(name), `${name} is missing`)
 for (const id of ['disk-cleanup', 'find-your-user-id']) check(html.includes(`href="/install#${id}"`) || read('src/Install.tsx').includes(`href="/install#${id}"`), `Nothing leads to /install#${id}`)
 const anchors = [...read('dist/install/index.html').matchAll(/id="([^"]+)"/g)].map(([, id]) => id)
 for (const [, id] of html.matchAll(/href="\/install#([^"]+)"/g)) check(anchors.includes(id), `/install has no #${id}`)
@@ -103,11 +126,15 @@ const bare = (text) => text?.replace(/<\/?span[^>]*>/g, '')
 const headline = bare(/<h1>(.+?)<\/h1>/.exec(html)?.[1])?.replace(/\.$/, '')
 for (const [where, text] of Object.entries({ title: /<title>[^<]+/.exec(html)?.[0], 'og.mjs': bare(read('scripts/og.mjs')), readme }))
   check(headline && text?.includes(headline), `${where} has another headline`)
+// The mark is the aperture, everywhere it is drawn.
+const APERTURE = 'M1 11.7V5.6C1 2.7 3 1 6 1h25'
+for (const [where, text] of Object.entries({ 'index.html': html, 'install/index.html': read('dist/install/index.html'), 'og.mjs': read('scripts/og.mjs') }))
+  check(text.includes(APERTURE), `${where} does not draw the aperture`)
 
 // What people see.
 const site = await serve(dist)
 const VIEWS = { desktop: { width: 1440, height: 900 }, 'mobile-320': { width: 320, height: 568 }, 'mobile-360': { width: 360, height: 800 }, 'mobile-390': { width: 390, height: 844 }, 'mobile-430': { width: 430, height: 932 } }
-const SCENES = ['hero', 'share', 'request', 'tv']
+const SCENES = ['hero', 'friends', 'request', 'tv']
 
 /** Text that is too faint for its background, on plain surfaces. Words on a picture are looked at by eye. */
 const faint = () => {
@@ -116,7 +143,7 @@ const faint = () => {
   const found = []
   for (const element of document.querySelectorAll('body *')) {
     if (![...element.childNodes].some((node) => node.nodeType === 3 && node.data.trim()) || !element.checkVisibility({ opacityProperty: true, visibilityProperty: true })) continue
-    if (element.closest('.player, .request-head, .themes')) continue
+    if (element.closest('.player, .request-top, .glass')) continue
     let behind = element
     while (behind && (channels(getComputedStyle(behind).backgroundColor)[3] ?? 1) < 0.9) behind = behind.parentElement
     const style = getComputedStyle(element)
@@ -127,14 +154,14 @@ const faint = () => {
   return found
 }
 
-/** Words on a phone that are cut off by a box around them or by the screen, or too small to read. */
+/** Words that are cut off by a box around them or by the screen, or too small to read. */
 const cramped = () => {
   const found = new Set()
   const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT)
   while (walker.nextNode()) {
     const [node, element] = [walker.currentNode, walker.currentNode.parentElement]
-    // Code scrolls sideways, and the name of a button that is only an icon is there for a screen reader.
-    if (!node.data.trim() || element.closest('.command, .replay span') || !element.checkVisibility({ opacityProperty: true, visibilityProperty: true })) continue
+    // Code scrolls sideways, and so does a row of titles on a phone.
+    if (!node.data.trim() || element.closest('.command, .hero .rail') || !element.checkVisibility({ opacityProperty: true, visibilityProperty: true })) continue
     const name = `"${node.data.trim().slice(0, 30)}"`
     const size = parseFloat(getComputedStyle(element).fontSize)
     if (size < 12) found.add(`${name} is ${size.toFixed(1)} px`)
@@ -152,8 +179,26 @@ const cramped = () => {
   return [...found]
 }
 
+/** Things that lie on top of each other: two blocks of words in one scene, or a scene that leaves its section. */
+const crowded = () => {
+  const found = []
+  const boxes = (selector) => [...document.querySelectorAll(selector)].filter((element) => element.checkVisibility()).map((element) => [element, element.getBoundingClientRect()])
+  const meet = (a, b) => a.left < b.right - 1 && b.left < a.right - 1 && a.top < b.bottom - 1 && b.top < a.bottom - 1
+  for (const section of document.querySelectorAll('main > section')) {
+    const edge = section.getBoundingClientRect()
+    for (const [element, box] of boxes('[data-scene], .words, .numbers, .specs, .install').filter(([element]) => section.contains(element)))
+      if (box.left < edge.left - 1 || box.right > edge.right + 1 || box.bottom > edge.bottom + 1) found.push(`.${element.className} leaves its section`)
+  }
+  for (const scene of document.querySelectorAll('[data-scene]')) {
+    const parts = boxes('h3, p, li, .button, .digits, .people li > i').filter(([element]) => scene.contains(element) && !element.closest('.sheet') && !element.matches('.toast'))
+    for (const [one, a] of parts) for (const [two, b] of parts)
+      if (one !== two && !one.contains(two) && !two.contains(one) && one.compareDocumentPosition(two) & 4 && meet(a, b)) found.push(`"${one.textContent.trim().slice(0, 20)}" lies on "${two.textContent.trim().slice(0, 20)}"`)
+  }
+  return found
+}
+
 /** Letters in circles that are not in the middle of them. */
-const uneven = () => [...document.querySelectorAll('.friends li > i')].filter((circle) => circle.checkVisibility()).flatMap((circle) => {
+const uneven = () => [...document.querySelectorAll('.people li > i')].filter((circle) => circle.checkVisibility()).flatMap((circle) => {
   const range = document.createRange()
   range.selectNodeContents(circle.querySelector('b'))
   const [outer, inner] = [circle.getBoundingClientRect(), range.getBoundingClientRect()]
@@ -188,16 +233,13 @@ async function visit(browser, engine, view, theme) {
   try {
     // The device asks for the other theme, so this shows that a choice wins and is kept.
     await page.goto(site.url)
-    const button = page.getByRole('button', { name: phone ? 'Switch theme' : theme === 'dark' ? 'Dark' : 'Light', exact: true })
-    await button.click()
+    await page.getByRole('button', { name: `Use the ${theme} theme`, exact: true }).click()
     say((await themed()) === theme, 'the theme button does nothing')
     await page.reload()
     say((await themed()) === theme, 'the theme is forgotten')
-    if (!phone) say((await button.getAttribute('aria-pressed')) === 'true', 'the theme button does not show what is on')
+    say((await page.locator('.flip').getAttribute('aria-label')) === `Use the ${theme === 'dark' ? 'light' : 'dark'} theme`, 'the theme button does not say where it goes')
     await ready()
 
-    const wide = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)
-    say(wide <= 0, `${wide} px too wide`)
     say((await page.locator('[data-scene]').count()) === SCENES.length, 'a scene is missing')
     const taps = async (when) => {
       const small = await page.evaluate(() => [...document.querySelectorAll('button, input, .bar a, .button, footer nav a')]
@@ -205,7 +247,6 @@ async function visit(browser, engine, view, theme) {
         .filter(([box]) => box.height < 43.9 || box.width < 43.9).map(([box, name]) => `${name} ${Math.round(box.width)}x${Math.round(box.height)}`))
       say(!small.length, `${when}, too small to tap: ${small.join(', ')}`)
     }
-    await taps('at first')
     const clear = async (when) => {
       const dim = await page.evaluate(faint)
       say(!dim.length, `${when}, too faint: ${dim.join(', ')}`)
@@ -213,19 +254,20 @@ async function visit(browser, engine, view, theme) {
       say(!off.length, `${when}, off center: ${off.join(', ')}`)
       const wide = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)
       say(wide <= 0, `${when}, ${wide} px too wide`)
-      const cut = phone ? await page.evaluate(cramped) : []
+      const cut = await page.evaluate(cramped)
       say(!cut.length, `${when}, cramped: ${cut.join(', ')}`)
+      const piled = await page.evaluate(crowded)
+      say(!piled.length, `${when}, crowded: ${piled.join(', ')}`)
+      await taps(when)
     }
-    say((await page.locator('.friends li > i:visible').allTextContents()).join('') === 'HCS', 'missing avatar initials')
     say(await page.locator('.command pre').evaluateAll((blocks) => blocks.every((block) =>
       getComputedStyle(block).whiteSpace === 'pre' && getComputedStyle(block).overflowX === 'auto'
       && parseFloat(getComputedStyle(block.querySelector('code')).fontSize) >= 12)), 'setup commands wrap or are too small')
-    say(await page.locator('.tabbar span').evaluateAll((labels) => labels.every((label) =>
-      !label.checkVisibility() || parseFloat(getComputedStyle(label).fontSize) >= 12)), 'small phone tab labels')
-    say((await page.locator('#watch .facts h3').allTextContents()).join() === 'Smart subtitles,Resume and Up Next,Watch diary,Private streaming', 'the playback cards are not under the TV')
-    say((await page.locator('#watch .sets li').count()) === 10, 'a screen is missing from the list')
-    say((await page.locator('#requests .facts h3').allTextContents()).join() === 'All-in-one,Existing services,Playback only', 'the three ways to run it are missing')
-    say((await page.locator('#share .facts').count()) === 0, 'there are tiles under Share')
+    say((await page.locator('.numbers li').count()) === 4, 'a number is missing')
+    say((await page.locator('.specs dt').allTextContents()).join() === 'Media server,Privacy,Requests,Disk cleanup', 'the facts under the numbers have changed')
+    // One color for the words under a headline, in every section.
+    const colors = await page.locator('main section .words > p, .opening > .bounds > p').evaluateAll((lines) => [...new Set(lines.map((line) => getComputedStyle(line).color))])
+    say(colors.length === 1, `the lines under the headlines have ${colors.length} colors`)
     await clear('at first')
     if (phone) {
       const high = await page.locator('header').evaluate((element) => element.getBoundingClientRect().height)
@@ -234,7 +276,6 @@ async function visit(browser, engine, view, theme) {
 
     await shot('top')
     await page.screenshot({ path: join(shots, `${view}-${theme}-${engine}-page.png`), fullPage: true })
-    await shot('hero', page.locator('[data-scene="hero"]'))
     for (const part of Object.keys(HEADLINES)) await shot(part, page.locator(`#${part}`))
 
     const scene = (name) => page.locator(`[data-scene="${name}"]`)
@@ -243,97 +284,95 @@ async function visit(browser, engine, view, theme) {
       await scene(name).getByText(text, { exact: false }).first().waitFor({ state: 'visible' }).catch(() => say(false, `${name} never says "${text}"`))
     }
     const step = async (name, want) => say((await scene(name).getAttribute('data-step')) === want, `${name} is not at "${want}"`)
+    /** Checks a state, and keeps a picture of it. */
+    const state = async (name, part = name.split('-')[0]) => {
+      await clear(name)
+      await shot(name, scene(part))
+    }
 
+    // Home, then the player behind a card, then Home again.
     const hero = scene('hero')
-    await hero.locator('.player').getByRole('button', { name: 'Play', exact: true }).click()
-    say((await hero.getAttribute('data-playing')) !== null, 'the hero does not play')
-    await hero.locator('.player').getByRole('button', { name: 'Pause', exact: true }).click()
+    say((await hero.getAttribute('data-view')) === 'home', 'the opening does not start on Home')
+    await shot('hero-home', hero)
+    await hero.getByRole('button', { name: 'Play Harbor Lights' }).click()
+    say((await hero.getAttribute('data-view')) === 'player' && (await hero.getAttribute('data-playing')) !== null, 'a card does not open the player')
+    say((await hero.locator('.now').textContent())?.startsWith('Harbor Lights'), 'the player shows another film')
+    await hero.getByRole('button', { name: 'Pause', exact: true }).click()
+    say((await hero.getAttribute('data-playing')) === null, 'the player cannot be paused')
     const scrub = hero.getByRole('slider')
     const before = await scrub.inputValue()
     await scrub.press('ArrowRight')
-    say(Number(await scrub.inputValue()) > Number(before), 'the hero cannot be moved')
-    await hero.getByRole('button', { name: 'Play Harbor Lights' }).click()
-    say((await hero.locator('.chrome-title').textContent())?.startsWith('Harbor Lights'), 'another film does not open')
-    await hero.getByRole('button', { name: 'Pause Harbor Lights' }).click()
-    say((await hero.getAttribute('data-playing')) === null, 'the film that plays cannot be paused in the row')
-    await hero.getByRole('button', { name: 'Play Paper Satellites' }).click()
-    await clear('with a long film')
-    await shot('hero-other', hero)
-    await hero.locator('.player').getByRole('button', { name: 'Pause', exact: true }).click()
+    say(Number(await scrub.inputValue()) > Number(before), 'the player cannot be moved')
+    await state('hero-player')
+    await hero.getByRole('button', { name: 'Back to Home' }).click()
+    say((await hero.getAttribute('data-view')) === 'home', 'the player has no way back')
 
-    // A phone shows one of the two screens at a time.
-    const turn = async (to, name) => {
-      if (!phone) return
-      await press('share', to)
-      await clear(name)
-      await shot(name, scene('share'))
-    }
-    await turn("Hannah's phone", 'share-hannah')
-    await turn('Your screen', 'share-you')
-    await press('share', 'Remove')
-    await sees('share', 'Hannah is signed out of Strimi')
-    await step('share', 'out')
-    await clear('access revoked')
-    await shot('share-revoked', scene('share'))
-    await turn("Hannah's phone", 'share-hannah-out')
-    await turn('Your screen', 'share-you-out')
-    await press('share', 'Invite Hannah again')
-    await sees('share', 'one-time link')
-    await clear('invited')
-    await shot('share-invited', scene('share'))
-    await turn("Hannah's phone", 'share-hannah-invited')
-    await press('share', 'Join with a passkey')
-    await step('share', 'in')
-    await turn('Your screen', 'share-you-in')
-    await clear('joined again')
+    // A friend: the link, the way in, and the way out. One phone at a time.
+    await step('friends', 'in')
+    say((await scene('friends').locator('.phone').count()) === 1, 'more than one phone shows at a time')
+    const moments = scene('friends').locator('.moments button')
+    say((await moments.count()) === 3 && (await moments.nth(1).getAttribute('aria-pressed')) === 'true', 'the three moments are not there')
+    await moments.nth(0).click()
+    await step('friends', 'link')
+    await sees('friends', "Hannah's invite")
+    await state('friends-link')
+    await press('friends', 'Send it')
+    await step('friends', 'invited')
+    await sees('friends', 'You are invited')
+    await state('friends-invited')
+    await press('friends', 'Join with a passkey')
+    await step('friends', 'in')
+    await state('friends-in')
+    await moments.nth(2).click()
+    await step('friends', 'friends')
+    say((await scene('friends').locator('.people li > i:visible').allTextContents()).join('') === 'HCS', 'a friend is missing from the list')
+    await state('friends-list')
+    await press('friends', 'Remove')
+    await step('friends', 'removed')
+    await sees('friends', 'Hannah no longer has access')
+    say((await scene('friends').locator('.people li > i:visible').allTextContents()).join('') === 'CS', 'Hannah is still in the list')
+    await state('friends-removed')
+    await press('friends', 'Invite a friend')
+    await step('friends', 'link')
+    say((await scene('friends').locator('.phone').count()) === 1, 'more than one phone shows at a time')
 
-    await press('request', 'Replay')
-    await sees('request', 'Downloading')
-    await clear('downloading')
-    await shot('request-downloading', scene('request'))
-    await sees('request', 'S1 E1 ready')
+    // A title nobody has, and its episodes arriving in order.
+    await press('request', 'Start over')
+    await step('request', 'missing')
+    await sees('request', 'Not here yet')
+    await state('request-missing')
+    await press('request', 'Add to Strimi')
+    await sees('request', 'On its way')
+    await state('request-coming')
+    await sees('request', 'episodes are ready')
     say((await scene('request').locator('.episodes [data-ready]').count()) < 5, 'every episode arrives at once')
-    await sees('request', 'Start watching')
+    await state('request-ready')
 
-    await press('tv', 'Connect this TV')
-    await step('tv', 'on')
-    await clear('TV connected')
-    await shot('tv-on', scene('tv'))
-    await press('tv', 'Connect another TV')
-    await clear('TV store')
-    await shot('tv-store', scene('tv'))
-    await press('tv', 'No, it is not listed')
-    await sees('tv', 'Use a streaming stick')
-    await clear('TV platform')
-    await shot('tv-which', scene('tv'))
-    await press('tv', 'Roku')
-    await sees('tv', 'Install Moonfin')
-    await press('tv', 'Back')
-    await step('tv', 'which')
-    await press('tv', 'Back')
-    await step('tv', 'store')
-    await press('tv', 'Yes, Google Play is listed')
+    // The code on the TV, typed into Strimi.
+    await press('tv', 'Start over')
     await step('tv', 'code')
-    await press('tv', 'Back')
-    await step('tv', 'store')
+    await sees('tv', 'Enter your 6-digit code')
+    await state('tv-code')
+    await press('tv', 'Sign in this device')
+    await step('tv', 'on')
+    await sees('tv', 'It is signed in')
+    await state('tv-on')
 
     const tabs = page.getByRole('tab')
-    say((await tabs.allTextContents()).join() === 'Use a coding agent,Manual setup' && (await tabs.first().getAttribute('aria-selected')) === 'true', 'the coding agent is not the first choice')
+    say((await tabs.allTextContents()).join() === 'With a coding agent,By hand' && (await tabs.first().getAttribute('aria-selected')) === 'true', 'the coding agent is not the first choice')
     say(await page.locator('blockquote').isVisible() && !await page.locator('.steps').isVisible(), 'the prompt does not show first')
-    await shot('install-agent', page.locator('.install'))
     await page.getByRole('button', { name: 'Copy prompt' }).click()
     await page.locator('#panel-agent [data-on]', { hasText: 'Copied' }).waitFor()
     say((await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)) <= 0, 'too wide after everything was pressed')
 
-    await page.getByRole('tab', { name: 'Manual setup' }).click()
-    await clear('manual setup')
-    await taps('manual setup')
+    await page.getByRole('tab', { name: 'By hand' }).click()
+    await clear('by hand')
     const under = await page.locator('.command').evaluateAll((all) => all.filter((one) => one.checkVisibility() && one.querySelector('pre').getBoundingClientRect().bottom > one.querySelector('button').getBoundingClientRect().top + 0.5).length)
     say(!under, 'a Copy button lies on the code')
-    await shot('install-manual', page.locator('.install'))
+    await shot('install-by-hand', page.locator('#install'))
     const setup = await page.locator('.steps pre code').allTextContents()
     say((await page.locator('a[href="/install"]').count()) === 3, 'missing HTML installation links')
-    await page.getByRole('link', { name: 'Find your user ID' }).click()
+    await page.getByRole('link', { name: 'your Jellyfin user ID' }).click()
     await page.waitForURL(`${site.url}/install#find-your-user-id`)
     await ready()
     say(await themed() === theme, 'guide theme differs')
@@ -358,6 +397,12 @@ async function visit(browser, engine, view, theme) {
     await page.goto(`${site.url}/install/`)
     say(await page.getByRole('heading', { name: 'Install Strimi', exact: true }).isVisible(), '/install/ is unavailable')
     say(await page.locator('header .wordmark').getAttribute('href') === '/', 'no way home from guide')
+    await ready()
+    await shot('guide')
+    for (const file of ['install.md', 'llms.txt', 'og.png', 'licenses.txt']) {
+      const answer = await page.request.get(`${site.url}/${file}`)
+      say(answer.ok() && (await answer.body()).length > 0, `/${file} is unavailable`)
+    }
   } catch (error) {
     say(false, error.message.split('\n').slice(0, 4).join(' '))
   }
@@ -371,22 +416,16 @@ async function watchStories(browser, engine, view) {
   const page = await context.newPage()
   page.on('pageerror', (error) => check(false, `${where}: ${error.message}`))
   await page.goto(site.url)
-  const until = (test, what) => page.waitForFunction(test, null, { timeout: 40_000 }).catch(() => check(false, `${where}: ${what}`))
-  await until(() => document.querySelector('[data-scene="hero"]').hasAttribute('data-playing'), 'the hero never starts')
-  for (const [name, first, last] of [['share', 'before', 'in'], ['tv', 'store', 'code']]) {
+  for (const [name, first, last] of [['friends', 'link', 'in'], ['request', 'missing', 'ready'], ['tv', 'code', 'on']]) {
     const scene = page.locator(`[data-scene="${name}"]`)
     check((await scene.getAttribute('data-step')) === first, `${where}: ${name} does not start at the beginning`)
-    await scene.scrollIntoViewIfNeeded()
     await scene.evaluate((element) => element.scrollIntoView({ block: 'center', behavior: 'instant' }))
-    if (view !== 'desktop' && name === 'share') await until(() => document.querySelector('[data-scene="share"]').dataset.side === 'friend', 'share never shows the other screen')
     await page.waitForFunction(([id, step]) => document.querySelector(`[data-scene="${id}"]`).dataset.step === step, [name, last], { timeout: 40_000 })
       .catch(() => check(false, `${where}: ${name} never gets to the end`))
+    check((await page.locator('[data-scene="friends"] .phone').count()) === 1, `${where}: more than one phone shows at a time`)
   }
-  if (view !== 'desktop') {
-    await until(() => document.querySelector('[data-scene="share"]').dataset.side === 'you', 'share does not come back to the first screen')
-    const wide = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)
-    check(wide <= 0, `${where}: ${wide} px too wide`)
-  }
+  const wide = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)
+  check(wide <= 0, `${where}: ${wide} px too wide`)
   await context.close()
 }
 

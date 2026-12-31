@@ -12,6 +12,7 @@ const EPISODES = [
 ]
 const LAST = 72
 
+/** A title nobody has yet. One press, and it starts to arrive, first episode first. */
 export function Request() {
   const [time, setTime] = useState(LAST)
   const [asked, setAsked] = useState(true)
@@ -19,10 +20,11 @@ export function Request() {
     setTime(0)
     setAsked(true)
   }
-  const story = useStory([[1100, start]], () => {
+  const rewind = (): void => {
     setAsked(false)
     setTime(0)
-  })
+  }
+  const story = useStory([[1400, start]], rewind)
   const running = asked && time < LAST
   useEffect(() => {
     if (!running || !story.seen) return
@@ -36,39 +38,33 @@ export function Request() {
   }
   const ready = EPISODES.filter((_, at) => done(at) === 1).length
   return (
-    <div class="request dark-room" data-scene="request" {...story.bind}>
-      <div class="request-head">
-        <span class="frame" data-on><Picture src={WIDE['Winter Frequency']} /></span>
+    <div class="request" data-scene="request" data-step={!asked ? 'missing' : ready ? 'ready' : 'coming'} {...story.bind}>
+      <div class="request-top dark-room">
+        <Picture src={WIDE['Winter Frequency']} />
         <Poster of="Winter Frequency" />
         <div>
           <h3>Winter Frequency</h3>
-          <p>2025<span>5 episodes</span>Mystery</p>
-          {!asked
-            ? <button class="button primary" type="button" onClick={start}><Icon name="plus" />Add to Strimi</button>
-            : ready
-              ? <span class="preview-status"><Icon name="check" />S1 E1 ready</span>
-              : <span class="preview-status">Downloading</span>}
+          <p>2025 · 5 episodes</p>
         </div>
+      </div>
+      <div class="request-act">
+        {!asked
+          ? <button class="button primary" type="button" onClick={start}><Icon name="plus" />Add to Strimi</button>
+          : <button class="button" type="button" onClick={rewind}><Icon name="again" />Start over</button>}
+        <p role="status">{!asked ? 'Not here yet' : ready ? `${ready} of ${EPISODES.length} episodes are ready` : 'On its way'}</p>
       </div>
       <ol class="episodes">
         {EPISODES.map((episode, at) => {
           const part = done(at)
           return (
             <li key={episode.name} data-ready={part === 1 || undefined}>
-              <Icon name={part === 1 ? 'play' : 'film'} />
-              <b>{at + 1}. {episode.name}</b>
-              <small>{part === 1 ? 'Ready' : asked ? 'Downloading' : 'Not in library'}</small>
-              <i class="done" style={{ '--done': part }} />
+              <span class="number">{part === 1 ? <Icon name="play" /> : at + 1}</span>
+              <b>{episode.name}</b>
+              {part === 1 ? <small>Ready</small> : asked && <i class="done" style={{ '--done': part }} />}
             </li>
           )
         })}
       </ol>
-      <div class="request-foot">
-        <Icon name="film" />
-        <p role="status">{!asked ? 'Not in your library yet.' : ready ? 'Start watching. The rest is on its way.' : 'Finding the first episode.'}</p>
-        {/* It keeps its room while the episodes arrive, so the card never changes size. */}
-        <button class="replay" type="button" data-on={(asked && !running) || undefined} onClick={start}><Icon name="again" /><span>Replay</span></button>
-      </div>
     </div>
   )
 }

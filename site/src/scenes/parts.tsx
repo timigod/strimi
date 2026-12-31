@@ -11,22 +11,12 @@ const PATHS = {
   you: <><circle cx="12" cy="8.2" r="3.7" /><path d="M4.8 20a7.3 7.3 0 0 1 14.4 0" /></>,
   key: <><circle cx="8" cy="8" r="4.8" /><path d="m11.5 11.5 9 9M17 17l2.6-2.6" /></>,
   back: <path d="m14.5 5-7 7 7 7" />,
-  next: <path d="m9.5 5 7 7-7 7" />,
   play: <path d="M8 5.2v13.6L19 12z" fill="currentColor" />,
   pause: <path d="M8.5 5.5v13M15.5 5.5v13" stroke-width="3.4" />,
-  captions: <><rect x="3" y="5" width="18" height="14" rx="2.4" /><path d="M7 11.5h4M14 11.5h3M7 15h2.5M12.5 15H17" /></>,
-  expand: <path d="M4 9V4.5h4.5M15.5 4.5H20V9M20 15v4.5h-4.5M8.5 19.5H4V15" />,
   check: <path d="m5 12.5 4.6 4.7L19 7.5" stroke-width="2.4" />,
   plus: <path d="M12 5v14M5 12h14" />,
-  diary: <><path d="M6 3.5h11.5a1 1 0 0 1 1 1v15a1 1 0 0 1-1 1H6z" /><path d="M9 3.5v17M12.3 8.5h3M12.3 12h3" /></>,
   again: <><path d="M19 12a7 7 0 1 1-2-4.9" /><path d="M17.4 3.4v4h-4" /></>,
-  phone: <><rect x="7" y="3" width="10" height="18" rx="2.2" /><path d="M11 18h2" /></>,
-  laptop: <><rect x="4.5" y="5" width="15" height="10.5" rx="1.5" /><path d="M2.5 19h19" /></>,
-  box: <><rect x="4" y="8" width="16" height="9" rx="2.5" /><path d="M16.5 12.5v.01" stroke-width="2.4" /></>,
-  stick: <><rect x="2.5" y="8.5" width="14" height="7" rx="2" /><path d="M16.5 10.2h4.5v3.6h-4.5" /></>,
-  console: <path d="M8 7h8a5 5 0 0 1 5 5v3a2.5 2.5 0 0 1-4.6 1.3L15 14.5H9l-1.4 1.8A2.5 2.5 0 0 1 3 15v-3a5 5 0 0 1 5-5zM8.5 9.6v2.8M7.1 11h2.8M15.5 11v.01" />,
-  film: <><rect x="3.5" y="5" width="17" height="14" rx="2" /><path d="m10.3 9.3 4.4 2.7-4.4 2.7z" fill="currentColor" /></>,
-  lock: <><rect x="5" y="10.5" width="14" height="9.5" rx="2.2" /><path d="M8.2 10.5V8a3.8 3.8 0 0 1 7.6 0v2.5" /></>,
+  send: <><path d="M12 15V4M7.5 8.2 12 3.7l4.5 4.5" /><path d="M5 12.5v6a1.5 1.5 0 0 0 1.5 1.5h11a1.5 1.5 0 0 0 1.5-1.5v-6" /></>,
   sun: <><circle cx="12" cy="12" r="4" /><path d="M12 3v2M12 19v2M3 12h2M19 12h2M5.6 5.6 7 7M17 17l1.4 1.4M18.4 5.6 17 7M7 17l-1.4 1.4" /></>,
   moon: <path d="M19.5 14.2A8 8 0 0 1 9.8 4.5a8 8 0 1 0 9.7 9.7z" />,
 } satisfies Record<string, JSX.Element>
@@ -38,28 +28,18 @@ export const Icon = ({ name }: { name: IconName }) => (
   </svg>
 )
 
+/** The aperture: two wings that open on the light. */
+export const Mark = () => (
+  <svg class="mark" viewBox="0 0 32 26" fill="currentColor" aria-hidden="true">
+    <path d="M1 11.7V5.6C1 2.7 3 1 6 1h25c-4.7 2.8-13.5 4.9-26.2 7-2.5.4-3.8 1.5-3.8 3.7ZM1 14.3v6.1c0 2.9 2 4.6 5 4.6h25c-4.7-2.8-13.5-4.9-26.2-7-2.5-.4-3.8-1.5-3.8-3.7Z" />
+  </svg>
+)
+
 /** Every picture here is part of a scene that has its own words, so none needs any. */
 export const Picture = ({ src, eager }: { src: string; eager?: boolean }) => (
   <img src={src} alt="" decoding="async" loading={eager ? 'eager' : 'lazy'} draggable={false} />
 )
 export const Poster = ({ of, eager }: { of: Title; eager?: boolean }) => <span class="poster"><Picture src={POSTER[of]} eager={eager ?? false} /></span>
-
-/** A few choices side by side, one of them on. A dot marks one where something has changed. */
-export function Choice<T extends string>({ label, options, value, onChange, marked }: {
-  label: string
-  options: readonly (readonly [T, string])[]
-  value: T
-  onChange: (value: T) => void
-  marked?: T | undefined
-}) {
-  return (
-    <div class="choice" role="group" aria-label={label}>
-      {options.map(([id, name]) => (
-        <button key={id} type="button" aria-pressed={value === id} data-marked={marked === id || undefined} onClick={() => onChange(id)}>{name}</button>
-      ))}
-    </div>
-  )
-}
 
 const STILL = '(prefers-reduced-motion: reduce)'
 export const wantsStill = (): boolean => matchMedia(STILL).matches
@@ -120,32 +100,21 @@ export function useStory(steps: readonly (readonly [wait: number, step: () => vo
   return { seen, bind }
 }
 
-export const Phone = ({ children, label }: { children: ComponentChildren; label?: string }) => (
-  <div class="phone dark-room" role={label ? 'group' : undefined} aria-label={label}>
-    <div class="phone-screen">
-      <div class="phone-top" aria-hidden="true"><span>9:41</span><i /><b /></div>
+/** The top of a phone screen: the time, and what the maker cut out of the glass. */
+export const PhoneTop = () => <div class="phone-top" aria-hidden="true"><span>9:41</span><i /><b /></div>
+
+/** `dark` is a screen that is a dark room whatever the page is: the way in, and the player. */
+export const Phone = ({ children, label, dark }: { children: ComponentChildren; label: string; dark?: boolean }) => (
+  <div class="phone" role="group" aria-label={label}>
+    <div class={`phone-screen${dark ? ' dark-room' : ''}`}>
+      <PhoneTop />
       {children}
     </div>
   </div>
 )
 
 const TABS: [IconName, string][] = [['home', 'Home'], ['browse', 'Browse'], ['library', 'Library'], ['connect', 'Connect'], ['you', 'You']]
-export const TabBar = () => (
-  <div class="tabbar" aria-hidden="true">{TABS.map(([icon, name], at) => <span key={name} data-on={at === 0 || undefined}><Icon name={icon} />{name}</span>)}</div>
-)
-
-export const Mark = () => (
-  <svg class="mark" viewBox="0 0 32 26" fill="currentColor" aria-hidden="true">
-    <path d="M1 11.7V5.6C1 2.7 3 1 6 1h25c-4.7 2.8-13.5 4.9-26.2 7-2.5.4-3.8 1.5-3.8 3.7ZM1 14.3v6.1c0 2.9 2 4.6 5 4.6h25c-4.7-2.8-13.5-4.9-26.2-7-2.5-.4-3.8-1.5-3.8-3.7Z" />
-  </svg>
-)
-
-export const Window = ({ on, children }: { on: string; children: ComponentChildren }) => (
-  <div class="window dark-room">
-    <div class="window-bar" aria-hidden="true">
-      <span class="wordmark"><Mark />Strimi</span>
-      {TABS.map(([, name]) => <span key={name} data-on={name === on || undefined}>{name}</span>)}
-    </div>
-    {children}
-  </div>
+export const TAB_NAMES = TABS.map(([, name]) => name)
+export const TabBar = ({ on }: { on: string }) => (
+  <div class="tabbar" aria-hidden="true">{TABS.map(([icon, name]) => <span key={name} data-on={name === on || undefined}><Icon name={icon} />{name}</span>)}</div>
 )
