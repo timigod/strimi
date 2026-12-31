@@ -17,7 +17,7 @@ const runner = entry.runner || "node";
 if (!["node", "vitest"].includes(runner)) throw new Error("runner must be node or vitest");
 const quote = value => "'" + value.replaceAll("'", "'\\''") + "'";
 const nodeTests = [process.execPath, "--import", "tsx", "--test", ...entry.tests];
-const vitestTests = [process.execPath, "node_modules/vitest/vitest.mjs", "run", ...entry.tests];
+const vitestTests = [process.execPath, "node_modules/vitest/vitest.mjs", "run", "--exclude", "**/.stryker-tmp/**", ...entry.tests];
 let args;
 let temporary;
 if (mode === "coverage") {
@@ -29,9 +29,11 @@ if (mode === "coverage") {
   temporary = ".quality-tmp/stryker-" + process.pid + ".json";
   fs.writeFileSync(temporary, JSON.stringify({
     mutate: [entry.source],
-    testRunner: "command",
-    commandRunner: { command: (runner === "node" ? nodeTests : vitestTests).map(quote).join(" ") },
-    coverageAnalysis: "off",
+    // Reuse Vitest workers instead of starting a new compiler per mutant.
+    ...(runner === "vitest"
+      ? { testRunner: "vitest", testFiles: entry.tests, vitest: { related: false } }
+      : { testRunner: "command", commandRunner: { command: nodeTests.map(quote).join(" ") } }),
+    coverageAnalysis: runner === "vitest" ? "perTest" : "off",
     concurrency: 2,
     timeoutMS: 10000,
     timeoutFactor: 1.5,
