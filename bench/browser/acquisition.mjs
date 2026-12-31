@@ -34,7 +34,7 @@ export async function nativeAcquisition({ page, context, engine, check, shot }) 
   const scored = ['Upstream', 'Downstream']
   const pages = []
   let rated = 0
-  const service = http.createServer((req, res) => {
+  const service = http.createServer(async (req, res) => {
     const { pathname, searchParams: q } = new URL(req.url, 'http://fixture')
     const json = (value) => res.end(JSON.stringify(value))
     const unavailable = () => { res.statusCode = 503; res.end('private-fixture-value') }
@@ -44,9 +44,12 @@ export async function nativeAcquisition({ page, context, engine, check, shot }) 
       return json({ total_pages: 2, results: [{ ...movie, id: 8100 + number, title: scored[number - 1] }] })
     }
     if (pathname === '/internal/ratings/batch') {
-      const ratings = Object.fromEntries(scored.slice(0, rated).map((_, i) =>
-        ['movie:' + (8101 + i), { metacritic: 90, rottenTomatoes: 90 }]))
-      return json({ complete: rated === scored.length, ratings })
+      // Each page asks separately. Page one can be complete while page two is pending.
+      const { items } = JSON.parse(Buffer.concat(await req.toArray()).toString())
+      const ratings = Object.fromEntries(items
+        .filter(({ mediaType, id }) => mediaType === 'movie' && id >= 8101 && id < 8101 + rated)
+        .map(({ id }) => ['movie:' + id, { metacritic: 90, rottenTomatoes: 90 }]))
+      return json({ complete: Object.keys(ratings).length === items.length, ratings })
     }
     if (state.badRow && ['/trending/all/week', '/search/multi'].includes(pathname)) {
       return json({ results: [{ ...movie, id: 'unreadable' }] })

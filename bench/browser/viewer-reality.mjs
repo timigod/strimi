@@ -341,6 +341,8 @@ export async function viewerSharing({ page: a, context, media, check, shot, view
         await button(b, 'I want this too').waitFor()
         if (downloading) await shot('indexed-refill')
         await share(status, status + ' refill')
+        // The request controls return before the separate episode list after reload.
+        await b.locator('button.episode').nth(2).waitFor()
         check(status + ' keeps the indexed episodes and work intact', await b.locator('button.episode:visible').count() === 3 &&
           feed.searches.join() === (downloading ? '4,5' : '4') && [...feed.queue].join() === (downloading ? '4,5' : ''), feed.searches)
         await button(b, 'Cancel request').click()
