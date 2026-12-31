@@ -124,7 +124,12 @@ pub(super) fn transport(file: &mut File, size: u64, info: &mut Probe) -> Result<
     let Some(stride) = [188usize, 192].into_iter().find(|&n| {
         size.is_multiple_of(n as u64)
             && head.len() >= 3 * n
-            && head.chunks_exact(n).take(3).all(|p| p[n - 188] == 0x47)
+            && head
+                .chunks_exact(n)
+                .take(3)
+                .filter(|p| p[n - 188] == 0x47)
+                .count()
+                >= 2
     }) else {
         return Ok(false);
     };
@@ -138,6 +143,7 @@ pub(super) fn transport(file: &mut File, size: u64, info: &mut Probe) -> Result<
     for pat in [true, false] {
         file.rewind()?;
         let mut left = size;
+        let mut skipped = false;
         let mut sections = HashMap::<u16, Sections>::new();
         while left > 0 {
             let n = left.min(buffer.len() as u64) as usize;
@@ -145,7 +151,15 @@ pub(super) fn transport(file: &mut File, size: u64, info: &mut Probe) -> Result<
             left -= n as u64;
             for frame in buffer[..n].chunks_exact(stride) {
                 let packet = &frame[stride - 188..];
-                if packet[0] != 0x47 || packet[1] & 0x80 != 0 || packet[3] & 0x30 == 0 {
+                if packet[0] != 0x47 || packet[1] & 0x80 != 0 {
+                    if skipped {
+                        return Ok(false);
+                    }
+                    skipped = true;
+                    sections.clear();
+                    continue;
+                }
+                if packet[3] & 0x30 == 0 {
                     return Ok(false);
                 }
                 if packet[3] & 0x10 == 0 {
@@ -285,6 +299,23 @@ fn program_maps_between_large_runs_of_padding_still_count() {
         }
         bytes.extend(&padding);
         std::fs::write(&path, bytes).unwrap();
+        super::probe(&path, None, Some("de"), false, false).unwrap();
+        assert!(
+            matches!(super::probe(&path, None, Some("en"), false, false),
+            Err(super::Error::NotImportable(reason)) if reason == "missing target language")
+        );
+    }
+}
+
+#[test]
+fn one_damaged_packet_does_not_hide_the_program_language() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("movie.ts");
+    let ts = include_bytes!("../../tests/data/ger.ts");
+    for header in [[0, 0x1f, 0xff, 0x10], [0x47, 0x9f, 0xff, 0x10]] {
+        let mut packet = [0xff; 188];
+        packet[..4].copy_from_slice(&header);
+        std::fs::write(&path, [packet.as_slice(), ts].concat()).unwrap();
         super::probe(&path, None, Some("de"), false, false).unwrap();
         assert!(
             matches!(super::probe(&path, None, Some("en"), false, false),
