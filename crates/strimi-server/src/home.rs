@@ -263,9 +263,9 @@ pub async fn library(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<
         app.desk(false),
         app.shelf(&viewer, false)
     )?;
-    let mut shows = std::collections::HashSet::new();
+    let mut seen = std::collections::HashSet::new();
     items.retain(|item| {
-        item.kind != "Series" || (item.recursive_item_count != Some(0) && shows.insert(key(item)))
+        (item.kind != "Series" || item.recursive_item_count != Some(0)) && seen.insert(key(item))
     });
     let asks = items.iter().filter_map(|item| {
         Some(Ask {

@@ -125,6 +125,13 @@ async fn take_out(
         && let Some(upstream) = &app.upstream
     {
         if let Some(item) = item {
+            // Playback protects the wider alias group. Only a matching
+            // movie number authorizes deleting a second library item.
+            for id in &scope.movie_copies {
+                if *id != item.id {
+                    upstream.delete_item(id).await?;
+                }
+            }
             upstream.delete_item(&item.id).await?;
         } else if downloads && let Err(error) = upstream.refresh_library().await {
             // It looks at its folders by itself too, only later.
@@ -168,6 +175,7 @@ pub(crate) const NOT_OWNED: Error = Error::new(
 
 #[derive(Default)]
 struct Scope {
+    movie_copies: Vec<String>,
     ids: HashSet<String>,
     unrelated: HashSet<String>,
     providers: HashSet<(String, String)>,
@@ -318,6 +326,9 @@ async fn title_scope(
             return Err(NO_COPY);
         }
         if scope.ids.contains(&row.id) || title.is_some() && row.title() == title {
+            if !tv && title.is_some() && row.title() == title {
+                scope.movie_copies.push(row.id.clone());
+            }
             scope.include(row);
         }
     }

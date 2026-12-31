@@ -406,3 +406,56 @@ async fn the_whole_library_is_listed_with_who_asked_only_for_the_owner() {
     let owners = timi.ok("/api/library/items").await;
     assert_eq!(owners["items"][0]["addedBy"], "Ada");
 }
+
+#[tokio::test]
+async fn two_movie_copies_share_one_card_and_one_protected_removal() {
+    let world = World::start().await;
+    world.stand.add([
+        film("first", "River", 7, 1),
+        film("second", "River", 7, 2),
+        film("other", "River", 8, 3),
+    ]);
+    world.stand.add(show("show", "River", 7, 1, 1));
+    let [owner, ada, _] = world.people().await;
+    let cards = owner.ok("/api/library/items").await;
+    assert_eq!(each(&cards["items"], "itemId"), ["first", "other", "show"]);
+    let path = "/api/owner/media/remove";
+    let request = json!({"mediaType":"movie","tmdbId":7,"itemId":"first"});
+    assert_eq!(ada.post(path, request.clone()).await.0, 403);
+    world.watching("Ada", "second");
+    let (status, reply) = owner.post(path, request.clone()).await;
+    assert_eq!((status, code(&reply)), (409, "currently_playing"));
+    world.run("UPDATE watch_leases SET revoked_at=unixepoch()");
+    world
+        .stand
+        .sessions
+        .lock()
+        .unwrap()
+        .push(json!({"NowPlayingItem":{"Type":"Movie","Id":"second"}}));
+    let (status, reply) = owner.post(path, request.clone()).await;
+    assert_eq!((status, code(&reply)), (409, "currently_playing"));
+    for id in ["first", "second"] {
+        assert!(
+            world
+                .stand
+                .calls_to(&format!("DELETE /jf/Items/{id}"))
+                .is_empty()
+        );
+    }
+    world.stand.sessions.lock().unwrap().clear();
+    let (status, reply) = owner.post(path, request).await;
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(
+        each(&owner.ok("/api/library/items").await["items"], "itemId"),
+        ["other", "show"]
+    );
+    for id in ["first", "second"] {
+        assert_eq!(
+            world
+                .stand
+                .calls_to(&format!("DELETE /jf/Items/{id}"))
+                .len(),
+            1
+        );
+    }
+}
