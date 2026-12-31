@@ -238,8 +238,13 @@ export async function nativeAcquisition({ page, context, engine, check, shot }) 
     await button('Watch').tap()
     await page.waitForFunction(() => document.querySelector('video')?.currentTime > 0.5)
     check('the imported film plays', media.playsOf('jf-native').length > 0)
+    // Closing playback refreshes the title, diary and activity in the background.
+    // Let those reads finish before navigating away from this document.
+    const activity = page.waitForResponse(server.origin + '/api/activity')
     await press(page, 'Back')
     await page.waitForFunction(() => !document.querySelector('.app-shell').inert)
+    await activity
+    await page.waitForLoadState('networkidle')
     await page.goto(server.origin + '/app/browse?type=movie')
     const scores = page.getByRole('status').filter({ hasText: 'Some scores are unavailable.' })
     const cards = page.locator('.grid .title-card .name')
