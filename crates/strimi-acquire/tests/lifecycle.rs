@@ -571,7 +571,24 @@ async fn restart_encrypted_failure_cloud_fallback_and_ready_while_remainder_down
     assert_eq!(m.hits("/torrents/checkcached"), 2);
     drop(engine);
     let mut engine = open();
-    let third = engine.tick().await.unwrap();
+    // An import worker can span ticks. Keep every transition and total
+    // observable across that boundary, including the held second episode.
+    let mut third = engine.tick().await.unwrap();
+    for _ in 1..10 {
+        if third.imported == 2 {
+            break;
+        }
+        assert!(scalar::<bool>(
+            engine.connection(),
+            "SELECT EXISTS(SELECT 1 FROM acquire_transfers WHERE status IN ('extracting','holding'))"
+        ));
+        let next = engine.tick().await.unwrap();
+        third.errors.extend(next.errors);
+        third.imported += next.imported;
+        third.submitted += next.submitted;
+        third.failed += next.failed;
+    }
+    assert_eq!(third.failed, 0);
     assert!(third.errors.is_empty(), "{third:?}");
     assert_eq!((third.imported, third.submitted), (2, 1));
     assert_eq!(inode, video(2).metadata().unwrap().ino());

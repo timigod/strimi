@@ -813,20 +813,26 @@ async fn movie_upgrade(remove: bool) {
             )
             .unwrap();
         }
-        let held = tick(&owner).await;
-        assert_eq!(held["imported"], 0);
-        assert_eq!(held["upgraded"], 0);
-        assert_eq!(
-            db.query_row(
-                "SELECT status FROM acquire_transfers WHERE upgrade=1",
-                [],
-                |r| r.get::<_, String>(0)
-            )
-            .unwrap(),
-            "holding",
-            "{source}"
-        );
-        assert_eq!(fs::read(&path).unwrap(), VIDEO);
+        // Preparation may outlast a tick. Neither playback authority may
+        // allow publication while the worker finishes or the job is held.
+        for attempt in 1..=10 {
+            let held = tick(&owner).await;
+            assert_eq!(held["imported"], 0);
+            assert_eq!(held["upgraded"], 0);
+            assert_eq!(fs::read(&path).unwrap(), VIDEO);
+            let status: String = db
+                .query_row(
+                    "SELECT status FROM acquire_transfers WHERE upgrade=1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            if source == "lease" && status == "extracting" && attempt < 10 {
+                continue;
+            }
+            assert_eq!(status, "holding", "{source}");
+            break;
+        }
         assert_eq!(
             ada.ok("/api/catalog/movie/7").await["request"]["phase"],
             "ready"
