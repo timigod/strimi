@@ -159,7 +159,17 @@ To show a combined score, set `STRIMI_RATINGS_BRIDGE_URL` to the private bridge 
 Strimi sends JSON to `POST /internal/ratings/batch` with the secret in the `x-strimi-bridge-secret` header.
 
 ```json
-{"items":[{"mediaType":"movie","id":603,"ended":false,"released":"1999-03-30"}],"budgetMs":2000}
+{
+  "items": [
+    {
+      "mediaType": "movie",
+      "id": 603,
+      "ended": false,
+      "released": "1999-03-30"
+    }
+  ],
+  "budgetMs": 2000
+}
 ```
 
 Each item has a `mediaType` of `movie` or `tv`, a numeric TMDB `id` and an `ended` flag. Strimi includes `released` when it knows the date. The time budget is in milliseconds and varies by request.
@@ -167,7 +177,17 @@ Each item has a `mediaType` of `movie` or `tv`, a numeric TMDB `id` and an `ende
 Return HTTP 200 with a JSON object keyed by media type and TMDB ID inside `ratings`.
 
 ```json
-{"complete":true,"degraded":false,"inFlight":0,"ratings":{"movie:603":{"metacritic":87,"rottenTomatoes":91}}}
+{
+  "complete": true,
+  "degraded": false,
+  "inFlight": 0,
+  "ratings": {
+    "movie:603": {
+      "metacritic": 87,
+      "rottenTomatoes": 91
+    }
+  }
+}
 ```
 
 Send both scores as numbers from 0 to 100. Strimi combines 65% Metacritic and 35% Rotten Tomatoes when both are present. Set `complete` to true only when missing titles have no scores. Use `degraded` to flag a partial result and `inFlight` to count unfinished lookups.
