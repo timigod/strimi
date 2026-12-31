@@ -2648,6 +2648,13 @@ async fn desktop_browser_approval_requires_a_same_site_signed_in_post() {
     let path = "/api/auth/device/approve/browser";
     assert_eq!(server.status(path).await, 401);
     let person = server.sign_in("Ada").await;
+    let form_page = person.send(Method::GET, path).send().await.unwrap();
+    assert_eq!(form_page.status(), 200);
+    assert!(form_page.text().await.unwrap().contains("pair.css"));
+    assert_eq!(
+        server.status("/api/auth/device/approve/pair.css").await,
+        200
+    );
     let (code, token) = pairing(&server).await;
     let form = |origin: &str| {
         person

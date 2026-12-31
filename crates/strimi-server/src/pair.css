@@ -1,0 +1,36 @@
+:root {
+  color-scheme: dark;
+  background: #0b0b0d;
+  color: #f5f5f7;
+  font: 100%/1.5 system-ui, sans-serif;
+}
+main {
+  max-width: 24rem;
+  margin: 12vh auto;
+  padding: 1rem;
+}
+h1 { font-size: 1.65rem; }
+p { color: #c4c4cc; }
+input, button {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 48px;
+  border-radius: 0.6rem;
+  margin: 0.5rem 0 1rem;
+  font: inherit;
+}
+input {
+  background: #141418;
+  border: 1px solid #888890;
+  text-align: center;
+  font-size: 1.5rem;
+  letter-spacing: 0.3em;
+}
+button {
+  background: #f59e0b;
+  color: #0b0b0d;
+  font-weight: 600;
+  cursor: pointer;
+  border: 0;
+}

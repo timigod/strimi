@@ -285,6 +285,15 @@ pub fn router(app: Arc<App>) -> Router {
             "/auth/device/approve/browser",
             get(auth::pair_page).post(auth::pair_form),
         )
+        .route(
+            "/auth/device/approve/pair.css",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/css")],
+                    include_str!("pair.css"),
+                )
+            }),
+        )
         .route("/auth/device/poll", post(auth::device_poll))
         .route("/session/demo", post(auth::start_demo))
         .route("/session/everywhere", post(auth::sign_out_everywhere))
