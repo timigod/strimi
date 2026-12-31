@@ -471,3 +471,106 @@ async fn requests_catalog_lists_the_three_episodes_already_here() {
         ["road-e1", "road-e2", "road-e3"]
     );
 }
+
+#[tokio::test]
+async fn missing_scores_are_retryable_across_the_catalog_and_home() {
+    use axum::{
+        Router,
+        http::{StatusCode, header},
+        response::IntoResponse,
+        routing::post,
+    };
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
+    let mode = Arc::new(AtomicUsize::new(0));
+    let state = mode.clone();
+    let bridge = Router::new().route("/internal/ratings/batch", post(move || {
+        let mode = state.load(Ordering::SeqCst);
+        async move {
+            let reply = match mode {
+                0 => return "garbage".into_response(),
+                1 => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                2 => {
+                    tokio::time::sleep(Duration::from_secs(4)).await;
+                    json!({"complete":true, "ratings":{}})
+                },
+                3 => json!({"complete":true,"degraded":true,"ratings":{}}),
+                4 => json!({"complete":true,"inFlight":true,"ratings":{}}),
+                5 => json!({"complete":false,"ratings":{}}),
+                6 => json!({"complete":true,"ratings":{"movie:1":"broken"}}),
+                7 => json!({"complete":false,"ratings":{"movie:1":{"metacritic":80}}}),
+                8 => json!({"complete":true,"ratings":{"movie:1":null}}),
+                _ => json!({"complete":true,"ratings":{"movie:1":{"metacritic":80,"rottenTomatoes":90}}}),
+            };
+            // Closing each socket makes the stopped listener a real connection failure.
+            ([(header::CONNECTION, "close")], axum::Json(reply)).into_response()
+        }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let serving = tokio::spawn(async move { axum::serve(listener, bridge).await.unwrap() });
+    for configured in [false, true] {
+        let world = World::with(|cfg, around| {
+            around.tmdb(&mut cfg.services);
+            if configured {
+                around.bridges(&mut cfg.services);
+                cfg.services.ratings_bridge = Some(url.parse().unwrap());
+            }
+        })
+        .await;
+        let film_row =
+            json!({"id":1,"media_type":"movie","title":"Harbor","release_date":"2024-05-01"});
+        let rows = json!({"total_pages":1,"results":[film_row]});
+        world.stand.add([film("here", "Harbor", 1, 1)]);
+        world.stand.answer("GET /tmdb/movie/1", 200, film_row);
+        world
+            .stand
+            .answer("GET /tmdb/discover/movie", 200, rows.clone());
+        world.stand.answer("GET /tmdb/search/multi", 200, rows);
+        let [_, ada, _] = world.people().await;
+        for case in 0..=10 {
+            if !configured && case != 0 {
+                break;
+            }
+            mode.store(case, Ordering::SeqCst);
+            if case == 10 {
+                serving.abort();
+                while !serving.is_finished() {
+                    tokio::task::yield_now().await;
+                }
+            }
+            world.app.caches.ratings.clear();
+            let (title, browse, search, home) = tokio::join!(
+                ada.ok("/api/catalog/movie/1"),
+                ada.ok("/api/catalog/browse?type=movie"),
+                ada.ok("/api/catalog/search?q=Harbor"),
+                ada.ok("/api/home")
+            );
+            for (page, card) in [
+                (&title, &title),
+                (&browse, &browse["items"][0]),
+                (&search, &search["items"][0]),
+                (&home, &home["recentlyAdded"][0]),
+            ] {
+                assert_eq!(card["tmdbId"], 1, "{case}: {page}");
+                assert_eq!(
+                    page["ratingsUnavailable"],
+                    configured && !matches!(case, 8 | 9),
+                    "{case}: {page}"
+                );
+                assert_eq!(
+                    card["ratings"]["score"],
+                    if case == 9 { json!(84) } else { Value::Null },
+                    "{case}: {page}"
+                );
+            }
+            assert_eq!(browse["degraded"], false);
+            assert_eq!(search["degraded"], false);
+        }
+    }
+}

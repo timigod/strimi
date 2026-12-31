@@ -37,8 +37,8 @@ export function Art(props: { src: string | null | undefined; name: string; class
 }
 
 export const Score = (props: { of: Rating | null | undefined }): JSX.Element => (
-  <Show when={props.of?.score}>
-    {(score) => <span class="score" data-tier={props.of?.tier} title="From critics and audiences">{score()}</span>}
+  <Show when={props.of?.score != null}>
+    <span class="score" data-tier={props.of?.tier} title="From critics and audiences">{props.of?.score}</span>
   </Show>
 )
 

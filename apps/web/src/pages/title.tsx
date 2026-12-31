@@ -6,6 +6,7 @@ import { ApiError, call } from '../api.ts'
 import type { Refusal } from '../api.ts'
 import { back, go, route, watch } from '../router.ts'
 import { capabilities, messageOf, setHeading, user } from '../store.ts'
+import { ScoreNotice } from '../ui/score-notice.tsx'
 import { Art, Done, Failed, gapWords, labelOf, Score, Waiting } from '../ui/cards.tsx'
 import { attempt, refreshTitles, every, today, useApi } from '../ui/data.ts'
 import type { Answer } from '../ui/data.ts'
@@ -47,7 +48,7 @@ function fromLibrary(card: Card, about: Playable | undefined, playableItemId: st
     backdropUrl: itemId && `/api/library/image/${itemId}?kind=Backdrop&w=1280`, posterUrl: card.posterUrl ?? null, trailerKey: null, cast: [], ratings: card.ratings ?? null,
     ...(card.addedBy && { addedBy: card.addedBy }),
     library: { available: true, itemId, playableItemId, nextGap: nextGap ?? null, partial: card.partial ?? false, readyEpisodes: card.readyEpisodes ?? null, totalEpisodes: card.totalEpisodes ?? null, seasons: [] },
-    request: NO_REQUEST, diarySummary: null,
+    ratingsUnavailable: false, request: NO_REQUEST, diarySummary: null,
   }
 }
 
@@ -71,12 +72,12 @@ export default function TitlePage(): JSX.Element {
   onCleanup(() => setHeading(undefined))
   return (
     <Show when={title()} fallback={<div class="page">{isGone() ? <Failed text={String(isGone())} retry={() => Promise.all([hub.refresh(), library.refresh()])} /> : <Waiting shape="rows" count={3} />}</div>}>
-      {(one) => <Page title={one()} place={place.value} />}
+      {(one) => <Page title={one()} place={place.value} retry={hub.refresh} />}
     </Show>
   )
 }
 
-function Page(props: { title: Hub; place: Playable | undefined }): JSX.Element {
+function Page(props: { retry: () => Promise<void>; title: Hub; place: Playable | undefined }): JSX.Element {
   const longest = () => Math.max(1, ...props.title.title.split(/[\s-]+/).map((word) => word.length))
   const facts = () => {
     const { year, runtime, genres, library } = props.title
@@ -104,7 +105,9 @@ function Page(props: { title: Hub; place: Playable | undefined }): JSX.Element {
       <div class="page">
         <div class="about">
           <Show when={props.title.overview}><p class="overview">{props.title.overview}</p></Show>
-          <Scores title={props.title} />
+          <Show when={props.title.ratingsUnavailable && props.title.ratings?.score == null} fallback={<Scores title={props.title} />}>
+            <ScoreNotice title retry={props.retry} />
+          </Show>
         </div>
         <Show when={props.title.mediaType === 'movie' && props.title.tmdbId > 0 && props.title.library.available}>
           <VideoProblem target={{ mediaType: 'movie', tmdbId: props.title.tmdbId }} />
@@ -137,9 +140,9 @@ function Scores(props: { title: Hub }): JSX.Element {
     <Show when={props.title.ratings}>
       {(ratings) => (
         <dl class="scores">
-          <Show when={ratings().score}><div class="ours"><dt>Score</dt><dd><Score of={ratings()} /></dd></div></Show>
-          <Show when={ratings().metacritic}>{(score) => <div><dt>Metacritic</dt><dd>{score()}</dd></div>}</Show>
-          <Show when={ratings().rottenTomatoes}>{(score) => <div><dt>Rotten Tomatoes</dt><dd>{score()}%</dd></div>}</Show>
+          <Show when={ratings().score != null}><div class="ours"><dt>Score</dt><dd><Score of={ratings()} /></dd></div></Show>
+          <Show when={ratings().metacritic != null}><div><dt>Metacritic</dt><dd>{ratings().metacritic}</dd></div></Show>
+          <Show when={ratings().rottenTomatoes != null}><div><dt>Rotten Tomatoes</dt><dd>{ratings().rottenTomatoes}%</dd></div></Show>
         </dl>
       )}
     </Show>

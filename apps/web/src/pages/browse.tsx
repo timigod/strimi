@@ -3,6 +3,7 @@ import type { JSX } from 'solid-js'
 import { call } from '../api.ts'
 import { query, setSearch } from '../router.ts'
 import { capabilities, kept, messageOf } from '../store.ts'
+import { ScoreNotice } from '../ui/score-notice.tsx'
 import { Failed, Tabs, TitleCard, Waiting } from '../ui/cards.tsx'
 import { onInvalidate, useApi } from '../ui/data.ts'
 import type { Card, Kind } from '../ui/shapes.ts'
@@ -46,7 +47,7 @@ export default function Browse(): JSX.Element {
 }
 
 function Found(props: { words: string }): JSX.Element {
-  const found = useApi<{ items: Card[]; degraded: boolean }>(() => `/catalog/search?q=${encodeURIComponent(props.words)}`)
+  const found = useApi<{ items: Card[]; degraded: boolean; ratingsUnavailable: boolean }>(() => `/catalog/search?q=${encodeURIComponent(props.words)}`)
   // The last answer stays up while the next one is on its way.
   const items = createMemo<Card[] | undefined>((before) => found.value?.items ?? (found.error ? undefined : before))
   return (
@@ -59,6 +60,7 @@ function Found(props: { words: string }): JSX.Element {
               <button class="button" type="button" onClick={() => found.refresh()}>Try again</button>
             </div>
           </Show>
+          <Show when={found.value?.ratingsUnavailable}><ScoreNotice retry={found.refresh} /></Show>
           <Show when={list().length > 0} fallback={!found.value?.degraded && <p class="dim">Nothing is called “{props.words}”.</p>}>
             <div class="grid"><For each={list()}>{(card) => <TitleCard card={card} />}</For></div>
           </Show>
@@ -69,6 +71,7 @@ function Found(props: { words: string }): JSX.Element {
 }
 
 interface Page {
+  ratingsUnavailable: boolean
   items: Card[]
   nextPage: number | null
   degraded: boolean
@@ -117,23 +120,37 @@ function Pages(props: { at: string }): JSX.Element {
   const key = `pages ${props.at}`
   let controller = new AbortController()
   onCleanup(() => controller.abort())
-  const before = kept.get(key) as Page | undefined
-  const [page, setPage] = createSignal<Page | undefined>(before)
+  type ShelfPage = Page & { missing: number[] }
+  const before = kept.get(key) as ShelfPage | undefined
+  const [page, setPage] = createSignal<ShelfPage | undefined>(before)
   const [error, setError] = createSignal<string>()
   const [busy, setBusy] = createSignal(false)
-  const more = async (): Promise<void> => {
-    const next = page()?.nextPage ?? 1
-    if (busy() || (page() && !page()?.nextPage)) return
+  const more = (): Promise<void> => load(false)
+  const retryScores = (): Promise<void> => load(true)
+  const load = async (retry: boolean): Promise<void> => {
+    const current = page()
+    if (busy() || (!retry && current && !current.nextPage)) return
     const { signal } = controller
     setBusy(true)
     setError(undefined)
     try {
-      const answer = await call<Page>('GET', `${props.at}&page=${next}`, undefined, false, signal)
-      if (signal.aborted) return
-      const known = new Set(page()?.items.map((card) => `${card.mediaType}${card.tmdbId}`))
-      const joined = { ...answer, items: [...(page()?.items ?? []), ...answer.items.filter((card) => !known.has(`${card.mediaType}${card.tmdbId}`))] }
-      kept.set(key, joined)
-      setPage(joined)
+      // Unfiltered shelves can keep paging during an outage. Revisit only
+      // affected pages, keeping their original order and the pagination cursor.
+      const missing = new Set(current?.missing)
+      const id = (card: Card) => `${card.mediaType}${card.tmdbId}`
+      const cards = new Map(current?.items.map((card) => [id(card), card]))
+      for (const next of retry ? [...missing] : [current?.nextPage ?? 1]) {
+        const answer = await call<Page>('GET', `${props.at}&page=${next}`, undefined, false, signal)
+        if (signal.aborted) return
+        if (answer.ratingsUnavailable && !answer.degraded) missing.add(next)
+        else missing.delete(next)
+        for (const card of answer.items) {
+          if (!retry || cards.has(id(card))) cards.set(id(card), card)
+        }
+        const joined = { ...answer, nextPage: retry && current ? current.nextPage : answer.nextPage, missing: [...missing], items: [...cards.values()] }
+        kept.set(key, joined)
+        setPage(joined)
+      }
     } catch (reason) {
       if (!signal.aborted) setError(messageOf(reason))
     } finally {
@@ -150,6 +167,9 @@ function Pages(props: { at: string }): JSX.Element {
   if (!before) void more()
   return (
     <>
+      <Show when={page()?.missing.length && !error()}>
+        <ScoreNotice retry={retryScores} busy={busy()} />
+      </Show>
       <Show when={page()} fallback={<Show when={!error()}><Waiting shape="grid" count={12} /></Show>}>
         {(value) => (
           <Show when={value().items.length > 0} fallback={!value().nextPage && !value().degraded && <p class="dim">Nothing fits that.</p>}>
@@ -157,13 +177,10 @@ function Pages(props: { at: string }): JSX.Element {
           </Show>
         )}
       </Show>
-      <Show when={error()}>{(words) => <Failed text={words()} retry={more} />}</Show>
+      <Show when={error()}>{(words) => <Failed text={words()} retry={page()?.missing.length ? retryScores : more} />}</Show>
       <Show when={page()?.nextPage && !error()}>
         <Show when={page()?.degraded} fallback={<End seen={more} busy={busy()} />}>
-          <div class="empty">
-            <p role="status">Some scores are unavailable.</p>
-            <button class="button" type="button" disabled={busy()} onClick={() => void more()}>Try again</button>
-          </div>
+          <ScoreNotice retry={more} busy={busy()} />
         </Show>
       </Show>
     </>

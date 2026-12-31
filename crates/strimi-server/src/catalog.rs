@@ -957,6 +957,7 @@ pub async fn browse(
     let (mut last, mut total) = (page, found.total_pages);
     let mut ratings = HashMap::new();
     let mut retry_page = None;
+    let mut ratings_unavailable = false;
     if let Some(min_score) = min_score {
         if !app.has_ratings() {
             return Err(Error::new(
@@ -977,6 +978,7 @@ pub async fn browse(
                 rating.and_then(|rating| rating.score) >= Some(min_score)
             }));
             if !complete {
+                ratings_unavailable = true;
                 // Do not consume a page whose filter could not be evaluated.
                 retry_page = Some(last);
                 break;
@@ -1003,7 +1005,9 @@ pub async fn browse(
         };
     } else {
         let asks = found.items.iter().map(Ask::from).collect();
-        ratings = app.ratings(asks, Duration::from_millis(1_200)).await;
+        let (scores, complete) = app.rating_page(asks, Duration::from_millis(1_200)).await;
+        ratings = scores;
+        ratings_unavailable = !complete;
     }
     let mut seen = HashSet::new();
     found.items.retain(|item| seen.insert(item.title));
@@ -1013,6 +1017,7 @@ pub async fn browse(
         // A page of good titles can use up several, so the next one is not always one on.
         "nextPage": retry_page.or((last < total).then_some(last + 1)),
         "degraded": retry_page.is_some(),
+        "ratingsUnavailable": ratings_unavailable,
         "items": cards(&app, &session, &found.items, &ratings).await?,
     })))
 }
@@ -1154,7 +1159,7 @@ pub async fn search(
     let session = app.require_session(&headers).await?;
     let text = query.q.trim();
     if text.is_empty() {
-        return Ok(Json(json!({ "items": [] })));
+        return Ok(Json(json!({ "items": [], "ratingsUnavailable": false })));
     }
     if text.chars().count() > 100 || text.chars().any(char::is_control) {
         return Err(Error::bad_request("bad_search", "Search for less."));
@@ -1176,7 +1181,8 @@ pub async fn search(
             .await;
     }
     let mut seen: HashSet<Title> = found.iter().map(|item| item.title).collect();
-    let mut here: Vec<Value> = Vec::new();
+    let mut here = Vec::new();
+    let mut asks: Vec<_> = found.iter().map(Ask::from).collect();
     for item in shelf.items() {
         if page > 1
             || here.len() >= 20
@@ -1193,7 +1199,14 @@ pub async fn search(
         {
             continue;
         }
-        here.push(json!({
+        if let Some(title) = item.title {
+            asks.push(Ask {
+                title,
+                released: None,
+                ended: false,
+            });
+        }
+        here.push((item.title, json!({
             "mediaType": item.title.map(|title| title.media_type),
             "tmdbId": item.title.map(|title| title.tmdb_id),
             "title": item.name,
@@ -1207,18 +1220,20 @@ pub async fn search(
             "readyEpisodes": item.title.filter(|title| !title.is_movie()).map(|_| item.episodes),
             "partial": item.title.is_some_and(|t| !t.is_movie() && partial(item.episodes, desk.episodes_out(t))),
             "requestStatus": null,
-            "ratings": null,
-        }));
+        })));
     }
-    let asks = found.iter().map(Ask::from).collect();
-    let ratings = app.ratings(asks, Duration::from_millis(1_200)).await;
+    let (ratings, complete) = app.rating_page(asks, Duration::from_millis(1_200)).await;
+    let here = here.into_iter().map(|(title, mut card)| {
+        card["ratings"] = json!(title.and_then(|t| ratings.get(&t)));
+        card
+    });
     let mut items = draw_cards(&session, &found, &ratings, &shelf, &desk);
     // What can be played now comes first. The catalog's own order is kept otherwise.
     items.sort_by_key(|item| item["inLibrary"] != true);
     let playable = items.partition_point(|item| item["inLibrary"] == true);
     items.splice(playable..playable, here);
     Ok(Json(
-        json!({ "items": items, "degraded": degraded || !shelf.complete }),
+        json!({ "items": items, "degraded": degraded || !shelf.complete, "ratingsUnavailable": !complete }),
     ))
 }
 
@@ -1239,8 +1254,8 @@ pub async fn title(
         ended: detail.ended,
         ..Ask::from(&detail.brief)
     };
-    let (ratings, diary, playable, here) = tokio::join!(
-        app.ratings(vec![ask], Duration::from_secs(2)),
+    let ((ratings, complete), diary, playable, here) = tokio::join!(
+        app.rating_page(vec![ask], Duration::from_secs(2)),
         app.diary_summary(&session, title),
         async {
             if let Some(item) = shelf
@@ -1292,6 +1307,7 @@ pub async fn title(
         "cast": detail.cast,
         "status": standing.as_ref().map(|standing| standing.progress.phase),
         "ratings": ratings.get(&title),
+        "ratingsUnavailable": !complete,
         "library": {
             "available": shelf.is_watchable(title),
             "itemId": item.map(|item| &item.id),

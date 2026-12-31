@@ -147,7 +147,7 @@ pub async fn home(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Jso
     let viewer = app.viewer(&session)?;
     let Some(upstream) = &app.upstream else {
         return Ok(Json(json!({
-            "hero": [], "continueWatching": [], "recentlyAdded": [], "nextUp": [],
+            "hero": [], "continueWatching": [], "recentlyAdded": [], "nextUp": [], "ratingsUnavailable": false,
         })));
     };
     let next = async {
@@ -180,7 +180,8 @@ pub async fn home(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Jso
     };
     heroes = recent_for_viewer(heroes, key, is_theirs);
     heroes.truncate(HERO);
-    let recent = recent_for_viewer(newest, key, is_theirs);
+    let mut recent = recent_for_viewer(newest, key, is_theirs);
+    recent.truncate(NEWEST);
     let asks = heroes.iter().chain(&recent).filter_map(|item| {
         Some(Ask {
             title: item.title()?,
@@ -188,7 +189,7 @@ pub async fn home(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Jso
             ended: false,
         })
     });
-    let ratings = app.ratings(asks.collect(), PATIENCE).await;
+    let (ratings, complete) = app.rating_page(asks.collect(), PATIENCE).await;
 
     let hero: Vec<Value> = heroes
         .iter()
@@ -201,7 +202,6 @@ pub async fn home(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Jso
         .collect();
     let recently: Vec<Value> = recent
         .iter()
-        .take(NEWEST)
         .map(|item| new_card(item, &session, &desk, &ratings, &shelf))
         .collect();
     let series = Series {
@@ -236,6 +236,7 @@ pub async fn home(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Jso
     let _ = tokio::time::timeout(Duration::from_secs(2), read).await;
     Ok(Json(json!({
         "hero": hero,
+        "ratingsUnavailable": !complete,
         "continueWatching": resume,
         "recentlyAdded": recently,
         "nextUp": next,

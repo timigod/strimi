@@ -21,6 +21,7 @@ const OLD = { missing: 3 * 24 * 60, downloading: 95, searching: 0 }
 export async function startOtherServices() {
   const art = await ensureArt()
   const requests = []
+  const ratings = { available: true }
   /** What has been asked for, oldest first. */
   let orders = TITLES.filter((title) => title.by).map((title, index) => ({
     id: index + 10, title, by: `jf-${title.by}`, at: iso(OLD[title.order] ?? (title.here + 0.4) * 24 * 60),
@@ -110,6 +111,7 @@ export async function startOtherServices() {
       if (request.method === 'DELETE') return json({})
 
       if (route === 'internal/ratings/batch') {
+        if (!ratings.available) return json({}, 503)
         const found = TITLES.filter((title) => title.scores).map((title) => [`${title.kind}:${title.id}`, { metacritic: title.scores[0], rottenTomatoes: title.scores[1] }])
         return json({ complete: true, ratings: Object.fromEntries(found) })
       }
@@ -156,6 +158,7 @@ export async function startOtherServices() {
   return {
     origin,
     requests,
+    ratings,
     /** The settings that make Strimi use all of it. */
     env: {
       STRIMI_REQUESTS_URL: `${origin}/catalog`, STRIMI_REQUESTS_API_KEY: SERVICE_KEY,

@@ -1,0 +1,8 @@
+@layer components {
+  .score-notice { display: flex; align-items: center; gap: 12px; min-width: 0; }
+  .score-notice .link { flex: none; }
+  .about :is(.score-notice, .scores) { min-height: 54px; align-self: start; }
+  @media (min-width: 900px) {
+    .about :is(.score-notice, .scores) { width: 340px; }
+  }
+}

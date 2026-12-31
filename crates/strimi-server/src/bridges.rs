@@ -220,20 +220,39 @@ async fn ask_bridge(remote: &Remote, asks: &[Ask], budget: Duration) -> Option<S
         eprintln!("the ratings bridge answered {}", answer.status);
         return None;
     }
+    let rows = answer.body["ratings"].as_object()?;
+    let mut valid = true;
     let found = asks.iter().filter_map(|ask| {
-        let row = answer.body["ratings"].get(ask.title.key())?;
+        let row = rows.get(&ask.title.key())?;
+        if row.is_null() {
+            return None;
+        }
+        if !row.is_object()
+            || !["metacritic", "rottenTomatoes"].iter().all(|key| {
+                row[*key].is_null()
+                    || row[*key]
+                        .as_f64()
+                        .is_some_and(|v| (0.0..=100.0).contains(&v))
+            })
+        {
+            valid = false;
+            return None;
+        }
         let part = |name: &str| row[name].as_f64().map(|score| score.round() as i64);
         Some((
             ask.title,
             Rating::new(part("metacritic"), part("rottenTomatoes")),
         ))
     });
-    let complete = answer.body["complete"] == true
-        && answer.body["degraded"] != true
-        && answer.body["inFlight"] != true
-        && answer.body["inFlight"].as_u64().unwrap_or(0) == 0
-        && answer.body["ratings"].is_object();
-    Some((found.collect(), complete))
+    let found = found.collect();
+    let complete = valid
+        && answer.body["complete"] == true
+        && answer.body.get("degraded").is_none_or(|v| v == false)
+        && answer
+            .body
+            .get("inFlight")
+            .is_none_or(|v| v == false || v.as_u64() == Some(0));
+    Some((found, complete))
 }
 
 async fn ask_mdblist(app: &App, asks: &[Ask], budget: Duration) -> Option<Scores> {
@@ -298,6 +317,9 @@ impl App {
     }
 
     pub async fn rating_page(&self, asks: Vec<Ask>, budget: Duration) -> Scores {
+        if !self.has_ratings() {
+            return (HashMap::new(), true);
+        }
         let mut found = HashMap::new();
         let mut seen = HashSet::new();
         let mut unknown = Vec::new();

@@ -124,6 +124,7 @@ export interface Going {
 }
 
 export interface HomeAnswer {
+  ratingsUnavailable: boolean
   hero: HeroCard[]
   continueWatching: (Going & { itemId: string; durationMs: number })[]
   recentlyAdded: Card[]
@@ -177,6 +178,7 @@ export interface TitleRequest {
 
 /** Everything on a title's own page. */
 export interface Hub {
+  ratingsUnavailable: boolean
   mediaType: Kind
   tmdbId: number
   title: string

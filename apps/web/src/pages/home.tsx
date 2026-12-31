@@ -2,6 +2,7 @@ import { createSignal, For, Show } from 'solid-js'
 import type { JSX } from 'solid-js'
 import { call } from '../api.ts'
 import { capabilities } from '../store.ts'
+import { ScoreNotice } from '../ui/score-notice.tsx'
 import { Art, Empty, Failed, GoingCard, Rail, TitleCard, Waiting } from '../ui/cards.tsx'
 import { attempt, refreshTitles, every, useApi } from '../ui/data.ts'
 import type { Answer } from '../ui/data.ts'
@@ -42,6 +43,7 @@ export default function Home(): JSX.Element {
         <Show when={home.value?.nextUp.length}>
           <Rail name="Next up" wide><For each={home.value?.nextUp}>{(going) => <GoingCard going={going} />}</For></Rail>
         </Show>
+        <Show when={home.value?.ratingsUnavailable}><ScoreNotice retry={home.refresh} /></Show>
         <Show when={recent().length}>
           <Rail name="Recently added">
             <For each={recent()}>{(card, index) => <TitleCard card={card} plain eager={index() < 6} />}</For>
