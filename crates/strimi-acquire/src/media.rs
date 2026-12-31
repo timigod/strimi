@@ -31,7 +31,7 @@ impl Probe {
         self.audio = true;
         if let Some(tag) = language(code) {
             self.tagged_audio = true;
-            self.wanted_audio |= tag == "en" || self.original.as_deref() == Some(tag.as_str());
+            self.wanted_audio |= tag == self.original.as_deref().unwrap_or("en");
         }
     }
 }
@@ -39,13 +39,17 @@ impl Probe {
 pub(crate) fn validate(
     path: &Path,
     target: &crate::scoring::Target,
-    count: usize,
+    episodes: &[crate::types::EpisodeKey],
     require_uhd: bool,
 ) -> Result<()> {
-    let expected = target
-        .episode_map
-        .runtime_seconds
-        .map(|n| f64::from(n) * count as f64);
+    let expected = target.episode_map.runtime_for(episodes).map(|seconds| {
+        let want = f64::from(seconds);
+        if episodes.is_empty() {
+            movie_runtime(want)
+        } else {
+            want * 0.55..=want * 2.2
+        }
+    });
     let original = target.original_language.as_deref().unwrap_or("en");
     probe(
         path,
@@ -66,9 +70,13 @@ pub fn contains_video(path: &Path) -> Result<bool> {
     }
 }
 
+fn movie_runtime(want: f64) -> std::ops::RangeInclusive<f64> {
+    want * 0.5..=want * 2.5
+}
+
 fn probe(
     path: &Path,
-    expected: Option<f64>,
+    expected: Option<std::ops::RangeInclusive<f64>>,
     original: Option<&str>,
     silent: bool,
     require_uhd: bool,
@@ -103,10 +111,7 @@ fn probe(
     if original.is_some() && info.tagged_audio && !info.wanted_audio {
         return Err(Error::NotImportable("missing target language".into()));
     }
-    if expected.is_some_and(|want| {
-        info.duration
-            .is_none_or(|actual| !(want * 0.5..=want * 2.5).contains(&actual))
-    }) {
+    if expected.is_some_and(|want| info.duration.is_none_or(|actual| !want.contains(&actual))) {
         return Err(Error::NotImportable("unexpected runtime".into()));
     }
     Ok(())
@@ -694,7 +699,7 @@ mod language_tests {
     }
 
     #[test]
-    fn imports_and_uhd_upgrades_require_english_or_original_audio_regardless_of_subtitles() {
+    fn imports_and_uhd_upgrades_require_original_audio_regardless_of_subtitles() {
         let dir = tempfile::tempdir().unwrap();
         let mut target = Target {
             title: "River".into(),
@@ -723,7 +728,8 @@ mod language_tests {
             ("scc srp scr hrv bos cnr", "sr hr bs sh"),
             ("ara arb arz apc", "ar"),
             ("zzz", "zzz"),
-            ("und zxx mis mul qaa qtz eng", "*"),
+            ("eng", "en"),
+            ("und zxx mis mul qaa qtz", "*"),
             ("", "*"),
         ] {
             for tag in tags.split(' ') {
@@ -735,10 +741,15 @@ mod language_tests {
                         "fr", "sr", "hr", "bs", "sh", "ar", "zzz",
                     ] {
                         target.original_language = Some(original.into());
-                        let wanted =
-                            originals == "*" || originals.split_whitespace().any(|o| o == original);
+                        // Packing an empty string writes QuickTime ID 0 (English).
+                        // Only Matroska omits the language element in this case.
+                        let wanted = if tag.is_empty() && file == "film.mp4" {
+                            original == "en"
+                        } else {
+                            originals == "*" || originals.split_whitespace().any(|o| o == original)
+                        };
                         for upgrade in [false, true] {
-                            let result = validate(&path, &target, 1, upgrade);
+                            let result = validate(&path, &target, &[], upgrade);
                             let accepted = match result {
                                 Ok(()) => true,
                                 Err(Error::NotImportable(reason))
@@ -884,7 +895,7 @@ mod matroska_tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("film.mkv");
         fs::write(&path, data).unwrap();
-        probe(&path, runtime, Some("en"), false, false)
+        probe(&path, runtime.map(movie_runtime), Some("en"), false, false)
     }
 
     #[test]
@@ -920,7 +931,7 @@ mod matroska_tests {
         file.write_all_at(&head, 0).unwrap();
         file.write_all_at(&tail, head.len() as u64 + padding)
             .unwrap();
-        probe(&path, Some(7200.0), Some("en"), false, false).unwrap();
+        probe(&path, Some(movie_runtime(7200.0)), Some("en"), false, false).unwrap();
     }
 
     #[test]

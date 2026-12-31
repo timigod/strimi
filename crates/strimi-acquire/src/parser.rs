@@ -115,6 +115,7 @@ pub struct ParsedRelease {
     pub ids: ProviderIds,
     pub conflicting_ids: bool,
     pub(crate) explicit_episode: bool,
+    pub(crate) anime_release: bool,
     /// Everything before the year or the technical part. A film called
     /// `Open Season 3` is only recognised by this.
     pub(crate) words_before_year: Vec<String>,
@@ -1202,6 +1203,12 @@ fn parse_words(
     let mut parsed = ParsedRelease {
         title_tokens: take(title_end),
         possible_dub,
+        anime_release: leading.is_some()
+            && name.split('[').skip(2).any(|part| {
+                part.split_once(']').is_some_and(|(tag, _)| {
+                    tag.len() == 8 && tag.bytes().all(|b| b.is_ascii_hexdigit())
+                })
+            }),
         words_before_year: take(before_year),
         year: year_at
             .and_then(|index| words[index].number())
@@ -1276,13 +1283,21 @@ fn read_technical(
             continue;
         }
         let word = words[index].text.as_str();
+        parsed.anime_release |= word == "crunchyroll"
+            || word == "cr"
+                && words.get(index + 1).is_some_and(|w| w.text == "web")
+                && words.get(index + 2).is_some_and(|w| w.text == "dl");
         // A region in PT-BR is not a second language. Format markers
         // such as DV and TS also have unrelated two-letter ISO codes.
         let region = index > 0
             && words[index].gap == "-"
             && Language::from_639_1(&words[index - 1].text).is_some()
             && word.len() == 2;
+        let subtitles = words.get(index + 1).is_some_and(|next| {
+            matches!(next.text.as_str(), "sub" | "subs" | "subtitles" | "subbed")
+        });
         if index >= language_start
+            && !subtitles
             && !region
             && let Some(language) = release_language(words, index, end)
             && !parsed.languages.contains(&language)

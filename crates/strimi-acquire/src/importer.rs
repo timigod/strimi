@@ -677,7 +677,7 @@ pub(crate) fn prepare(
         let keys = matches_target(&parsed, &ProviderIds::default(), &check)
             .map_err(|_| invalid())?
             .episodes;
-        crate::media::validate(&path, target, keys.len().max(1), require_uhd)?;
+        crate::media::validate(&path, target, &keys, require_uhd)?;
         if keys.iter().any(|k| !seen.insert(*k)) {
             return Err(invalid());
         }
