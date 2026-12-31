@@ -29,7 +29,7 @@ it('finds full initials and runs of at least three initials', () => {
   expect(titleSearch('𐐨T')('𐐨 Two Three')).toBe(false)
 })
 
-it('matches punctuation inside a word without joining separate words', () => {
+it('matches punctuation inside a word', () => {
   expect(titleSearch('spiderman')('Spider-Man')).toBe(true)
   expect(titleSearch('spider-man')('Spiderman')).toBe(true)
   expect(titleSearch('oceans eleven')("Ocean's Eleven")).toBe(true)
@@ -47,4 +47,34 @@ it('matches punctuation inside a word without joining separate words', () => {
   expect(titleSearch('abc')('A.b:cd')).toBe(true)
   expect(titleSearch('bcd')('A.b:cd')).toBe(true)
   expect(titleSearch('ab')('A ... B C')).toBe(false)
+})
+
+it('matches complete short words, collapsed spaces and numbered sequels', () => {
+  for (const [query, title] of [
+    ['ET', 'E.T. the Extra-Terrestrial'], ['et', 'One:ET!'], ['bladerunner', 'Blade Runner'],
+    ['ab cd', 'Xab-cdy'], ['abcd', 'Ab Cd'], ['godfather 2', 'The Godfather Part II'],
+    ['dune part 2', 'Dune: Part II'], ['XI', 'Chapter 11'], ['11', 'Chapter XI'],
+    ['1', 'Chapter I'], ['4', 'Chapter IV'], ['5', 'Chapter V'], ['8', 'Chapter VIII'],
+    ['9', 'Chapter IX'], ['14', 'Chapter XIV'], ['19', 'Chapter XIX'], ['20', 'Chapter XX'],
+    ['abc', 'A.bcd Two'], ['21', 'Chapter 21'], ['a.', 'A Man'], ['𐐨bcd', '𐐨b Cd'],
+  ] as const) expect(titleSearch(query)(title), query).toBe(true)
+  for (const [query, title] of [
+    ['ET', 'Pokémon Detective Pikachu'], ['et', 'Pet Shop'], ['abc', 'Ab C'],
+    ['𐐨bc', '𐐨b C'], ['21', 'Chapter XXI'], ['XI', 'Chapter 12'], ['11', 'Chapter IX'],
+    ['0x10', 'XVI'], ['1e1', 'X'], ['00', '0'], ['0', 'Part I'], ['dune part 2', 'Dune: Part III'], ['xx', 'Chapter 10'],
+  ] as const) expect(titleSearch(query)(title), query).toBe(false)
+})
+
+it('allows one edit within long words including a swapped first pair', () => {
+  for (const [query, title] of [
+    ['the offce', 'The Office'], ['intersteller', 'Interstellar'], ['ofifice', 'Office'],
+    ['offiec', 'Office'], ['fofice', 'Office'], ['abcd', 'abxd'], ['acbd', 'abcd'],
+    ['abce', 'abcde'], ['abcde', 'abce'], ['abcd', 'abcx'], ['abczd', 'abcd'],
+  ] as const) expect(titleSearch(query)(title), query).toBe(true)
+  for (const [query, title] of [
+    ['offce', 'Officer'], ['xoffice', 'Office'], ['xffice', 'Office'],
+    ['fofize', 'Office'], ['abc', 'abdc'], ['abdc', 'abc'], ['1234', '1235'],
+    ['abxd', 'abcy'], ['axby', 'abcd'], ['acxd', 'abcd'], ['axbd', 'abcd'],
+    ['abcde', 'abdcx'], ['abcde', 'acbxd'], ['abcde', 'abbec'], ['abcd', 'axdc'],
+  ] as const) expect(titleSearch(query)(title), query).toBe(false)
 })

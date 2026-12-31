@@ -1072,30 +1072,72 @@ fn search_text(text: &str) -> String {
         .join(" ")
 }
 
+fn compact(word: &str) -> String {
+    word.chars().filter(|c| c.is_alphanumeric()).collect()
+}
+
+fn numeral(word: &str) -> String {
+    let Ok(n @ 1..=20) = word.parse::<usize>() else {
+        return word.into();
+    };
+    let units = n % 10;
+    let suffix = match units {
+        9 => "ix".into(),
+        4 => "iv".into(),
+        _ => "v".repeat(units / 5) + &"i".repeat(units % 5),
+    };
+    "x".repeat(n / 10) + &suffix
+}
+
+fn typo(a: &[char], word: &str) -> bool {
+    let b: Vec<_> = word.chars().collect();
+    if b.len() < 4 || a.len().abs_diff(b.len()) > 1 {
+        return false;
+    }
+    let Some(i) = a.iter().zip(&b).position(|(x, y)| x != y) else {
+        return true;
+    };
+    (i > 0 && (a[i + 1..] == b[i + 1..] || a[i + 1..] == b[i..] || a[i..] == b[i + 1..]))
+        || (a.get(i + 1) == Some(&b[i]) && b.get(i + 1) == Some(&a[i]) && a[i + 2..] == b[i + 2..])
+}
+
 /// Keep local search in step with ShelfGrid when the catalog is unavailable.
 fn title_search(query: &str) -> impl Fn(&str) -> bool {
-    let words: Vec<_> = search_text(query)
+    let normalized = search_text(query);
+    let joined = compact(&normalized);
+    let collapse = joined.chars().count() >= 4;
+    let words: Vec<_> = normalized
         .split_whitespace()
         .map(|word| {
-            let token: String = word.chars().filter(|c| c.is_alphanumeric()).collect();
-            (word.to_owned(), token.chars().count(), token)
+            let token = compact(word);
+            let letters: Vec<_> = token.chars().collect();
+            (word.to_owned(), letters, numeral(&token), token)
         })
         .collect();
     move |title| {
         let name = search_text(title);
-        let parts: Vec<String> = name
-            .split_whitespace()
-            .map(|word| word.chars().filter(|c| c.is_alphanumeric()).collect())
-            .collect();
-        let initials: String = name
+        if collapse && compact(&name).contains(&joined) {
+            return true;
+        }
+        let parts: Vec<_> = name.split_whitespace().map(compact).collect();
+        let runs: Vec<_> = name
             .split(|c: char| !c.is_alphanumeric())
-            .filter_map(|part| part.chars().next())
+            .filter(|s| !s.is_empty())
             .collect();
-        words.iter().all(|(word, length, token)| {
+        let initials: String = runs.iter().filter_map(|part| part.chars().next()).collect();
+        words.iter().all(|(word, letters, number, token)| {
+            if runs.iter().any(|part| numeral(part) == *number) {
+                return true;
+            }
+            if letters.len() == 2 {
+                return initials == *token || parts.contains(token);
+            }
             name.contains(word)
-                || (*length >= 2 && initials == *token)
-                || (*length >= 3
+                || (letters.len() >= 3
                     && (initials.contains(token) || parts.iter().any(|p| p.contains(token))))
+                || (letters.len() >= 4
+                    && letters.iter().any(|c| c.is_alphabetic())
+                    && runs.iter().any(|p| typo(letters, p)))
         })
     }
 }
@@ -1318,6 +1360,20 @@ mod tests {
     #[test]
     fn local_search_matches_words_and_initials_without_short_fragments() {
         for (query, title) in [
+            ("ET", "E.T. the Extra-Terrestrial"),
+            ("ET", "One:ET!"),
+            ("bladerunner", "Blade Runner"),
+            ("the offce", "The Office"),
+            ("intersteller", "Interstellar"),
+            ("fofice", "Office"),
+            ("offiec", "Office"),
+            ("ofifice", "Office"),
+            ("godfather 2", "The Godfather Part II"),
+            ("dune part 2", "Dune: Part II"),
+            ("part XI", "Part 11"),
+            ("19", "Part XIX"),
+            ("20", "Part XX"),
+            ("14", "Part XIV"),
             ("AOT", "Attack on Titan"),
             ("a.o.t. TIT", "Attack on Titan"),
             ("aot", "A.O.T."),
@@ -1336,6 +1392,13 @@ mod tests {
             assert!(title_search(query)(title), "{query} in {title}");
         }
         for (query, title) in [
+            ("ET", "Pokémon Detective Pikachu"),
+            ("Xoffice", "Office"),
+            ("ffoice", "Office"),
+            ("1234", "1235"),
+            ("abdc", "abc"),
+            ("dune part 2", "Dune: Part III"),
+            ("21", "Part XXI"),
             ("a", "River"),
             ("a.", "Attack"),
             ("ao", "Attack on Titan"),
