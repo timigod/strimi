@@ -59,7 +59,7 @@ const RELEASE_STREAMS = [
   { Type: 'Subtitle', Codec: 'subrip', Language: 'eng', Title: 'GRP', DisplayTitle: 'GRP - English - SUBRIP' },
 ].map((stream, index) => ({ Index: index, ...stream }))
 
-export async function startMediaServer({ port = 0 } = {}) {
+export async function startMediaServer({ port = 0, items = LIBRARY } = {}) {
   const dir = await ensureFixtures()
   const art = await ensureArt()
   /**
@@ -81,7 +81,7 @@ export async function startMediaServer({ port = 0 } = {}) {
   }
   const lastPlayed = new Map()
   /** What is in the library now. Titles can be removed from it. */
-  let library = LIBRARY
+  let library = items
   /** Apps on a TV, as `{ Id, LastUserId, AppName, Name, DateLastActivity }`. */
   let devices = []
   let tvs = 0

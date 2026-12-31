@@ -18,7 +18,7 @@ export const HELD_ON_TO = 'Salt and Signal'
 export const REFUSED = ['Paper Satellites', 'The Long Orchard', 'Nine Quiet Rooms']
 const OLD = { missing: 3 * 24 * 60, downloading: 95, searching: 0 }
 
-export async function startOtherServices() {
+export async function startOtherServices({ ratingBatch, discover } = {}) {
   const art = await ensureArt()
   const requests = []
   const ratings = { available: true }
@@ -68,7 +68,9 @@ export async function startOtherServices() {
         if (what === 'discover') {
           const titles = { trending: TITLES.toReversed(), movies: FILMS.toReversed(), tv: SHOWS }[more]
           const genre = Number(query.get('genre'))
-          return json(list(titles.filter((title) => !genre || title.genres.some((one) => one.id === genre))))
+          const result = list(titles.filter((title) => !genre || title.genres.some((one) => one.id === genre)))
+          if (discover) return discover(result, Number(query.get('page') ?? 1), json)
+          return json(result)
         }
         if (what === 'search') return json(list(TITLES.filter((title) => title.name.toLowerCase().includes(query.get('query').toLowerCase()))))
         if ((what === 'movie' || what === 'tv') && find(more)?.kind === what) return json(page(find(more)))
@@ -112,7 +114,12 @@ export async function startOtherServices() {
 
       if (route === 'internal/ratings/batch') {
         if (!ratings.available) return json({}, 503)
-        const found = TITLES.filter((title) => title.scores).map((title) => [`${title.kind}:${title.id}`, { metacritic: title.scores[0], rottenTomatoes: title.scores[1] }])
+        const { items } = await body()
+        if (ratingBatch) return ratingBatch(items, json)
+        const found = items.map(({ mediaType, id }) => {
+          const scores = find(id)?.scores
+          return [`${mediaType}:${id}`, { metacritic: scores?.[0] ?? null, rottenTomatoes: scores?.[1] ?? null }]
+        })
         return json({ complete: true, ratings: Object.fromEntries(found) })
       }
       if (rest[1] === 'reviews') {
