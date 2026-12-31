@@ -235,6 +235,9 @@ export async function startMediaServer({ port = 0, items = LIBRARY } = {}) {
         }] })
       }
       if (parts[0] !== 'Videos') return send(404, '')
+      if (parts[2] === 'stream' && query.get('static') === 'true' && query.get('MediaSourceId') === SOURCE) {
+        return await file('high/0.ts')
+      }
       if (parts[2] === 'master.m3u8') {
         query.set('ApiKey', MEDIA_TOKEN)
         const bandwidth = query.get('VideoBitrate') ?? 12_000_000
