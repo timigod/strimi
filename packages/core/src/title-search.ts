@@ -40,7 +40,8 @@ export function titleSearch(query: string): (title: string) => boolean {
     const initials = runs.map(part => Array.from(part)[0]).join('')
     return words.every(({ word, token, letters, number }) => {
       if (runs.some(part => numeral(part) === number)) return true
-      if (letters.length === 2) return initials === token || parts.some(part => part.startsWith(token))
+      if (letters.length === 2) return initials === token
+        || runs.some(part => part.startsWith(token)) || parts.some(part => part.startsWith(token))
       if (name.includes(word)) return true
       if (letters.length < 3) return false
       return initials.includes(token) || parts.some(part => part.includes(token))

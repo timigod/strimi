@@ -49,7 +49,15 @@ it('matches punctuation inside a word', () => {
   expect(titleSearch('ab')('A ... B C')).toBe(false)
 })
 
-it('matches two letters at the start of a compact word', () => {
+it('matches two letters at word boundaries and in compact initials', () => {
+  for (const title of ['Spider-Man', 'The Amazing Spider-Man', 'Ant-Man']) {
+    expect(titleSearch('ma')(title)).toBe(true)
+  }
+  expect(titleSearch('me')('X-Men')).toBe(true)
+  expect(titleSearch('wa')('Star-Wars')).toBe(true)
+  expect(titleSearch('bl')('Scream:Bloodlines')).toBe(true)
+  expect(titleSearch('et')('E.T. the Extra-Terrestrial')).toBe(true)
+  expect(titleSearch('et')('Pet Shop')).toBe(false)
   expect(titleSearch('ma')('The Matrix')).toBe(true)
   expect(titleSearch('br')('Breaking Bad')).toBe(true)
   expect(titleSearch('a.t')('Attack on Titan')).toBe(true)

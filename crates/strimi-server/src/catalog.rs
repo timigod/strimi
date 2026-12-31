@@ -1130,7 +1130,9 @@ fn title_search(query: &str) -> impl Fn(&str) -> bool {
                 return true;
             }
             if letters.len() == 2 {
-                return initials == *token || parts.iter().any(|part| part.starts_with(token));
+                return initials == *token
+                    || runs.iter().any(|part| part.starts_with(token))
+                    || parts.iter().any(|part| part.starts_with(token));
             }
             name.contains(word)
                 || (letters.len() >= 3
@@ -1361,6 +1363,12 @@ mod tests {
     fn local_search_matches_words_and_initials_without_short_fragments() {
         for (query, title) in [
             ("ma", "The Matrix"),
+            ("ma", "Spider-Man"),
+            ("ma", "The Amazing Spider-Man"),
+            ("ma", "Ant-Man"),
+            ("me", "X-Men"),
+            ("wa", "Star-Wars"),
+            ("bl", "Scream:Bloodlines"),
             ("br", "Breaking Bad"),
             ("a.t", "Attack on Titan"),
             ("ET", "E.T. the Extra-Terrestrial"),
@@ -1396,6 +1404,7 @@ mod tests {
         }
         for (query, title) in [
             ("ET", "Pokémon Detective Pikachu"),
+            ("et", "Pet Shop"),
             ("Xoffice", "Office"),
             ("ffoice", "Office"),
             ("1234", "1235"),
