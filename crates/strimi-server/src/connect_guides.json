@@ -910,14 +910,14 @@
             "Native app",
             "Mac and Linux"
           ],
-          "why": "Fast native player. Sign in through your browser, or with a 6-digit code.",
+          "why": "Sign in with your phone or a browser on your computer.",
           "steps": [
             {
               "text": "Open **Strimi** on your Mac or Linux computer and enter this server address.",
               "address": "{origin}"
             },
             {
-              "text": "Select **Continue in browser** to approve right away, or enter the 6-digit code shown in Strimi below and select **Sign in this device**.",
+              "text": "On your phone, open **Connect**, then **Computer** and **Strimi Desktop**. Enter the 6-digit code from your computer below and tap **Sign in this device**. Or choose **Use a browser on this computer** in Strimi Desktop.",
               "slot": "code"
             }
           ]

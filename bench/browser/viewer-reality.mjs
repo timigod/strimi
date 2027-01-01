@@ -9,28 +9,32 @@ const button = (page, name) => page.getByRole('button', { name, exact: true })
 const watch = '/app/watch/' + ITEMS[0].Id
 const save = 'Save a passkey on this device'
 
+export async function measureSignIn(page, origin, check, measured) {
+  const requests = []
+  const capture = (request) => requests.push(request)
+  page.on('request', capture)
+  await page.goto(origin + '/app')
+  await page.getByRole('heading', { name: 'Sign in', exact: true }).waitFor()
+  page.off('request', capture)
+  const files = []
+  for (const request of requests) {
+    const response = await request.response()
+    if (!response) throw new Error('Missing response for ' + request.resourceType())
+    if (!/^(?:text\/(?:html|css|javascript)|application\/javascript)\b/i.test(response.headers()['content-type'])) continue
+    files.push({ path: new URL(request.url()).pathname, bytes: gzipSync(await response.body(), { level: 9 }).length })
+  }
+  const total = files.reduce((sum, file) => sum + file.bytes, 0)
+  measured.signedOut = { files, total }
+  console.log('Signed-out /app gzip-9', measured.signedOut)
+  check('signed-out first visit fits the shell budget', files.some((file) => file.path === '/app') &&
+    files.some((file) => file.path.endsWith('.js')) && files.some((file) => file.path.endsWith('.css')) && total < SHELL_BUDGET, measured.signedOut)
+}
+
 /** Real code sign-in, media and navigation. The platform authenticator is simulated. */
 export async function viewerEntry({ page, context, origin, check, person, server, outside, engine, measured }) {
   if (engine === 'chromium') {
     await context.clearCookies()
-    const requests = []
-    const capture = (request) => requests.push(request)
-    page.on('request', capture)
-    await page.goto(origin + '/app')
-    await page.getByRole('heading', { name: 'Sign in', exact: true }).waitFor()
-    page.off('request', capture)
-    const files = []
-    for (const request of requests) {
-      const response = await request.response()
-      if (!response) throw new Error('Missing response for ' + request.resourceType())
-      if (!/^(?:text\/(?:html|css|javascript)|application\/javascript)\b/i.test(response.headers()['content-type'])) continue
-      files.push({ path: new URL(request.url()).pathname, bytes: gzipSync(await response.body(), { level: 9 }).length })
-    }
-    const total = files.reduce((sum, file) => sum + file.bytes, 0)
-    measured.signedOut = { files, total }
-    console.log('Signed-out /app gzip-9', measured.signedOut)
-    check('signed-out first visit fits the shell budget', files.some((file) => file.path === '/app') &&
-      files.some((file) => file.path.endsWith('.js')) && files.some((file) => file.path.endsWith('.css')) && total <= SHELL_BUDGET, measured.signedOut)
+    await measureSignIn(page, origin, check, measured)
   }
   const state = await viewerEndpoints(page)
   await page.addInitScript(() => {

@@ -774,7 +774,8 @@ pub async fn pair_page(
                 <link rel="stylesheet" href="pair.css"><title>Sign in to Strimi first</title>
                 <main>
                   <h1>Sign in to Strimi first</h1>
-                  <p>After signing in, return to Strimi Desktop and choose <strong>Continue in browser</strong> again.</p>
+                  <p>After signing in on your phone, open <strong>Connect</strong>, then <strong>Computer</strong> and <strong>Strimi Desktop</strong>. Enter the 6-digit code shown on your computer.</p>
+                  <p>Or choose <strong>Use a browser on this computer</strong> in Strimi Desktop.</p>
                   <a class="button" href="/app">Sign in to Strimi</a>
                 </main></html>"#,
             ),

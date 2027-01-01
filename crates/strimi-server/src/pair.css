@@ -39,3 +39,9 @@ button, .button {
   place-items: center;
   text-decoration: none;
 }
+@media (prefers-color-scheme: light) {
+  :root { color-scheme: light; background: #f6f3ee; color: #1b1815; }
+  p { color: #655d53; }
+  input { background: #fffdf9; }
+  button, .button { background: #9a4d0b; color: white; }
+}

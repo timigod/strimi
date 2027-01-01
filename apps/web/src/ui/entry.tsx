@@ -18,10 +18,10 @@ export interface Full {
   devices: Device[]
 }
 
-/** A dark room, a lamp, and the way in. */
+/** A lamp and the way in. */
 export function Entry(props: { name: string; children: JSX.Element }): JSX.Element {
   return (
-    <div class="entry on-art dark-room">
+    <div class="entry">
       <div class="lamp" aria-hidden="true"><Mark /></div>
       <div class="entry-words">
         <h1>{props.name}</h1>
