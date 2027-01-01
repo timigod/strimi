@@ -361,7 +361,7 @@ fn release_language(words: &[Word], index: usize, end: usize) -> Option<&'static
 }
 
 /// Structured ISO names and codes for feed metadata attributes.
-pub(crate) fn feed_language(value: &str) -> Option<&'static str> {
+pub(crate) fn feed_language(value: &str) -> Option<String> {
     static NAMES: LazyLock<HashMap<String, &'static str>> = LazyLock::new(|| {
         let mut names = HashMap::new();
         for language in isolang::languages() {
@@ -375,17 +375,13 @@ pub(crate) fn feed_language(value: &str) -> Option<&'static str> {
         names
     });
     let tag = fold(value.trim());
-    if let Some((code, region)) = tag.split_once(['-', '_'])
-        && region.len() == 2
-        && region.bytes().all(|b| b.is_ascii_alphabetic())
-    {
-        return Language::from_639_1(code)?.to_639_1();
-    }
-    Language::from_639_1(&tag)
-        .or_else(|| Language::from_639_3(&tag))
-        .and_then(|language| language.to_639_1())
-        .or_else(|| NAMES.get(&tag).copied())
-        .or_else(|| release_language_tag(&tag))
+    crate::languages::language(&tag).or_else(|| {
+        let code = NAMES
+            .get(&tag)
+            .copied()
+            .or_else(|| release_language_tag(&tag))?;
+        crate::languages::language(code)
+    })
 }
 
 #[derive(serde::Deserialize)]
@@ -1648,10 +1644,10 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(parse("Movie.2019.[en].1080p").languages, ["en"]);
-        assert_eq!(feed_language("pt-BR"), Some("pt"));
-        assert_eq!(feed_language("ger"), Some("de"));
-        assert_eq!(feed_language("fre"), Some("fr"));
-        assert_eq!(feed_language("Greek"), Some("el"));
+        assert_eq!(feed_language("pt-BR").as_deref(), Some("pt"));
+        assert_eq!(feed_language("ger").as_deref(), Some("de"));
+        assert_eq!(feed_language("fre").as_deref(), Some("fr"));
+        assert_eq!(feed_language("Greek").as_deref(), Some("el"));
         assert_eq!(feed_language("DUBLADO"), None);
         assert_eq!(feed_language("The French Connection"), None);
     }

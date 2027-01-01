@@ -629,7 +629,7 @@ fn language_points(release: &Release, parsed: &ParsedRelease, target: &Target) -
         .copied()
         .find(|lang| wanted(lang))
         .or_else(|| parsed.languages.first().copied())
-        .or(release.language);
+        .or(release.language.as_deref());
     // Reward dual audio only when the listed tracks can include the original.
     let is_anime_dual = parsed.is_dual_audio
         && target.is_anime
@@ -1063,7 +1063,7 @@ mod tests {
         let mut target = show("Signal", Wanted::Episode((1, 1)));
         target.original_language = Some("ko".into());
         let mut item = release("Signal.S01E01.1080p.WEB-DL");
-        item.language = Some("en");
+        item.language = Some("en".into());
         let candidate = evaluate(&item, &target).unwrap();
         assert!(candidate.eligible(false));
         assert!(candidate.points < points("Signal.S01E01.KOREAN.1080p.WEB-DL", &target));
@@ -1148,7 +1148,7 @@ mod tests {
             for tag in ["[English Dub]", "ENG.DUB", "ENGLISH.DUBBED", "English Dub"] {
                 let mut item = release(&format!("Hana-Kimi.S01E01.{tag}.1080p.WEB-DL"));
                 item.ids.tvdb = target.ids.tvdb;
-                item.language = Some(original);
+                item.language = Some(original.into());
                 assert_eq!(parse(&item.title).languages, ["en"]);
                 assert_eq!(
                     evaluate(&item, &target).unwrap_err(),
@@ -1598,7 +1598,7 @@ mod tests {
         let mut tagged = release("Movie.2019.DUBLADO.1080p.BluRay.x264-GRP");
         let parsed = parse(&tagged.title);
         assert_eq!(score_release(&tagged, &parsed, &target, 1).points, plain);
-        tagged.language = Some("pt");
+        tagged.language = Some("pt".into());
         assert_eq!(score_release(&tagged, &parsed, &target, 1).points, only);
         assert!(
             both > 0 && only < 0,
@@ -1690,7 +1690,7 @@ mod tests {
             "GERMAN DDP7.1",
         ] {
             let mut item = release(&format!("River.2020.{audio}.2160p.WEB-DL.x264"));
-            item.language = Some("en");
+            item.language = Some("en".into());
             let candidate = evaluate(&item, &target).unwrap();
             assert_eq!(candidate.resolution, Resolution::Uhd2160);
             assert!(candidate.points < 0, "{audio}");
@@ -1764,7 +1764,7 @@ mod tests {
         german.original_language = Some("de".into());
         let check = |name: &str| {
             let mut item = release(name);
-            item.language = Some("en");
+            item.language = Some("en".into());
             let dub =
                 evaluate(&item, &english).unwrap_or_else(|reason| panic!("{name}: {reason:?}"));
             assert!(!dub.eligible(false) && !dub.eligible(true), "{name}");
@@ -1922,9 +1922,9 @@ mod tests {
         let target = film("Movie", 2019);
         let plain = release("Movie.2019.1080p.BluRay.x264-GRP");
         let mut german_dl = release("Movie.2019.GERMAN.DL.1080p.BluRay.x264-GRP");
-        german_dl.language = Some("en");
+        german_dl.language = Some("en".into());
         let mut german_only = release("Movie.2019.GERMAN.1080p.BluRay.x264-GRP");
-        german_only.language = Some("en");
+        german_only.language = Some("en".into());
         let plain_pts = evaluate(&plain, &target).unwrap().points;
         let german_dl_pts = evaluate(&german_dl, &target).unwrap().points;
         let german_only_pts = evaluate(&german_only, &target).unwrap().points;
@@ -1957,7 +1957,7 @@ mod tests {
             "Pilot.German.1080p.WEB-DL",
         ] {
             let mut dub = release(&format!("Alpha.S01E01.{suffix}"));
-            dub.language = Some("en");
+            dub.language = Some("en".into());
             let ranked = rank_releases(&[dub.clone(), plain.clone()], &target);
             assert_eq!(ranked[0].release.title, plain.title, "{suffix}");
             let candidate = evaluate(&dub, &target).unwrap();
@@ -2017,7 +2017,7 @@ mod tests {
             "River.S01E01.The.German.GER.1080p.WEB-DL.x264-GRP",
         ] {
             let mut rel = release(name);
-            rel.language = Some("en");
+            rel.language = Some("en".into());
             assert!(
                 evaluate(&rel, &river).unwrap().points < 0,
                 "{name} should be negative"
@@ -2031,7 +2031,7 @@ mod tests {
             "Example.S01E01.GERMAN.FRENCH.DUAL.1080p.WEB-DL.x264-GRP",
         ] {
             let mut rel = release(name);
-            rel.language = Some("en");
+            rel.language = Some("en".into());
             assert!(
                 evaluate(&rel, &english_show).unwrap().points < 0,
                 "{name} should be negative"

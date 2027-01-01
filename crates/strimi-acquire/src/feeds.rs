@@ -43,7 +43,7 @@ pub struct Release {
     pub peers: Option<u32>,
     pub grabs: Option<u32>,
     pub categories: Vec<u32>,
-    pub language: Option<&'static str>,
+    pub language: Option<String>,
 }
 
 impl Release {
@@ -801,6 +801,63 @@ mod tests {
     }
 
     #[test]
+    fn registry_languages_survive_feed_decoding_and_ranking() {
+        use crate::languages::{ISO, MEMBERS, PREFERRED, language};
+        use crate::scoring::{EpisodeMap, Target, Wanted, rank_releases};
+        let feed = feed("newznab");
+        let parse = |code: &str| {
+            let xml = format!(
+                r#"<rss xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/">
+              <channel><item><title>Signal.S01E01.1080p.WEB-DL</title><guid>one</guid>
+              <link>https://feed.example/get</link><newznab:attr name="language" value="{code}"/>
+              </item></channel></rss>"#
+            );
+            parse_feed(&xml, &feed).unwrap().releases
+        };
+        assert_eq!((MEMBERS.len(), PREFERRED.len(), ISO.len()), (444, 112, 204));
+        for &(code, parent) in MEMBERS.iter().chain(PREFERRED).chain(ISO).chain(&[
+            ("cn", "zh"),
+            ("yue", "zh"),
+            ("cmn", "zh"),
+            ("adp", "dz"),
+        ]) {
+            let actual = parse(code);
+            let canonical = parse(parent);
+            let original = language(parent).unwrap();
+            assert_eq!(actual[0].language.as_ref(), Some(&original), "{code}");
+            assert_eq!(
+                canonical[0].language, actual[0].language,
+                "{code} / {parent}"
+            );
+            let unrelated = if original == "ja" { "de" } else { "ja" };
+            for wanted in [original.as_str(), unrelated] {
+                let target = Target {
+                    title: "Signal".into(),
+                    ids: Default::default(),
+                    aliases: vec![],
+                    year: Some(2023),
+                    country: None,
+                    original_language: Some(wanted.into()),
+                    is_anime: false,
+                    profile: Default::default(),
+                    wanted: Wanted::Episode((1, 1)),
+                    episode_map: EpisodeMap::new([(1, 1)]),
+                };
+                let points =
+                    |items: &[Release]| rank_releases(items, &target).first().map(|r| r.points);
+                let result = points(&actual);
+                assert_eq!(result, points(&canonical), "{code} / {parent} for {wanted}");
+                // A feed's English tag can also describe subtitles.
+                assert_eq!(
+                    result.is_some(),
+                    wanted == original || original == "en",
+                    "{code} for {wanted}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn reads_a_newznab_item() {
         let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
         <rss version="2.0" xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/">
@@ -831,7 +888,7 @@ mod tests {
         assert_eq!(release.ids.imdb_number(), Some(133_093));
         assert_eq!(release.categories, [2000, 2040]);
         assert_eq!(release.grabs, Some(12));
-        assert_eq!(release.language, Some("pt"));
+        assert_eq!(release.language.as_deref(), Some("pt"));
         assert_eq!(release.published_at, Some(1_583_229_600));
         assert!(
             release
