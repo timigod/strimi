@@ -228,6 +228,9 @@ fn runtime_accepts_regular_episodes_and_double_length_specials() {
     }
 }
 
+#[path = "clip_paths.rs"]
+mod clip_paths;
+
 #[test]
 fn catalogue_titles_and_real_clips_rank_and_import_consistently() {
     for (title, episode, name, expected) in [
@@ -311,7 +314,10 @@ fn catalogue_titles_and_real_clips_rank_and_import_consistently() {
             "[Trailer] Trailer.Park.Boys.2020.1080p.mkv",
             false,
         ),
-    ] {
+    ]
+    .into_iter()
+    .chain(clip_paths::CASES.iter().copied())
+    {
         let mut wanted = target();
         wanted.title = title.into();
         if let Some(episode) = episode {
@@ -347,12 +353,15 @@ fn catalogue_titles_and_real_clips_rank_and_import_consistently() {
             tv_dir: root.join("tv"),
             staging_dir: root.join("stage"),
         };
-        let job = root.join("job");
-        let file = job.join(name);
+        let (job, file) = if let Some((folder, _)) = name.split_once('/') {
+            (root.join(folder), root.join(name))
+        } else {
+            (root.join("job"), root.join("job").join(name))
+        };
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         fs::write(&file, VIDEO).unwrap();
         if expected {
-            fs::write(job.join("sample.mkv"), b"tiny").unwrap();
+            fs::write(job.join("sample.mkv"), VIDEO).unwrap();
         }
         let result = import_completed(&roots, root, &job, &wanted, &Sidecars::default());
         assert_eq!(

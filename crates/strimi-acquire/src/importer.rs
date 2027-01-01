@@ -3,7 +3,7 @@
 use crate::{
     Error, Result,
     config::MediaRoots,
-    parser::{self, EpisodeSpec, VIDEO_EXTENSIONS},
+    parser::{self, EpisodeSpec, ParsedRelease, VIDEO_EXTENSIONS},
     scoring::{Target, Wanted, matches_target},
     types::{EpisodeKey, MIB, ProviderIds},
 };
@@ -525,10 +525,55 @@ pub(crate) fn candidate_name(name: &str) -> &str {
 
 // Inspect every component below the trusted root, even when a downloader
 // gives us a single file inside a sample directory rather than the whole job.
-pub(crate) fn is_clip_path(relative: &Path, target: &Target) -> bool {
-    relative.iter().any(|part| {
-        parser::parse_for_target(candidate_name(&part.to_string_lossy()), target).is_sample
-    })
+pub(crate) fn parse_video_path(relative: &Path, target: &Target) -> ParsedRelease {
+    let mut parts = relative.iter();
+    let leaf = parts.next_back().unwrap_or_default().to_string_lossy();
+    let mut video = parser::parse_for_target(candidate_name(&leaf), target);
+    for (depth, part) in parts.enumerate() {
+        let part = part.to_string_lossy();
+        let folder = candidate_name(&part);
+        // The video must identify itself without borrowing the folder name.
+        if depth == 0
+            && parser::is_clip_title_folder(folder, target)
+            && video_episodes(&video, target).is_ok()
+        {
+            continue;
+        }
+        if parser::parse_for_target(folder, target).is_sample {
+            video.is_sample = true;
+            break;
+        }
+    }
+    video
+}
+
+// An individual file in a season download identifies its own episodes.
+fn video_episodes(parsed: &ParsedRelease, target: &Target) -> Result<Vec<EpisodeKey>> {
+    let mut check;
+    let wanted = if let Wanted::Season { season, .. } = &target.wanted {
+        if matches!(
+            parsed.episode_spec,
+            EpisodeSpec::SeasonPack { .. } | EpisodeSpec::AbsolutePack(..)
+        ) {
+            return Err(invalid());
+        }
+        let mapped = target
+            .episode_map
+            .resolve(&parsed.episode_spec)
+            .map_err(|_| invalid())?;
+        let first = *mapped.first().ok_or_else(invalid)?;
+        if mapped.iter().any(|k| k.0 != *season) {
+            return Err(invalid());
+        }
+        check = target.clone();
+        check.wanted = Wanted::Episode(first);
+        &check
+    } else {
+        target
+    };
+    Ok(matches_target(parsed, &ProviderIds::default(), wanted)
+        .map_err(|_| invalid())?
+        .episodes)
 }
 
 fn scan(path: &Path, files: &mut Vec<(PathBuf, u64)>, root: &Path, target: &Target) -> Result<()> {
@@ -548,7 +593,7 @@ fn scan(path: &Path, files: &mut Vec<(PathBuf, u64)>, root: &Path, target: &Targ
         if meta.is_file()
             && meta.len() > 0
             && is_video(path)
-            && !is_clip_path(path.strip_prefix(root).map_err(|_| invalid())?, target)
+            && !parse_video_path(path.strip_prefix(root).map_err(|_| invalid())?, target).is_sample
         {
             files.push((path.to_owned(), meta.len()))
         }
@@ -662,31 +707,12 @@ pub(crate) fn prepare(
         {
             return Err(Error::NotImportable("lower resolution movie".into()));
         }
-        let mut check = target.clone();
-        if let Wanted::Season { season, episodes } = &target.wanted {
-            if matches!(
-                parsed.episode_spec,
-                EpisodeSpec::SeasonPack { .. } | EpisodeSpec::AbsolutePack(..)
-            ) {
-                return Err(invalid());
-            }
-            let mapped = target
-                .episode_map
-                .resolve(&parsed.episode_spec)
-                .map_err(|_| invalid())?;
-            let first = *mapped.first().ok_or_else(invalid)?;
-            if mapped.iter().any(|k| k.0 != *season) {
-                return Err(invalid());
-            }
-            check.wanted = Wanted::Episode(first);
-            matches_target(&parsed, &ProviderIds::default(), &check).map_err(|_| invalid())?;
-            if mapped.iter().all(|k| !episodes.contains(&k.1)) {
-                continue;
-            }
+        let keys = video_episodes(&parsed, target)?;
+        if let Wanted::Season { episodes, .. } = &target.wanted
+            && keys.iter().all(|k| !episodes.contains(&k.1))
+        {
+            continue;
         }
-        let keys = matches_target(&parsed, &ProviderIds::default(), &check)
-            .map_err(|_| invalid())?
-            .episodes;
         crate::media::validate(&path, target, &keys, require_uhd)?;
         if keys.iter().any(|k| !seen.insert(*k)) {
             return Err(invalid());

@@ -1547,6 +1547,12 @@ fn clip_word(word: &str) -> bool {
         )
 }
 
+// A bare clip word is still a clip at the leaf or below the job folder.
+pub(crate) fn is_clip_title_folder(folder: &str, target: &Target) -> bool {
+    let name = fold(folder);
+    clip_word(&name) && name == fold(&target.title)
+}
+
 fn is_site(name: &str, words: &[Word]) -> bool {
     !name.contains(' ')
         && (words.len() == 2 || (words.len() == 3 && words[0].text == "www"))

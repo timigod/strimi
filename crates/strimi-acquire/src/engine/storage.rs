@@ -172,7 +172,7 @@ fn file_map(
         {
             return Err(Error::UnsafePath("invalid cloud file".into()));
         }
-        if !importer::is_video(path) || importer::is_clip_path(path, target) {
+        if !importer::is_video(path) || importer::parse_video_path(path, target).is_sample {
             continue;
         }
         let name = path
@@ -250,6 +250,45 @@ fn show() -> Target {
         wanted: Wanted::Episode((1, 1)),
         episode_map: crate::scoring::EpisodeMap::new([(1, 1)])
             .with_episode_titles([((1, 1), "Sample Size".into())]),
+    }
+}
+
+#[cfg(test)]
+#[path = "../../tests/support/clip_paths.rs"]
+mod clip_paths;
+
+#[test]
+fn cloud_selection_checks_title_folders_before_flattening_paths() {
+    for &(title, episode, name, expected) in clip_paths::CASES {
+        let mut target = show();
+        target.title = title.into();
+        target.year = Some(2020);
+        if let Some(episode) = episode {
+            target.episode_map = target
+                .episode_map
+                .with_episode_titles([((1, 1), episode.into())]);
+        } else {
+            target.wanted = Wanted::Movie;
+        }
+        let file = CloudFile {
+            id: 1,
+            name: name.into(),
+            size: 3248,
+        };
+        let map = file_map(&[file], 3248, Path::new("private"), &target);
+        if expected {
+            let leaf = Path::new(name).file_name().unwrap();
+            assert_eq!(
+                map.unwrap(),
+                [(1, 3248, Path::new("private/1").join(leaf))],
+                "{name}"
+            );
+        } else {
+            assert!(
+                matches!(map, Err(Error::NotImportable(ref why)) if why == "no videos"),
+                "{name}: {map:?}"
+            );
+        }
     }
 }
 

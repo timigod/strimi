@@ -783,7 +783,16 @@ fn guarded(target: &Target) -> bool {
 
 /// The fence and the score together.
 pub fn evaluate(release: &Release, target: &Target) -> Result<Candidate, RejectReason> {
-    let parsed = parse_for_target(&release.title, target);
+    // Preserve slashes in ordinary feed titles. Only peel a title folder off a video.
+    let path = std::path::Path::new(&release.title);
+    let parsed = if release.title.split_once('/').is_some_and(|(folder, _)| {
+        crate::parser::is_clip_title_folder(crate::importer::candidate_name(folder), target)
+    }) && crate::importer::is_video(path)
+    {
+        crate::importer::parse_video_path(path, target)
+    } else {
+        parse_for_target(&release.title, target)
+    };
     let identity = matches_target(&parsed, &release.ids, target)?;
     if !target.is_anime
         && !identity.by_id
