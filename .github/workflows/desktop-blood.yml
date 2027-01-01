@@ -1,0 +1,87 @@
+name: Desktop
+
+# Only the desktop app. Nothing here runs for the server, the web app or the site.
+on:
+  push:
+    branches: [main, desktop-blood]
+    paths: ['apps/desktop/**']
+  pull_request:
+    paths: ['apps/desktop/**']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    working-directory: apps/desktop
+
+env:
+  WGPU_VERSION: v29.0.1.1
+  WGPU_SHA256: 95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Native packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-20 lld-20 ffmpeg libmpv2 libcurl4-openssl-dev libwayland-dev \
+            libxkbcommon-dev libxcb1-dev libxcb-randr0-dev libxcb-render0-dev libxcb-shm0-dev \
+            libfreetype-dev libharfbuzz-dev libfontconfig-dev mesa-vulkan-drivers
+      - name: Graphics library
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/wgpu.zip" \
+            "https://github.com/gfx-rs/wgpu-native/releases/download/$WGPU_VERSION/wgpu-linux-x86_64-release.zip"
+          echo "$WGPU_SHA256  $RUNNER_TEMP/wgpu.zip" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/wgpu.zip" -d "$RUNNER_TEMP/wgpu"
+          printf '%s\n' '#!/bin/sh' \
+            "exec clang-20 -Wno-unused-command-line-argument -DUI_LINUX_HAS_WGPU=1 -I$RUNNER_TEMP/wgpu/include -I/usr/include/freetype2 -I/usr/include/harfbuzz -L$RUNNER_TEMP/wgpu/lib -Wl,-rpath,$RUNNER_TEMP/wgpu/lib \"\$@\"" \
+            > "$RUNNER_TEMP/blood-cc"
+          chmod +x "$RUNNER_TEMP/blood-cc"
+          echo "BLOOD_CC=$RUNNER_TEMP/blood-cc" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$RUNNER_TEMP/wgpu/lib" >> "$GITHUB_ENV"
+      - name: Blood
+        run: |
+          scripts/install-blood.sh
+          version=$(node -p "require('./blood-toolchain.json').version")
+          echo "$HOME/.local/share/blood/$version" >> "$GITHUB_PATH"
+      - run: blood pkg fetch
+      - run: blood test
+      - run: scripts/check-playback.sh
+      - run: node scripts/check-jellyfin.mjs
+      - run: blood build -o artifacts/strimi
+      - run: scripts/pictures.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-pictures
+          path: apps/desktop/artifacts/*.png
+
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install mpv
+      - name: Blood
+        run: |
+          scripts/install-blood.sh
+          version=$(node -p "require('./blood-toolchain.json').version")
+          echo "$HOME/.local/share/blood/$version" >> "$GITHUB_PATH"
+          echo "BLOOD_CC=/usr/bin/clang" >> "$GITHUB_ENV"
+      - run: blood pkg fetch
+      - run: blood test
+      - run: scripts/package-macos.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Strimi-macOS
+          path: apps/desktop/artifacts/macos/Strimi.dmg
