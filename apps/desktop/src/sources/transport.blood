@@ -21,6 +21,7 @@ pub extern service Dialogs {
     fn browser_failed() -> bool = "strimi_browser_failed"
     fn password(mut out: [u8]) -> u64 = "strimi_password"
     fn font(weight: u64, mut out: [u8]) -> u64 = "strimi_font"
+    fn window_buttons(shown: bool) = "strimi_window_buttons"
 }
 
 pub struct Request {

@@ -1,7 +1,7 @@
 # Strimi Desktop
 
-A native app for Apple Silicon Macs and x86_64 Linux. Sign in to Strimi through
-your browser or connect to Jellyfin directly. Films play inside the app window
+A native app for Apple Silicon Macs and x86_64 Linux. Sign in to Strimi with
+your phone or connect to Jellyfin directly. Films play inside the app window
 from the original file on the server.
 
 ## Build
@@ -75,8 +75,10 @@ libraries, external paths, signing order and notarization without submitting any
 `scripts/pictures.sh` draws every screen at 1280 by 800, doubled, into `artifacts`.
 It reads `fixtures/art`, and never an account, the network or the personal database.
 The player picture is a real decoded frame, handed over the way the live window gets
-it. Draw one screen with `scripts/pictures.sh home --home`. Linux needs a Vulkan
-driver. Mesa lavapipe works without a display.
+it. Name screens to draw only those, as in `scripts/pictures.sh pair home-mac`.
+`JOBS` sets how many are drawn at once. Names ending in `mac` show stand-ins for
+the Mac window buttons, and names ending in `small` use the smallest window.
+Linux needs a Vulkan driver. Mesa lavapipe works without a display.
 
 ## Package for a Mac
 
@@ -107,11 +109,15 @@ build. It does not check native libraries or grant distribution rights.
 
 ## Connections
 
-On first launch, enter the server address and choose **Continue in browser**.
-Use HTTPS for remote servers. The approval page opens with the six digits
-filled in. Check that they match the desktop before choosing **Approve sign-in**.
-Opening the link never grants access. **Open in browser** reopens the page.
-You can also open `/pair` on a signed-in device and enter the six digits there.
+On first launch, enter the server address and choose **Continue**. Use HTTPS for
+remote servers. The window shows six digits. In Strimi on your phone tap
+**Connect**, choose **Computer**, then **Strimi Desktop**, type the digits and tap
+**Sign in this device**. The desktop never opens a browser by itself.
+
+If you are signed in to Strimi in a browser on the same computer, choose
+**Use a browser on this computer**. The approval page opens with the digits filled
+in. Check that they match before choosing **Approve sign-in**. Opening the link
+never grants access. A dropped connection keeps the code and the app asks again.
 
 For an invite or recovery code, choose **Use an invite or recovery code**.
 **Sign in** sends that code to `POST /api/session`.
@@ -159,6 +165,10 @@ Strimi cookies are separate.
   copy. If that fails, or `STRIMI_VIDEO_OUTPUT=software` is set, frames are copied
   instead. Linux always copies, because the external texture hook in 0.0.29 does
   nothing there. Copied frames stop at 1920 pixels wide and scale to the window.
+- On a Mac the window buttons sit in the app's own 60 point bar, level with the
+  navigation, and leave with the player controls. Full screen gives their space back.
+- The Strimi mark is filled pixel by pixel at the exact scale of the screen and made
+  again when the window moves to another one.
 - Space pauses, left and right skip ten seconds, up and down change the volume, M
   mutes, A and S open the track lists, F toggles full screen, N plays the next
   episode and Escape steps back out. The controls leave after three quiet seconds.

@@ -34,3 +34,15 @@ bool strimi_launch_browser(const char *url) {
 }
 
 bool strimi_browser_failed(void) { return false; }
+
+// The window buttons leave with the player controls. They fade instead of hiding,
+// so the window keeps them in their place.
+void strimi_window_buttons(bool shown) {
+    @autoreleasepool {
+        for (NSWindow *window in NSApp.windows) {
+            [window standardWindowButton:NSWindowCloseButton].animator.alphaValue = shown ? 1.0 : 0.0;
+            [window standardWindowButton:NSWindowMiniaturizeButton].animator.alphaValue = shown ? 1.0 : 0.0;
+            [window standardWindowButton:NSWindowZoomButton].animator.alphaValue = shown ? 1.0 : 0.0;
+        }
+    }
+}

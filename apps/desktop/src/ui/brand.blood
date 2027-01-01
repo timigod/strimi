@@ -1,0 +1,119 @@
+namespace strimi
+
+/// Pictures the app draws for itself, made from the exact pixels of the screen.
+/// Triangles laid side by side show their seams on a Mac, so the mark is filled here.
+@derive(Copy) struct Brand {
+    small: ui.ImageId = ui.ImageId { raw: 0u32 }
+    large: ui.ImageId = ui.ImageId { raw: 0u32 }
+    glow: ui.ImageId = ui.ImageId { raw: 0u32 }
+    scale: f32 = 0.0
+}
+struct Pixels { rgba: Vec<u8>, w: u64, h: u64 }
+
+const MARK_SMALL: f32 = 24.0
+const MARK_LARGE: f32 = 88.0
+/// An even number of points, so a centred mark still starts on a whole pixel.
+fn mark_height(width: f32) -> f32 { (width * 13.0 / 32.0).ceil() * 2.0 }
+
+/// The Strimi aperture. Its soft edges come from how much of each pixel a blade covers.
+fn mark(s: State, mut v: ui.View<Msg>, large: bool) {
+    let (image, width) = if large { (s.brand.large, MARK_LARGE) } else { (s.brand.small, MARK_SMALL) }
+    let size = ui.Size.new(width, mark_height(width))
+    if image.is_none() { v.spacer("mark", .Fixed(size.w), .Fixed(size.h)) } else { v.image("mark", size, image) }
+    v.describe_image("Strimi")
+}
+
+fn curve(t: f32, a: (f32, f32), b: (f32, f32), c: (f32, f32), d: (f32, f32)) -> (f32, f32) {
+    let u = 1.0 - t
+    let (p, q, r, s) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t)
+    (a.0 * p + b.0 * q + c.0 * r + d.0 * s, a.1 * p + b.1 * q + c.1 * r + d.1 * s)
+}
+
+/// The outline of the upper blade on a 32 by 26 grid. The lower blade is its reflection.
+fn blade() -> Vec<(f32, f32)> {
+    let line: Vec<(f32, f32)> = [(1.0, 11.7), (1.0, 5.6)]
+    let bends: [((f32, f32), (f32, f32), (f32, f32), (f32, f32)); 3] = [
+        ((1.0, 5.6), (1.0, 2.7), (3.0, 1.0), (6.0, 1.0)),
+        ((31.0, 1.0), (26.3, 3.8), (17.5, 5.9), (4.8, 8.0)),
+        ((4.8, 8.0), (2.3, 8.4), (1.0, 9.5), (1.0, 11.7))]
+    for (a, b, c, d) in bends {
+        for i in 0..25u64 { line.push(curve(i.to_f32() / 24.0, a, b, c, d)) }
+    }
+    move line
+}
+
+/// Each pixel is read in 16 rows. A blade is one unbroken span on every row.
+fn aperture(width: f32, scale: f32, color: u32) -> Pixels {
+    let w = (width * scale).round().to_u64()
+    let h = (mark_height(width) * scale).round().to_u64()
+    let k = w.to_f32() / 32.0
+    let lift = (h.to_f32() - 26.0 * k) / 2.0
+    let line = blade()
+    let covered = Vec.filled<f32>(w * h, 0.0)
+    for lower in [false, true] {
+        for row in 0..h * 16 {
+            let y = ((row.to_f32() + 0.5) / 16.0 - lift) / k
+            if lower { y = 26.0 - y }
+            let (from, to) = (32.0f32, 0.0f32)
+            for i in 0..line.len() {
+                let (a, b) = (line[i], line[(i + 1) % line.len()])
+                if (a.1 <= y) == (b.1 <= y) { continue }
+                let x = a.0 + (b.0 - a.0) * (y - a.1) / (b.1 - a.1)
+                from = std.num.min<f32>(from, x)
+                to = std.num.max<f32>(to, x)
+            }
+            if to <= from { continue }
+            let (left, right) = (from * k, to * k)
+            for x in left.floor().to_u64()..std.num.min<u64>(right.ceil().to_u64(), w) {
+                let part = std.num.min<f32>(right, x.to_f32() + 1.0) - std.num.max<f32>(left, x.to_f32())
+                covered[row / 16 * w + x] += part / 16.0
+            }
+        }
+    }
+    let rgba = Vec.filled<u8>(w * h * 4, 0)
+    for i in 0..w * h {
+        rgba[i * 4] = ((color >> 16u32) & 255u32).to_u8()
+        rgba[i * 4 + 1] = ((color >> 8u32) & 255u32).to_u8()
+        rgba[i * 4 + 2] = (color & 255u32).to_u8()
+        rgba[i * 4 + 3] = (std.num.clamp<f32>(covered[i], 0.0, 1.0) * 255.0 + 0.5).to_u8()
+    }
+    Pixels { rgba: move rgba, w, h }
+}
+
+/// The dark room behind sign-in, lit by the lamp. A little noise keeps the slow
+/// fade from showing as bands.
+fn lamplight() -> Pixels {
+    let (w, h) = (480u64, 300u64)
+    let rgba = Vec.filled<u8>(w * h * 4, 255)
+    let noise = 40503u32
+    for y in 0..h {
+        for x in 0..w {
+            let (dx, dy) = ((x.to_f32() + 0.5) / w.to_f32() - 0.5, (y.to_f32() + 0.5) / h.to_f32() - 0.27)
+            let far = std.num.min<f32>((dx * dx / 0.36 + dy * dy / 0.36).sqrt(), 1.0)
+            let fall = (1.0 - far) * (1.0 - far)
+            let warm = fall * (0.5 + 0.5 * fall)
+            let lit: [f32; 3] = [12.0 + 74.0 * warm, 11.0 + 41.0 * warm, 14.0 + 12.0 * warm]
+            for c in 0..3u64 {
+                noise = noise.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+                rgba[(y * w + x) * 4 + c] = (lit[c] + (noise >> 16u32).to_f32() / 65536.0).to_u8()
+            }
+        }
+    }
+    Pixels { rgba: move rgba, w, h }
+}
+
+/// Draw the brand again whenever the window moves to a screen with other pixels.
+fn ink_brand(mut s: State, mut w: ui.Window) -> bool needs { ui.WindowHost } {
+    if s.brand.scale == s.scale { return false }
+    for old in [s.brand.small, s.brand.large] { if !old.is_none() { w.release_image(old) } }
+    let small = aperture(MARK_SMALL, s.scale, AMBER)
+    let large = aperture(MARK_LARGE, s.scale, 0xF8BD7Cu32)
+    s.brand.small = w.upload_image(small.rgba.view_of(), small.w, small.h)
+    s.brand.large = w.upload_image(large.rgba.view_of(), large.w, large.h)
+    if s.brand.glow.is_none() {
+        let glow = lamplight()
+        s.brand.glow = w.upload_image(glow.rgba.view_of(), glow.w, glow.h)
+    }
+    s.brand.scale = s.scale
+    true
+}

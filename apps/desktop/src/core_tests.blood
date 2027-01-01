@@ -358,7 +358,7 @@ test "browser approval opens only a six digit code on HTTPS or local HTTP" {
     }
 }
 
-test "Strimi defaults to browser approval and forgets code mode on Back" {
+test "Strimi defaults to a phone code and forgets code mode on Back" {
     provide { std.sys.Host, Native, Dialogs, player.Mpv } {
         let s = State { address: "media.example.test" }
         assert s.page == .Connect && !s.use_code && sign_in_action(s) is .Pair
@@ -420,6 +420,50 @@ test "only a complete pairing builds the browser link and keeps leading zeroes" 
         update(mut s, .Back)
         assert s.page == .Connect && s.code.is_empty() && s.pairing.is_empty()
     }
+}
+
+test "a phone code survives a dropped connection and ends only when refused" {
+    provide { std.sys.Host, Native, Dialogs, player.Mpv } {
+        let s = State { page: .Pair, pairing: "fixture", code: "000123" }
+        for status in [0i32, 500i32, 503i32] {
+            land(mut s, Done { want: .Poll, reply: Reply { status } })
+            assert s.page == .Pair && s.code == "000123" && s.notice == LOST
+        }
+        land(mut s, Done { want: .Poll, reply: Reply { status: 429 } })
+        assert s.page == .Pair && s.code == "000123"
+        land(mut s, Done { want: .Poll, reply: Reply { status: 202 } })
+        assert s.page == .Pair && s.code == "000123" && s.notice.is_empty()
+        land(mut s, Done { want: .Poll, reply: Reply { status: 410 } })
+        assert s.page == .Connect && s.code.is_empty() && s.pairing.is_empty()
+        assert s.notice == "That code ran out. Select Continue for a new one."
+        s.page = .Pair
+        land(mut s, Done { want: .Poll, reply: Reply { status: 409 } })
+        assert s.notice == "You are on too many devices. Sign one out, then select Continue."
+    }
+}
+
+test "the mark is solid inside, clear outside and the same above and below" {
+    for scale in [1.0f32, 1.5f32, 2.0f32] {
+        let p = aperture(MARK_LARGE, scale, AMBER)
+        assert p.w == (MARK_LARGE * scale).round().to_u64() && p.rgba.len() == p.w * p.h * 4
+        let k = p.w.to_f32() / 32.0
+        let row = (3.0 * k).to_u64()
+        for x in (5.0 * k).to_u64()..(18.0 * k).to_u64() { assert p.rgba[(row * p.w + x) * 4 + 3] == 255 }
+        assert p.rgba[(p.h / 2 * p.w + p.w / 2) * 4 + 3] == 0
+        for y in 0..p.h / 2 {
+            for x in 0..p.w {
+                let (a, b) = (p.rgba[(y * p.w + x) * 4 + 3].to_i32(), p.rgba[((p.h - 1 - y) * p.w + x) * 4 + 3].to_i32())
+                assert a - b <= 1 && b - a <= 1
+            }
+        }
+    }
+}
+
+test "the window bar starts clear of the window buttons" {
+    let s = State { width: 1280.0 }
+    assert bar_start(s) == margin(s)
+    s.lights = 84.0
+    assert bar_start(s) > 84.0
 }
 
 test "a fresh launch signs in directly and Jellyfin has a way back" {

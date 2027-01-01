@@ -4,8 +4,8 @@ For people watching films and series on an Apple Silicon Mac or Linux x86_64 des
 
 ## The first three jobs
 
-1. Sign in to Strimi through a browser. An invite or recovery code and direct
-   Jellyfin sign-in are alternatives. On return, choose a saved server or add one.
+1. Sign in to Strimi with a code typed on a phone. A browser on this computer, an
+   invite or recovery code and direct Jellyfin sign-in are alternatives. On return, choose a saved server or add one.
 2. Browse Home, Continue Watching and Library, or search. Request a missing title.
    Click a title to start the original file immediately at the last synced position.
 3. Scrub, switch audio and styled subtitles instantly, then play the next episode.
@@ -23,7 +23,7 @@ For people watching films and series on an Apple Silicon Mac or Linux x86_64 des
 
 Use Home, Continue Watching, Library, Search, Request, Resume, Audio and Subtitles.
 Accept server addresses with a path prefix and spaces around codes.
-Show a way back from every failed connection.
+Show a way back from every failed connection. Never open a browser unasked.
 
 ## Locked decisions
 

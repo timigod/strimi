@@ -1,12 +1,16 @@
 namespace strimi
 
-const AMBER: u32 = 0xF59E0Bu32
-const PAGE: u32 = 0x0B0A0Cu32
-const RAISED: u32 = 0x1B191Eu32
-const LINE: u32 = 0x332F37u32
-const TEXT: u32 = 0xF6F3EDu32
-const SOFT: u32 = 0xC9C3BBu32
-const DIM: u32 = 0x9C958Du32
+// The same colours as Strimi on a phone.
+const AMBER: u32 = 0xF2A65Au32
+const ON_AMBER: u32 = 0x1D1003u32
+const PAGE: u32 = 0x0C0B0Eu32
+const SURFACE: u32 = 0x17151Au32
+const RAISED: u32 = 0x211E24u32
+const TEXT: u32 = 0xF3F0EAu32
+const SOFT: u32 = 0xCBC6BEu32
+const DIM: u32 = 0xA09A92u32
+const DANGER: u32 = 0xFF8F80u32
+const GOOD: u32 = 0x9FD6A3u32
 
 fn ink(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
 /// White laid over the page. The window blends in linear light, where a small
@@ -104,7 +108,7 @@ fn paragraph(mut v: ui.View<Msg>, key: str, value: str, size: f32, color: u32, w
 
 @derive(Copy, Eq) enum Icon {
     Play, Pause, Rewind, Forward, Next, Sound, Muted, Voice, Tracks, Expand, Left, Right, Search, Film,
-    Server, Home, Close, Check, Star, Plus, Retry, Inbox, Grid
+    Server, Close, Check, Star, Plus, Retry
 }
 
 /// Line icons on a 24 by 24 grid, drawn the same on every system.
@@ -194,7 +198,6 @@ fn paint_icon(mut c: ui.canvas.Ctx, which: Icon, k: f32, color: ui.Color) {
             stroke(mut c, k, color, 2.2, [(7.2, 7.7), (7.3, 7.7)])
             stroke(mut c, k, color, 2.2, [(7.2, 16.3), (7.3, 16.3)])
         }
-        .Home => stroke(mut c, k, color, w, [(3.4, 11.4), (12.0, 4.2), (20.6, 11.4), (18.6, 10.0), (18.6, 19.6), (5.4, 19.6), (5.4, 10.0)])
         .Close => {
             stroke(mut c, k, color, 2.1, [(6.4, 6.4), (17.6, 17.6)])
             stroke(mut c, k, color, 2.1, [(17.6, 6.4), (6.4, 17.6)])
@@ -217,83 +220,40 @@ fn paint_icon(mut c: ui.canvas.Ctx, which: Icon, k: f32, color: ui.Color) {
                 stroke(mut c, k, color, 1.0, [a, b])
             }
         }
-        .Inbox => {
-            stroke(mut c, k, color, w, [(3.6, 13.0), (6.4, 5.2), (17.6, 5.2), (20.4, 13.0), (20.4, 18.8), (3.6, 18.8), (3.6, 13.0), (8.6, 13.0), (9.8, 15.4), (14.2, 15.4), (15.4, 13.0), (20.4, 13.0)])
-        }
-        .Grid => {
-            let corners: [(f32, f32); 4] = [(4.2, 4.2), (13.6, 4.2), (4.2, 13.6), (13.6, 13.6)]
-            for (x, y) in corners {
-                stroke(mut c, k, color, w, [(x, y), (x + 6.2, y), (x + 6.2, y + 6.2), (x, y + 6.2), (x, y)])
-            }
-        }
     }
 }
 
-/// The Strimi aperture: two blades on a 32 by 26 grid, filled in thin strips.
-fn mark(mut v: ui.View<Msg>, key: str, width: f32) {
-    v.canvas_static(key, ui.Size.new(width, width * 26.0 / 32.0)) { mut c =>
-        let k = width / 32.0
-        for lower in [false, true] {
-            for i in 0..20u64 {
-                let ((a, d), (b, e)) = (blade(i), blade(i + 1))
-                if lower { a.1 = 26.0 - a.1; b.1 = 26.0 - b.1; d.1 = 26.0 - d.1; e.1 = 26.0 - e.1 }
-                c.tri_solid(spot(a, k), spot(b, k), spot(e, k), ink(AMBER), 0u32)
-                c.tri_solid(spot(a, k), spot(e, k), spot(d, k), ink(AMBER), 0u32)
-                let st = ui.canvas.StrokeStyle { width: 0.5 * k, ink: ink(AMBER), caps: 1u32 }
-                c.line(spot(a, k), spot(b, k), st)
-                c.line(spot(d, k), spot(e, k), st)
-                if i == 0 { c.line(spot(a, k), spot(d, k), st) }
-            }
-        }
+/// Amber is the one thing to do here. Bare is a plain link for everything else.
+@derive(Copy, Eq) enum Tone { Amber, Glass, Bare, White }
+
+fn face_of(tone: Tone) -> u32 { match tone { .Amber => ON_AMBER, .White => 0x141216u32, .Bare => SOFT, .Glass => TEXT } }
+fn skin(tone: Tone, radius: f32) -> ui.Style {
+    ui.Style {
+        bg: .Some(match tone { .Amber => ink(AMBER), .White => ink(TEXT), .Glass => smoke(0.72), .Bare => glass(0.0) })
+        hover_bg: .Some(match tone { .Amber => ink(0xF9B976u32), .White => ink(0xFFFFFFu32), .Glass => ink(0x45404Cu32), .Bare => glass(0.13) })
+        pressed_bg: .Some(match tone { .Amber => ink(0xDB9148u32), .White => ink(0xD5D1C9u32), .Glass => ink(0x38343Eu32), .Bare => glass(0.19) })
+        radius, border_w: if tone == .Glass { 1.0 } else { 0.0 }, border: .Some(glass(0.13))
     }
-    v.describe_image("Strimi")
-}
-/// Matching points on the outer and inner edge of the upper blade. The first
-/// six steps turn the rounded corner. The rest run out to the tip.
-fn blade(step: u64) -> ((f32, f32), (f32, f32)) {
-    if step <= 6 {
-        let t = step.to_f32() / 6.0
-        return (curve(t, (1.0, 5.6), (1.0, 2.7), (3.0, 1.0), (6.0, 1.0)), curve(t, (1.0, 11.7), (1.0, 9.5), (2.3, 8.4), (4.8, 8.0)))
-    }
-    let t = (step - 6).to_f32() / 14.0
-    ((6.0 + 25.0 * t, 1.0), curve(t, (4.8, 8.0), (17.5, 5.9), (26.3, 3.8), (31.0, 1.0)))
-}
-fn curve(t: f32, a: (f32, f32), b: (f32, f32), c: (f32, f32), d: (f32, f32)) -> (f32, f32) {
-    let u = 1.0 - t
-    let (p, q, r, s) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t)
-    (a.0 * p + b.0 * q + c.0 * r + d.0 * s, a.1 * p + b.1 * q + c.1 * r + d.1 * s)
 }
 
-@derive(Copy, Eq) enum Tone { Amber, Glass, Quiet }
-
-fn pill(mut v: ui.View<Msg>, name: str, glyph: Option<Icon>, tone: Tone, move msg: Msg) {
-    let front = if tone == .Amber { 0x140E02u32 } else { TEXT }
-    let style = v.style(ui.Style {
-        bg: .Some(match tone { .Amber => ink(AMBER), .Glass => smoke(0.7), .Quiet => glass(0.0) })
-        hover_bg: .Some(match tone { .Amber => ink(0xFFB638u32), .Glass => smoke(0.95), .Quiet => glass(0.1) })
-        pressed_bg: .Some(match tone { .Amber => ink(0xE08E06u32), .Glass => smoke(1.0), .Quiet => glass(0.16) })
-        radius: 12.0, border_w: if tone == .Glass { 1.0 } else { 0.0 }, border: .Some(glass(0.1))
-    })
-    v.row(name, ui.Box { w: .Hug, h: .Fixed(46.0), gap: 9.0, align: .Center, justify: .Center,
-        pad: ui.Insets { left: if glyph is .Some(_) { 16.0 } else { 20.0 }, right: 20.0 }, style }) { mut v =>
+fn pill(mut v: ui.View<Msg>, name: str, glyph: Option<Icon>, tone: Tone, move msg: Msg, wide: bool = false) {
+    let style = v.style(skin(tone, 22.0))
+    let (lead, trail): (f32, f32) = if tone == .Bare { (16.0, 16.0) } else if glyph is .Some(_) { (17.0, 21.0) } else { (21.0, 21.0) }
+    v.row(name, ui.Box { w: if wide { .Fill } else { .Hug }, h: .Fixed(44.0), gap: 8.0, align: .Center, justify: .Center,
+        pad: ui.Insets { left: lead, right: trail }, style }) { mut v =>
         v.on_click(move msg)
-        if glyph is .Some(g) { icon(mut v, "glyph", g, 18.0, front) }
-        write(mut v, "name", name, 15.0, ui.FACE_SEMIBOLD, front)
+        if glyph is .Some(g) { icon(mut v, "glyph", g, 17.0, face_of(tone)) }
+        write(mut v, "name", name, if tone == .Bare { 14.0 } else { 15.0 }, if tone == .Bare { ui.FACE_MEDIUM } else { ui.FACE_SEMIBOLD }, face_of(tone))
     }
 }
 
 /// A round control with a picture and a spoken name.
 fn round(mut v: ui.View<Msg>, name: str, glyph: Icon, size: f32, tone: Tone, move msg: Msg) {
-    let style = v.style(ui.Style {
-        bg: .Some(match tone { .Amber => ink(AMBER), .Glass => smoke(0.7), .Quiet => glass(0.0) })
-        hover_bg: .Some(match tone { .Amber => ink(0xFFB638u32), .Glass => smoke(0.95), .Quiet => glass(0.2) })
-        pressed_bg: .Some(match tone { .Amber => ink(0xE08E06u32), _ => glass(0.28) })
-        radius: size / 2.0
-    })
+    let style = v.style(skin(tone, size / 2.0))
     v.row(name, ui.Box { w: .Fixed(size), h: .Fixed(size), align: .Center, justify: .Center, style }) { mut v =>
         v.on_click(move msg)
-        let front = if tone == .Amber { 0x140E02u32 } else { TEXT }
-        let side = if size > 50.0 { 28.0 } else { 23.0 }
+        let side = if size > 50.0 { 28.0 } else { 20.0 }
+        let front = if tone == .Bare { TEXT } else { face_of(tone) }
         v.canvas_static("glyph", ui.Size.new(side, side)) { mut c => paint_icon(mut c, glyph, side / 24.0, ink(front)) }
         v.describe_image(name)
     }
@@ -301,15 +261,15 @@ fn round(mut v: ui.View<Msg>, name: str, glyph: Icon, size: f32, tone: Tone, mov
 
 /// A text box. Its name sits inside while empty and moves above once there is text.
 fn entry(mut v: ui.View<Msg>, name: str, value: str, address: bool, width: f32) {
-    v.col(name, ui.Box { w: .Fixed(width), gap: 6.0 }) { mut v =>
-        write(mut v, "caption", if value.is_empty() { " " } else { name }, 13.5, ui.FACE_MEDIUM, DIM)
+    v.col(name, ui.Box { w: .Fixed(width), gap: 7.0 }) { mut v =>
+        write(mut v, "caption", if value.is_empty() { " " } else { name }, 13.0, ui.FACE_MEDIUM, DIM)
         text_box(mut v, name, value, address)
     }
 }
-fn text_box(mut v: ui.View<Msg>, name: str, value: str, address: bool) {
-    let style = v.style(ui.Style { bg: .Some(glass(0.1)), border_w: 1.0, border: .Some(glass(0.2)),
-        hover_border: .Some(glass(0.36)), pressed_border: .Some(ink(AMBER)), radius: 12.0,
-        color: .Some(ink(if value.is_empty() { DIM } else { TEXT })), caret_ink: .Some(ink(AMBER)), pad: ui.Insets.xy(14.0, 0.0) })
+fn text_box(mut v: ui.View<Msg>, name: str, value: str, address: bool, lead: f32 = 16.0) {
+    let style = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x050406u32, 0.5)), border_w: 1.0, border: .Some(glass(0.26)),
+        hover_border: .Some(glass(0.42)), pressed_border: .Some(ink(AMBER)), radius: 12.0,
+        color: .Some(ink(if value.is_empty() { DIM } else { TEXT })), caret_ink: .Some(ink(AMBER)), pad: ui.Insets { left: lead, right: 16.0 } })
     let spec = ui.FieldSpec { h: .Fixed(48.0), style, font: .Some(type_at(16.0, ui.FACE_REGULAR)) }
     if address { v.field("address", name, value, spec, { move x => .Address(move x) }) }
     else { v.field("input", name, value, spec, { move x => .Input(move x) }) }

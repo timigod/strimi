@@ -442,12 +442,15 @@ fn land(mut s: State, move done: Done) needs { Native, Dialogs, player.Mpv, std.
                 s.page = .Pair
                 s.code = text(r.data, "code")
                 s.pairing = text(r.data, "pollToken")
-                open_approval(mut s)
             } else { s.notice = pairing_error(r.status) }
         }
         .Poll => {
             s.polling = false
             if s.page != .Pair { return }
+            // A dropped connection or a busy server leaves the code good. Ask again.
+            if r.status == 0 || r.status >= 500 { s.notice = LOST; return }
+            if r.status == 429 { return }
+            if s.notice == LOST { s.notice = "" }
             match server.auth(r) {
                 .Waiting => {}
                 .SignedIn(token) => { s.source.token = token.clone(); signed_in(mut s) }
@@ -455,7 +458,7 @@ fn land(mut s: State, move done: Done) needs { Native, Dialogs, player.Mpv, std.
                     s.pairing = ""
                     s.code = ""
                     s.page = .Connect
-                    s.notice = if r.status == 409 { "Remove a device and start again." } else { "Approval ended. Start again." }
+                    s.notice = if r.status == 409 { "You are on too many devices. Sign one out, then select Continue." } else { "That code ran out. Select Continue for a new one." }
                 }
             }
         }

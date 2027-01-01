@@ -121,3 +121,6 @@ bool strimi_launch_browser(const char *url) {
     pthread_detach(worker);
     return true;
 }
+
+// Linux keeps its buttons outside the window.
+void strimi_window_buttons(bool shown) { (void)shown; }

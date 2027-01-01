@@ -3,7 +3,7 @@ namespace strimi
 /// A decoded picture waiting for the window to take it.
 struct Art { key: str, status: i32, w: u32, h: u32, pixels: Vec<u8> }
 
-@derive(Copy, Eq) enum Shape { Poster, Still, Wide }
+@derive(Copy, Eq) enum Shape { Poster, Thumb, Still, Wide }
 
 @derive(Copy) struct Picture {
     image: ui.ImageId = ui.ImageId { raw: 0u32 }
@@ -28,15 +28,16 @@ const GAP: f32 = 20.0
 fn pixels(s: State, shape: Shape) -> (u32, u32) {
     let exact = match shape {
         .Poster => std.num.max<f32>(tile(s, .Poster), 224.0) * s.scale
+        .Thumb => THUMB * s.scale
         .Still => tile(s, .Still) * s.scale
         .Wide => if s.width * s.scale <= 1280.0 { 1280.0 } else { 1920.0 }
     }
     let w = (exact.ceil().to_u32() + 31u32) / 32u32 * 32u32
-    (w, match shape { .Poster => w * 3u32 / 2u32, _ => w * 9u32 / 16u32 })
+    (w, match shape { .Poster | .Thumb => w * 3u32 / 2u32, _ => w * 9u32 / 16u32 })
 }
 
 fn art_key(s: State, url: str, shape: Shape) -> str {
-    let kind = match shape { .Poster => "p", .Still => "s", .Wide => "w" }
+    let kind = match shape { .Poster => "p", .Thumb => "t", .Still => "s", .Wide => "w" }
     "$kind${s.source.url}$url"
 }
 
@@ -95,7 +96,11 @@ fn want_page_art(mut s: State) {
                 }
             }
         }
-        .Library | .Browse | .Search | .Requests => {
+        .Requests => {
+            let end = std.num.min<u64>(s.items.len(), s.rows * 2 * request_columns(s))
+            for i in 0..end { let url = s.items[i].poster.clone(); want_art(mut s, url, .Thumb) }
+        }
+        .Library | .Browse | .Search => {
             let end = std.num.min<u64>(s.items.len(), s.rows * columns(s, .Poster))
             for i in 0..end { let url = s.items[i].poster.clone(); want_art(mut s, url, .Poster) }
         }

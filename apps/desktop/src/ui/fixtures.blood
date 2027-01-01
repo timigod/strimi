@@ -3,11 +3,16 @@ namespace strimi
 /// Offscreen pictures of every screen. They never open the personal database,
 /// the network or a saved server. Artwork comes from `fixtures/art`.
 fn render_fixture(args: Vec<str>) -> u8 needs { ui.WindowHost, ui.MacUnsafeHost, std.sys.Clock, std.sys.Fs, player.Mpv, Dialogs } {
-    let s = State { height: if args.contains("--tall") { 1180.0 } else { 800.0 }, scale: 2.0 }
+    let small = args.contains("--small")
+    let s = State { width: if small { 760.0 } else { 1280.0 }, height: if small { 560.0 } else if args.contains("--tall") { 1180.0 } else { 800.0 }, scale: 2.0 }
+    // Stand-ins for the window buttons a Mac draws, in the place the app gives them.
+    let mac = args.contains("--mac")
+    if mac { s.lights = 82.0 }
     s.source.url = "https://media.example.test"
     s.saved = [s.source.clone()]
     if args.contains("--home") { sample_home(mut s) }
     else if args.contains("--library") { sample_home(mut s); sample_wall(mut s) }
+    else if args.contains("--search") { sample_home(mut s); sample_wall(mut s); s.page = .Search; s.input = "night"; s.items = [s.items[5].clone(), s.items[6].clone()] }
     else if args.contains("--requests") { sample_home(mut s); sample_requests(mut s) }
     else if args.contains("--detail") { sample_detail(mut s) }
     else if args.contains("--film") { sample_film(mut s) }
@@ -20,9 +25,16 @@ fn render_fixture(args: Vec<str>) -> u8 needs { ui.WindowHost, ui.MacUnsafeHost,
         }
         s.page = start_page(s)
         if args.contains("--sign-in") { s.address = "https://media.example.test"; s.use_code = args.contains("--use-code") }
+        if args.contains("--problem") { s.notice = pairing_error(0) }
         if args.contains("--jellyfin") { s.page = .Jellyfin }
         if args.contains("--pair") { s.page = .Pair; s.code = "482916"; s.source.url = "https://media.example.test" }
     }
+    if args.contains("--empty") {
+        s.items = []
+        s.hero = Title {}
+        if s.page == .Search { s.notice = "No titles found. Try another name." }
+    }
+    if args.contains("--lost") { s.notice = LOST }
     let window = ui.Window.open(s.width, s.height, "Strimi", .Dark, .Standard {})
     if !window.is_open() { return 2u8 }
     defer window.close()
@@ -31,6 +43,7 @@ fn render_fixture(args: Vec<str>) -> u8 needs { ui.WindowHost, ui.MacUnsafeHost,
         let n = Dialogs.font(face, mut buf)
         if n > 0 { let _ = window.font(cut(face.to_u8()), std.text.from_utf8_slice(buf.view_of()[0..n]) ?? "", 0u8) }
     }
+    let _ = ink_brand(mut s, mut window)
     want_page_art(mut s)
     for job in s.outbox {
         let bytes = std.sys.Fs.read("fixtures/art${job.req.path}") ?? return 6u8
@@ -61,9 +74,17 @@ fn render_fixture(args: Vec<str>) -> u8 needs { ui.WindowHost, ui.MacUnsafeHost,
         if !s.playback.running { return 5u8 }
     }
     let scene = ui.Scene.new<Msg>(s.width, s.height)
-    window.run_with(mut scene, mut s, 16, { state, mut v => draw(1, state, mut v) },
+    window.run_with(mut scene, mut s, 16, { state, mut v => draw(1, state, mut v); if mac { stand_ins(mut v) } },
         { mut _state, move _message, move cmds => move cmds })
     0u8
+}
+
+fn stand_ins(mut v: ui.View<Msg>) {
+    v.row("lights", ui.Box { w: .Hug, gap: 9.0, pad: ui.Insets { left: LIGHTS.start, top: LIGHTS.top } }) { mut v =>
+        for color in [0xFF5F57u32, 0xFEBC2Eu32, 0x28C840u32] {
+            v.rect("$color", ui.Box { w: .Fixed(14.0), h: .Fixed(14.0), style: v.style(ui.Style { bg: .Some(ink(color)), radius: 7.0 }) })
+        }
+    }
 }
 
 fn film(name: str, art: str, year: str, rating: str, section: str) -> Title {

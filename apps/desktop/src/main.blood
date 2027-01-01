@@ -3,6 +3,7 @@ namespace strimi
 fn windows(s: State, mut shell: ui.app.Shell<u64, Msg>) {
     shell.window_with(1, "Strimi", ui.app.WindowSpec { kind: .Standard {
         initial_size: ui.Size.new(1280.0, 800.0), min: .Some(ui.Size.new(760.0, 560.0)) } })
+    shell.traffic_light_inset(LIGHTS)
     shell.on_change({ info => .Resized(info) })
     if s.wake >= 0i32 { shell.fd(s.wake, .Arrived) }
     if s.page == .Pair { shell.every("approval", std.time.millis(2000), .Tick) }
@@ -253,6 +254,8 @@ fn run() -> u8 needs { std.sys.Clock, ui.WindowHost, ui.MacUnsafeHost, Native, D
     let cache = "$home/.strimi-desktop/art"
     if !db.is_empty() && Native.cache_open(std.bytes.of_str(cache)) { s.cache = move cache }
     s.page = start_page(s)
+    // Room for the Mac window buttons from the first frame. The window reports the exact place.
+    if std.os.macos() { s.lights = 84.0 }
     // Only playback checks supply a file. The window connects to servers.
     if args.len() == 2 && args[0] == "--file" { open_local(mut s, args[1]) }
 
@@ -314,6 +317,13 @@ fn window_loop(mut s: State, playback: std.sync.Channel<Job>, page: std.sync.Cha
             }
         }
         if changed { want_page_art(mut s) }
+        let buttons = s.page != .Player || controls_up(s)
+        if buttons != s.buttons { s.buttons = buttons; Dialogs.window_buttons(buttons) }
+        let _ = runner.with_window(1, { mut w =>
+            if ink_brand(mut s, mut w) { changed = true }
+            let lights = w.titlebar_insets().left
+            if lights != s.lights { s.lights = lights; changed = true }
+        })
         dispatch(mut s, playback, page, art)
         if !s.arrived.is_empty() || s.page == .Player || !s.frame.is_none() {
             let _ = runner.with_window(1, { mut w =>
