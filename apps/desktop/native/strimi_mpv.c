@@ -70,8 +70,11 @@ static struct {
 static bool resolve(void) {
     if (library) return true;
 #ifdef __APPLE__
-    library = dlopen("/opt/homebrew/lib/libmpv.2.dylib", RTLD_NOW | RTLD_LOCAL);
-    if (!library) library = dlopen("@rpath/libmpv.2.dylib", RTLD_NOW | RTLD_LOCAL);
+    // Follow the image selected by the linker, including the packaged copy.
+    extern mpv_handle *mpv_create(void);
+    Dl_info image;
+    if (!dladdr((const void *)mpv_create, &image)) return false;
+    library = dlopen(image.dli_fname, RTLD_NOW | RTLD_LOCAL);
 #else
     library = dlopen("libmpv.so.2", RTLD_NOW | RTLD_LOCAL);
 #endif

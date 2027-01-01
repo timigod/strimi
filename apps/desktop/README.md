@@ -32,8 +32,9 @@ Use Vulkan with wgpu-native v29.0.1.1. Blood clears CPATH. For a local wgpu
 install place the Clang wrapper in the same prefix's bin, with the headers under
 include/webgpu. See the [upstream Linux instructions](https://github.com/anomalyco/blood/blob/v0.0.29/pkg/ui/README.md).
 GTK 3 supplies optional Linux file and password dialogs. The path field and
-command-line file argument work without GTK. macOS uses AppKit and needs
-Xcode Command Line Tools 16.3 or newer, the system curl SDK and `brew install mpv`.
+command-line file argument work without GTK. Building from source on macOS needs
+Xcode Command Line Tools 16.3 or newer, the system curl SDK and `brew install mpv`
+on the build Mac. The packaged app includes its playback libraries.
 
 ## Linux verification environment
 
@@ -56,6 +57,7 @@ scripts/check-playback.sh
 node scripts/check-jellyfin.mjs
 node scripts/check-server.mjs
 node scripts/check-approval.mjs
+node scripts/check-package-macos.mjs
 scripts/pictures.sh
 ```
 
@@ -68,7 +70,9 @@ media fixture. It needs the root build and `node bench/fixtures/generate.mjs`
 from the repository root first. Set `STRIMI_BINARY` to an absolute path to use a
 different local build. The disposable account and media server are removed on exit.
 The separate browser check uses the repository's Playwright installation to
-verify one approval per code in Chromium and WebKit at 390 by 844 pixels.
+verify manual and prefilled approval in Chromium and WebKit at 390 by 844 pixels.
+The packaging check uses simulated Mac tools to test dependency cycles, missing
+libraries, external paths, signing order and notarization without submitting anything.
 
 `scripts/pictures.sh` draws every screen at 1280 by 800, doubled, into `artifacts`.
 It reads `fixtures/art`, and never an account, the network or the personal database.
@@ -80,21 +84,38 @@ driver. Mesa lavapipe works without a display.
 
 ```sh
 scripts/package-macos.sh
-scripts/package-macos.sh --sign "Developer ID Application: Name (TEAM)"
+scripts/package-macos.sh --no-dmg
+scripts/package-macos.sh --sign "Developer ID Application: Name (TEAM)" --notarize-profile strimi
 ```
 
-Run this on an Apple Silicon Mac. It builds `artifacts/macos/Strimi.app` and
-`Strimi.dmg`. Without an identity the app is signed for the Mac that built it. A
-Developer ID build still needs notarizing before other Macs open it freely. The app
-links to the copy of libmpv that Homebrew installs, so each Mac needs
-`brew install mpv`.
+Run on an Apple Silicon Mac with the build tools above. The default produces
+`artifacts/macos/Strimi.app` and `Strimi.dmg` with an ad hoc app signature.
+The installed app needs neither Homebrew nor a separate mpv installation.
+The target macOS version defaults to the build Mac's major version.
+
+The script copies libmpv, FFmpeg and their non-system dylibs to
+`Contents/Frameworks`. It rewrites their paths and checks the executable and
+every library with `otool -L`. Missing libraries, conflicting names and remaining
+external dependencies stop packaging. It signs the dependencies first, then the
+app. A Developer ID identity enables the hardened runtime and timestamps.
+The optional profile must already exist in Keychain for `notarytool`. With it,
+the script submits the app and, if built, the disk image to Apple and staples
+each ticket. Without it, nothing is submitted.
+
+**Local testing only.** The [third-party notices](THIRD_PARTY_NOTICES.md)
+explain why the standard Homebrew build cannot be published under the current
+repository licence policy. The root licence check covers the lock files and web
+build. It does not check native libraries or grant distribution rights.
 
 ## Connections
 
-Use HTTPS for remote servers. Explicit HTTP supports trusted local setups only.
-The one-time code goes to `POST /api/session`. For pairing, visit
-`/api/auth/device/approve/browser` on the same server in a signed-in browser
-and enter the six digits from the desktop. Approval expires after two minutes.
+Use HTTPS for remote servers. The one-time code goes to `POST /api/session`.
+For browser approval, open `/pair` on a signed-in device and enter the six digits.
+**Open in browser** fills in the code on this computer. Check that it matches
+before choosing **Approve sign-in**. Opening the link never grants access.
+The shortcut accepts HTTPS and local HTTP on localhost, loopback, private or
+link-local IP addresses. The old `/api/auth/device/approve/browser` URL still works.
+Approval expires after two minutes.
 Restarting the server clears pending approvals. The desktop gets a normal session
 that can be removed under You, Devices. Forget attempts remote sign-out first,
 then removes the saved server and its cached titles even if offline.
@@ -123,10 +144,8 @@ Strimi cookies are separate. Local files never use either server.
   becomes a pointer and length. The shim copies strings before calling C APIs.
   The UI dependency also requires the live resize callback grant. ui.app is
   a separate package. The main loop handles effects between Runner turns.
-- The player uses a separately installed libmpv client ABI 2. No media engine or
-  codec library is distributed here. Linux loads libmpv.so.2 when a film starts.
-  Apple Silicon links to the copy from Homebrew and does not start without it.
-  Verify redistribution terms separately before packaging any native library.
+- The player uses libmpv client ABI 2. Linux loads the system libmpv.so.2 when
+  a film starts. macOS uses the linked library, bundled for packaged builds.
 - Films play in the app window. libmpv draws each frame on its own thread and never
   opens a window. On a Mac it draws into an IOSurface that Metal shows without a
   copy. If that fails, or `STRIMI_VIDEO_OUTPUT=software` is set, frames are copied
