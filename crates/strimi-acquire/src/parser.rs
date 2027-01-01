@@ -1262,10 +1262,21 @@ fn parse_words(
 }
 
 // Fansubs often list subtitles as [ENG][POR-BR]. Only skip a code that
-// occupies the entire tag, so [ENG Dub] and [ENG][DUB] still name tracks.
+// occupies the entire tag and has no adjacent audio qualifier.
 fn bare_language_code(words: &[Word], index: usize) -> bool {
     let word = &words[index];
-    if !word.gap.trim_end().ends_with('[') || !(2..=3).contains(&word.text.len()) {
+    let Some(before) = word.gap.trim_end().strip_suffix('[') else {
+        return false;
+    };
+    if !(2..=3).contains(&word.text.len()) {
+        return false;
+    }
+    // [Dub][ENG] names a track, but the DL in [WEB-DL][ENG] does not.
+    if before.trim() == "]"
+        && index > 0
+        && words[index - 1].gap.trim_end().ends_with('[')
+        && is_audio_qualifier(&words[index - 1].text)
+    {
         return false;
     }
     let after = index + 1;
@@ -1305,6 +1316,10 @@ fn read_technical(
         }
     }
     let end = metadata.end;
+    // A lone [ITA] is a dub label. Fansub subtitle lists include English.
+    let codes_are_subtitles = codes_are_subtitles
+        && (language_start..end)
+            .any(|i| bare_language_code(words, i) && release_language(words, i, end) == Some("en"));
     for index in metadata {
         if skip.is_some_and(|span| span.contains(&index)) {
             continue;
@@ -1944,6 +1959,8 @@ mod tests {
         );
         assert!(tags.languages.is_empty());
         assert!(!tags.is_dual_audio);
+        let web = parse_for_target("[Group] Show - 01 [1080p WEB-DL][ENG][FRE]", None, true);
+        assert!(web.languages.is_empty());
         for tag in [
             "ENG Dub",
             "ENG Dubbed",
@@ -1957,7 +1974,7 @@ mod tests {
             let name = format!("[Group] Show - 01 [1080p][{tag}][FRE]");
             assert_eq!(
                 parse_for_target(&name, None, true).languages,
-                ["en"],
+                ["en", "fr"],
                 "{name}"
             );
         }

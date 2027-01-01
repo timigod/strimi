@@ -746,10 +746,11 @@ impl Candidate {
 }
 
 fn codes_are_subtitles(target: &Target) -> bool {
-    target
-        .original_language
-        .as_deref()
-        .is_some_and(|l| l != "en")
+    target.is_anime
+        && target
+            .original_language
+            .as_deref()
+            .is_some_and(|l| l != "en")
 }
 
 fn guarded(target: &Target) -> bool {
@@ -957,6 +958,35 @@ mod tests {
     }
 
     #[test]
+    fn bracketed_codes_name_audio_unless_an_anime_release_lists_english() {
+        let mut amelie = film("Amelie", 2001);
+        amelie.original_language = Some("fr".into());
+        let mut parasite = film("Parasite", 2019);
+        parasite.original_language = Some("ko".into());
+        let mut lupin = show("Lupin", Wanted::Episode((1, 1)));
+        lupin.original_language = Some("fr".into());
+        let mut spirited = film("Spirited Away", 2001);
+        spirited.original_language = Some("ja".into());
+        spirited.is_anime = true;
+        for (target, name, wanted) in [
+            (&amelie, "Amelie (2001) [1080p BluRay][ITA]", false),
+            (&amelie, "Amelie (2001) [1080p BluRay][FRE]", true),
+            (&parasite, "Parasite (2019) [2160p BluRay][GER]", false),
+            (&lupin, "Lupin S01E01 [1080p WEB-DL][GER]", false),
+            (&lupin, "[TGx] Lupin S01E01 [1080p WEB-DL][GER]", false),
+            (&lupin, "Lupin S01E01 [1080p WEB-DL][FRE][ENG]", true),
+            (&spirited, "Spirited Away (2001) [1080p BluRay][ITA]", false),
+            (
+                &spirited,
+                "Spirited Away (2001) [1080p BluRay][ENG][FRE]",
+                true,
+            ),
+        ] {
+            assert_eq!(evaluate(&release(name), target).is_ok(), wanted, "{name}");
+        }
+    }
+
+    #[test]
     fn matching_tvdb_releases_compete_on_quality_even_when_one_omits_the_year() {
         for (title, year, lower, higher) in [
             (
@@ -994,6 +1024,7 @@ mod tests {
         target.is_anime = true;
         for name in [
             "[Erai-raws] Jujutsu Kaisen - 01 [1080p][ENG][FRE]",
+            "[Erai-raws] Jujutsu Kaisen - 01 [1080p][Multiple Subtitle]",
             "[Erai-raws] Jujutsu Kaisen - 01 [1080p][Multiple Subtitle][ENG][POR-BR][SPA-LA][SPA][ARA][FRE][GER][ITA][RUS]",
             "Jujutsu Kaisen S01E01 [1080p][ENG][POR-BR]",
         ] {
@@ -1008,6 +1039,7 @@ mod tests {
             "[English Dub]",
             "[ENG DUB]",
             "[ENG][DUB]",
+            "[Dub][ENG]",
             "[ENG][DUBBED]",
             "[GER][DUB]",
         ] {
