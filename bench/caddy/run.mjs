@@ -130,6 +130,15 @@ await main('caddy', 60_000, async ({ check, measured }) => {
     await ada('POST', `/api/watch/leases/${lease.leaseId}/revoke`)
     await refusals('the first request after revoking is refused', 403, segment)
 
+    const original = (await ada('POST', '/api/watch/leases', { itemId: titles[0].id, directPlay: true })).body
+    const raw = await fetch(site + original.directUrl, { headers: { Range: 'bytes=1000-1999' } })
+    check('the original comes through the gate with exact seek bytes', raw.status === 206
+      && raw.headers.get('content-type') === 'application/octet-stream'
+      && Buffer.from(await raw.arrayBuffer()).equals(whole.subarray(1000, 2000)), raw.status)
+    await ada('POST', `/api/watch/leases/${original.leaseId}/revoke`)
+    const ended = await fetch(site + original.directUrl)
+    check('the gate refuses the next original range after revocation', ended.status === 403, ended.status)
+
     const again = (await ada('POST', '/api/watch/leases', { itemId: titles[0].id, maxBitrate: 4_000_000 })).body
     const list = await text((await text(again.masterUrl)).trim().split('\n').at(-1))
     const open = list.split('\n').find((line) => line.startsWith('/'))
