@@ -2032,6 +2032,73 @@ mod tests {
     }
 
     #[test]
+    fn catalogue_spellings_keep_originals_and_reject_adjacent_dubs() {
+        let item = |prose: &str| release(&format!("Alpha.S01E01.{prose}.1080p.WEB-DL-GRP"));
+        for original in ["en", "ja"] {
+            let mut target = show("Alpha", Wanted::Episode((1, 1)));
+            target.original_language = Some(original.into());
+            let plain = evaluate(&release("Alpha.S01E01.1080p.WEB-DL-GRP"), &target)
+                .unwrap()
+                .points;
+            for (title, prose) in [
+                ("German & Proud", "GERMAN.AND.PROUD"),
+                ("German & Proud", "GERMAN.PROUD"),
+                ("Russian Sleep, The", "RUSSIAN.SLEEP"),
+                ("The German Part One", "The.German"),
+                ("The German Part I", "The.German"),
+                ("Italian, The", "The.Italian"),
+                ("German, A", "A.German"),
+                ("Italian, An", "An.Italian"),
+            ] {
+                target.episode_map =
+                    EpisodeMap::new([(1, 1)]).with_episode_titles([((1, 1), title.into())]);
+                let ranked = rank_releases(&[item(prose)], &target);
+                assert_eq!(ranked.len(), 1, "{original}: {title} as {prose}");
+                assert_eq!(ranked[0].points, plain, "{original}: {title} as {prose}");
+                for dub in [
+                    format!("GERMAN.{prose}"),
+                    format!("[GER].{prose}"),
+                    format!("{prose}.GERMAN"),
+                    format!("{prose}.[ITA]"),
+                ] {
+                    assert!(
+                        rank_releases(&[item(&dub)], &target).is_empty(),
+                        "{original}: {title} as {dub}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn catalogue_variants_cannot_hide_dubs_of_unrelated_prose_or_films() {
+        for original in ["en", "ja"] {
+            let mut target = show("Alpha", Wanted::Episode((1, 1)));
+            target.original_language = Some(original.into());
+            for (title, prose) in [
+                ("Pilot", "Der.Anfang.GERMAN"),
+                ("The German Part One", "Der.Anfang.GERMAN"),
+                ("German, The", "GERMAN.Der.Anfang"),
+                ("Ger, The", "[GER].The.German"),
+                ("The German Part I", "GERMAN.DUB"),
+            ] {
+                target.episode_map =
+                    EpisodeMap::new([(1, 1)]).with_episode_titles([((1, 1), title.into())]);
+                let dub = release(&format!("Alpha.S01E01.{prose}.1080p.WEB-DL-GRP"));
+                assert!(
+                    rank_releases(&[dub], &target).is_empty(),
+                    "{original}: {title} as {prose}"
+                );
+            }
+        }
+
+        let mut amelie = film("Amelie", 2001);
+        amelie.original_language = Some("fr".into());
+        let dub = release("Amelie (2001) [1080p BluRay][ITA]");
+        assert!(rank_releases(&[dub], &amelie).is_empty());
+    }
+
+    #[test]
     fn catalogue_episode_titles_do_not_trigger_foreign_language_penalties() {
         let mut friends = show("Friends", Wanted::Episode((10, 13)));
         friends.episode_map = EpisodeMap::new([(10, 13)])

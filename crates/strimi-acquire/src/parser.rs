@@ -1061,33 +1061,75 @@ pub(crate) fn parse_for_target(
     parsed
 }
 
-// Match the longest catalogue form first. Episode listings can add a
-// leading article and a part label that is absent from the release.
-fn episode_span(words: &[Word], title: &str) -> Option<std::ops::Range<usize>> {
-    let catalogue = title_words(title);
-    let mut short = catalogue.as_slice();
-    if short.last().is_some_and(|n| digits(n).is_some()) {
-        if matches!(short, [.., part, _] if part == "part") {
-            short = &short[..short.len() - 2];
-        } else if title.trim_end().ends_with(')') {
-            short = &short[..short.len() - 1];
-        }
+fn is_article(word: &str) -> bool {
+    matches!(word, "the" | "a" | "an")
+}
+
+fn is_part_number(word: &str) -> bool {
+    const ROMAN: [&str; 10] = ["i", "ii", "iii", "iv", "v", "vi", "vii", "viii", "ix", "x"];
+    const WRITTEN: [&str; 10] = [
+        "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+    ];
+    digits(word).is_some() || ROMAN.contains(&word) || WRITTEN.contains(&word)
+}
+
+fn without_part(title: &[Word], parenthesized: bool) -> &[Word] {
+    match title {
+        [stem @ .., part, n] if part.text == "part" && is_part_number(&n.text) => stem,
+        [stem @ .., n] if parenthesized && is_part_number(&n.text) => stem,
+        _ => title,
     }
-    for form in [catalogue.as_slice(), short] {
-        for candidate in [
-            form,
-            match form {
-                [first, rest @ ..] if matches!(first.as_str(), "the" | "a" | "an") => rest,
-                _ => &[],
-            },
-        ] {
-            if !candidate.is_empty()
-                && let Some(start) = words
-                    .windows(candidate.len())
-                    .position(|window| window.iter().map(|w| &w.text).eq(candidate))
-            {
-                return Some(start..start + candidate.len());
+}
+
+// Restore a comma article before making the shorter spellings. It can
+// follow the part label ("German Part I, The") or precede it ("German, The Part I").
+fn episode_forms<'a>(title: &'a mut Vec<Word>, parenthesized: bool, forms: &mut Vec<&'a [Word]>) {
+    let inverted = |word: &Word| word.gap.contains(',') && is_article(&word.text);
+    if title.last().is_some_and(inverted) {
+        title.rotate_right(1);
+    }
+    let mut stem_len = without_part(title, parenthesized).len();
+    if stem_len < title.len() && title[..stem_len].last().is_some_and(inverted) {
+        title[..stem_len].rotate_right(1);
+    }
+    // A release may also supply "The" when the catalogue omits it.
+    if stem_len > 0 && !is_article(&title[0].text) {
+        title.insert(0, Word::new("the".into(), String::new()));
+        stem_len += 1;
+    }
+    let mut add = |form: &'a [Word]| {
+        if let [first, rest @ ..] = form {
+            forms.push(form);
+            if is_article(&first.text) && !rest.is_empty() {
+                forms.push(rest);
             }
+        }
+    };
+    add(title);
+    if stem_len < title.len() {
+        add(&title[..stem_len]);
+    }
+}
+
+// Prefer the longest spelling across all forms so the first GERMAN in
+// GERMAN.The.German remains an audio tag.
+fn episode_span(release: &[Word], title: &str) -> Option<std::ops::Range<usize>> {
+    let title = normalize(title.trim_end());
+    let mut raw = words(&title);
+    let mut expanded = title
+        .contains('&')
+        .then(|| words(&title.replace('&', " and ")));
+    let mut forms = Vec::new();
+    for catalogue in expanded.iter_mut().chain([&mut raw]) {
+        episode_forms(catalogue, title.ends_with(')'), &mut forms);
+    }
+    forms.sort_by_key(|form| std::cmp::Reverse(form.len()));
+    for form in forms {
+        if let Some(start) = release
+            .windows(form.len())
+            .position(|window| window.iter().zip(form).all(|(a, b)| a.text == b.text))
+        {
+            return Some(start..start + form.len());
         }
     }
     None
@@ -1155,10 +1197,25 @@ fn parse_words(
     let media_start = (tail_start..end)
         .find(|&index| is_media_spec(&words, index, end))
         .unwrap_or(end);
+    let metadata_word = |i: usize| {
+        let word = words[i].text.as_str();
+        words[i].is_technical()
+            || is_technical_in_company(word)
+            || is_audio_qualifier(word)
+            || AUDIO.contextual.contains(&word)
+            || locale_region(&words, i, end)
+            || release_language(&words, i, end).is_some()
+    };
     let ep_span = episode_title
         .filter(|_| marker.is_some())
         .and_then(|title| episode_span(words.get(tail_start..media_start)?, title))
-        .map(|span| tail_start + span.start..tail_start + span.end);
+        .map(|span| tail_start + span.start..tail_start + span.end)
+        // A lone language beside unrelated prose can be a dub of a translated title.
+        .filter(|span| {
+            span.len() > 1
+                || release_language(&words, span.start, end).is_none()
+                || (tail_start..media_start).all(|i| metadata_word(i) || words[i].text == "special")
+        });
     // A film has no episode title slot. For TV, walk back from the first
     // media spec (or the group boundary) until unaccounted prose intervenes.
     let mut possible_dub = None;
@@ -1169,12 +1226,7 @@ fn parse_words(
             .rfind(|&i| {
                 let word = words[i].text.as_str();
                 !(ep_span.as_ref().is_some_and(|span| span.contains(&i))
-                    || words[i].is_technical()
-                    || is_technical_in_company(word)
-                    || is_audio_qualifier(word)
-                    || AUDIO.contextual.contains(&word)
-                    || locale_region(&words, i, end)
-                    || release_language(&words, i, end).is_some()
+                    || metadata_word(i)
                     || (ep_span.is_some() && word == "special"))
             })
             .map_or(tail_start, |i| i + 1);
@@ -2086,6 +2138,46 @@ mod tests {
             ),
         ] {
             assert_eq!(parse(name).languages, [expected], "{name}");
+        }
+    }
+
+    #[test]
+    fn catalogue_part_numbers_and_articles_preserve_the_longest_span() {
+        let release = words("GERMAN.The.German");
+        for part in [
+            "1", "I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X", "One", "Two",
+            "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine", "Ten",
+        ] {
+            for title in [
+                format!("The German Part {part}"),
+                format!("German Part {part}"),
+                format!("German, The (Part {part})"),
+                format!("German Part {part}, The"),
+                format!("The German ({part})"),
+            ] {
+                assert_eq!(episode_span(&release, &title), Some(1..3), "{title}");
+            }
+        }
+        for title in [
+            "German The",
+            "The German One",
+            "The German Part XI",
+            "The German Part Eleven",
+            "",
+        ] {
+            assert_eq!(episode_span(&words("The.German"), title), None, "{title}");
+        }
+        for (prose, expected) in [
+            ("The.German.and.Italian.Part.IX", 0..6),
+            ("The.German.Italian.Part.IX", 0..5),
+            ("GERMAN.German.and.Italian", 1..4),
+            ("GERMAN.The.German.Italian", 1..4),
+        ] {
+            assert_eq!(
+                episode_span(&words(prose), "German & Italian, The (Part IX)"),
+                Some(expected),
+                "{prose}"
+            );
         }
     }
 
