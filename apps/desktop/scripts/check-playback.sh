@@ -10,3 +10,9 @@ ffmpeg -nostdin -loglevel error -y -f lavfi -i testsrc2=size=320x180:rate=24 \
   -metadata:s:a:1 language=fra -metadata:s:s:0 language=eng \
   -t 3 -threads 1 -c:v mpeg4 -c:a pcm_s16le -c:s ass artifacts/check.mkv
 STRIMI_TEST_VIDEO="$PWD/artifacts/check.mkv" blood test -k 'native playback'
+if [ "$(uname -s)" = Linux ]; then
+  cc -o artifacts/check-locale scripts/check-locale.c -ldl -pthread
+  LC_ALL=en_US.UTF-8 LANG=en_US.UTF-8 artifacts/check-locale "$PWD/artifacts/check.mkv" 2>artifacts/locale.log ||
+    { cat artifacts/locale.log >&2; exit 1; }
+  if grep -F 'Non-C locale detected' artifacts/locale.log; then exit 1; fi
+fi

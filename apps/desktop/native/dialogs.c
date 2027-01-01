@@ -1,6 +1,7 @@
 // GTK 3 supplies the password prompt for direct sign-in.
 #include <errno.h>
 #include <fcntl.h>
+#include <locale.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -63,12 +64,13 @@ static size_t finish(widget dialog, const char *value, char *out, size_t cap) {
     if (n > cap) n = 0;
     if (n) memcpy(out, value, n);
     gtk.widget_destroy(dialog);
+    setlocale(LC_NUMERIC, "C");
     while (gtk.events_pending()) gtk.main_iteration();
     return n;
 }
 
 uint64_t strimi_password(char *out, size_t cap) {
-    if (!ready()) return 0;
+    if (!ready()) { setlocale(LC_NUMERIC, "C"); return 0; }
     widget d = gtk.dialog_new_with_buttons("Server password", NULL, 1, "Cancel", -6, "Sign in", -3, NULL);
     widget field = gtk.entry_new();
     gtk.entry_set_visibility(field, 0);

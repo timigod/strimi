@@ -3,6 +3,7 @@
 // Frames are drawn on their own thread and handed to the window, which shows the
 // newest one. Nothing here opens a window.
 #include <dlfcn.h>
+#include <locale.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -391,7 +392,9 @@ void strimi_mpv_silent(bool on) { quiet = on; }
 bool strimi_mpv_open(const char *url, size_t n, const char *header, size_t nh,
                      int64_t start, bool headless) {
     strimi_mpv_close();
-    if (!n || memchr(url, 0, n) || !resolve() || !(player = mpv.create())) return false;
+    if (!n || memchr(url, 0, n) || !resolve()) return false;
+    setlocale(LC_NUMERIC, "C");
+    if (!(player = mpv.create())) return false;
     char *path = strndup(url, n);
     char *auth = nh ? strndup(header, nh) : NULL;
     bool result = false;
