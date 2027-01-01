@@ -1,5 +1,96 @@
 namespace strimi
 
+fn test_draw(s: State, mut v: ui.View<Msg>) { draw(1, s, mut v) }
+fn test_queue(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    queue(mut s, move msg, mut cmds)
+    move cmds
+}
+
+fn click_control(mut view: ui.Scene<Msg>, mut s: State, id: ui.Id) {
+    let .Some(box) = view.rect_of(id) else { assert false; return }
+    let (x, y) = (box.x + box.w / 2.0, box.y + box.h / 2.0)
+    assert box.h >= 44.0 && x > 0.0 && x < s.width && y > 0.0 && y < s.height
+    view.input_with(mut s, .Down { x, y }, test_draw, test_queue)
+    view.input_with(mut s, .Up { x, y }, test_draw, test_queue)
+}
+
+test "a blocked Next Up card opens its series and only ready cards offer playback" {
+    provide { std.sys.Host, Native, Dialogs, player.Mpv } {
+        let data = std.json.Value.parse(r#"{"nextUp":[
+            {"seriesId":"a","title":"First","itemId":"stale","playable":false,"label":"S2 E1","gap":{"seasonNumber":2}},
+            {"seriesId":"b","title":"Second","itemId":"ready","playable":true},
+            {"seriesId":"c","title":"Third","itemId":"","playable":true}]}"#)?
+        let cards = ui.key("root").child("home").child("page").child("rows").child("Next Up").child("cards")
+        for i in 0..3u64 {
+            let s = State { page: .Home, source: store.Server { url: "https://example.test" } }
+            land_shelf(mut s, .Home, Reply { status: 200, data: data.clone() })
+            let view = ui.Scene.new<Msg>(s.width, s.height)
+            let window = ui.Window.headless(.Dark)
+            let _ = view.step_with(s, mut window, ui.OutlineText {}, test_draw)
+            let card = cards.index(i).child("card")
+            assert view.rect_of(card.child("art").child("start")).is_some() == (i == 1)
+            assert remaining(s.items[i]).contains("Not available") == (i != 1)
+            click_control(mut view, mut s, card)
+            let msg = s.pending.remove(0)?
+            update(mut s, move msg)
+            if i == 1 {
+                assert s.page == .Player && s.opening && s.outbox[0].want is .Lease
+            } else {
+                assert s.page == .Detail && s.selected.kind == "tv" && !s.opening
+                assert s.selected.id == s.items[i].series && s.outbox[0].want is .Seasons
+                if i == 0 { assert s.season == 2 }
+            }
+        }
+    }
+}
+
+test "loopback direct Home advances with the keyboard, the button and natural completion" {
+    provide { std.sys.Host, Native, Dialogs, player.Mpv } {
+        let base = std.os.env("STRIMI_TEST_EPISODES") ?? return
+        assert base.starts_with("http://127.0.0.1:")
+        let login = send(base, jelly.header("desktop", ""), jelly.login("Test viewer", "fixture"))
+        let .Some(pair) = jelly.identity(login.data) else { assert false; return }
+        player.Mpv.silent(true)
+        defer player.Mpv.silent(false)
+        let next = ui.key("player").child("controls").child("under").child("buttons").child("middle").child("Next episode")
+        for mode in 0..3u64 {
+            let s = State { page: .Home, source: store.Server { url: base.clone(), user: pair.0.clone(), token: pair.1.clone() } }
+            refresh(mut s)
+            settle(mut s)
+            assert s.items[0].section == "Continue Watching" && s.items[0].id == "one"
+            update(mut s, .Resume(0))
+            settle(mut s)
+            assert s.playback.running && s.playback.position == 1200 && s.next.id == "two"
+            let view = ui.Scene.new<Msg>(s.width, s.height)
+            let window = ui.Window.headless(.Dark)
+            let _ = view.step_with(s, mut window, ui.OutlineText {}, test_draw)
+            assert view.rect_of(next).is_some()
+            if mode == 0 { view.input_with(mut s, .Key { key: .Char { ch: 'n' } }, test_draw, test_queue) }
+            if mode == 1 { click_control(mut view, mut s, next) }
+            if mode < 2 {
+                let msg = s.pending.remove(0)?
+                assert msg is .Next
+                update(mut s, move msg)
+            } else {
+                for _ in 0..120u64 {
+                    std.time.sleep(std.time.millis(100))
+                    tick(mut s)
+                    if s.playing.id != "one" { break }
+                }
+            }
+            settle(mut s)
+            assert s.playing.id == "two" && s.playback.running && !has_next(s)
+            view.invalidate()
+            let _ = view.step_with(s, mut window, ui.OutlineText {}, test_draw)
+            assert view.rect_of(next) is .None
+            view.input_with(mut s, .Key { key: .Char { ch: 'n' } }, test_draw, test_queue)
+            assert s.pending.is_empty()
+            stop_playback(mut s)
+            settle(mut s)
+        }
+    }
+}
+
 /// Use the real worker queue, with the first answer held at the network boundary.
 fn delayed(mut s: State, base: str, action: str, done: std.sync.Channel<Done>)
     needs { Native, Dialogs, player.Mpv, std.sys.Fs, std.sys.Random, std.tasks.Tasks } {

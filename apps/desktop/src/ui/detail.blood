@@ -4,7 +4,7 @@ namespace strimi
 fn upcoming(s: State) -> Option<u64> {
     let first: Option<u64> = .None
     for i in 0..s.episodes.len() {
-        if s.episodes[i].season != s.season || s.episodes[i].id.is_empty() { continue }
+        if s.episodes[i].season != s.season || !can_play(s.episodes[i]) { continue }
         if first is .None { first = .Some(i) }
         if !s.episodes[i].played { return .Some(i) }
     }
@@ -52,7 +52,7 @@ fn actions(s: State, mut v: ui.View<Msg>, t: Title) {
                 let e = s.episodes[i]
                 pill(mut v, "${if e.position > 0 { "Resume" } else { "Play" }} ${e.label}", .Some(.Play), .Amber, .Select(i))
             }
-        } else {
+        } else if can_play(t) {
             pill(mut v, if t.position > 0 { "Resume" } else { "Play" }, .Some(.Play), .Amber, .Play)
             if t.position > 0 {
                 write(mut v, "left", if t.duration > t.position { "${length(t.duration - t.position)} left" } else { "At ${stamp(t.position)}" }, 14.5, ui.FACE_MEDIUM, SOFT)
@@ -120,11 +120,11 @@ fn season_tab(mut v: ui.View<Msg>, n: i64, here: bool) {
 
 fn chapter(s: State, mut v: ui.View<Msg>, e: Title, i: u64, w: f32) {
     v.col("card", ui.Box { gap: 10.0 }) { mut v =>
-        if !e.id.is_empty() { v.on_click(.Select(i)) }
+        if can_play(e) { v.on_click(.Select(i)) }
         framed(mut v, art(s, e.still, .Still), w, (w * 9.0 / 16.0).floor(), e.episode, { mut v =>
             if e.position > 0 && e.duration > 0 { bar(mut v, w, e) }
             if e.played { seen(mut v) }
-            if !e.id.is_empty() { play_sign(mut v) }
+            if can_play(e) { play_sign(mut v) }
         })
         v.col("words", ui.Box { gap: 6.0 }) { mut v =>
             line(mut v, "name", "${e.number}. ${first(e.episode, e.name)}", 14.5, ui.FACE_SEMIBOLD, TEXT, w)

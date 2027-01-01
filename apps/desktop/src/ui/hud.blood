@@ -1,5 +1,7 @@
 namespace strimi
 
+fn has_next(s: State) -> bool { s.playback.running && can_play(s.next) }
+
 /// Shown while the pointer moves, and until the film starts.
 fn controls_up(s: State) -> bool { s.idle < QUIET_TICKS || s.opening }
 
@@ -38,7 +40,7 @@ fn hud(s: State, mut v: ui.View<Msg>) {
     v.key(.Char { ch: 'a' }, ui.Mods {}, .Audio)
     v.key(.Char { ch: 's' }, ui.Mods {}, .Subtitle)
     v.key(.Char { ch: 'f' }, ui.Mods {}, .Fullscreen)
-    if !s.next.id.is_empty() { v.key(.Char { ch: 'n' }, ui.Mods {}, .Next) }
+    if has_next(s) { v.key(.Char { ch: 'n' }, ui.Mods {}, .Next) }
     v.key(.Escape, ui.Mods {}, .Escape)
     if p.running { v.key(.Home, ui.Mods {}, .Seek(0)) }
 }
@@ -82,11 +84,11 @@ fn under(s: State, mut v: ui.View<Msg>) {
             }
             v.row("middle", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 12.0 }) { mut v =>
                 // Room on the left for the button on the right keeps Play in the middle.
-                if !s.next.id.is_empty() { v.spacer("even", .Fixed(50.0), .Fixed(1.0)) }
+                if has_next(s) { v.spacer("even", .Fixed(50.0), .Fixed(1.0)) }
                 jump(mut v, "Back 10 seconds", .Rewind, .Skip(-10000))
                 round(mut v, if p.paused { "Play" } else { "Pause" }, if p.paused { .Play } else { .Pause }, 58.0, .White, .Pause)
                 jump(mut v, "Forward 10 seconds", .Forward, .Skip(10000))
-                if !s.next.id.is_empty() { round(mut v, "Next episode", .Next, 50.0, .Bare, .Next) }
+                if has_next(s) { round(mut v, "Next episode", .Next, 50.0, .Bare, .Next) }
             }
         }
     }

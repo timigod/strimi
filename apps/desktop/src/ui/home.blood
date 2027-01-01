@@ -91,6 +91,8 @@ fn home(s: State, mut v: ui.View<Msg>) {
     }
 }
 
+fn can_play(t: Title) -> bool { t.playable && !t.id.is_empty() && t.kind != "tv" }
+
 fn spotlight(s: State, mut v: ui.View<Msg>, tall: f32, side: f32) {
     let t = s.hero
     let wide = std.num.min<f32>(usable(s), 540.0)
@@ -101,9 +103,9 @@ fn spotlight(s: State, mut v: ui.View<Msg>, tall: f32, side: f32) {
         if !t.summary.is_empty() { paragraph(mut v, "summary", t.summary, 15.5, SOFT, wide, 3) }
         v.spacer("air", .Fixed(1.0), .Fixed(3.0))
         v.row("actions", ui.Box { w: .Hug, gap: 10.0, align: .Center }) { mut v =>
-            if t.kind != "tv" { pill(mut v, if t.position > 0 { "Resume" } else { "Play" }, .Some(.Play), .Amber, .Hero(true)) }
-            pill(mut v, if t.kind == "tv" { "Episodes" } else { "Details" }, .None, if t.kind == "tv" { .Amber } else { .Glass }, .Hero(false))
-            if t.kind != "tv" && t.position > 0 && t.duration > t.position {
+            if can_play(t) { pill(mut v, if t.position > 0 { "Resume" } else { "Play" }, .Some(.Play), .Amber, .Hero(true)) }
+            pill(mut v, if t.kind == "tv" { "Episodes" } else { "Details" }, .None, if !can_play(t) { .Amber } else { .Glass }, .Hero(false))
+            if can_play(t) && t.position > 0 && t.duration > t.position {
                 v.spacer("air", .Fixed(4.0), .Fixed(1.0))
                 write(mut v, "left", "${length(t.duration - t.position)} left", 14.5, ui.FACE_MEDIUM, SOFT)
             }
@@ -150,7 +152,7 @@ fn shelf(s: State, mut v: ui.View<Msg>, name: str, side: f32) {
                 let i = list[at]
                 v.col_ix(i, ui.Box { w: .Fixed(tile(s, shape)) }) { mut v =>
                     if shape == .Poster { poster(s, mut v, s.items[i], .Select(i)) }
-                    else { scene(s, mut v, s.items[i], .Resume(i)) }
+                    else { scene(s, mut v, s.items[i], card_action(s.items[i], i)) }
                 }
             }
         }
@@ -227,8 +229,13 @@ fn meter(mut v: ui.View<Msg>, whole: f32, part: f32) {
     }
 }
 
+fn card_action(t: Title, i: u64) -> Msg {
+    if can_play(t) { .Resume(i) } else { .Select(i) }
+}
+
 /// `S1 E4 · 18m left`
 fn remaining(t: Title) -> str {
+    if !can_play(t) { return if t.label.is_empty() { "Not available" } else { "${t.label} · Not available" } }
     let out = t.label.clone()
     if t.position > 0 && t.duration > t.position {
         let left = "${length(t.duration - t.position)} left"
@@ -245,7 +252,7 @@ fn scene(s: State, mut v: ui.View<Msg>, t: Title, move msg: Msg) {
         v.on_click(move msg)
         framed(mut v, art(s, t.still, .Still), w, (w * 9.0 / 16.0).floor(), t.name, { mut v =>
             if t.position > 0 && t.duration > 0 { bar(mut v, w, t) }
-            play_sign(mut v)
+            if can_play(t) { play_sign(mut v) }
         })
         v.col("words", ui.Box { gap: 5.0 }) { mut v =>
             line(mut v, "name", t.name, 14.5, ui.FACE_SEMIBOLD, TEXT, w)

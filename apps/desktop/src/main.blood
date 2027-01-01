@@ -96,6 +96,7 @@ fn update(mut s: State, move msg: Msg) needs { Native, Dialogs, player.Mpv, std.
             if start {
                 s.next = Title {}
                 s.selected = Title {}
+                s.episodes.clear()
                 play(mut s, move t)
             } else { show_title(mut s, move t) }
         }

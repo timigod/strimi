@@ -28,6 +28,7 @@ struct Title {
     season: i64 = 0
     number: i64 = 0
     played: bool = false
+    playable: bool = true
     poster: str = ""
     still: str = ""
     backdrop: str = ""

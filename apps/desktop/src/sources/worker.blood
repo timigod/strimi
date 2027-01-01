@@ -3,7 +3,7 @@ namespace strimi
 /// What an answer is for. `land` decides what it changes.
 enum Want {
     Shelf(Page), Latest, Details, Seasons, Episodes(i64), Catalog, Change, SignIn, Direct(str), Pairing, Poll,
-    Lease, Source, Stopped(server.Lease), Place, Pulse, Quiet, Art(str)
+    Lease, Source, Following, Stopped(server.Lease), Place, Pulse, Quiet, Art(str)
 }
 
 /// Playback reports keep their order. Artwork never holds up a page.

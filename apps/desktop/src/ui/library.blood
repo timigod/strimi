@@ -12,7 +12,7 @@ fn title(v: std.json.Value, section: str) -> Title {
     let of_series = episode > 0 || !text(v, "seriesId").is_empty() || !text(v, "episodeName").is_empty()
     let score = number(prop(v, "ratings"), "score")
     let year = number(v, "year")
-    Title { id: text(v, "itemId"), section: section.clone(),
+    Title { id: text(v, "itemId"), playable: prop(v, "playable").as_bool() ?? true, section: section.clone(),
         name: if name.is_empty() { text(v, "name") } else { move name },
         kind: if of_series { "episode" } else { move kind },
         status: text(v, "message"), tmdb: number(v, "tmdbId"), summary: text(v, "overview"),
@@ -21,7 +21,7 @@ fn title(v: std.json.Value, section: str) -> Title {
         year: if year > 0 { "$year" } else { text(v, "year") },
         rating: if score > 0 { "$score" } else { "" },
         label: text(v, "label"), episode: text(v, "episodeName"), series: text(v, "seriesId"),
-        season: number(v, "seasonNumber"), number: episode, played: flag(v, "played"),
+        season: std.num.max<i64>(number(v, "seasonNumber"), number(prop(v, "gap"), "seasonNumber")), number: episode, played: flag(v, "played"),
         poster: text(v, "posterUrl"), still: first(text(v, "stillUrl"), text(v, "imageUrl")),
         backdrop: text(v, "backdropUrl"), progress: number(v, "progress"), phase: text(v, "phase"),
         retry: flag(v, "canRetry"), cancel: flag(v, "canCancel") || flag(v, "canWithdraw") }
@@ -46,7 +46,7 @@ fn direct_title(v: std.json.Value, section: str) -> Title {
     }
     let still = if episode { jelly.picture(id, "Primary", primary, 720) } else { jelly.picture(id, "Thumb", text(tags, "Thumb"), 720) }
     if still.is_empty() { still = backdrop.clone() }
-    Title { id: id.clone(), section: section.clone(),
+    Title { id: id.clone(), playable: !flag(v, "IsMissing") && !flag(v, "IsVirtualItem") && text(v, "LocationType") != "Virtual", section: section.clone(),
         name: if episode && !text(v, "SeriesName").is_empty() { text(v, "SeriesName") } else { text(v, "Name") },
         kind: if kind == "Series" { "tv" } else if episode { "episode" } else { move kind },
         summary: text(v, "Overview"), position: number(prop(v, "UserData"), "PlaybackPositionTicks") / 10000,
@@ -387,7 +387,7 @@ fn pairing_error(status: i32) -> str {
 fn land(mut s: State, move done: Done) needs { Native, Dialogs, player.Mpv, std.sys.Fs } {
     match done.want {
         .Art(key) => { land_art(mut s, key, done); return }
-        .Lease | .Source => { land_source(mut s, done); return }
+        .Lease | .Source | .Following => { land_source(mut s, done); return }
         .Stopped(_) | .Place => { if !done.reply.ok() { s.notice = "Could not save your place." }; return }
         .Pulse => {
             if !done.reply.ok() && done.visit == s.sitting && s.playback.running {

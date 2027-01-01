@@ -46,7 +46,7 @@ fn stop_playback(mut s: State) needs { player.Mpv, std.sys.Fs } {
 
 /// Show the player at once and ask the server for the original file behind it.
 fn play(mut s: State, move t: Title) needs { player.Mpv, std.sys.Fs } {
-    if t.id.is_empty() { return }
+    if !can_play(t) { show_title(mut s, move t); return }
     if s.page != .Detail && s.page != .Player { s.previous = s.page }
     s.sitting += 1
     s.visit += 1
@@ -63,13 +63,26 @@ fn play(mut s: State, move t: Title) needs { player.Mpv, std.sys.Fs } {
         s.sidecars = local.subtitles(id)
         let start = store.resume(s.db, id)
         begin(mut s, id, "", start)
-    } else if !s.source.user.is_empty() { ask(mut s, .Source, jelly.detail(s.source.user, id), .Playback) }
+    } else if !s.source.user.is_empty() {
+        // Home bypasses the series page. Resolve its queue on the same ordered
+        // worker before opening, so even a short final segment can advance.
+        if !s.playing.series.is_empty() && s.episodes.is_empty() {
+            ask(mut s, .Following, jelly.episodes(s.playing.series), .Playback)
+        }
+        ask(mut s, .Source, jelly.detail(s.source.user, id), .Playback)
+    }
     else { ask(mut s, .Lease, server.lease(id), .Playback) }
 }
 
 fn land_source(mut s: State, done: Done) needs { player.Mpv, std.sys.Fs } {
     let r = done.reply
     let late = done.visit != s.sitting || !s.opening || s.page != .Player || done.base != s.source.url
+    if done.want is .Following {
+        if late || !r.ok() { return }
+        append(mut s.episodes, prop(r.data, "Items"), "Episodes")
+        find_next(mut s, s.playing.id.clone())
+        return
+    }
     if done.want is .Source {
         if late { return }
         if !r.ok() { refuse(mut s, "Could not load this video."); return }
@@ -91,7 +104,7 @@ fn land_source(mut s: State, done: Done) needs { player.Mpv, std.sys.Fs } {
     s.lease = l.clone()
     s.playback.duration = l.duration
     let following = title(prop(r.data, "nextEpisode"), "")
-    if !following.id.is_empty() { s.next = move following }
+    if can_play(following) { s.next = move following }
     let path = "${s.source.url}${l.path}"
     begin(mut s, path, "", l.resume)
 }
@@ -131,7 +144,7 @@ fn tick(mut s: State) needs { Native, player.Mpv, std.sys.Fs } {
     if result < 0 || result >= 2 {
         if result == 2 {
             s.playback.position = if s.source.url.is_empty() { 0 } else { s.playback.duration }
-            if !s.next.id.is_empty() { play_next(mut s); return }
+            if has_next(s) { play_next(mut s); return }
         }
         stop_playback(mut s)
         if result < 0 { s.notice = "Could not play this file." }
@@ -153,17 +166,27 @@ fn tick(mut s: State) needs { Native, player.Mpv, std.sys.Fs } {
     if !s.lease.id.is_empty() && s.ticks % 120 == 0 { ask(mut s, .Pulse, server.heartbeat(s.lease), .Playback) }
 }
 
+/// Use the server's episode order, skipping missing and virtual entries.
+fn find_next(mut s: State, id: str) {
+    s.next = Title {}
+    let found = false
+    for e in s.episodes {
+        if e.id == id { found = true }
+        else if found && can_play(e) { s.next = e.clone(); return }
+    }
+}
+
 /// The episode after this one, from the page or from the server.
 fn play_episode(mut s: State, index: u64) needs { player.Mpv, std.sys.Fs } {
     if index >= s.episodes.len() { return }
-    s.next = Title {}
-    if index + 1 < s.episodes.len() { s.next = s.episodes[index + 1].clone() }
     let t = s.episodes[index].clone()
+    if !can_play(t) { return }
+    find_next(mut s, t.id)
     play(mut s, move t)
 }
 
 fn play_next(mut s: State) needs { player.Mpv, std.sys.Fs } {
-    if s.next.id.is_empty() { return }
+    if !has_next(s) { return }
     let t = s.next.clone()
     player.Mpv.close()
     save_place(mut s, true)
