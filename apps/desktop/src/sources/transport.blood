@@ -19,10 +19,7 @@ pub extern service Dialogs {
     fn browser_url(url: [u8]) -> bool = "strimi_browser_url"
     fn open_browser(url: [u8]) -> bool = "strimi_open_browser"
     fn browser_failed() -> bool = "strimi_browser_failed"
-    fn pick(folder: bool, mut out: [u8]) -> u64 = "strimi_pick"
     fn password(mut out: [u8]) -> u64 = "strimi_password"
-    fn dropped(mut out: [u8]) -> u64 = "strimi_dropped"
-    fn accept_drops() = "strimi_accept_drops"
     fn font(weight: u64, mut out: [u8]) -> u64 = "strimi_font"
 }
 

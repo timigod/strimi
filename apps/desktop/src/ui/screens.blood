@@ -1,13 +1,13 @@
 namespace strimi
 
 @derive(Copy, Eq)
-enum Page { Front, Connect, Jellyfin, Local, Pair, Home, Library, Browse, Search, Requests, Detail, Player }
+enum Page { Front, Connect, Jellyfin, Pair, Home, Library, Browse, Search, Requests, Detail, Player }
 @derive(Copy, Eq) enum Verb { Request, Retry, Cancel }
 enum Msg {
-    Go(Page), Address(str), Input(str), Pick(bool), Open, SignIn, ToggleCode, Pair, Browser, Tick, Refresh,
+    Go(Page), Address(str), Input(str), SignIn, ToggleCode, Pair, Browser, Tick, Refresh,
     Saved(u64), Forget(u64), Select(u64), Season(i64), Play, Resume(u64), Hero(bool), Change(Option<u64>, Verb),
     Pause, Seek(i64), Scrub(f32, bool), Skip(i64), Audio, Subtitle, Track(i64), Next, Back, Fullscreen, Volume(i64), Mute,
-    Arrived, Stir, Resized(ui.WindowInfo), Menu, More, Turn(str, i64), Escape
+    Arrived, Stir, Resized(ui.WindowInfo), More, Turn(str, i64), Escape
 }
 struct Title {
     id: str = ""
@@ -39,7 +39,7 @@ struct Title {
     unreleased: bool = false
 }
 struct State {
-    page: Page = .Front
+    page: Page = .Connect
     previous: Page = .Home
     interactive: bool = false
     use_code: bool = false
@@ -77,7 +77,6 @@ struct State {
     reload: bool = false
     busy: bool = false
     polling: bool = false
-    menu: bool = false
     wake: i32 = -1i32
     rows: u64 = 6
     turned: Vec<(str, u64)> = []
@@ -105,18 +104,16 @@ fn draw(_id: u64, s: State, mut v: ui.View<Msg>) {
     let root = v.style(ui.Style { bg: .Some(ink(PAGE)) })
     v.stack("root", ui.Box { h: .Fill, style: root }) { mut v =>
         match s.page {
-            .Front | .Connect | .Jellyfin | .Local | .Pair => entrance(s, mut v)
+            .Front | .Connect | .Jellyfin | .Pair => entrance(s, mut v)
             .Home => home(s, mut v)
             .Detail => detail(s, mut v)
             _ => wall(s, mut v)
         }
-        if !(s.page is .Front | .Connect | .Jellyfin | .Local | .Pair) { navigation(s, mut v) }
+        if !(s.page is .Front | .Connect | .Jellyfin | .Pair) { navigation(s, mut v) }
         if !s.notice.is_empty() { notice(s, mut v) }
     }
     v.key(.Escape, ui.Mods {}, .Escape)
-    v.key(.Char { ch: 'o' }, ui.Mods { cmd: true }, .Pick(false))
-    v.key(.Char { ch: 'o' }, ui.Mods { ctrl: true }, .Pick(false))
-    if !s.source.url.is_empty() && !(s.page is .Front | .Connect | .Jellyfin | .Local | .Pair) {
+    if !s.source.url.is_empty() && !(s.page is .Front | .Connect | .Jellyfin | .Pair) {
         v.key(.Char { ch: 'f' }, ui.Mods { cmd: true }, .Go(.Search))
         v.key(.Char { ch: 'f' }, ui.Mods { ctrl: true }, .Go(.Search))
     }
@@ -138,7 +135,7 @@ fn place(url: str) -> str {
     url[(at + 3)..url.len()].clone()
 }
 
-/// The bar across the top: the mark, the sections, then the server and the file button.
+/// The library sections and the current server.
 fn navigation(s: State, mut v: ui.View<Msg>) {
     let side = margin(s)
     let back = ui.Style { gradient: .Some(ui.Gradient { from: shade(0.94), to: shade(0.0), vertical: true }) }
@@ -150,8 +147,7 @@ fn navigation(s: State, mut v: ui.View<Msg>) {
             if s.width >= 1000.0 { write(mut v, "name", "Strimi", 20.0, ui.FACE_BOLD, TEXT) }
         }
         v.spacer("lead", .Fixed(20.0), .Fixed(1.0))
-        if s.source.url.is_empty() { tab(mut v, "On this computer", true, .Go(.Library)) }
-        else {
+        if !s.source.url.is_empty() {
             let here = if s.page == .Detail { s.previous } else { s.page }
             tab(mut v, "Home", here == .Home, .Go(.Home))
             tab(mut v, "Library", here == .Library, .Go(.Library))
@@ -160,17 +156,11 @@ fn navigation(s: State, mut v: ui.View<Msg>) {
             if s.source.user.is_empty() { tab(mut v, "Requests", here == .Requests, .Go(.Requests)) }
         }
         v.space()
-        pill(mut v, "Open file", .Some(.Folder), .Quiet, .Pick(false))
-        let chip = v.style(ui.Style { bg: .Some(smoke(if s.menu { 1.0 } else { 0.7 })), hover_bg: .Some(smoke(0.95)), radius: 12.0 })
-        v.row("source", ui.Box { w: .Hug, h: .Fixed(46.0), gap: 9.0, align: .Center, pad: ui.Insets { left: 14.0, right: 12.0 }, style: chip }) { mut v =>
-            v.on_click(.Menu)
-            icon(mut v, "kind", if s.source.url.is_empty() { .Laptop } else { .Server }, 18.0, AMBER)
-            let name = if s.source.url.is_empty() { "This computer" } else { place(s.source.url) }
-            line(mut v, "name", name, 14.5, ui.FACE_MEDIUM, TEXT, if s.width < 1100.0 { 110.0 } else { 190.0 })
-            icon(mut v, "open", .Down, 14.0, SOFT)
+        if s.width >= 1000.0 {
+            line(mut v, "server", place(s.source.url), 14.5, ui.FACE_MEDIUM, SOFT, s.width - 810.0)
         }
+        pill(mut v, "Switch server", .Some(.Server), .Glass, .Go(.Front))
     }
-    if s.menu { sources(s, mut v) }
 }
 
 fn tab(mut v: ui.View<Msg>, name: str, here: bool, move msg: Msg) {
@@ -185,38 +175,5 @@ fn tab(mut v: ui.View<Msg>, name: str, here: bool, move msg: Msg) {
                 v.rect("line", ui.Box { w: .Fixed(20.0), h: .Fixed(3.0), style: v.style(ui.Style { bg: .Some(ink(AMBER)), radius: 1.5 }) })
             }
         }
-    }
-}
-
-/// Saved servers, this computer, and a way to add another.
-fn sources(s: State, mut v: ui.View<Msg>) {
-    v.col("sources", ui.Box { h: .Fill, align: .End, pad: ui.Insets { top: 70.0, right: margin(s) },
-        style: v.style(ui.Style { overlay: true }) }) { mut v =>
-        v.on_click(.Menu)
-        v.key(.Escape, ui.Mods {}, .Escape)
-        let style = v.style(ui.Style { bg: .Some(ink(0x211E25u32)), radius: 16.0, border_w: 1.0, border: .Some(glass(0.12)),
-            shadow_blur: 36.0, shadow_dy: 14.0, shadow_alpha: 0.55, fade_enter: true })
-        v.col("menu", ui.Box { w: .Fixed(330.0), gap: 2.0, pad: ui.Insets.all(8.0), style }) { mut v =>
-            for i in 0..s.saved.len() {
-                let here = s.saved[i].url == s.source.url
-                v.row_ix(i, ui.Box { align: .Center, gap: 4.0 }) { mut v =>
-                    choice(mut v, "pick", place(s.saved[i].url), .Server, here, .Saved(i), 214.0)
-                    round(mut v, "Forget this server", .Close, 44.0, .Quiet, .Forget(i))
-                }
-            }
-            choice(mut v, "computer", "On this computer", .Laptop, s.source.url.is_empty(), .Go(.Local), 250.0)
-            choice(mut v, "add", "Add a server", .Plus, false, .Go(.Front), 250.0)
-        }
-    }
-}
-
-fn choice(mut v: ui.View<Msg>, key: str, name: str, glyph: Icon, here: bool, move msg: Msg, width: f32) {
-    let style = v.style(ui.Style { hover_bg: .Some(glass(0.09)), radius: 10.0 })
-    v.row(key, ui.Box { h: .Fixed(46.0), gap: 12.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style }) { mut v =>
-        v.on_click(move msg)
-        icon(mut v, "glyph", glyph, 19.0, if here { AMBER } else { SOFT })
-        line(mut v, "name", name, 15.0, ui.FACE_MEDIUM, TEXT, width - 40.0)
-        v.space()
-        if here { icon(mut v, "here", .Check, 17.0, AMBER) }
     }
 }

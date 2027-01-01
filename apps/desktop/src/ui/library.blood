@@ -97,12 +97,11 @@ fn leave_page(mut s: State) {
         s.pairing = ""
         s.code = ""
         s.polling = false
-        s.busy = false
     }
+    s.busy = false
     s.use_code = false
     s.visit += 1
     s.loading = false
-    s.menu = false
     s.rows = 6
 }
 

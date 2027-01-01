@@ -39,12 +39,6 @@ fn update(mut s: State, move msg: Msg) needs { Native, Dialogs, player.Mpv, std.
         .Arrived => {
             Native.drain()
             if Dialogs.browser_failed() && s.page == .Pair { s.notice = BROWSER_ERROR }
-            let buf = Vec.filled<u8>(8192, 0)
-            let n = Dialogs.dropped(mut buf)
-            if n > 0 {
-                stop_playback(mut s)
-                open_local(mut s, std.text.from_utf8_slice(buf.view_of()[0..n]) ?? "")
-            }
         }
         .Resized(info) => {
             if info.w < s.full { s.full = 0.0 }
@@ -55,14 +49,14 @@ fn update(mut s: State, move msg: Msg) needs { Native, Dialogs, player.Mpv, std.
             player.Mpv.resize((info.w * info.scale).to_i64(), (info.h * info.scale).to_i64())
         }
         .Address(_) | .Input(_) | .Stir | .Fullscreen | .Escape => {}
-        .Menu => s.menu = !s.menu
         .More => s.rows += 8
         .Turn(name, by) => turn(mut s, name, by)
         .Go(page) => {
+            if page == .Jellyfin { s.previous = s.page }
             leave_page(mut s)
-            s.page = page
+            s.page = if page == .Front { start_page(s) } else { page }
             s.input = ""
-            if page is .Front | .Connect | .Jellyfin | .Local { return }
+            if page is .Front | .Connect | .Jellyfin { s.address = ""; return }
             if page == .Search { s.items.clear(); return }
             if !s.source.url.is_empty() { refresh(mut s) }
         }
@@ -84,16 +78,6 @@ fn update(mut s: State, move msg: Msg) needs { Native, Dialogs, player.Mpv, std.
             }
         }
         .Forget(i) => forget(mut s, i)
-        .Pick(folder) => {
-            let buf = Vec.filled<u8>(8192, 0)
-            let n = Dialogs.pick(folder, mut buf)
-            if n == 0 { return }
-            open_local(mut s, std.text.from_utf8_slice(buf.view_of()[0..n]) ?? "")
-        }
-        .Open => {
-            let path = s.input.trim().clone()
-            open_local(mut s, path)
-        }
         .Refresh => refresh(mut s)
         .Select(i) => { if s.page == .Detail { play_episode(mut s, i) } else { select_title(mut s, i) } }
         .Resume(i) => {
@@ -156,8 +140,19 @@ fn update(mut s: State, move msg: Msg) needs { Native, Dialogs, player.Mpv, std.
     }
 }
 
+fn start_page(s: State) -> Page {
+    if s.saved.is_empty() { .Connect } else { .Front }
+}
+
+fn can_go_back(s: State) -> bool {
+    match s.page {
+        .Front => !s.source.token.is_empty()
+        .Connect => s.use_code || !s.saved.is_empty()
+        _ => true
+    }
+}
+
 fn back(mut s: State) needs { player.Mpv, std.sys.Fs } {
-    if s.menu { s.menu = false; return }
     if !s.tracks.is_empty() { s.tracks.clear(); return }
     match s.page {
         .Player => stop_playback(mut s)
@@ -166,8 +161,14 @@ fn back(mut s: State) needs { player.Mpv, std.sys.Fs } {
             s.page = s.previous
             if !s.source.url.is_empty() && (s.page == .Home || s.items.is_empty()) { refresh(mut s) }
         }
-        .Connect | .Jellyfin | .Local | .Pair => { leave_page(mut s); s.page = .Front }
-        .Front => {}
+        .Connect | .Jellyfin | .Pair => {
+            let target = if s.page == .Pair || s.use_code || (s.page == .Jellyfin && s.previous == .Connect) { Page.Connect }
+                else { start_page(s) }
+            if s.page == .Jellyfin { s.address = "" }
+            leave_page(mut s)
+            s.page = target
+        }
+        .Front => if can_go_back(s) { s.page = .Home; refresh(mut s) }
         .Home => {}
         _ => { if !s.source.url.is_empty() { s.page = .Home; refresh(mut s) } }
     }
@@ -186,8 +187,9 @@ fn forget(mut s: State, i: u64) needs { Native, std.sys.Fs } {
         s.source = store.Server {}
         s.items.clear()
         s.hero = Title {}
-        s.page = .Front
     }
+    s.page = start_page(s)
+    s.address = ""
 }
 
 fn choose(mut s: State, subtitles: bool) needs { player.Mpv } {
@@ -250,13 +252,9 @@ fn run() -> u8 needs { std.sys.Clock, ui.WindowHost, ui.MacUnsafeHost, Native, D
     else { s.notice = "Could not open your private library." }
     let cache = "$home/.strimi-desktop/art"
     if !db.is_empty() && Native.cache_open(std.bytes.of_str(cache)) { s.cache = move cache }
-    if args.len() > 0 && !args[0].starts_with("-") { open_local(mut s, args[0]) }
-    // One saved server opens straight away. The menu switches to another.
-    else if s.saved.len() == 1 {
-        s.source = s.saved[0].clone()
-        s.page = .Home
-        refresh(mut s)
-    }
+    s.page = start_page(s)
+    // Only playback checks supply a file. The window connects to servers.
+    if args.len() == 2 && args[0] == "--file" { open_local(mut s, args[1]) }
 
     let playback = std.sync.Channel.new<Job>(0)
     defer std.sync.Channel.release(move playback)
@@ -303,7 +301,6 @@ fn window_loop(mut s: State, playback: std.sync.Channel<Job>, page: std.sync.Cha
     let code = 0u8
     while runner.next(mut s, windows, draw, queue) {
         if runner.has_open_error(1) { code = 2u8; break }
-        Dialogs.accept_drops()
         let changed = false
         while !s.pending.is_empty() {
             let msg = s.pending.remove(0) ?? break

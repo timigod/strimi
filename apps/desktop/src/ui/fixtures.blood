@@ -15,7 +15,12 @@ fn render_fixture(args: Vec<str>) -> u8 needs { ui.WindowHost, ui.MacUnsafeHost,
     else {
         s.source = store.Server {}
         s.saved = []
-        if args.contains("--sign-in") { s.page = .Connect; s.use_code = args.contains("--use-code") }
+        if args.contains("--servers") {
+            s.saved = [store.Server { url: "https://media.example.test" }, store.Server { url: "https://films.example.test", user: "viewer" }]
+        }
+        s.page = start_page(s)
+        if args.contains("--sign-in") { s.address = "https://media.example.test"; s.use_code = args.contains("--use-code") }
+        if args.contains("--jellyfin") { s.page = .Jellyfin }
         if args.contains("--pair") { s.page = .Pair; s.code = "482916"; s.source.url = "https://media.example.test" }
     }
     let window = ui.Window.open(s.width, s.height, "Strimi", .Dark, .Standard {})

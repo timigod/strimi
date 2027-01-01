@@ -327,13 +327,13 @@ fn assert_decodes(path: str, header: str) needs { std.sys.Clock, player.Mpv } {
 }
 
 test "typing updates a field before another key or submit in the same turn" {
-    let s = State { page: .Local }
+    let s = State { page: .Connect, use_code: true }
     let cmds = ui.Cmds.new<Msg>()
     queue(mut s, .Input("a"), mut cmds)
     assert s.input == "a" && s.pending.is_empty()
-    queue(mut s, .Input("a movie.mkv"), mut cmds)
-    queue(mut s, .Open, mut cmds)
-    assert s.input == "a movie.mkv" && s.pending.len() == 1
+    queue(mut s, .Input("an invite"), mut cmds)
+    queue(mut s, .SignIn, mut cmds)
+    assert s.input == "an invite" && s.pending.len() == 1
     queue(mut s, .Address("https://local.test"), mut cmds)
     assert s.address == "https://local.test" && s.pending.len() == 1
 }
@@ -361,8 +361,7 @@ test "browser approval opens only a six digit code on HTTPS or local HTTP" {
 test "Strimi defaults to browser approval and forgets code mode on Back" {
     provide { std.sys.Host, Native, Dialogs, player.Mpv } {
         let s = State { address: "media.example.test" }
-        update(mut s, .Go(.Connect))
-        assert !s.use_code && sign_in_action(s) is .Pair
+        assert s.page == .Connect && !s.use_code && sign_in_action(s) is .Pair
         update(mut s, sign_in_action(s))
         assert s.outbox.len() == 1 && s.outbox[0].want is .Pairing
         let visit = s.visit
@@ -378,7 +377,7 @@ test "Strimi defaults to browser approval and forgets code mode on Back" {
         assert !s.use_code && s.input.is_empty() && s.address == "media.example.test"
         update(mut s, .ToggleCode)
         update(mut s, .Back)
-        assert s.page == .Front && !s.use_code
+        assert s.page == .Connect && !s.use_code
         update(mut s, .Go(.Connect))
         assert sign_in_action(s) is .Pair
         update(mut s, .Go(.Jellyfin))
@@ -419,6 +418,55 @@ test "only a complete pairing builds the browser link and keeps leading zeroes" 
         assert s.page == .Pair && s.pairing == "fixture" && !s.interactive && s.notice.is_empty()
         assert pair_url(s.source.url, s.code) == "https://media.example.test/screen/pair?code=000123"
         update(mut s, .Back)
-        assert s.page == .Front && s.code.is_empty() && s.pairing.is_empty()
+        assert s.page == .Connect && s.code.is_empty() && s.pairing.is_empty()
+    }
+}
+
+test "a fresh launch signs in directly and Jellyfin has a way back" {
+    provide { std.sys.Host, Native, Dialogs, player.Mpv } {
+        let s = State {}
+        assert start_page(s) == .Connect && s.page == .Connect && !can_go_back(s)
+        assert sign_in_action(s) is .Pair
+        update(mut s, .Go(.Jellyfin))
+        assert s.page == .Jellyfin && can_go_back(s) && sign_in_action(s) is .SignIn
+        s.input = "Viewer"
+        s.address = "https://films.example.test"
+        update(mut s, .Back)
+        assert s.page == .Connect && s.input.is_empty() && s.address.is_empty()
+        assert !s.use_code && !can_go_back(s)
+        update(mut s, .ToggleCode)
+        assert can_go_back(s)
+        update(mut s, .Back)
+        assert s.page == .Connect && !s.use_code
+    }
+}
+
+test "saved servers, adding, switching and forgetting the last server" {
+    provide { std.sys.Host, Native, Dialogs, player.Mpv } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let s = State { db: store.init(dir.join("private")?) }
+        assert store.remember(s.db, store.Server { url: "https://media.example.test", token: "fixture" })
+        s.saved = store.saved(s.db)
+        s.page = start_page(s)
+        assert s.page == .Front && !can_go_back(s) && s.outbox.is_empty()
+        update(mut s, .Go(.Connect))
+        assert can_go_back(s) && sign_in_action(s) is .Pair
+        update(mut s, .Back)
+        assert s.page == .Front
+        update(mut s, .Go(.Jellyfin))
+        update(mut s, .Back)
+        assert s.page == .Front
+        update(mut s, .Saved(0))
+        assert s.page == .Home && !s.outbox.is_empty()
+        s.busy = true
+        update(mut s, .Go(.Front))
+        assert s.page == .Front && can_go_back(s) && !s.busy
+        update(mut s, .Back)
+        assert s.page == .Home
+        update(mut s, .Go(.Front))
+        update(mut s, .Forget(0))
+        assert s.page == .Connect && s.saved.is_empty() && s.source.url.is_empty()
+        assert !can_go_back(s) && sign_in_action(s) is .Pair
     }
 }

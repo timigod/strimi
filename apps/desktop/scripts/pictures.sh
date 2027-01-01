@@ -20,6 +20,8 @@ draw home-tall --home --tall & draw library --library & draw requests --requests
 wait
 draw tracks --player --tracks & draw sign-in --sign-in & draw invite --sign-in --use-code & draw pair --pair &
 wait
-for name in front home detail player home-tall library requests film tracks sign-in invite pair; do
+draw servers --servers & draw jellyfin --jellyfin &
+wait
+for name in front servers jellyfin home detail player home-tall library requests film tracks sign-in invite pair; do
   test -s "artifacts/$name.png"
 done

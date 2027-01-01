@@ -4,8 +4,8 @@ For people watching films and series on an Apple Silicon Mac or Linux x86_64 des
 
 ## The first three jobs
 
-1. Open Strimi. Sign in through a browser or use an invite or recovery code,
-   sign in to Jellyfin directly, or drop or open a local MKV or MP4 right away.
+1. Sign in to Strimi through a browser. An invite or recovery code and direct
+   Jellyfin sign-in are alternatives. On return, choose a saved server or add one.
 2. Browse Home, Continue Watching and Library, or search. Request a missing title.
    Click a title to start the original file immediately at the last synced position.
 3. Scrub, switch audio and styled subtitles instantly, then play the next episode.
@@ -16,14 +16,14 @@ For people watching films and series on an Apple Silicon Mac or Linux x86_64 des
 - The film and its controls share one window, edge to edge, and the controls leave.
 - A slow server never freezes the window. Artwork arrives without moving the page.
 - Infuse on Apple TV and Mac sets the bar for effortless direct play across formats.
-- IINA sets the bar for opening files, keyboard control, seeking and track selection.
+- IINA sets the bar for keyboard control, seeking and track selection.
 - Apple TV sets the bar for a legible Home screen and picking up a series in one click.
 
 ## Words and input
 
 Use Home, Continue Watching, Library, Search, Request, Resume, Audio and Subtitles.
-Accept server addresses with a path prefix, spaces around codes, filenames with
-spaces and language-tagged sidecars. Show a way back from every failed connection.
+Accept server addresses with a path prefix and spaces around codes.
+Show a way back from every failed connection.
 
 ## Locked decisions
 

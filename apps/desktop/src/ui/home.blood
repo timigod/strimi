@@ -228,7 +228,7 @@ fn wall(s: State, mut v: ui.View<Msg>) {
         v.col("page", ui.Box { gap: 24.0, pad: ui.Insets { left: side, right: side, top: 92.0, bottom: 40.0 } }) { mut v =>
             let name = match s.page {
                 .Search => "Search", .Browse => "Browse", .Requests => "Requests"
-                _ => if s.source.url.is_empty() { "On this computer" } else { "Library" }
+                _ => "Library"
             }
             v.row("head", ui.Box { align: .End, gap: 14.0 }) { mut v =>
                 write(mut v, "name", name, 32.0, ui.FACE_BOLD, TEXT)

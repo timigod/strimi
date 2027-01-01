@@ -1,8 +1,8 @@
 # Strimi Desktop
 
-A native app for Apple Silicon Macs and x86_64 Linux. Open a local video, choose a
-folder, connect to a Strimi server or sign in to Jellyfin directly. Films play inside
-the app window, from the original file.
+A native app for Apple Silicon Macs and x86_64 Linux. Sign in to Strimi through
+your browser or connect to Jellyfin directly. Films play inside the app window
+from the original file on the server.
 
 ## Build
 
@@ -31,10 +31,9 @@ libxcb-render0-dev, libxcb-shm0-dev, libfreetype-dev, libharfbuzz-dev and libfon
 Use Vulkan with wgpu-native v29.0.1.1. Blood clears CPATH. For a local wgpu
 install place the Clang wrapper in the same prefix's bin, with the headers under
 include/webgpu. See the [upstream Linux instructions](https://github.com/anomalyco/blood/blob/v0.0.29/pkg/ui/README.md).
-GTK 3 supplies optional Linux file and password dialogs. The path field and
-command-line file argument work without GTK. Building from source on macOS needs
-Xcode Command Line Tools 16.3 or newer, the system curl SDK and `brew install mpv`
-on the build Mac. The packaged app includes its playback libraries.
+GTK 3 supplies the Linux password prompt for Jellyfin. Building from source on
+macOS needs Xcode Command Line Tools 16.3 or newer, the system curl SDK and
+`brew install mpv` on the build Mac. The packaged app includes its playback libraries.
 
 ## Linux verification environment
 
@@ -52,7 +51,6 @@ The host has no accessible render node. Mesa lavapipe renders the whole window.
 blood test
 blood build -o artifacts/strimi
 artifacts/strimi
-artifacts/strimi "/path/to/movie.mkv"
 scripts/check-playback.sh
 node scripts/check-jellyfin.mjs
 node scripts/check-server.mjs
@@ -109,14 +107,19 @@ build. It does not check native libraries or grant distribution rights.
 
 ## Connections
 
-Use HTTPS for remote servers. Enter the server address and choose **Continue in
-browser**. The approval page opens with the six digits filled in. Check that they
-match the desktop before choosing **Approve sign-in**. Opening the link never
-grants access. **Open in browser** reopens the page. You can also open `/pair`
-on a signed-in device and enter the six digits there.
+On first launch, enter the server address and choose **Continue in browser**.
+Use HTTPS for remote servers. The approval page opens with the six digits
+filled in. Check that they match the desktop before choosing **Approve sign-in**.
+Opening the link never grants access. **Open in browser** reopens the page.
+You can also open `/pair` on a signed-in device and enter the six digits there.
 
 For an invite or recovery code, choose **Use an invite or recovery code**.
 **Sign in** sends that code to `POST /api/session`.
+
+Choose **Connect to Jellyfin directly** to enter a server address and username,
+then continue to the password prompt. Saved servers appear on the next launch.
+Choose **Switch server** in the library to return to that list, forget a server
+or add another.
 
 The browser shortcut accepts HTTPS and local HTTP on localhost, loopback, private or
 link-local IP addresses. The old `/api/auth/device/approve/browser` URL still works.
@@ -131,7 +134,7 @@ server change on this branch. No playlist fallback is used. Each new range goes
 through the existing lease gate. Revoking a lease blocks the next request. Bytes
 already delivered or in flight cannot be recalled. Jellyfin receives its own
 authorization header and static stream requests. Direct server accounts and
-Strimi cookies are separate. Local files never use either server.
+Strimi cookies are separate.
 
 ## Implementation boundaries
 
@@ -170,5 +173,4 @@ Strimi cookies are separate. Local files never use either server.
 - Hardware decoding, HDR, Dolby Vision, lossless audio output and subtitle
   fidelity depend on the installed engine, content, display and audio device.
   Check these with real media on both platforms. Linux shows HDR films through the
-  software output, which does not map HDR colours. Dropping a file on the window
-  works on a Mac only. Track choices do not sync across devices.
+  software output, which does not map HDR colours. Track choices do not sync across devices.
