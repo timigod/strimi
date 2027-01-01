@@ -1468,6 +1468,15 @@ fn metadata_word(words: &[Word], i: usize) -> bool {
         || release_language(words, i, words.len()).is_some()
 }
 
+fn has_lowercase_prose(words: &[Word]) -> bool {
+    words.iter().any(|w| {
+        !w.in_tag
+            && !w.scene_case
+            && !w.uppercase
+            && w.text.bytes().any(|b| b.is_ascii_alphabetic())
+    })
+}
+
 fn language_suffix(
     words: &[Word],
     known: bool,
@@ -1488,14 +1497,11 @@ fn language_suffix(
     } else {
         // Without a title match, distinguish explicit scene syntax from
         // ambiguous prose such as "Learning Italian".
-        let prose_all_caps = words[..suffix]
-            .iter()
-            .filter(|w| !w.in_tag && w.text.bytes().any(|b| b.is_ascii_alphabetic()))
-            .all(|w| w.scene_case || w.uppercase);
+        let lowercase_prose = has_lowercase_prose(&words[..suffix]);
         (suffix..media_start)
             .find(|&i| {
                 let word = &words[i];
-                let explicit = (word.scene_case && !prose_all_caps)
+                let explicit = (word.scene_case && lowercase_prose)
                     || word.tag_words > 0
                     || is_audio_qualifier(&word.text)
                     || words
@@ -1569,8 +1575,11 @@ fn track(words: &[Word], i: usize, start: usize) -> Track {
         return Track::Subtitle;
     }
     let bound = audio_bound(words, i);
+    // Capitals distinguish a leading tag only when the title uses different casing.
+    let leading_scene =
+        i == 0 && start > 1 && token.scene_case && has_lowercase_prose(&words[1..start]);
     if locale_region(words, i, words.len())
-        || !(i >= start || bound || token.tag_words > 0 || i == 0 && token.scene_case)
+        || !(i >= start || bound || token.tag_words > 0 || leading_scene)
     {
         return Track::Other;
     }
@@ -2480,6 +2489,22 @@ mod tests {
                 ["de"],
                 "{name}"
             );
+        }
+    }
+
+    #[test]
+    fn zero_or_one_word_before_the_language_suffix() {
+        for (tail, start, languages) in [
+            ("GERMAN.1080p", 0, &["de"][..]),
+            ("GERMAN.[ENG].1080p", 0, &["de", "en"][..]),
+            ("DREAMS.[ENG].1080p", 1, &["en"][..]),
+        ] {
+            let words = words(tail);
+            let mut parsed = ParsedRelease::default();
+            let suffix = language_suffix(&words, true, false, &mut parsed);
+            assert_eq!(suffix, start, "{tail}");
+            read_tracks(&mut parsed, &words, suffix, false);
+            assert_eq!(parsed.languages, languages, "{tail}");
         }
     }
 

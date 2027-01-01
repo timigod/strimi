@@ -964,20 +964,30 @@ mod tests {
                 .with_episode_titles([((1, 1), "Chapter 1".into())]),
             ..river("fr")
         };
+        for prose in ["GERMAN.LESSONS", "German.Lessons"] {
+            let name = format!("Lupin.2021.S01E01.{prose}.1080p.WEB-DL-GRP");
+            let parsed = parse_for_target(&name, &lupin);
+            assert!(parsed.languages.is_empty(), "{name}");
+            assert!(!parsed.is_dual_audio, "{name}");
+            assert_eq!(name_refusal(&parsed, &lupin), None, "{name}");
+        }
         for (target, prose) in [
             (&lupin, "Dual.Identity"),
+            (&lupin, "French.Connection"),
+            (&river("ja"), "Japanese.Dreams"),
             (&lupin, "The.One.Where.Joey.Speaks.French"),
             (&river("ja"), "Turning.Japanese"),
         ] {
             for tail in [
-                format!("{prose}.1080p"),
-                format!("{prose}.DDP5.1.1080p"),
-                format!("{prose}.AAC2.0.1080p"),
-                format!("{prose}.1080p.DDP5.1"),
-                format!("{}.1080p", prose.to_uppercase()),
+                format!("[ENG].{prose}.1080p"),
+                format!("[ENG].{prose}.DDP5.1.1080p"),
+                format!("[ENG].{prose}.AAC2.0.1080p"),
+                format!("[ENG].{prose}.1080p.DDP5.1"),
+                format!("[ENG].{}.1080p", prose.to_uppercase()),
+                format!("{}.[ENG].1080p", prose.to_uppercase()),
             ] {
                 let name = format!(
-                    "{}.{}.S01E01.[ENG].{tail}.WEB-DL-GRP",
+                    "{}.{}.S01E01.{tail}.WEB-DL-GRP",
                     target.title,
                     target.year.unwrap()
                 );
@@ -1015,8 +1025,17 @@ mod tests {
             episode_map: EpisodeMap::new([(1, 1)]).with_episode_titles([((1, 1), "System".into())]),
             ..river("en")
         };
-        for prose in ["Dual.Identity", "Multi.Verse", "The.DL.Club"] {
-            let name = format!("The.Bear.2022.S01E01.[GER].{prose}.2160p.WEB-DL.DV.HEVC-GRP");
+        for tail in [
+            "[GER].Dual.Identity",
+            "[GER].Multi.Verse",
+            "[GER].The.DL.Club",
+            "DUAL.IDENTITY.[GER]",
+            "MULTI.VERSE.[GER]",
+            "DUAL.24.[GER]",
+            "DUAL.A.[GER]",
+            "MULTI.[note].VERSE.[GER]",
+        ] {
+            let name = format!("The.Bear.2022.S01E01.{tail}.2160p.WEB-DL.DV.HEVC-GRP");
             let parsed = parse_for_target(&name, &bear);
             assert_eq!(parsed.languages, ["de"], "{name}");
             assert!(!parsed.is_dual_audio, "{name}");
@@ -1024,6 +1043,24 @@ mod tests {
                 !evaluate(&release(&name), &bear).unwrap().eligible(false),
                 "{name}"
             );
+        }
+    }
+
+    #[test]
+    fn leading_german_tags_survive_episode_prose_and_media_specs() {
+        let target = river("en");
+        for (tail, dual) in [
+            ("GERMAN.Der.Lehrer.1080p", false),
+            ("GERMAN.DER.lehrer.1080p", false),
+            ("GERMAN.1080p", false),
+            ("GERMAN.DD.2160p", false),
+            ("GERMAN.MULTI.1080p", true),
+            ("GERMAN.Pilot.1080p", false),
+        ] {
+            let name = format!("River.2020.S01E01.{tail}.WEB-DL-GRP");
+            let parsed = parse_for_target(&name, &target);
+            assert_eq!(parsed.languages, ["de"], "{name}");
+            assert_eq!(parsed.is_dual_audio, dual, "{name}");
         }
     }
 
