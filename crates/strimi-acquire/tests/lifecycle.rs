@@ -165,6 +165,8 @@ impl Mock {
                     "/broken"=>{status=StatusCode::SERVICE_UNAVAILABLE;String::new()}
                     "/frontier"|"/debrid"=>{
                         let mut xml=String::from("<rss xmlns:x='urn:attr'><channel>");
+                        // Only the Usenet feed supplies a series ID.
+                        let series_id=if uri.path()=="/debrid" {""} else {"<x:attr name='tmdbid' value='10'/>"};
                         let requested=q.get("ep").and_then(|s|s.parse::<u32>().ok());
                         let episodes=match requested {Some(n @ (3|4))=>vec![n], None=>vec![12,4],_=>vec![]};
                         for ep in episodes {
@@ -172,7 +174,7 @@ impl Mock {
                                 vec![format!("magnet:?xt=urn:btih:{}", "a".repeat(40)),format!("magnet:?xt=urn:btih:{HASH}")]
                             } else {vec![format!("{url}/nzb{ep}"),format!("{url}/repost{ep}")]};
                             for (i,link) in links.iter().enumerate() {
-                                xml+=&format!("<item><title>River.S01E{ep:02}.1080p.WEB-DL.x264</title><guid>item{ep}-{i}</guid><enclosure url='{link}' length='1073741824'/><x:attr name='seeders' value='7'/><x:attr name='tmdbid' value='10'/></item>");
+                                xml+=&format!("<item><title>River.S01E{ep:02}.1080p.WEB-DL.x264</title><guid>item{ep}-{i}</guid><enclosure url='{link}' length='1073741824'/><x:attr name='seeders' value='7'/>{series_id}</item>");
                             }
                         }
                         xml+"</channel></rss>"
@@ -2008,7 +2010,7 @@ async fn the_alternate_preference_expires_after_six_hours_and_is_episode_specifi
 }
 
 #[tokio::test]
-async fn incomplete_pivots_to_cached_transfer_and_holds_until_indexed_in_order() {
+async fn incomplete_pivots_to_cached_torrent_without_ids_and_holds_until_indexed_in_order() {
     let d = tempdir().unwrap();
     let root = d.path();
     let m = Mock::new(root).await;

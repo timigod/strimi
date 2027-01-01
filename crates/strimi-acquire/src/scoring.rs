@@ -745,13 +745,30 @@ impl Candidate {
     }
 }
 
+fn codes_are_subtitles(target: &Target) -> bool {
+    target
+        .original_language
+        .as_deref()
+        .is_some_and(|l| l != "en")
+}
+
+fn guarded(target: &Target) -> bool {
+    !target.is_anime
+        && target
+            .original_language
+            .as_deref()
+            .is_some_and(|l| l != "en")
+}
+
 /// The fence and the score together.
 pub fn evaluate(release: &Release, target: &Target) -> Result<Candidate, RejectReason> {
-    let parsed = parse_for_target(&release.title, None, target.is_anime);
+    let parsed = parse_for_target(&release.title, None, codes_are_subtitles(target));
     let identity = matches_target(&parsed, &release.ids, target)?;
     let parsed = match identity.episodes.as_slice() {
         [episode] => match target.episode_map.episode_title(*episode) {
-            Some(title) => parse_for_target(&release.title, Some(title), target.is_anime),
+            Some(title) => {
+                parse_for_target(&release.title, Some(title), codes_are_subtitles(target))
+            }
             None => parsed,
         },
         _ => parsed,
@@ -778,7 +795,9 @@ pub fn evaluate(release: &Release, target: &Target) -> Result<Candidate, RejectR
         resolution: parsed.resolution,
         cached: false,
         confirmed_series: target.wanted != Wanted::Movie
-            && (identity.by_id || (parsed.year.is_some() && parsed.year == target.year)),
+            && (!guarded(target)
+                || identity.by_id
+                || (parsed.year.is_some() && parsed.year == target.year)),
         fallback_audio: language_points(release, &parsed, target) < 0,
         release: release.clone(),
         episodes: identity.episodes,
@@ -806,8 +825,8 @@ pub(crate) fn prefer_alternatives(
         }
     }
     // Source, codec and feed bonuses can exceed the gap between resolutions.
-    // Keep usable audio first. A matching series ID or premiere year takes
-    // precedence over cache availability, even for a higher resolution remake.
+    // Keep usable audio first. For non-English live action, a matching series
+    // ID or premiere year takes precedence over a cached remake.
     candidates.sort_by_key(|c| {
         let uhd = movie && c.resolution == Resolution::Uhd2160;
         let protocol = if !uhd {
@@ -895,6 +914,49 @@ mod tests {
     }
 
     #[test]
+    fn an_english_series_id_does_not_outrank_a_better_torrent_without_ids_or_year() {
+        let mut target = show("The Bear", Wanted::Episode((1, 1)));
+        target.year = Some(2022);
+        let mut usenet = release("The.Bear.S01E01.480p.HDTV.x264-GRP");
+        usenet.ids.tvdb = target.ids.tvdb;
+        usenet.feed_priority = 1;
+        let mut torrent = release("The.Bear.S01E01.1080p.WEB-DL.H264-GRP");
+        torrent.protocol = FeedProtocol::Torznab;
+        torrent.feed_priority = 1;
+        torrent.seeders = Some(20);
+
+        let mut choices = rank_releases(&[usenet, torrent], &target);
+        assert_eq!(choices.len(), 2);
+        assert_eq!((choices[0].points, choices[1].points), (629, 389));
+        prefer_alternatives(&mut choices, &BTreeSet::new(), false, false);
+        assert_eq!(choices[0].release.protocol, FeedProtocol::Torznab);
+    }
+
+    #[test]
+    fn bracketed_foreign_codes_rule_out_dubs_of_english_originals() {
+        let mut shrek = film("Shrek", 2001);
+        shrek.is_anime = true;
+        let mut simpsons = show("The Simpsons", Wanted::Episode((1, 1)));
+        simpsons.is_anime = true;
+        let blue = show("Blue", Wanted::Episode((1, 1)));
+        for (target, name, expected) in [
+            (&shrek, "Shrek (2001) [1080p BluRay][ITA]", -581),
+            (&simpsons, "The.Simpsons.S01E01.1080p.WEB-DL.[SPA]", -591),
+            (&simpsons, "The Simpsons S01E01 [1080p WEB-DL][ITA]", -591),
+            (&simpsons, "The Simpsons S01E01 [1080p][GER]", -681),
+            (&blue, "[TGx] Blue S01E01 1080p WEB-DL [GER]", -591),
+        ] {
+            let mut item = release(name);
+            item.protocol = FeedProtocol::Torznab;
+            item.feed_priority = 1;
+            item.seeders = Some(20);
+            let candidate = evaluate(&item, target).unwrap();
+            assert_eq!(candidate.points, expected, "{name}");
+            assert!(!candidate.eligible(false), "{name}");
+        }
+    }
+
+    #[test]
     fn matching_tvdb_releases_compete_on_quality_even_when_one_omits_the_year() {
         for (title, year, lower, higher) in [
             (
@@ -942,6 +1004,20 @@ mod tests {
                 points("Jujutsu Kaisen S01E01 [1080p]", &target)
             );
         }
+        for tags in [
+            "[English Dub]",
+            "[ENG DUB]",
+            "[ENG][DUB]",
+            "[ENG][DUBBED]",
+            "[GER][DUB]",
+        ] {
+            let name = format!("[Group] Jujutsu Kaisen - 01 [1080p]{tags}");
+            assert_eq!(
+                evaluate(&release(&name), &target).unwrap_err(),
+                RejectReason::WrongAudio,
+                "{name}"
+            );
+        }
         target.title = "Hana-Kimi".into();
         let dub = release("[Yameii] Hana-Kimi - S01E01 [English Dub] [CR WEB-DL 1080p]");
         assert_eq!(
@@ -983,7 +1059,8 @@ mod tests {
         let mut target = show("HANA-KIMI", Wanted::Episode((1, 1)));
         target.year = Some(2007);
         target.ids.tvdb = Some(83104);
-        let mut exact = release("HANA-KIMI.2007.S01E01.1080p.WEB-DL");
+        target.original_language = Some("ja".into());
+        let mut exact = release("HANA-KIMI.2007.S01E01.1080p.VIKI.WEB-DL");
         let mut other = release("Hana-Kimi.S01E01.2160p.BluRay.HDR.x265");
         for tvdb in [target.ids.tvdb, None] {
             exact.ids.tvdb = tvdb;

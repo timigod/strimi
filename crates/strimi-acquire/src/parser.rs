@@ -1048,18 +1048,18 @@ pub fn parse_for_episode(name: &str, episode_title: Option<&str>) -> ParsedRelea
 pub(crate) fn parse_for_target(
     name: &str,
     episode_title: Option<&str>,
-    anime: bool,
+    codes_are_subtitles: bool,
 ) -> ParsedRelease {
     let name = without_extension(name.trim());
     let (group, rest) = leading_group(name);
-    let mut parsed = parse_words(name, group, rest, episode_title, anime);
+    let mut parsed = parse_words(name, group, rest, episode_title, codes_are_subtitles);
     // `[REC].2007` has its title in the brackets, and only a year after them.
     let only_a_year = match parsed.title_tokens.as_slice() {
         [word] => parsed.year.is_none() && digits(word).is_some_and(is_year),
         _ => false,
     };
     if group.is_some() && only_a_year && parsed.episode_spec == EpisodeSpec::Movie {
-        parsed = parse_words(name, None, name, episode_title, anime);
+        parsed = parse_words(name, None, name, episode_title, codes_are_subtitles);
     }
     parsed.is_sample = is_sample(name);
     parsed
@@ -1102,7 +1102,7 @@ fn parse_words(
     leading: Option<&str>,
     rest: &str,
     episode_title: Option<&str>,
-    anime: bool,
+    codes_are_subtitles: bool,
 ) -> ParsedRelease {
     let words = words(&normalize(rest));
     let release_group = release_group(name, leading);
@@ -1239,7 +1239,7 @@ fn parse_words(
         tail_start..end,
         language_start,
         ep_span.as_ref(),
-        anime || leading.is_some(),
+        codes_are_subtitles,
     );
     // Only a standalone label or technical marker is evidence about tracks.
     let explicit_raw = parsed
@@ -1262,7 +1262,7 @@ fn parse_words(
 }
 
 // Fansubs often list subtitles as [ENG][POR-BR]. Only skip a code that
-// occupies the entire tag, so [ENG Dub] and [ENG Audio] still name tracks.
+// occupies the entire tag, so [ENG Dub] and [ENG][DUB] still name tracks.
 fn bare_language_code(words: &[Word], index: usize) -> bool {
     let word = &words[index];
     if !word.gap.trim_end().ends_with('[') || !(2..=3).contains(&word.text.len()) {
@@ -1272,9 +1272,9 @@ fn bare_language_code(words: &[Word], index: usize) -> bool {
     let regional = words
         .get(after)
         .is_some_and(|w| w.gap == "-" && w.text.len() == 2 && !is_audio_qualifier(&w.text));
-    words
-        .get(after + usize::from(regional))
-        .is_none_or(|next| next.gap.trim_start().starts_with(']'))
+    words.get(after + usize::from(regional)).is_none_or(|next| {
+        next.gap.trim_start().starts_with(']') && !is_audio_qualifier(&next.text)
+    })
 }
 
 fn read_technical(
@@ -1284,7 +1284,7 @@ fn read_technical(
     metadata: std::ops::Range<usize>,
     language_start: usize,
     skip: Option<&std::ops::Range<usize>>,
-    fansub: bool,
+    codes_are_subtitles: bool,
 ) {
     let mut wide = false;
     let mut joined = false;
@@ -1327,7 +1327,7 @@ fn read_technical(
             && !subtitles
             && !region
             && let Some(language) = release_language(words, index, end)
-            && !(fansub && bare_language_code(words, index))
+            && !(codes_are_subtitles && bare_language_code(words, index))
             && !parsed.languages.contains(&language)
         {
             parsed.languages.push(language);
@@ -1937,19 +1937,29 @@ mod tests {
 
     #[test]
     fn fansub_language_codes_only_describe_audio_when_qualified() {
-        let tags = parse("[Group] Show - 01 [1080p][ENG][POR-BR][SPA-LA][FRE]");
+        let tags = parse_for_target(
+            "[Group] Show - 01 [1080p][ENG][POR-BR][SPA-LA][FRE]",
+            None,
+            true,
+        );
         assert!(tags.languages.is_empty());
         assert!(!tags.is_dual_audio);
         for tag in [
             "ENG Dub",
             "ENG Dubbed",
+            "ENG][DUB",
+            "ENG][DUBBED",
             "ENG Audio",
             "Dual-Audio ENG",
             "Dual Audio ENG",
             "ENG-DL",
         ] {
             let name = format!("[Group] Show - 01 [1080p][{tag}][FRE]");
-            assert_eq!(parse(&name).languages, ["en"], "{name}");
+            assert_eq!(
+                parse_for_target(&name, None, true).languages,
+                ["en"],
+                "{name}"
+            );
         }
         assert_eq!(parse("Show.S01E01.1080p.[GER]").languages, ["de"]);
     }
