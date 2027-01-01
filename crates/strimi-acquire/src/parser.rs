@@ -130,26 +130,32 @@ enum Role {
 struct Word {
     role: Role,
     text: String,
+    /// Byte range in the normalized name, before folding case.
+    span: Range<usize>,
     uppercase: bool,
     scene_case: bool,
     /// Part of an explicit audio spec, including separated channel digits.
     audio: bool,
     /// Number of words in a paired tag starting here, or zero otherwise.
     tag_words: usize,
+    /// Includes the remaining words of paired tags such as [POR-BR].
+    in_tag: bool,
     /// What stood between this word and the one before.
     gap: String,
 }
 
 impl Word {
-    fn new(text: String, gap: String) -> Self {
+    fn new(text: &str, gap: String, start: usize) -> Self {
         let uppercase = text.bytes().all(|b| b.is_ascii_uppercase());
         Self {
             role: Role::Unmasked,
             uppercase,
             scene_case: text.bytes().skip(1).any(|b| b.is_ascii_uppercase()),
+            span: start..start + text.len(),
             text: text.to_lowercase(),
             audio: false,
             tag_words: 0,
+            in_tag: false,
             gap,
         }
     }
@@ -229,16 +235,17 @@ fn closing_bracket(open: char) -> Option<char> {
 fn words(normalized: &str) -> Vec<Word> {
     let mut tag = None;
     let mut found = Vec::new();
-    let (mut text, mut gap) = (String::new(), String::new());
-    for letter in normalized.chars() {
+    let (mut start, mut gap) = (None, String::new());
+    for (offset, letter) in normalized.char_indices() {
         if letter.is_alphanumeric() {
-            text.push(letter);
+            start.get_or_insert(offset);
             continue;
         }
-        if !text.is_empty() {
+        if let Some(at) = start.take() {
             found.push(Word::new(
-                std::mem::take(&mut text),
+                &normalized[at..offset],
                 std::mem::take(&mut gap),
+                at,
             ));
         }
         // Record the pair here, while the last closing delimiter is still
@@ -250,13 +257,16 @@ fn words(normalized: &str) -> Vec<Word> {
         {
             if start < found.len() {
                 found[start].tag_words = found.len() - start;
+                for word in &mut found[start..] {
+                    word.in_tag = true;
+                }
             }
             tag = None;
         }
         gap.push(letter);
     }
-    if !text.is_empty() {
-        found.push(Word::new(text, gap));
+    if let Some(at) = start {
+        found.push(Word::new(&normalized[at..], gap, at));
     }
     let mut start = 0;
     while start < found.len() {
@@ -1022,49 +1032,53 @@ fn find_year(words: &[Word], from: usize, to: usize) -> Option<usize> {
         .find(|index| words[*index].text.len() == 4 && words[*index].number().is_some_and(is_year))
 }
 
-/// The group stands last behind a dash, or first in brackets.
-fn release_group(name: &str, leading: Option<&str>) -> Option<String> {
-    let trailing = name.rsplit_once('-').and_then(|(before, group)| {
-        let group = group
-            .split(|c| c == ' ' || closing_bracket(c).is_some())
-            .next()
-            .unwrap_or_default();
-        let plausible = (2..=20).contains(&group.len())
-            && group.bytes().all(|byte| byte.is_ascii_alphanumeric())
-            && !group.bytes().all(|byte| byte.is_ascii_digit())
-            && !before.is_empty()
-            && !before.ends_with(' ');
-        let word = group.to_ascii_lowercase();
-        let taken = is_technical(&word)
-            || is_audio_qualifier(&word)
-            || subtitle_marker(&word)
-            || matches!(word.as_str(), "dl" | "rip" | "ray" | "0ch" | "1ch")
-            || season_and_episodes(&word).is_some()
-            || season_word(&word).is_some()
-            || after_letter(&word, "e").is_some();
-        (plausible && !taken).then(|| group.to_owned())
-    });
-    trailing.or_else(|| leading.map(ToOwned::to_owned))
+/// A trailing group must be the last non-ID word, joined by a dash.
+fn release_group<'a>(name: &'a str, words: &[Word]) -> Option<&'a str> {
+    let last = words.last()?;
+    let before = last.gap.strip_suffix('-')?;
+    let word = last.text.as_str();
+    let plausible = words.len() > 1
+        && !last.in_tag
+        && !before.ends_with(' ')
+        && (2..=20).contains(&word.len())
+        && word.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        && !word.bytes().all(|byte| byte.is_ascii_digit());
+    let taken = is_technical(word)
+        || is_audio_qualifier(word)
+        || subtitle_marker(word)
+        || matches!(word, "dl" | "rip" | "ray" | "0ch" | "1ch")
+        || season_and_episodes(word).is_some()
+        || season_word(word).is_some()
+        || after_letter(word, "e").is_some();
+    (plausible && !taken).then(|| &name[last.span.clone()])
 }
 
-/// Splits `[Group] Title` into both parts.
-fn leading_group(name: &str) -> (Option<&str>, &str) {
-    let trimmed = name.trim_start();
-    if let Some(open) = trimmed.chars().next()
-        && let Some(close) = closing_bracket(open)
-        && let Some((group, title)) = trimmed[open.len_utf8()..].split_once(close)
-        && (open == '[' || !title.starts_with(char::is_alphanumeric))
-        && !group.is_empty()
-        && !group.bytes().all(|b| b.is_ascii_digit())
-        && {
-            let tokens = words(&normalize(group));
-            !tokens.is_empty() && provider_id(&tokens).is_none()
-        }
-        && title.chars().any(char::is_alphanumeric)
-    {
-        return (Some(group.trim()), title);
+/// Look for the first paired tag after removing IDs. Keep the spelling and
+/// punctuation of a multiword group such as [Erai-raws].
+fn leading_group<'a>(name: &'a str, words: &mut Vec<Word>) -> Option<&'a str> {
+    let first = words.first()?;
+    if first.tag_words == 0 {
+        return None;
     }
-    (None, name)
+    let open = first
+        .gap
+        .chars()
+        .rev()
+        .find(|&c| closing_bracket(c).is_some())?;
+    let start = name[..first.span.start].rfind(open)? + open.len_utf8();
+    let (group, title) = name[start..].split_once(closing_bracket(open)?)?;
+    if (open != '[' && title.starts_with(char::is_alphanumeric))
+        || group.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let end = name.len() - title.len();
+    let count = words.partition_point(|w| w.span.start < end);
+    if count == words.len() {
+        return None;
+    }
+    words.drain(..count);
+    Some(group.trim())
 }
 
 pub fn parse(name: &str) -> ParsedRelease {
@@ -1092,17 +1106,27 @@ pub(crate) fn parse_for_target(name: &str, target: &Target) -> ParsedRelease {
 }
 
 fn parse_with(name: &str, titles: Titles<'_>, codes_are_subtitles: bool) -> ParsedRelease {
-    let name = without_extension(name.trim());
-    let (group, rest) = leading_group(name);
-    let parsed = parse_words(name, group, rest, titles, codes_are_subtitles);
+    let normalized = normalize(without_extension(name.trim()));
+    let name = normalized.as_str();
+    let (ids, mut tokens) = extract_ids(words(name));
+    let group = leading_group(name, &mut tokens);
+    let parsed = parse_words(name, group, (ids, tokens), titles, codes_are_subtitles);
     if group.is_none() {
         return parsed;
     }
-    // Keep a real group when the remaining title matches. Otherwise the
-    // brackets may belong to the catalogue title itself, as in `[REC] 2`.
+    // The brackets may belong to the catalogue title itself, as in [REC] 2.
+    let full = || {
+        parse_words(
+            name,
+            None,
+            extract_ids(words(name)),
+            titles,
+            codes_are_subtitles,
+        )
+    };
     if let Titles::Catalogue(target) = titles {
         if !target.matches_title(&parsed) {
-            let full = parse_words(name, None, name, titles, codes_are_subtitles);
+            let full = full();
             if target.matches_title(&full) {
                 return full;
             }
@@ -1113,7 +1137,7 @@ fn parse_with(name: &str, titles: Titles<'_>, codes_are_subtitles: bool) -> Pars
         && digits(word).is_some_and(is_year)
     {
         // Without a catalogue, keep the title in `[REC].2007`.
-        return parse_words(name, None, name, titles, codes_are_subtitles);
+        return full();
     }
     parsed
 }
@@ -1151,7 +1175,7 @@ fn episode_forms<'a>(title: &'a mut Vec<Word>, parenthesized: bool, forms: &mut 
     }
     // A release may also supply "The" when the catalogue omits it.
     if stem_len > 0 && !is_article(&title[0].text) {
-        title.insert(0, Word::new("the".into(), String::new()));
+        title.insert(0, Word::new("the", String::new(), 0));
         stem_len += 1;
     }
     let mut add = |form: &'a [Word]| {
@@ -1195,11 +1219,11 @@ fn episode_span(release: &[Word], title: &str) -> Option<std::ops::Range<usize>>
 fn parse_words(
     name: &str,
     leading: Option<&str>,
-    rest: &str,
+    (ids, tokens): (ParsedRelease, Vec<Word>),
     titles: Titles<'_>,
     codes_are_subtitles: bool,
 ) -> ParsedRelease {
-    let mut layout = structure(name, leading, words(&normalize(rest)));
+    let mut layout = structure(name, leading, ids, tokens);
     layout.mask_catalogue(titles);
     layout.read_metadata(leading, codes_are_subtitles);
     layout.parsed.is_sample = layout.has_clip(name, leading);
@@ -1245,17 +1269,11 @@ struct Layout {
     matched_episode: bool,
 }
 
-fn structure(name: &str, leading: Option<&str>, tokens: Vec<Word>) -> Layout {
-    let (ids, tokens) = extract_ids(tokens);
+fn structure(name: &str, leading: Option<&str>, ids: ParsedRelease, tokens: Vec<Word>) -> Layout {
     let words = tokens.as_slice();
-    let release_group = release_group(name, leading);
-    let group_words = usize::from(words.last().is_some_and(|word| {
-        word.gap.ends_with('-')
-            && release_group
-                .as_ref()
-                .is_some_and(|group| group.eq_ignore_ascii_case(&word.text))
-    }));
-    let end = words.len() - group_words;
+    let trailing = release_group(name, words);
+    let end = words.len() - usize::from(trailing.is_some());
+    let release_group = trailing.or(leading).map(str::to_owned);
     let tech_marks = technical(words, end);
     let marker = find_marker(words, &tech_marks);
     let first_technical = (1..words.len())
@@ -1338,7 +1356,7 @@ fn mask_title(words: &mut [Word]) {
     for word in words {
         *word = Word {
             role: Role::CatalogueTitle,
-            ..Word::new(String::new(), String::new())
+            ..Word::new("", String::new(), 0)
         };
     }
 }

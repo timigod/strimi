@@ -940,6 +940,106 @@ mod tests {
         }
     }
 
+    fn river(language: &str) -> Target {
+        Target {
+            ids: ProviderIds {
+                tvdb: Some(13),
+                imdb: Some("tt0000011".into()),
+                ..ProviderIds::tmdb(10)
+            },
+            year: Some(2020),
+            original_language: Some(language.into()),
+            episode_map: EpisodeMap::new([(1, 1), (1, 2), (1, 3), (2, 1)])
+                .with_episode_titles([((1, 1), "Pilot".into())]),
+            ..show("River", Wanted::Episode((1, 1)))
+        }
+    }
+
+    #[test]
+    fn provider_ids_do_not_hide_trailing_groups() {
+        let tvdb = ProviderIds {
+            tvdb: Some(13),
+            ..Default::default()
+        };
+        let imdb = ProviderIds {
+            imdb: Some("tt0000011".into()),
+            ..Default::default()
+        };
+        for (group, suffix, ids) in [
+            ("GER", " [tvdb-13]", &tvdb),
+            ("GER", ".{tvdb-13}", &tvdb),
+            ("GER", ".(tvdb-13)", &tvdb),
+            ("GER", ".tvdb-13", &tvdb),
+            ("ITA", " {tmdb-10}", &ProviderIds::tmdb(10)),
+            ("FRE", " [imdb-tt0000011]", &imdb),
+            ("GRP", " [imdb-tt0000011]", &imdb),
+        ] {
+            let name = format!("River.2020.S01E01.Pilot.1080p.WEB-DL-{group}{suffix}");
+            let parsed = crate::parser::parse_for_episode(&name, Some("Pilot"));
+            assert_eq!(parsed.release_group.as_deref(), Some(group), "{name}");
+            assert_eq!(&parsed.ids, ids, "{name}");
+            assert!(parsed.languages.is_empty(), "{name}");
+            for lang in ["en", "ja"] {
+                assert!(
+                    evaluate(&release(&name), &river(lang))
+                        .unwrap()
+                        .eligible(false),
+                    "{name}"
+                );
+            }
+        }
+        let mut matrix = film("The Matrix", 1999);
+        matrix.ids = ProviderIds {
+            imdb: Some("tt0133093".into()),
+            ..ProviderIds::tmdb(603)
+        };
+        for (suffix, ids) in [
+            ("", &ProviderIds::tmdb(603)),
+            (" [imdb-tt0133093]", &matrix.ids),
+        ] {
+            let name = format!("The.Matrix.1999.1080p.BluRay-GER {{tmdb-603}}{suffix}");
+            let parsed = parse(&name);
+            assert_eq!(parsed.release_group.as_deref(), Some("GER"), "{name}");
+            assert_eq!(&parsed.ids, ids, "{name}");
+            assert!(parsed.languages.is_empty(), "{name}");
+            assert!(
+                evaluate(&release(&name), &matrix).unwrap().eligible(false),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn provider_ids_do_not_hide_leading_groups() {
+        let mut anime = river("ja");
+        anime.is_anime = true;
+        for (group, title) in [
+            (
+                "Erai-raws",
+                "River.2020.S01E01.Pilot.1080p.WEB-DL.[ENG][FRE]",
+            ),
+            ("SubsPlease", "River - 01 (1080p) [ABCD1234]"),
+        ] {
+            for id in [
+                "{tvdb-13}",
+                "[tvdb-13]",
+                "(tvdb-13)",
+                "tvdb-13",
+                "tmdb-10.tvdb-13",
+            ] {
+                let name = format!("{id} [{group}] {title}");
+                let parsed = parse(&name);
+                assert_eq!(parsed.release_group.as_deref(), Some(group), "{name}");
+                assert_eq!(parsed.title_tokens, ["river"], "{name}");
+                assert_eq!(parsed.ids.tvdb, Some(13), "{name}");
+                assert!(
+                    evaluate(&release(&name), &anime).unwrap().eligible(false),
+                    "{name}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn catalogue_prefixes_survive_scoring_and_import() {
         use crate::{

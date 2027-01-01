@@ -388,6 +388,34 @@ fn catalogue_titles_and_real_clips_rank_and_import_consistently() {
     }
 }
 
+#[test]
+fn trailing_id_keeps_import_dependent_on_the_actual_audio() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let roots = MediaRoots {
+        movies_dir: root.join("movies"),
+        tv_dir: root.join("tv"),
+        staging_dir: root.join("stage"),
+    };
+    let mut wanted = target();
+    wanted.original_language = Some("ja".into());
+    wanted.episode_map = wanted
+        .episode_map
+        .with_episode_titles([((1, 1), "Pilot".into())]);
+    let file = root.join("River.2020.S01E01.Pilot.1080p.WEB-DL-GER [tvdb-13].mkv");
+    let import = || import_completed(&roots, root, &file, &wanted, &Sidecars::default());
+    fs::write(&file, VIDEO).unwrap();
+    assert!(
+        matches!(import(), Err(Error::NotImportable(reason)) if reason == "missing target language")
+    );
+    let japanese = episode(include_bytes!("../data/subtitled.mkv"), b"rus", 24);
+    fs::write(&file, &japanese).unwrap();
+    let imported = import().unwrap();
+    assert_eq!(imported.files.len(), 1);
+    assert_eq!(imported.files[0].episodes, [(1, 1)]);
+    assert_eq!(fs::read(&imported.files[0].path).unwrap(), japanese);
+}
+
 #[path = "release_cases.rs"]
 mod release_cases;
 
