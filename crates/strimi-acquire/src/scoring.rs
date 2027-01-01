@@ -965,6 +965,7 @@ mod tests {
             ..river("fr")
         };
         for (target, prose) in [
+            (&lupin, "Dual.Identity"),
             (&lupin, "The.One.Where.Joey.Speaks.French"),
             (&river("ja"), "Turning.Japanese"),
         ] {
@@ -1003,6 +1004,45 @@ mod tests {
                 !evaluate(&release(&name), target).unwrap().eligible(false),
                 "{name}"
             );
+        }
+    }
+
+    #[test]
+    fn unmatched_prose_cannot_make_a_dub_eligible_as_dual_audio() {
+        let bear = Target {
+            title: "The Bear".into(),
+            year: Some(2022),
+            episode_map: EpisodeMap::new([(1, 1)]).with_episode_titles([((1, 1), "System".into())]),
+            ..river("en")
+        };
+        for prose in ["Dual.Identity", "Multi.Verse", "The.DL.Club"] {
+            let name = format!("The.Bear.2022.S01E01.[GER].{prose}.2160p.WEB-DL.DV.HEVC-GRP");
+            let parsed = parse_for_target(&name, &bear);
+            assert_eq!(parsed.languages, ["de"], "{name}");
+            assert!(!parsed.is_dual_audio, "{name}");
+            assert!(
+                !evaluate(&release(&name), &bear).unwrap().eligible(false),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_multiple_audio_markers_survive_episode_prose() {
+        let target = river("en");
+        for tail in [
+            "[Dual].Episode.Title.1080p",
+            "[Multi].Episode.Title.1080p",
+            "Dual.Audio.Episode.Title.1080p",
+            "Multi.Audio.Episode.Title.1080p",
+            "DUAL.Episode.Title.1080p",
+            "Episode.Title.DUAL.1080p",
+            "Dual.1080p",
+            "Pilot.Dual.1080p",
+            "1080p.Dual",
+        ] {
+            let name = format!("River.2020.S01E01.{tail}.WEB-DL-GRP");
+            assert!(parse_for_target(&name, &target).is_dual_audio, "{name}");
         }
     }
 

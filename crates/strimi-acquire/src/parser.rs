@@ -1568,15 +1568,15 @@ fn track(words: &[Word], i: usize, start: usize) -> Track {
     if subtitle_marker(word) || (matches!(word, "multi" | "multiple" | "dual") && sub) {
         return Track::Subtitle;
     }
-    if matches!(word, "dual" | "multi") || (word == "dl" && (i == 0 || words[i - 1].text != "web"))
-    {
-        return Track::Multiple;
-    }
     let bound = audio_bound(words, i);
     if locale_region(words, i, words.len())
         || !(i >= start || bound || token.tag_words > 0 || i == 0 && token.scene_case)
     {
         return Track::Other;
+    }
+    if matches!(word, "dual" | "multi") || (word == "dl" && (i == 0 || words[i - 1].text != "web"))
+    {
+        return Track::Multiple;
     }
     let Some(code) = release_language(words, i, words.len()) else {
         return Track::Other;
