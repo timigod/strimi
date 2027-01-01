@@ -783,7 +783,9 @@ pub async fn pair_form(
         .ok_or(PAIR_REFUSED)?;
     device_approve(State(app), headers, Json(SignIn { code })).await?;
     Ok(Html(
-        "<title>Strimi</title><p>Approved. Return to your desktop.</p>",
+        r#"<!doctype html><html lang="en"><meta name="viewport" content="width=device-width, initial-scale=1">
+        <link rel="stylesheet" href="pair.css"><title>Strimi</title>
+        <main><h1>Approved</h1><p>Return to your desktop.</p></main></html>"#,
     ))
 }
 
@@ -837,10 +839,17 @@ pub async fn device_poll(
              WHERE s.id=?1 AND s.user_id=?2 AND s.revoked_at IS NULL AND s.expires_at>?3
                AND s.revocation_epoch=?4 AND s.user_epoch=?5 AND u.revocation_epoch=?5 AND u.revoked_at IS NULL)",
             params![session.id, session.user_id, at, session.epoch, session.user_epoch], |r| r.get(0))?;
-        if !live || pair.expires <= at { return Err(PAIR_REFUSED); }
-        match devices::enter(db, &session.user_id, &caller.desktop(pair.label), &tvs, "sign_in")? {
-            opened @ Entry::Open {..} => Ok(opened),
-            Entry::Full(_) => Err(Error::new(StatusCode::CONFLICT,"device_limit_reached","Remove a device and start again.")),
+        if !live || pair.expires <= at {
+            return Err(PAIR_REFUSED);
+        }
+        let desktop = caller.desktop(pair.label);
+        match devices::enter(db, &session.user_id, &desktop, &tvs, "sign_in")? {
+            opened @ Entry::Open { .. } => Ok(opened),
+            Entry::Full(_) => Err(Error::new(
+                StatusCode::CONFLICT,
+                "device_limit_reached",
+                "Remove a device and start again.",
+            )),
         }
     }).await?;
     Ok(app.entered(entry))
