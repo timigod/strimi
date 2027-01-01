@@ -118,7 +118,7 @@ fn draw(_id: u64, s: State, mut v: ui.View<Msg>) {
             _ => wall(s, mut v)
         }
         if !(s.page is .Front | .Connect | .Jellyfin | .Pair) { navigation(s, mut v) }
-        if !s.notice.is_empty() && !(s.page is .Connect | .Jellyfin) { notice(s, mut v) }
+        notice(s, mut v)
     }
     v.key(.Escape, ui.Mods {}, .Escape)
     if !s.source.url.is_empty() && !(s.page is .Front | .Connect | .Jellyfin | .Pair) {
@@ -128,11 +128,14 @@ fn draw(_id: u64, s: State, mut v: ui.View<Msg>) {
 }
 
 /// A short message over the page. Sign-in shows its own beside the button.
+fn show_notice(s: State) -> bool { !s.notice.trim().is_empty() && !(s.page is .Connect | .Jellyfin) }
+
 fn notice(s: State, mut v: ui.View<Msg>) {
+    if !show_notice(s) { return }
     v.col("notices", ui.Box { h: .Fill, align: .Center, justify: .End, pad: ui.Insets { bottom: if s.page == .Player { 168.0 } else { 32.0 } },
         style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
         let style = v.style(ui.Style { bg: .Some(ink(TEXT)), radius: 22.0,
-            shadow_blur: 30.0, shadow_dy: 10.0, shadow_alpha: 0.5, fade_enter: true, fade_exit: true })
+            shadow_blur: 30.0, shadow_dy: 10.0, shadow_alpha: 0.5 })
         v.row("notice", ui.Box { w: .Hug, min_h: 44.0, align: .Center, pad: ui.Insets.xy(21.0, 0.0), style }) { mut v =>
             write(mut v, "words", s.notice, 14.5, ui.FACE_SEMIBOLD, 0x1B1815u32)
         }
@@ -153,7 +156,7 @@ fn bar_start(s: State) -> f32 { if s.lights > 0.0 { s.lights + 22.0 } else { mar
 
 /// The way back or the brand, then the library sections, then search and the server.
 fn navigation(s: State, mut v: ui.View<Msg>) {
-    let over = s.page == .Home || s.page == .Detail
+    let over = s.page == .Detail
     let back = if over { ui.Style { gradient: .Some(ui.Gradient { from: shade(0.82), to: shade(0.0), vertical: true }) } }
         else { ui.Style { bg: .Some(ink(PAGE)) } }
     let style = v.style(back)

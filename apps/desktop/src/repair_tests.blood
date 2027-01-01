@@ -44,6 +44,45 @@ test "a blocked Next Up card opens its series and only ready cards offer playbac
     }
 }
 
+test "rejected sign-ins name the credential and cleared messages leave no toast" {
+    provide { std.sys.Host, Native, Dialogs, player.Mpv } {
+        let s = State {}
+        land(mut s, Done { want: .SignIn, reply: Reply { status: 401 } })
+        assert s.notice.contains("invite or recovery code") && !s.notice.contains("address") && !show_notice(s)
+        s.page = .Jellyfin
+        land(mut s, Done { want: .Direct("test"), reply: Reply { status: 401 } })
+        assert s.notice.contains("username and password") && !s.notice.contains("address") && !show_notice(s)
+        s.page = .Front
+        assert show_notice(s)
+        let view = ui.Scene.new<Msg>(s.width, s.height)
+        let window = ui.Window.headless(.Dark)
+        let toast = ui.key("root").child("notices").child("notice")
+        let _ = view.step_with(s, mut window, ui.OutlineText {}, test_draw)
+        assert view.rect_of(toast).is_some()
+        for blank in ["", "  "] {
+            s.notice = blank.clone()
+            view.invalidate()
+            let _ = view.step_with(s, mut window, ui.OutlineText {}, test_draw)
+            assert view.rect_of(toast) is .None
+        }
+    }
+}
+
+test "Home keeps a full bar above the scrolling hero" {
+    let s = State {}
+    sample_home(mut s)
+    let view = ui.Scene.new<Msg>(s.width, s.height)
+    let window = ui.Window.headless(.Dark)
+    let _ = view.step_with(s, mut window, ui.OutlineText {}, test_draw)
+    let root = ui.key("root")
+    let home = root.child("home")
+    view.input_with(mut s, .Wheel { x: 100.0, y: 260.0, dy: 136.0 }, test_draw, test_queue)
+    let _ = view.step_with(s, mut window, ui.OutlineText {}, test_draw)
+    assert view.scroll_of(home) > 0.0
+    let .Some(veil) = view.rect_of(root.child("veil")) else { assert false; return }
+    assert veil.y == 0.0 && veil.h == BAR && veil.w == s.width
+}
+
 test "loopback direct Home advances with the keyboard, the button and natural completion" {
     provide { std.sys.Host, Native, Dialogs, player.Mpv } {
         let base = std.os.env("STRIMI_TEST_EPISODES") ?? return

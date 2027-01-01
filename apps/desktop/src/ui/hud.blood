@@ -27,7 +27,7 @@ fn hud(s: State, mut v: ui.View<Msg>) {
             }
             if !s.tracks.is_empty() { popover(s, mut v) }
         }
-        if !s.notice.is_empty() { notice(s, mut v) }
+        notice(s, mut v)
     }
     let quiet = s.idle
     v.on_input_masked(ui.InputMask.of(.Move)) { move _e => if quiet > 0 { .Send(.Stir) } else { .Pass } }

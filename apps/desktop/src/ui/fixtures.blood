@@ -29,6 +29,13 @@ fn render_fixture(args: Vec<str>) -> u8 needs { ui.WindowHost, ui.MacUnsafeHost,
         if args.contains("--jellyfin") { s.page = .Jellyfin }
         if args.contains("--pair") { s.page = .Pair; s.code = "482916"; s.source.url = "https://media.example.test" }
     }
+    if args.contains("--blocked") {
+        s.items = [
+            Title { name: "Night Ferry", series: "1", kind: "episode", label: "S1 E4", still: "/ferry-wide.jpg", section: "Next Up", playable: false },
+            Title { name: "Winter Frequency", id: "2", kind: "episode", label: "S2 E1", still: "/winter-wide.jpg", section: "Next Up" }
+        ]
+    }
+    if args.contains("--rejected") { s.notice = sign_in_error(401, s.page == .Jellyfin) }
     if args.contains("--empty") {
         s.items = []
         s.hero = Title {}
@@ -77,6 +84,9 @@ fn render_fixture(args: Vec<str>) -> u8 needs { ui.WindowHost, ui.MacUnsafeHost,
         if !s.playback.running { return 5u8 }
     }
     let scene = ui.Scene.new<Msg>(s.width, s.height)
+    if args.contains("--scrolled") {
+        let _ = scene.set_host_scroll(ui.key("root").child("home"), 132.0, .Active, 0)
+    }
     window.run_with(mut scene, mut s, 16, { state, mut v => draw(1, state, mut v); if mac { stand_ins(mut v) } },
         { mut _state, move _message, move cmds => move cmds })
     0u8

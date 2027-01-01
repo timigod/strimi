@@ -375,6 +375,15 @@ fn connect(mut s: State, pair: bool) needs { Dialogs, std.sys.Random } {
     s.outbox.push(Job { want: move want, visit: s.visit, base: move url, header: move header, req: move req })
 }
 
+fn sign_in_error(status: i32, direct: bool) -> str {
+    if status == 401 {
+        return if direct { "Check your username and password and try again." }
+            else { "That invite or recovery code did not work. Check it and try again." }
+    }
+    if status == 429 || status >= 500 || status == 0 { return pairing_error(status) }
+    "Could not sign in. Check the address and try again."
+}
+
 fn pairing_error(status: i32) -> str {
     if status == 404 || status == 405 || status == 501 { return "This Strimi server needs an update before desktop sign-in works." }
     if status == 429 { return "Too many attempts. Wait a moment and try again." }
@@ -422,12 +431,12 @@ fn land(mut s: State, move done: Done) needs { Native, Dialogs, player.Mpv, std.
                 s.source.token = pairing.1.clone()
                 s.source.device = device.clone()
                 signed_in(mut s)
-            } else { s.notice = "Could not sign in. Check the address and try again." }
+            } else { s.notice = sign_in_error(r.status, true) }
         }
         .SignIn => {
             s.busy = false
             if server.auth(r) is .SignedIn(value) { s.source.token = value.clone(); signed_in(mut s) }
-            else { s.notice = "Could not sign in. Check the address and try again." }
+            else { s.notice = sign_in_error(r.status, false) }
         }
         .Pairing => {
             s.busy = false
