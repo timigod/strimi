@@ -2676,3 +2676,63 @@ async fn desktop_browser_approval_requires_a_same_site_signed_in_post() {
     assert_eq!(response.status(), 200);
     assert!(response.headers().contains_key(header::SET_COOKIE));
 }
+
+#[tokio::test]
+async fn pair_prefills_only_six_digits_and_waits_for_explicit_approval() {
+    let server = Server::start().await;
+    assert_eq!(server.status("/pair?code=482913").await, 401);
+    assert_eq!(server.status("/pair.css").await, 200);
+    let person = server.sign_in("Ada").await;
+    for (query, expected) in [
+        ("", ""),
+        ("?code=482913", "482913"),
+        ("?code=000123", "000123"),
+        ("?code=12345", ""),
+        ("?code=1234567", ""),
+        ("?code=48a913", ""),
+        ("?code=482913%22%3E%3Cscript%3E", ""),
+        ("?code=482913&code=000123", ""),
+    ] {
+        let page = person
+            .send(Method::GET, &format!("/pair{query}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(page.status(), 200);
+        assert_eq!(page.headers()[header::CACHE_CONTROL], "no-store");
+        let html = page.text().await.unwrap();
+        assert!(html.contains(&format!(r#"name="code" value="{expected}""#)));
+        assert!(html.contains("your own computer"));
+        assert!(html.contains("Approve sign-in"));
+        assert!(!html.contains("<script"));
+    }
+
+    let (body, token) = pairing(&server).await;
+    let code = body["code"].as_str().unwrap();
+    let page = person
+        .send(Method::GET, &format!("/pair?code={code}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(page.status(), 200);
+    let poll = || {
+        server
+            .http
+            .post(format!("{}/api/auth/device/poll", server.origin))
+            .json(&token)
+            .send()
+    };
+    let submit = |origin: &str| {
+        person
+            .send(Method::POST, "/pair")
+            .header(header::ORIGIN, origin)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(format!("code={code}"))
+            .send()
+    };
+    assert_eq!(submit("https://other.test").await.unwrap().status(), 403);
+    assert_eq!(poll().await.unwrap().status(), 202);
+    assert_eq!(submit(&server.origin).await.unwrap().status(), 200);
+    assert_eq!(poll().await.unwrap().status(), 200);
+    assert_eq!(poll().await.unwrap().status(), 401);
+}

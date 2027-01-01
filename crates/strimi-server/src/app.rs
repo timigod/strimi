@@ -273,6 +273,22 @@ fn media_routes() -> Router<Arc<App>> {
 }
 
 pub fn router(app: Arc<App>) -> Router {
+    let approval = get(auth::pair_page).post(auth::pair_form);
+    let stylesheet = get(|| async {
+        (
+            [(header::CONTENT_TYPE, "text/css")],
+            include_str!("pair.css"),
+        )
+    });
+    let protected = |routes: Router<Arc<App>>| {
+        routes
+            .layer(middleware::from_fn_with_state(
+                Arc::clone(&app),
+                rate_limit::check,
+            ))
+            .layer(middleware::from_fn(same_site_writes))
+            .layer(DefaultBodyLimit::max(64 * 1024))
+    };
     let api = Router::new()
         .route("/capabilities", get(capabilities))
         .route(
@@ -281,19 +297,8 @@ pub fn router(app: Arc<App>) -> Router {
         )
         .route("/auth/device/start", post(auth::device_start))
         .route("/auth/device/approve", post(auth::device_approve))
-        .route(
-            "/auth/device/approve/browser",
-            get(auth::pair_page).post(auth::pair_form),
-        )
-        .route(
-            "/auth/device/approve/pair.css",
-            get(|| async {
-                (
-                    [(header::CONTENT_TYPE, "text/css")],
-                    include_str!("pair.css"),
-                )
-            }),
-        )
+        .route("/auth/device/approve/browser", approval.clone())
+        .route("/auth/device/approve/pair.css", stylesheet.clone())
         .route("/auth/device/poll", post(auth::device_poll))
         .route("/session/demo", post(auth::start_demo))
         .route("/session/everywhere", post(auth::sign_out_everywhere))
@@ -352,16 +357,12 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/internal/added-by", get(players::added_by))
         .route("/internal/viewer-handoff", post(auth::viewer_handoff))
         .route("/internal/viewer-revoke", post(auth::viewer_revoke))
-        .fallback(|| async { Error::new(StatusCode::NOT_FOUND, "not_found", "Not found.") })
-        .layer(middleware::from_fn_with_state(
-            Arc::clone(&app),
-            rate_limit::check,
-        ))
-        .layer(middleware::from_fn(same_site_writes))
-        .layer(DefaultBodyLimit::max(64 * 1024));
+        .fallback(|| async { Error::new(StatusCode::NOT_FOUND, "not_found", "Not found.") });
 
     Router::new()
-        .nest("/api", api)
+        .nest("/api", protected(api))
+        .merge(protected(Router::new().route("/pair", approval)))
+        .route("/pair.css", stylesheet)
         .route("/s/{token}", get(share::open))
         .route("/invite/{token}", get(passkeys::invite_page))
         .fallback(get(web::serve))
