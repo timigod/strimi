@@ -190,7 +190,7 @@ impl<M: Metadata, L: Library> AcquireEngine<M, L> {
             let budget = j.budget;
             let task = tokio::spawn(async move {
                 if let Some((client, id, files)) = cloud {
-                    storage::download(client, id, files, budget, path.clone()).await?;
+                    storage::download(client, id, files, budget, path.clone(), &target).await?;
                 }
                 tokio::task::spawn_blocking(move || {
                     importer::prepare(

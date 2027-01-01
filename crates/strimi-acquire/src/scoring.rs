@@ -297,6 +297,33 @@ pub struct Target {
 }
 
 impl Target {
+    pub(crate) fn codes_are_subtitles(&self) -> bool {
+        self.is_anime && self.original_language.as_deref().is_some_and(|l| l != "en")
+    }
+
+    pub(crate) fn matches_title(&self, parsed: &ParsedRelease) -> bool {
+        matches!(
+            compare_titles(parsed, self, self.wanted == Wanted::Movie),
+            TitleMatch::Same | TitleMatch::Country(_)
+        )
+    }
+
+    pub(crate) fn episode_title_for(&self, spec: &EpisodeSpec) -> Option<&str> {
+        if self.wanted == Wanted::Movie || self.episode_map.titles.is_empty() {
+            return None;
+        }
+        if !matches!(
+            spec,
+            EpisodeSpec::SingleEpisode { .. }
+                | EpisodeSpec::AbsoluteEpisode(_)
+                | EpisodeSpec::Daily { .. }
+        ) {
+            return None;
+        }
+        let keys = self.episode_map.resolve(spec).ok()?;
+        self.episode_map.episode_title(*keys.first()?)
+    }
+
     /// Expected duration of a film or one episode. Zero means unknown.
     pub fn with_runtime_seconds(mut self, seconds: u32) -> Self {
         self.episode_map.runtime_seconds = (seconds > 0).then_some(seconds);
@@ -746,14 +773,6 @@ impl Candidate {
     }
 }
 
-fn codes_are_subtitles(target: &Target) -> bool {
-    target.is_anime
-        && target
-            .original_language
-            .as_deref()
-            .is_some_and(|l| l != "en")
-}
-
 fn guarded(target: &Target) -> bool {
     !target.is_anime
         && target
@@ -764,17 +783,8 @@ fn guarded(target: &Target) -> bool {
 
 /// The fence and the score together.
 pub fn evaluate(release: &Release, target: &Target) -> Result<Candidate, RejectReason> {
-    let parsed = parse_for_target(&release.title, None, codes_are_subtitles(target));
+    let parsed = parse_for_target(&release.title, target);
     let identity = matches_target(&parsed, &release.ids, target)?;
-    let parsed = match identity.episodes.as_slice() {
-        [episode] => match target.episode_map.episode_title(*episode) {
-            Some(title) => {
-                parse_for_target(&release.title, Some(title), codes_are_subtitles(target))
-            }
-            None => parsed,
-        },
-        _ => parsed,
-    };
     if !target.is_anime
         && !identity.by_id
         && target.wanted != Wanted::Movie

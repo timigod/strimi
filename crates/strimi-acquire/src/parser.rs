@@ -10,7 +10,7 @@ use std::{collections::HashMap, sync::LazyLock};
 use isolang::Language;
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
-use crate::types::ProviderIds;
+use crate::{scoring::Target, types::ProviderIds};
 
 pub const VIDEO_EXTENSIONS: &[&str] = &["mkv", "mp4", "m4v", "mov", "avi", "ts", "m2ts", "webm"];
 const OTHER_EXTENSIONS: &[&str] = &["wmv", "nzb", "torrent", "srt", "ass"];
@@ -1038,26 +1038,35 @@ pub fn parse(name: &str) -> ParsedRelease {
 /// Parses a release name while skipping a known catalogue episode title right
 /// after the episode marker so episode prose never poses as a release tag.
 pub fn parse_for_episode(name: &str, episode_title: Option<&str>) -> ParsedRelease {
-    parse_for_target(name, episode_title, false)
+    parse_with(name, Titles::Episode(episode_title), false)
 }
 
-pub(crate) fn parse_for_target(
-    name: &str,
-    episode_title: Option<&str>,
-    codes_are_subtitles: bool,
-) -> ParsedRelease {
+#[derive(Clone, Copy)]
+enum Titles<'a> {
+    Episode(Option<&'a str>),
+    Catalogue(&'a Target),
+}
+
+pub(crate) fn parse_for_target(name: &str, target: &Target) -> ParsedRelease {
+    parse_with(
+        name,
+        Titles::Catalogue(target),
+        target.codes_are_subtitles(),
+    )
+}
+
+fn parse_with(name: &str, titles: Titles<'_>, codes_are_subtitles: bool) -> ParsedRelease {
     let name = without_extension(name.trim());
     let (group, rest) = leading_group(name);
-    let mut parsed = parse_words(name, group, rest, episode_title, codes_are_subtitles);
+    let mut parsed = parse_words(name, group, rest, titles, codes_are_subtitles);
     // `[REC].2007` has its title in the brackets, and only a year after them.
     let only_a_year = match parsed.title_tokens.as_slice() {
         [word] => parsed.year.is_none() && digits(word).is_some_and(is_year),
         _ => false,
     };
     if group.is_some() && only_a_year && parsed.episode_spec == EpisodeSpec::Movie {
-        parsed = parse_words(name, None, name, episode_title, codes_are_subtitles);
+        parsed = parse_words(name, None, name, titles, codes_are_subtitles);
     }
-    parsed.is_sample = is_sample(name);
     parsed
 }
 
@@ -1139,7 +1148,7 @@ fn parse_words(
     name: &str,
     leading: Option<&str>,
     rest: &str,
-    episode_title: Option<&str>,
+    titles: Titles<'_>,
     codes_are_subtitles: bool,
 ) -> ParsedRelease {
     let words = words(&normalize(rest));
@@ -1205,6 +1214,12 @@ fn parse_words(
             || AUDIO.contextual.contains(&word)
             || locale_region(&words, i, end)
             || release_language(&words, i, end).is_some()
+    };
+    let episode_title = match titles {
+        Titles::Episode(title) => title,
+        Titles::Catalogue(target) => marker
+            .as_ref()
+            .and_then(|m| target.episode_title_for(&m.spec)),
     };
     let ep_span = episode_title
         .filter(|_| marker.is_some())
@@ -1280,6 +1295,37 @@ fn parse_words(
         episode_spec: marker.map(|marker| marker.spec).unwrap_or_default(),
         ..ParsedRelease::default()
     };
+    // Use the same word offsets as the language and quality checks. Leading
+    // brackets and a trailing group can also contain explicit clip labels.
+    let matched = matches!(titles, Titles::Catalogue(t) if t.matches_title(&parsed));
+    // A bare label like Sample/ or sample.mkv has no release information.
+    let skip = if matched && words.len() > 1 {
+        title_end
+    } else {
+        0
+    };
+    parsed.is_sample = is_site(name, &words)
+        || leading.is_some_and(|group| title_words(group).iter().any(|w| clip_word(w)))
+        || words.iter().enumerate().skip(skip).any(|(i, word)| {
+            if ep_span.as_ref().is_some_and(|span| span.contains(&i)) {
+                return false;
+            }
+            if !clip_word(&word.text) {
+                return false;
+            }
+            // Without a catalogue match, allow ambiguous episode prose such
+            // as "The Trailer" until a technical tag has begun.
+            matched
+                || episode_title.is_some()
+                || sample_word(&word.text)
+                || match parsed.episode_spec {
+                    EpisodeSpec::SingleEpisode { .. } | EpisodeSpec::MultiEpisode { .. } => {
+                        i == tail_start
+                            || (i > tail_start && tech_marks[tail_start..i].contains(&true))
+                    }
+                    _ => i >= title_end || i + 1 == words.len(),
+                }
+        });
     read_technical(
         &mut parsed,
         &words,
@@ -1489,51 +1535,29 @@ fn better_known(known: Source, found: Source) -> Source {
     }
 }
 
-/// Clips that travel with the real thing: samples, trailers, extras, and videos
-/// that only name a web site.
-pub fn is_sample(name: &str) -> bool {
-    let name = without_extension(name.rsplit(['/', '\\']).next().unwrap_or(name).trim());
-    let normalized = normalize(name);
-    let words = words(&normalized);
-    if words.iter().any(|word| {
-        word.text
-            .trim_matches(|letter: char| letter.is_ascii_digit())
-            == "sample"
-    }) {
-        return true;
-    }
-    let is_site = !normalized.contains(' ')
+fn sample_word(word: &str) -> bool {
+    word.trim_matches(|letter: char| letter.is_ascii_digit()) == "sample"
+}
+
+fn clip_word(word: &str) -> bool {
+    sample_word(word)
+        || matches!(
+            word,
+            "trailer" | "trailers" | "extras" | "featurette" | "featurettes"
+        )
+}
+
+fn is_site(name: &str, words: &[Word]) -> bool {
+    !name.contains(' ')
         && (words.len() == 2 || (words.len() == 3 && words[0].text == "www"))
         && words
             .last()
-            .is_some_and(|word| matches!(word.text.as_str(), "com" | "net" | "org" | "info"));
-    if is_site {
-        return true;
-    }
-    let technical = technical(&words, words.len());
-    if let Some(marker) = find_episode(&words, &technical) {
-        // Supplemental material can occur after technical tokens, codecs, or
-        // release groups. Inspect the complete post-episode region.
-        return words.iter().enumerate().skip(marker.end).any(|(i, w)| {
-            (i == marker.end || technical[marker.end..i].iter().any(|t| *t))
-                && matches!(
-                    w.text.as_str(),
-                    "trailer" | "trailers" | "extras" | "featurette" | "featurettes"
-                )
-        });
-    }
-    let title_end = find_year(&words, 1, words.len())
-        .into_iter()
-        .chain(find_season(&words).map(|marker| marker.start))
-        .min();
-    words.iter().enumerate().any(|(index, word)| {
-        let clip = matches!(
-            word.text.as_str(),
-            "trailer" | "trailers" | "featurette" | "featurettes" | "extras"
-        );
-        // Without a year or season, only the last word can be trusted.
-        clip && title_end.map_or(index + 1 == words.len(), |end| index >= end)
-    })
+            .is_some_and(|word| matches!(word.text.as_str(), "com" | "net" | "org" | "info"))
+}
+
+/// A standalone clip name, without any catalogue information.
+pub fn is_sample(name: &str) -> bool {
+    parse(name.rsplit(['/', '\\']).next().unwrap_or(name)).is_sample
 }
 
 #[cfg(test)]
@@ -2020,14 +2044,18 @@ mod tests {
 
     #[test]
     fn fansub_language_codes_only_describe_audio_when_qualified() {
-        let tags = parse_for_target(
+        let tags = parse_with(
             "[Group] Show - 01 [1080p][ENG][POR-BR][SPA-LA][FRE]",
-            None,
+            Titles::Episode(None),
             true,
         );
         assert!(tags.languages.is_empty());
         assert!(!tags.is_dual_audio);
-        let web = parse_for_target("[Group] Show - 01 [1080p WEB-DL][ENG][FRE]", None, true);
+        let web = parse_with(
+            "[Group] Show - 01 [1080p WEB-DL][ENG][FRE]",
+            Titles::Episode(None),
+            true,
+        );
         assert!(web.languages.is_empty());
         for tag in [
             "ENG Dub",
@@ -2041,7 +2069,7 @@ mod tests {
         ] {
             let name = format!("[Group] Show - 01 [1080p][{tag}][FRE]");
             assert_eq!(
-                parse_for_target(&name, None, true).languages,
+                parse_with(&name, Titles::Episode(None), true).languages,
                 ["en", "fr"],
                 "{name}"
             );

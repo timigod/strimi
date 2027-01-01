@@ -149,7 +149,12 @@ pub(super) fn remove_stage(cfg: &AcquireConfig, j: &Job) -> Result<()> {
     Ok(())
 }
 
-fn file_map(files: &[CloudFile], budget: u64, root: &Path) -> Result<Vec<(u64, u64, PathBuf)>> {
+fn file_map(
+    files: &[CloudFile],
+    budget: u64,
+    root: &Path,
+    target: &Target,
+) -> Result<Vec<(u64, u64, PathBuf)>> {
     for file in files {
         importer::check_companion(Path::new(&file.name))?;
     }
@@ -167,11 +172,7 @@ fn file_map(files: &[CloudFile], budget: u64, root: &Path) -> Result<Vec<(u64, u
         {
             return Err(Error::UnsafePath("invalid cloud file".into()));
         }
-        if !importer::is_video(path)
-            || path
-                .iter()
-                .any(|p| crate::parser::is_sample(importer::candidate_name(&p.to_string_lossy())))
-        {
+        if !importer::is_video(path) || importer::is_clip_path(path, target) {
             continue;
         }
         let name = path
@@ -204,8 +205,9 @@ pub(super) async fn download(
     files: Vec<CloudFile>,
     budget: u64,
     root: PathBuf,
+    target: &Target,
 ) -> Result<()> {
-    let plan = file_map(&files, budget, &root)?;
+    let plan = file_map(&files, budget, &root, target)?;
     importer::directory(&root)?;
     for (file, size, path) in plan {
         let dir = path.parent().unwrap();
@@ -234,6 +236,44 @@ pub(super) async fn download(
     }
     Ok(())
 }
+#[cfg(test)]
+fn show() -> Target {
+    Target {
+        title: "Show".into(),
+        aliases: vec![],
+        ids: Default::default(),
+        year: None,
+        country: None,
+        is_anime: false,
+        original_language: None,
+        profile: Default::default(),
+        wanted: Wanted::Episode((1, 1)),
+        episode_map: crate::scoring::EpisodeMap::new([(1, 1)])
+            .with_episode_titles([((1, 1), "Sample Size".into())]),
+    }
+}
+
+#[test]
+fn cloud_selection_excludes_only_clips_before_reserving_bytes() {
+    let files = [
+        "Show.S01E01.Sample.Size/Show.S01E01.Sample.Size.1080p.mkv",
+        "Sample/Show.S01E01.Sample.Size.mkv",
+        "Show.S01E01.Sample.Size.TRAILER.1080p.mkv",
+        "sample.mkv",
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(id, name)| CloudFile {
+        id: id as u64,
+        name: name.into(),
+        size: 10,
+    })
+    .collect::<Vec<_>>();
+    let map = file_map(&files, 10, Path::new("private"), &show()).unwrap();
+    assert_eq!(map.len(), 1);
+    assert_eq!(map[0].0, 0);
+}
+
 #[test]
 fn pack_paths_separate_identical_names_before_io() {
     let file = |id, name: &str| CloudFile {
@@ -243,12 +283,12 @@ fn pack_paths_separate_identical_names_before_io() {
     };
     let mut files = vec![file(1, "a/Episode.mkv"), file(2, "b/Episode.mkv")];
     let root = Path::new("private");
-    let map = file_map(&files, 20, root).unwrap();
+    let map = file_map(&files, 20, root, &show()).unwrap();
     assert_ne!(map[0].2, map[1].2);
     assert!(map[0].2.ends_with("Episode.mkv"));
-    assert!(file_map(&files, 19, root).is_err());
+    assert!(file_map(&files, 19, root, &show()).is_err());
     files.push(file(3, "../unsafe.mkv"));
-    assert!(file_map(&files, 30, root).is_err());
+    assert!(file_map(&files, 30, root, &show()).is_err());
 }
 
 #[test]
@@ -264,7 +304,7 @@ fn cloud_manifest_checks_every_companion_before_selecting_a_video() {
         file(2, "poster.jpg"),
         file(3, "Film.en.srt"),
     ];
-    assert_eq!(file_map(&files, 10, root).unwrap().len(), 1);
+    assert_eq!(file_map(&files, 10, root, &show()).unwrap().len(), 1);
     for name in [
         "Sample/codec.eXe",
         "play.lnk",
@@ -274,7 +314,7 @@ fn cloud_manifest_checks_every_companion_before_selecting_a_video() {
     ] {
         files.push(file(4, name));
         assert!(
-            matches!(file_map(&files,10,root),Err(Error::NotImportable(s)) if s=="suspect companion file")
+            matches!(file_map(&files,10,root,&show()),Err(Error::NotImportable(s)) if s=="suspect companion file")
         );
         files.pop();
     }

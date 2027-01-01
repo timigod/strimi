@@ -227,3 +227,154 @@ fn runtime_accepts_regular_episodes_and_double_length_specials() {
         assert_eq!(result.files[0].episodes, [(1, 1)]);
     }
 }
+
+#[test]
+fn catalogue_titles_and_real_clips_rank_and_import_consistently() {
+    for (title, episode, name, expected) in [
+        (
+            "Show",
+            Some("Sample Size"),
+            "Show.S01E01.Sample.Size.1080p.WEB-DL-GRP.mkv",
+            true,
+        ),
+        (
+            "Show",
+            Some("Trailer Park"),
+            "Show.S01E01.Trailer.Park.1080p.WEB-DL-GRP.mkv",
+            true,
+        ),
+        ("Show", Some("Extras"), "Show.S01E01.Extras.1080p.mkv", true),
+        (
+            "Sample Show",
+            Some("Featurette, The (Part II)"),
+            "Sample.Show.S01E01.The.Featurette.1080p.mkv",
+            true,
+        ),
+        (
+            "Sample People",
+            None,
+            "Sample.People.2020.1080p.WEB-DL-GRP.mkv",
+            true,
+        ),
+        (
+            "Trailer Park Boys",
+            None,
+            "Trailer.Park.Boys.2020.1080p.WEB-DL-GRP.mkv",
+            true,
+        ),
+        (
+            "Show",
+            Some("Sample Size"),
+            "Show.S01E01.Sample.Size.1080p.WEB-DL.SAMPLE-GRP.mkv",
+            false,
+        ),
+        (
+            "Show",
+            Some("Sample Size"),
+            "Sample/Show.S01E01.Sample.Size.mkv",
+            false,
+        ),
+        (
+            "Show",
+            Some("Pilot"),
+            "Show.S01E01.Pilot.1080p.SAMPLE.mkv",
+            false,
+        ),
+        (
+            "Show",
+            Some("Pilot"),
+            "Show.S01E01.Pilot.Trailer.1080p.mkv",
+            false,
+        ),
+        ("Show", Some("Pilot"), "sample.mkv", false),
+        (
+            "Show",
+            Some("Trailer Park"),
+            "Show.S01E01.Trailer.Park.TRAILER.1080p.mkv",
+            false,
+        ),
+        (
+            "Show",
+            Some("Trailer Park"),
+            "Show.S01E01.Extras.Trailer.Park.1080p.mkv",
+            false,
+        ),
+        (
+            "Sample People",
+            None,
+            "Sample.People.2020.1080p.sample1.mkv",
+            false,
+        ),
+        (
+            "Trailer Park Boys",
+            None,
+            "[Trailer] Trailer.Park.Boys.2020.1080p.mkv",
+            false,
+        ),
+    ] {
+        let mut wanted = target();
+        wanted.title = title.into();
+        if let Some(episode) = episode {
+            wanted.episode_map = wanted
+                .episode_map
+                .with_episode_titles([((1, 1), episode.into())]);
+        } else {
+            wanted.wanted = Wanted::Movie;
+        }
+        let item = Release {
+            feed_id: "one".into(),
+            feed_priority: 1,
+            protocol: FeedProtocol::Newznab,
+            title: name.into(),
+            guid: Link::new(name),
+            link: None,
+            magnet: None,
+            infohash: None,
+            size_bytes: Some(GIB),
+            published_at: None,
+            ids: ProviderIds::default(),
+            seeders: None,
+            peers: None,
+            grabs: None,
+            categories: vec![],
+            language: None,
+        };
+        let ranked = rank_releases(&[item], &wanted);
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let roots = MediaRoots {
+            movies_dir: root.join("movies"),
+            tv_dir: root.join("tv"),
+            staging_dir: root.join("stage"),
+        };
+        let job = root.join("job");
+        let file = job.join(name);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, VIDEO).unwrap();
+        if expected {
+            fs::write(job.join("sample.mkv"), b"tiny").unwrap();
+        }
+        let result = import_completed(&roots, root, &job, &wanted, &Sidecars::default());
+        assert_eq!(
+            (ranked.len(), result.is_ok()),
+            (usize::from(expected), expected),
+            "{name}: {result:?}"
+        );
+        if expected {
+            let result = result.unwrap();
+            assert_eq!(result.files.len(), 1);
+            assert_eq!(result.files[0].episodes, ranked[0].episodes);
+            assert_eq!(fs::read(&result.files[0].path).unwrap(), VIDEO);
+        } else {
+            assert!(matches!(result, Err(Error::NotImportable(_))));
+            assert!(
+                matches!(
+                    import_completed(&roots, root, &file, &wanted, &Sidecars::default()),
+                    Err(Error::NotImportable(_))
+                ),
+                "{name}"
+            );
+            assert!(!roots.movies_dir.exists() && !roots.tv_dir.exists());
+        }
+    }
+}

@@ -523,23 +523,33 @@ pub(crate) fn candidate_name(name: &str) -> &str {
         .unwrap_or(name)
 }
 
-fn scan(path: &Path, files: &mut Vec<(PathBuf, u64)>, sample: bool) -> Result<()> {
+// Inspect every component below the trusted root, even when a downloader
+// gives us a single file inside a sample directory rather than the whole job.
+pub(crate) fn is_clip_path(relative: &Path, target: &Target) -> bool {
+    relative.iter().any(|part| {
+        parser::parse_for_target(candidate_name(&part.to_string_lossy()), target).is_sample
+    })
+}
+
+fn scan(path: &Path, files: &mut Vec<(PathBuf, u64)>, root: &Path, target: &Target) -> Result<()> {
     let meta = fs::symlink_metadata(path)?;
     if meta.is_symlink() {
         return Err(Error::UnsafePath(path.display().to_string()));
     }
-    let name = path
-        .file_name()
+    path.file_name()
         .and_then(|s| s.to_str())
         .ok_or_else(invalid)?;
-    let sample = sample || parser::is_sample(candidate_name(name));
     if meta.is_dir() {
         for child in fs::read_dir(path)? {
-            scan(&child?.path(), files, sample)?
+            scan(&child?.path(), files, root, target)?
         }
     } else {
         check_companion(path)?;
-        if !sample && meta.is_file() && meta.len() > 0 && is_video(path) {
+        if meta.is_file()
+            && meta.len() > 0
+            && is_video(path)
+            && !is_clip_path(path.strip_prefix(root).map_err(|_| invalid())?, target)
+        {
             files.push((path.to_owned(), meta.len()))
         }
     }
@@ -620,7 +630,7 @@ pub(crate) fn prepare(
     }
     let folder = root.join(&title);
     let mut files = vec![];
-    scan(job, &mut files, false)?;
+    scan(job, &mut files, source_root, target)?;
     if let Some(limit) = budget
         && files
             .iter()
