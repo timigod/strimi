@@ -87,3 +87,7 @@ uint64_t strimi_password(char *out, size_t cap) {
     const char *value = gtk.dialog_run(d) == -3 ? gtk.entry_get_text(field) : NULL;
     return finish(d, value, out, cap);
 }
+
+// Nothing can be dropped on a Linux window yet. The open button covers it.
+uint64_t strimi_dropped(char *out, size_t cap) { (void)out; (void)cap; return 0; }
+void strimi_accept_drops(void) {}

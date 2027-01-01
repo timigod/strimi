@@ -1,7 +1,8 @@
 # Strimi Desktop
 
-A native desktop spike for Apple Silicon Macs and x86_64 Linux. Open a local video,
-select a folder, connect to a Strimi server or sign in to Jellyfin directly.
+A native app for Apple Silicon Macs and x86_64 Linux. Open a local video, choose a
+folder, connect to a Strimi server or sign in to Jellyfin directly. Films play inside
+the app window, from the original file.
 
 ## Build
 
@@ -32,7 +33,7 @@ install place the Clang wrapper in the same prefix's bin, with the headers under
 include/webgpu. See the [upstream Linux instructions](https://github.com/anomalyco/blood/blob/v0.0.29/pkg/ui/README.md).
 GTK 3 supplies optional Linux file and password dialogs. The path field and
 command-line file argument work without GTK. macOS uses AppKit and needs
-Xcode Command Line Tools 16.3 or newer and the system curl SDK.
+Xcode Command Line Tools 16.3 or newer, the system curl SDK and `brew install mpv`.
 
 ## Linux verification environment
 
@@ -42,8 +43,7 @@ packages were missing from the system installation. The verification build used
 Clang 20.1.2 and Ubuntu libmpv2 0.37.0-1ubuntu4 with headers under the Blood
 prefix, and wgpu-native v29.0.1.1 under ~/.local/wgpu-native. The standalone
 mpv executable is absent and is never invoked. No native binaries are checked in.
-The host has no accessible render node. Mesa lavapipe renders the Blood UI.
-For playback the Linux output tries Vulkan first, then X11 software output.
+The host has no accessible render node. Mesa lavapipe renders the whole window.
 
 ## Run and check
 
@@ -56,24 +56,38 @@ scripts/check-playback.sh
 node scripts/check-jellyfin.mjs
 node scripts/check-server.mjs
 node scripts/check-approval.mjs
-artifacts/strimi --headless-render artifacts/front.png --frames 1
-artifacts/strimi --headless-render artifacts/home.png --frames 1 --home
-artifacts/strimi --headless-render artifacts/player.png --frames 1 --player --sample
+scripts/pictures.sh
 ```
 
-The last three tests in the Blood suite require fixtures. The scripts above
-activate them individually. The first creates a three-second test pattern with
-two audio tracks and ASS captions using ffmpeg. The second serves it on loopback
-as a direct library. The third runs the real Strimi binary against the repository
+Four tests in the Blood suite need fixtures. The scripts above turn them on. The
+first creates a three-second test pattern with two audio tracks and ASS captions
+using ffmpeg. It checks seeking and tracks, then opens, resizes, seeks and closes
+the player three times through the same frame path the window uses. The second
+serves it on loopback as a direct library. The third runs the real Strimi binary against the repository
 media fixture. It needs the root build and `node bench/fixtures/generate.mjs`
 from the repository root first. Set `STRIMI_BINARY` to an absolute path to use a
 different local build. The disposable account and media server are removed on exit.
 The separate browser check uses the repository's Playwright installation to
 verify one approval per code in Chromium and WebKit at 390 by 844 pixels.
 
-The PNG mode uses fixture library data, no account, and no personal database.
-With `--sample` the video image is a real decoded frame from that test pattern.
-The headless renderer needs a Vulkan driver on Linux. Mesa lavapipe works without a display.
+`scripts/pictures.sh` draws every screen at 1280 by 800, doubled, into `artifacts`.
+It reads `fixtures/art`, and never an account, the network or the personal database.
+The player picture is a real decoded frame, handed over the way the live window gets
+it. Draw one screen with `scripts/pictures.sh home --home`. Linux needs a Vulkan
+driver. Mesa lavapipe works without a display.
+
+## Package for a Mac
+
+```sh
+scripts/package-macos.sh
+scripts/package-macos.sh --sign "Developer ID Application: Name (TEAM)"
+```
+
+Run this on an Apple Silicon Mac. It builds `artifacts/macos/Strimi.app` and
+`Strimi.dmg`. Without an identity the app is signed for the Mac that built it. A
+Developer ID build still needs notarizing before other Macs open it freely. The app
+links to the copy of libmpv that Homebrew installs, so each Mac needs
+`brew install mpv`.
 
 ## Connections
 
@@ -109,25 +123,28 @@ Strimi cookies are separate. Local files never use either server.
   becomes a pointer and length. The shim copies strings before calling C APIs.
   The UI dependency also requires the live resize callback grant. ui.app is
   a separate package. The main loop handles effects between Runner turns.
-- The player loads a separately installed libmpv client ABI 2 at runtime.
-  No media engine or codec library is distributed here. Linux uses libmpv.so.2.
-  Apple Silicon uses /opt/homebrew/lib/libmpv.2.dylib or the application rpath.
+- The player uses a separately installed libmpv client ABI 2. No media engine or
+  codec library is distributed here. Linux loads libmpv.so.2 when a film starts.
+  Apple Silicon links to the copy from Homebrew and does not start without it.
   Verify redistribution terms separately before packaging any native library.
-- Interactive playback uses a separate gpu-next video window. Linux asks for
-  Vulkan and VA-API. macOS requests VideoToolbox. The Blood shell uses Metal
-  on macOS. libmpv selects its own Mac output context. The spike does not
-  force a Metal video context. Space pauses, arrows skip ten seconds, A and S
-  open track lists, F toggles video full screen, N advances and Escape closes
-  a track list or stops playback in the HUD.
-- The offscreen path uses mpv_render_context with the software API, RGB0
-  converted to opaque RGBA, and Window.upload_image. This is a test path only.
-  The Linux external-texture hook in 0.0.29 returns zero. Window.bind_external
-  on macOS accepts a Metal texture, pixel buffer or surface using MacUnsafeHost.
-  A View.surface slot reports a rectangle. It does not create a video player.
-  Verify frame lifetime, color mapping and synchronization before replacing the
-  native video window with an embedded surface.
+- Films play in the app window. libmpv draws each frame on its own thread and never
+  opens a window. On a Mac it draws into an IOSurface that Metal shows without a
+  copy. If that fails, or `STRIMI_VIDEO_OUTPUT=software` is set, frames are copied
+  instead. Linux always copies, because the external texture hook in 0.0.29 does
+  nothing there. Copied frames stop at 1920 pixels wide and scale to the window.
+- Space pauses, left and right skip ten seconds, up and down change the volume, M
+  mutes, A and S open the track lists, F toggles full screen, N plays the next
+  episode and Escape steps back out. The controls leave after three quiet seconds.
+- Linux has no single interface typeface, so the app carries Archivo under the SIL
+  Open Font License. A Mac uses its own system typeface.
+- Requests, artwork and progress reports run on five worker threads: one that keeps
+  playback calls in order, two for pages and two for artwork. The window is woken
+  when an answer arrives. Answers for a page or film already left are dropped, and
+  a lease that arrives late is revoked.
+- Artwork is scaled to the size on screen and kept in ~/.strimi-desktop/art, in
+  files named by hash. Forgetting a server removes its artwork.
 - Hardware decoding, HDR, Dolby Vision, lossless audio output and subtitle
   fidelity depend on the installed engine, content, display and audio device.
-  Check these with real media on both platforms. Server calls currently run
-  synchronously, so slow networks can stall the shell. File drag and drop and
-  syncing track choices across devices are outside the working spike.
+  Check these with real media on both platforms. Linux shows HDR films through the
+  software output, which does not map HDR colours. Dropping a file on the window
+  works on a Mac only. Track choices do not sync across devices.

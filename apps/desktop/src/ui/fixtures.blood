@@ -1,46 +1,147 @@
 namespace strimi
 
-// Offscreen runs never open the personal database, network or saved server.
-fn render_fixture(args: Vec<str>) -> u8 needs { ui.WindowHost, std.sys.Clock, player.Mpv } {
-    let s = State {}
-    if args.contains("--home") {
-        s.page = .Home
-        s.source.url = "https://example.test"
-        s.items = [
-            Title { name: "Harbor Lights", id: "1", position: 1512000, section: "Continue Watching" },
-            Title { name: "Northbound", id: "2", position: 318000, section: "Continue Watching" },
-            Title { name: "The Crossing", id: "3", section: "Recently Added" },
-            Title { name: "A Quiet Summer", id: "4", section: "Recently Added" }
-        ]
+/// Offscreen pictures of every screen. They never open the personal database,
+/// the network or a saved server. Artwork comes from `fixtures/art`.
+fn render_fixture(args: Vec<str>) -> u8 needs { ui.WindowHost, ui.MacUnsafeHost, std.sys.Clock, std.sys.Fs, player.Mpv, Dialogs } {
+    let s = State { height: if args.contains("--tall") { 1180.0 } else { 800.0 }, scale: 2.0 }
+    s.source.url = "https://media.example.test"
+    s.saved = [s.source.clone()]
+    if args.contains("--home") { sample_home(mut s) }
+    else if args.contains("--library") { sample_home(mut s); sample_wall(mut s) }
+    else if args.contains("--requests") { sample_home(mut s); sample_requests(mut s) }
+    else if args.contains("--detail") { sample_detail(mut s) }
+    else if args.contains("--film") { sample_film(mut s) }
+    else if args.contains("--player") { sample_player(mut s, args.contains("--tracks")) }
+    else {
+        s.source = store.Server {}
+        s.saved = []
+        if args.contains("--sign-in") { s.page = .Connect }
+        if args.contains("--pair") { s.page = .Pair; s.code = "482913"; s.source.url = "https://media.example.test" }
     }
-    if args.contains("--player") {
-        s.page = .Player
-        s.selected.name = "Harbor Lights"
-        s.playback = player.State { position: 1512000, duration: 3899000, audio: 1, sub: 2 }
-        s.next = Title { name: "The Crossing", id: "3" }
-    }
-    let window = ui.Window.open(960.0, 680.0, "Strimi", .Dark, .Standard {})
+    let window = ui.Window.open(s.width, s.height, "Strimi", .Dark, .Standard {})
     if !window.is_open() { return 2u8 }
     defer window.close()
-    if s.page == .Player && args.contains("--sample") {
-        let sample = std.bytes.of_str("artifacts/check.mkv")
-        if !player.Mpv.open(sample, [], 0, true) { return 3u8 }
+    for face in 0..4u64 {
+        let buf = Vec.filled<u8>(64, 0)
+        let n = Dialogs.font(face, mut buf)
+        if n > 0 { let _ = window.font(cut(face.to_u8()), std.text.from_utf8_slice(buf.view_of()[0..n]) ?? "", 0u8) }
+    }
+    want_page_art(mut s)
+    for job in s.outbox {
+        let bytes = std.sys.Fs.read("fixtures/art${job.req.path}") ?? return 6u8
+        let .Some(picture) = cover(bytes.view_of(), job.w, job.h) else { return 6u8 }
+        let id = window.upload_image(picture.pixels, picture.w.to_u64(), picture.h.to_u64())
+        if job.want is .Art(key) { s.art.insert(key.clone(), Picture { image: id, asked: job.w }) }
+    }
+    if s.page == .Player {
+        let sample = std.bytes.of_str("artifacts/film.mkv")
+        player.Mpv.silent(true)
+        player.Mpv.resize((s.width * s.scale).to_i64(), (s.height * s.scale).to_i64())
+        if !player.Mpv.open(sample, [], 4000, false) { return 3u8 }
         defer player.Mpv.close()
         let p = player.State {}
-        let pixels = Vec.filled<u8>(640 * 360 * 4, 0)
-        for _ in 0..500u64 {
+        let pixels: Vec<u8> = []
+        // The same frames the live window shows. The first can come before the picture does.
+        for _ in 0..1500u64 {
             let result = player.Mpv.sample(mut p.position, mut p.duration, mut p.paused, mut p.audio, mut p.sub)
-            if result < 0 || !player.Mpv.frame(mut pixels) { return 4u8 }
-            if result == 1 && p.position >= 250 {
-                s.frame = window.upload_image(pixels, 640, 360)
+            if result < 0 { return 4u8 }
+            if hang_frame(mut s, mut window, mut pixels) && result == 1 && p.position >= 4600 {
+                s.quality = player.quality()
+                s.playback = player.State { running: true, position: 1512000, duration: 3899000, audio: p.audio, sub: p.sub }
+                if !s.tracks.is_empty() { s.tracks = player.tracks(true) }
                 break
             }
             std.time.sleep(std.time.millis(10))
         }
-        if s.frame.is_none() { return 5u8 }
+        if !s.playback.running { return 5u8 }
     }
-    let scene = ui.Scene.new<Msg>(960.0, 680.0)
+    let scene = ui.Scene.new<Msg>(s.width, s.height)
     window.run_with(mut scene, mut s, 16, { state, mut v => draw(1, state, mut v) },
         { mut _state, move _message, move cmds => move cmds })
     0u8
+}
+
+fn film(name: str, art: str, year: str, rating: str, section: str) -> Title {
+    Title { id: art.clone(), name: name.clone(), kind: "movie", year: year.clone(), rating: rating.clone(),
+        poster: "/$art.jpg", section: section.clone() }
+}
+
+fn sample_home(mut s: State) {
+    s.page = .Home
+    s.hero = Title { id: "harbor", name: "Harbor Lights", kind: "movie", year: "2024", duration: 6720000, rating: "86",
+        genres: "Drama, Mystery", position: 1512000, backdrop: "/harbor-wide.jpg",
+        summary: "A lighthouse keeper logs a ship that sank forty years ago. By morning it has answered the light, and the harbor has to decide who goes out to meet it." }
+    s.items = [
+        Title { id: "1", name: "Night Ferry", kind: "episode", label: "S1 E4", still: "/ferry-wide.jpg", position: 1800000, duration: 2880000, section: "Continue Watching" },
+        Title { id: "2", name: "Harbor Lights", kind: "movie", still: "/harbor-wide.jpg", position: 1512000, duration: 6720000, section: "Continue Watching" },
+        Title { id: "3", name: "Northbound, Slowly", kind: "movie", still: "/northbound-wide.jpg", position: 4740000, duration: 5820000, section: "Continue Watching" },
+        Title { id: "4", name: "Winter Frequency", kind: "episode", label: "S2 E1", still: "/winter-wide.jpg", position: 420000, duration: 3120000, section: "Continue Watching" },
+        Title { id: "5", name: "Small Hours", kind: "movie", still: "/hours-wide.jpg", position: 3900000, duration: 6060000, section: "Continue Watching" }
+    ]
+    let last = "Recently Added"
+    for t in [
+        film("Copper Weather", "copper", "2026", "79", last), film("Paper Satellites", "satellites", "2025", "91", last),
+        film("Nine Quiet Rooms", "rooms", "2026", "74", last), film("The Long Orchard", "orchard", "2023", "82", last),
+        film("Winter Frequency", "winter", "2025", "88", last), film("Night Ferry", "ferry", "2026", "90", last),
+        film("Northbound, Slowly", "northbound", "2022", "84", last), film("Harbor Lights", "harbor", "2024", "86", last)
+    ] { s.items.push(t.clone()) }
+}
+
+fn sample_wall(mut s: State) {
+    s.page = .Library
+    let list: Vec<Title> = []
+    for t in s.items { if t.section == "Recently Added" { list.push(t.clone()) } }
+    for i in 0..4u64 { let t = list[i].clone(); t.played = i == 1; list.push(move t) }
+    s.items = move list
+}
+
+fn sample_requests(mut s: State) {
+    sample_wall(mut s)
+    s.page = .Requests
+    s.items.truncate(5)
+    for i in 0..5u64 {
+        let t = s.items[i].clone()
+        t.phase = ["downloading", "searching", "stuck", "ready", "upcoming"][i].clone()
+        t.status = ["Downloading", "Looking for it", "Needs another try", "Ready to watch", "Not out yet"][i].clone()
+        t.progress = 62
+        t.retry = i == 2
+        t.cancel = i == 0 || i == 1
+        s.items[i] = move t
+    }
+}
+
+fn sample_detail(mut s: State) {
+    s.page = .Detail
+    s.selected = Title { id: "ferry", name: "Night Ferry", kind: "tv", year: "2026", rating: "90", genres: "Drama, Thriller",
+        duration: 2880000, poster: "/ferry.jpg", backdrop: "/ferry-wide.jpg",
+        summary: "The last crossing of the night never docks. Eight strangers, one crew and a radio that only answers after midnight try to work out which shore they left from." }
+    s.seasons = [1, 2]
+    s.season = 1
+    let names = ["Cast Off", "Second Bell", "Dead Reckoning", "Ballast", "The Stowaway", "Fog Signal", "Lee Shore", "All Fast"]
+    let lines = ["The ferry leaves on time. The harbor does not stay where it was.", "A bell rings twice from an empty deck.",
+        "The captain steers by a chart drawn from memory.", "Something heavy has moved in the hold.", "A ninth name appears on the list.",
+        "Out in the fog, another ship sounds the same signal.", "Land at last, on the wrong side.", "Every rope is tied but one."]
+    let stills = ["/ferry-wide.jpg", "/harbor-wide.jpg", "/winter-wide.jpg", "/hours-wide.jpg", "/northbound-wide.jpg"]
+    for i in 0..8u64 {
+        let n = i.to_i64() + 1
+        s.episodes.push(Title { id: "e$n", name: "Night Ferry", episode: names[i].clone(), label: "S1 E$n", kind: "episode", season: 1, number: n,
+            duration: 2880000 - n * 60000, position: if i == 3 { 1740000 } else { 0 }, played: i < 3,
+            summary: lines[i].clone(), still: stills[i % 5].clone() })
+    }
+}
+
+fn sample_film(mut s: State) {
+    s.page = .Detail
+    s.selected = Title { name: "Northbound, Slowly", kind: "movie", tmdb: 42, year: "2022", rating: "84", genres: "Drama",
+        duration: 5820000, poster: "/northbound.jpg", backdrop: "/northbound-wide.jpg", phase: "downloading", status: "Downloading",
+        progress: 62, cancel: true,
+        summary: "A night train climbs toward a town that is no longer on the map. The conductor has the only ticket back." }
+}
+
+fn sample_player(mut s: State, tracks: bool) {
+    s.page = .Player
+    s.playing = Title { id: "4", name: "Night Ferry", label: "S1 E4", episode: "Ballast" }
+    s.next = Title { name: "Night Ferry", id: "5" }
+    s.subtitles = tracks
+    if tracks { s.tracks = [player.Track { id: 0, label: "Off" }] }
 }

@@ -1,0 +1,87 @@
+namespace strimi
+
+/// What an answer is for. `land` decides what it changes.
+enum Want {
+    Shelf(Page), Latest, Details, Seasons, Episodes(i64), Catalog, Change, SignIn, Direct(str), Pairing, Poll,
+    Lease, Source, Stopped(server.Lease), Place, Pulse, Quiet, Art(str)
+}
+
+/// Playback reports keep their order. Artwork never holds up a page.
+@derive(Copy, Eq) enum Lane { Playback, Page, Art }
+
+struct Job {
+    want: Want
+    lane: Lane = .Page
+    visit: u64 = 0
+    base: str = ""
+    header: str = ""
+    req: Request = Request { path: "" }
+    w: u32 = 0
+    h: u32 = 0
+    file: str = ""
+}
+
+struct Done {
+    want: Want
+    visit: u64 = 0
+    reply: Reply = Reply {}
+    w: u32 = 0
+    h: u32 = 0
+    pixels: Vec<u8> = []
+}
+
+fn perform(move job: Job) -> Done needs { Native } {
+    if job.lane == .Art { return paint(move job) }
+    let reply = send(job.base, job.header, job.req, job.lane == .Playback)
+    Done { want: job.want.clone(), visit: job.visit, reply: move reply }
+}
+
+/// Read artwork from this computer, or fetch and keep it, then cut it to the shape on screen.
+fn paint(move job: Job) -> Done needs { Native } {
+    let bytes = Vec.filled<u8>(16777216, 0)
+    let n = if job.file.is_empty() { 0u64 } else { Native.cache_read(std.bytes.of_str(job.file), mut bytes) }
+    let kept = n > 0
+    if kept { bytes.truncate(n) }
+    else {
+        let raw = fetch(job.base, job.header, job.req, false, 16777216)
+        if raw.status != 200 { return Done { want: job.want.clone(), visit: job.visit, reply: Reply { status: raw.status } } }
+        bytes = raw.bytes.clone()
+    }
+    let .Some(art) = cover(bytes.view_of(), job.w, job.h) else {
+        return Done { want: job.want.clone(), visit: job.visit }
+    }
+    if !kept && !job.file.is_empty() { let _ = Native.cache_write(std.bytes.of_str(job.file), bytes.view_of()) }
+    Done { want: job.want.clone(), visit: job.visit, reply: Reply { status: 200 },
+        w: art.w, h: art.h, pixels: art.pixels.clone() }
+}
+
+/// Fill a `w` by `h` frame from the middle of a picture, without stretching it or scaling it up.
+pub fn cover(bytes: [u8], w: u32, h: u32) -> Option<image.Image> {
+    if w == 0u32 || h == 0u32 { return .None }
+    let full = image.decode(bytes, image.Caps { max_pixels: 33554432 }) ?? return .None
+    let (sw, sh) = (full.w.to_u64(), full.h.to_u64())
+    let (tw, th) = (w.to_u64(), h.to_u64())
+    if sw == 0 || sh == 0 { return .None }
+    let cw = std.num.max<u64>(1, std.num.min<u64>(sw, sh * tw / th))
+    let ch = std.num.max<u64>(1, std.num.min<u64>(sh, sw * th / tw))
+    let cut = image.Image { w: cw.to_u32(), h: ch.to_u32(), pixels: [] }
+    let (x, y) = ((sw - cw) / 2, (sh - ch) / 2)
+    if cw == sw && ch == sh { cut.pixels = full.pixels.clone() }
+    else {
+        cut.pixels = Vec.filled<u8>(cw * ch * 4, 0)
+        for row in 0..ch {
+            cut.pixels.copy_from_slice(row * cw * 4, full.pixels.view_of(), ((y + row) * sw + x) * 4, cw * 4)
+        }
+    }
+    if cw <= tw { return .Some(move cut) }
+    .Some(image.resize(cut, w, h) ?? return .None)
+}
+
+/// Runs until the window closes its queue.
+fn work(jobs: std.sync.Receiver<Job>, out: std.sync.Sink<Done>) needs { Native } {
+    loop {
+        let job = try { jobs.recv()? } catch { std.sync.ChannelClosed {} => break }
+        let _ = out.send(perform(move job))
+        Native.wake()
+    }
+}

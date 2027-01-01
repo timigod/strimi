@@ -122,6 +122,49 @@ test "native playback loads a movie and seeks while paused" {
     }
 }
 
+/// Wait for a new frame from the drawing thread, as the window does.
+fn await_frame(mut pixels: Vec<u8>, mut w: i64, mut h: i64, mut state: player.State, past: i64) -> bool needs { player.Mpv, std.sys.Clock } {
+    for _ in 0..800u64 {
+        let result = player.Mpv.sample(mut state.position, mut state.duration, mut state.paused, mut state.audio, mut state.sub)
+        if result < 0 || result > 1 { return false }
+        let fresh = player.Mpv.take(mut pixels, mut w, mut h)
+        if fresh && result == 1 && state.position >= past { return true }
+        std.time.sleep(std.time.millis(10))
+    }
+    false
+}
+
+test "native playback feeds the window, follows its size and starts again after closing" {
+    provide { std.sys.Host, player.Mpv } {
+        let file = std.os.env("STRIMI_TEST_VIDEO") ?? return
+        if std.os.macos() { return } // A Mac shares its frames instead of copying them.
+        player.Mpv.silent(true)
+        defer player.Mpv.silent(false)
+        let pixels = Vec.filled<u8>(800 * 500 * 4, 0)
+        for _ in 0..3u64 {
+            let (w, h) = (0i64, 0i64)
+            let state = player.State {}
+            player.Mpv.resize(640, 360)
+            assert player.Mpv.open(std.bytes.of_str(file), [], 0, false)
+            assert await_frame(mut pixels, mut w, mut h, mut state, 100)
+            assert w == 640 && h == 360
+            let light = 0u64
+            for i in 0..900u64 { light += pixels[i * 1024 % (640 * 360 * 4)].to_u64() }
+            assert light > 9000
+            assert player.command("cycle", "pause")
+            player.Mpv.resize(800, 500)
+            assert player.command("seek", "2.0")
+            for _ in 0..100u64 {
+                if w == 800 && h == 500 && state.position >= 1900 { break }
+                assert await_frame(mut pixels, mut w, mut h, mut state, 0)
+            }
+            assert w == 800 && h == 500 && state.paused && state.position >= 1900
+            player.Mpv.close()
+            assert !player.Mpv.take(mut pixels, mut w, mut h)
+        }
+    }
+}
+
 test "loopback server collects a desktop session and ends a signed original lease" {
     provide { std.sys.Host, Native, player.Mpv } {
         let base = std.os.env("STRIMI_TEST_ORIGIN") ?? return
@@ -169,12 +212,15 @@ test "loopback direct library plays without a server lease" {
         assert api(source, jelly.views()).ok()
         let s = State { source: source.clone(), page: .Home }
         refresh(mut s)
+        settle(mut s)
         assert s.items.len() == 2 && s.items[0].position == 1200
         s.page = .Search
         s.input = "A & B"
         refresh(mut s)
+        settle(mut s)
         assert s.items.len() == 1 && s.items[0].name == "A & B"
         select_title(mut s, 0)
+        settle(mut s)
         assert s.selected.id == "42" && s.selected.duration == 3000
         assert api(source, jelly.report(.Start, "42", 0, false)).ok()
         let path = "$base${jelly.stream("42")}"
@@ -184,6 +230,84 @@ test "loopback direct library plays without a server lease" {
         assert api(source, jelly.report(.Stopped, "42", 1400, true)).ok()
         assert api(source, jelly.logout()).ok()
     }
+}
+
+test "server cards carry their pictures, label, score and place" {
+    let card = title(std.json.Value.parse(r#"{"itemId":"7","title":"Night Ferry","seriesId":"9","label":"S1 E4","episodeName":"Ballast","year":2026,"imageUrl":"/api/library/image/7?kind=Thumb&w=640","resumeMs":1800000,"durationMs":2880000,"mediaType":"tv"}"#)?, "Continue Watching")
+    assert card.kind == "episode" && card.series == "9" && card.still.starts_with("/api/library/image/7")
+    assert remaining(card) == "S1 E4 · 18m left"
+    let film = title(std.json.Value.parse(r#"{"itemId":"3","title":"Harbor Lights","year":"2024","posterUrl":"/p","ratings":{"score":86},"durationMs":6720000}"#)?, "")
+    assert film.year == "2024" && film.rating == "86" && film.poster == "/p" && remaining(film) == "1h 52m"
+}
+
+test "direct server items point at their own artwork and never leave the server" {
+    let t = title(std.json.Value.parse(r#"{"Id":"e1","Name":"Ballast","SeriesName":"Night Ferry","Type":"Episode","SeriesId":"s1","SeriesPrimaryImageTag":"p","ImageTags":{"Primary":"t"},"ParentBackdropItemId":"s1","ParentBackdropImageTags":["b"],"IndexNumber":4,"ParentIndexNumber":1,"CommunityRating":8.14}"#)?, "")
+    assert t.name == "Night Ferry" && t.episode == "Ballast" && t.label == "S1 E4" && t.rating == "8.1"
+    assert t.still.starts_with("/Items/e1/Images/Primary?") && t.poster.starts_with("/Items/s1/Images/Primary?")
+    assert t.backdrop.starts_with("/Items/s1/Images/Backdrop/0?")
+    let s = State { source: store.Server { url: "https://a.test" } }
+    want_art(mut s, "https://elsewhere.test/a.jpg", .Poster)
+    want_art(mut s, "//elsewhere.test/a.jpg", .Poster)
+    assert s.outbox.is_empty()
+    want_art(mut s, t.poster, .Poster)
+    want_art(mut s, t.poster, .Poster)
+    assert s.outbox.len() == 1 && s.outbox[0].base == "https://a.test"
+}
+
+test "a page that was left ignores its late answer" {
+    provide { std.sys.Host, Native, player.Mpv } {
+        let s = State { page: .Library, source: store.Server { url: "https://a.test", token: "strimi_session=x" } }
+        refresh(mut s)
+        let first = s.visit
+        s.page = .Browse
+        refresh(mut s)
+        let data = std.json.Value.parse(r#"{"items":[{"itemId":"1","title":"Old page"}]}"#)?
+        land(mut s, Done { want: .Shelf(.Library), visit: first, reply: Reply { status: 200, data: data.clone() } })
+        assert s.items.is_empty() && s.loading
+        land(mut s, Done { want: .Shelf(.Browse), visit: s.visit, reply: Reply { status: 200, data: move data } })
+        assert s.items.len() == 1 && !s.loading
+    }
+}
+
+test "leaving before a stream opens gives its lease back" {
+    provide { std.sys.Host, Native, player.Mpv } {
+        let s = State { page: .Library, source: store.Server { url: "https://a.test", token: "strimi_session=x" } }
+        play(mut s, Title { id: "1", name: "Film", kind: "movie" })
+        assert s.page == .Player && s.opening && s.outbox.len() == 1
+        let asked = s.sitting
+        stop_playback(mut s)
+        s.outbox.clear()
+        let data = std.json.Value.parse(r#"{"leaseId":"L","generation":1,"directUrl":"/stream/v1/x"}"#)?
+        land(mut s, Done { want: .Lease, visit: asked, reply: Reply { status: 200, data: move data } })
+        assert !s.playback.running && s.outbox.len() == 1
+        assert s.outbox[0].req.path == "/api/watch/leases/L/revoke"
+    }
+}
+
+test "artwork fills its frame from the middle without stretching" {
+    provide { std.sys.Host } {
+        let bytes = std.sys.Fs.read("fixtures/art/harbor.jpg")?
+        let .Some(tall) = cover(bytes.view_of(), 128, 192) else { assert false; return }
+        assert tall.w == 128u32 && tall.h == 192u32 && tall.pixels.len() == 128 * 192 * 4
+        let .Some(wide) = cover(bytes.view_of(), 320, 180) else { assert false; return }
+        assert wide.w == 320u32 && wide.h == 180u32
+        // A small picture keeps its own pixels and only loses the edges.
+        let .Some(large) = cover(bytes.view_of(), 2048, 1152) else { assert false; return }
+        assert large.w == 512u32 && large.h == 288u32
+        assert cover(bytes.view_of()[0..40], 128, 192) is .None
+    }
+}
+
+test "file details and times read plainly" {
+    assert player.describe("1080|1920|hevc|bt.1886|aac|2") == "1080p HEVC"
+    assert player.describe("800|1920|h264||ac3|6") == "1080p H.264"
+    assert player.describe("2160|3840|hevc|pq|truehd|8") == "4K HEVC HDR"
+    assert player.describe("180|320|mpeg4||pcm|1") == "180p" && player.describe("") == ""
+    assert player.name("2  fra  Director") == "French · Director"
+    assert player.name("1  eng") == "English" && player.name("3") == "Track 3" && player.name("Off") == "Off"
+    assert player.name("2  film.en.srt") == "English" && player.name("2  fra  film.fr.ass") == "French" && player.name("2  film.srt") == "Track 2"
+    assert stamp(1512000) == "25:12" && stamp(3729000) == "1:02:09" && stamp(-5) == "0:00"
+    assert length(6720000) == "1h 52m" && length(20000) == "1m" && length(3600000) == "1h"
 }
 
 fn assert_decodes(path: str, header: str) needs { std.sys.Clock, player.Mpv } {

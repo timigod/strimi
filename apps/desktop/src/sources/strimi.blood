@@ -26,8 +26,20 @@ pub fn seasons(id: str) -> strimi.Request {
 pub fn episodes(id: str, season: i64) -> strimi.Request {
     strimi.Request { path: "/api/library/shows/${strimi.component(id)}/seasons/$season" }
 }
+pub fn picture(id: str, kind: str, width: i64) -> str {
+    "/api/library/image/${strimi.component(id)}?kind=$kind&w=$width"
+}
 pub fn request(kind: str, id: i64) -> strimi.Request {
     strimi.post("/api/requests", "{\"mediaType\":${strimi.quote(kind)},\"tmdbId\":$id}")
+}
+pub fn retry(kind: str, id: i64) -> strimi.Request {
+    strimi.post("/api/requests/retry", "{\"mediaType\":${strimi.quote(kind)},\"tmdbId\":$id}")
+}
+pub fn cancel(kind: str, id: i64) -> strimi.Request {
+    strimi.post("/api/requests/cancel", "{\"mediaType\":${strimi.quote(kind)},\"tmdbId\":$id}")
+}
+pub fn catalog(kind: str, id: i64) -> strimi.Request {
+    strimi.Request { path: "/api/catalog/${strimi.component(kind)}/$id" }
 }
 pub fn activity() -> strimi.Request { strimi.Request { path: "/api/requests/activity" } }
 pub fn lease(id: str) -> strimi.Request {

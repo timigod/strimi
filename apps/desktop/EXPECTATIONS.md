@@ -13,6 +13,8 @@ For people watching films and series on an Apple Silicon Mac or Linux x86_64 des
 
 ## The bar
 
+- The film and its controls share one window, edge to edge, and the controls leave.
+- A slow server never freezes the window. Artwork arrives without moving the page.
 - Infuse on Apple TV and Mac sets the bar for effortless direct play across formats.
 - IINA sets the bar for opening files, keyboard control, seeking and track selection.
 - Apple TV sets the bar for a legible Home screen and picking up a series in one click.

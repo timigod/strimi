@@ -1,0 +1,124 @@
+namespace strimi
+
+/// Everything before a library is open.
+fn entrance(s: State, mut v: ui.View<Msg>) {
+    let warm = v.style(ui.Style { gradient: .Some(ui.Gradient { from: ui.Color.from_rgb(0x2B1B0Au32, 0.85), to: shade(0.0), vertical: true }) })
+    v.rect("glow", ui.Box { h: .Fixed(s.height * 0.62), style: warm })
+    v.scroll("page", ui.Box { h: .Fill }) { mut v =>
+        v.col("middle", ui.Box { min_h: s.height, align: .Center, justify: .Center, pad: ui.Insets.xy(28.0, 36.0) }) { mut v =>
+            v.col("panel", ui.Box { w: .Fixed(std.num.min<f32>(s.width - 56.0, if s.page == .Front { 660.0 } else { 480.0 })), align: .Center }) { mut v =>
+                mark(mut v, "mark", if s.page == .Front { 64.0 } else { 46.0 })
+                v.spacer("under", .Fixed(1.0), .Fixed(26.0))
+                match s.page {
+                    .Front => front(s, mut v)
+                    .Pair => pairing(s, mut v)
+                    _ => form(s, mut v)
+                }
+            }
+        }
+    }
+    if s.page != .Front {
+        v.row("leave", ui.Box { w: .Hug, pad: ui.Insets { left: margin(s) - 14.0, top: 22.0 } }) { mut v => pill(mut v, "Back", .Some(.Left), .Quiet, .Back) }
+    }
+}
+
+fn centred(mut v: ui.View<Msg>, key: str, value: str, size: f32, face: u8, color: u32) {
+    let style = type_style(size, face, color)
+    style.text_align = .Some(.Center)
+    style.font.align = .Center
+    let id = v.style(style)
+    v.text_box(key, value, .Fill, .Hug, id)
+}
+
+fn front(s: State, mut v: ui.View<Msg>) {
+    centred(mut v, "headline", "Where do you want to watch from?", 34.0, ui.FACE_BOLD, TEXT)
+    v.describe_heading()
+    v.spacer("gap", .Fixed(1.0), .Fixed(34.0))
+    let style = v.style(ui.Style { bg: .Some(glass(0.05)), radius: 20.0, border_w: 1.0, border: .Some(glass(0.09)), clip_children: true })
+    v.col("choices", ui.Box { pad: ui.Insets.all(8.0), gap: 2.0, style }) { mut v =>
+        for i in 0..s.saved.len() {
+            v.row_ix(i, ui.Box { align: .Center }) { mut v =>
+                door(mut v, "saved", place(s.saved[i].url), if s.saved[i].user.is_empty() { "Strimi" } else { "Jellyfin" }, .Play, .Saved(i))
+                round(mut v, "Forget this server", .Close, 44.0, .Quiet, .Forget(i))
+                v.spacer("edge", .Fixed(10.0), .Fixed(1.0))
+            }
+        }
+        door(mut v, "server", "Strimi", "Sign in with a code, or approve in your browser", .Server, .Go(.Connect))
+        door(mut v, "direct", "Jellyfin", "Sign in with your username and password", .Film, .Go(.Jellyfin))
+        door(mut v, "file", "On this computer", "Choose a folder or type a path", .Laptop, .Go(.Local))
+    }
+    v.spacer("gap2", .Fixed(1.0), .Fixed(20.0))
+    let drop = v.style(ui.Style { bg: .Some(glass(0.025)), hover_bg: .Some(glass(0.06)), radius: 20.0, border_w: 1.0, border: .Some(glass(0.16)),
+        hover_border: .Some(ink(AMBER)) })
+    v.row("drop", ui.Box { h: .Fixed(84.0), gap: 18.0, align: .Center, pad: ui.Insets.xy(26.0, 0.0), style: drop }) { mut v =>
+        v.on_click(.Pick(false))
+        icon(mut v, "glyph", .Folder, 24.0, AMBER)
+        write(mut v, "words", if std.os.macos() { "Open file or drop a video" } else { "Open a video file" }, 17.0, ui.FACE_SEMIBOLD, TEXT)
+        v.space()
+        write(mut v, "keys", if std.os.macos() { "Command O" } else { "Ctrl O" }, 13.5, ui.FACE_MEDIUM, DIM)
+    }
+}
+
+fn door(mut v: ui.View<Msg>, key: str, name: str, hint: str, glyph: Icon, move msg: Msg) {
+    let style = v.style(ui.Style { hover_bg: .Some(glass(0.08)), pressed_bg: .Some(glass(0.12)), radius: 14.0 })
+    v.row(key, ui.Box { h: .Fixed(76.0), gap: 18.0, align: .Center, pad: ui.Insets.xy(18.0, 0.0), style }) { mut v =>
+        v.on_click(move msg)
+        icon(mut v, "glyph", glyph, 24.0, AMBER)
+        v.col("copy", ui.Box { gap: 6.0 }) { mut v =>
+            write(mut v, "name", name, 17.0, ui.FACE_SEMIBOLD, TEXT)
+            write(mut v, "hint", hint, 14.0, ui.FACE_REGULAR, DIM)
+        }
+        icon(mut v, "go", .Right, 18.0, 0x7D766Fu32)
+    }
+}
+
+fn form(s: State, mut v: ui.View<Msg>) {
+    let wide = std.num.min<f32>(s.width - 56.0, 480.0)
+    let name = match s.page { .Connect => "Sign in to Strimi", .Jellyfin => "Sign in to Jellyfin", _ => "Open from this computer" }
+    centred(mut v, "headline", name, 28.0, ui.FACE_BOLD, TEXT)
+    v.describe_heading()
+    v.spacer("gap", .Fixed(1.0), .Fixed(30.0))
+    v.col("fields", ui.Box { gap: 14.0 }) { mut v =>
+        if s.page == .Local {
+            v.row("actions", ui.Box { gap: 12.0 }) { mut v =>
+                pill(mut v, "Open file", .Some(.Film), .Amber, .Pick(false))
+                pill(mut v, "Open folder", .Some(.Folder), .Glass, .Pick(true))
+            }
+            entry(mut v, "Or type a path", s.input, false, wide)
+            pill(mut v, "Open path", .None, .Glass, .Open)
+            v.key(.Enter, ui.Mods {}, .Open)
+            return
+        }
+        entry(mut v, "Server address", s.address, true, wide)
+        entry(mut v, if s.page == .Connect { "One-time code" } else { "Username" }, s.input, false, wide)
+        v.spacer("air", .Fixed(1.0), .Fixed(4.0))
+        v.row("actions", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+            pill(mut v, if s.page == .Connect { "Sign in" } else { "Continue" }, .None, .Amber, .SignIn)
+            if s.page == .Connect { pill(mut v, "Approve in browser", .None, .Glass, .Pair) }
+            if s.busy { ui.kit.spinner(mut v, "busy", 20.0, ink(AMBER)) }
+        }
+        v.key(.Enter, ui.Mods {}, .SignIn)
+    }
+}
+
+fn pairing(s: State, mut v: ui.View<Msg>) {
+    centred(mut v, "headline", "Approve this computer", 28.0, ui.FACE_BOLD, TEXT)
+    v.describe_heading()
+    v.spacer("gap", .Fixed(1.0), .Fixed(26.0))
+    centred(mut v, "one", "On a device that is already signed in, open", 15.5, ui.FACE_REGULAR, SOFT)
+    v.spacer("gap1", .Fixed(1.0), .Fixed(8.0))
+    centred(mut v, "where", "${place(s.source.url)}/api/auth/device/approve/browser", 15.5, ui.FACE_SEMIBOLD, TEXT)
+    v.spacer("gap2", .Fixed(1.0), .Fixed(24.0))
+    let style = v.style(ui.Style { bg: .Some(glass(0.06)), radius: 18.0, border_w: 1.0, border: .Some(glass(0.1)) })
+    v.row("code", ui.Box { w: .Hug, pad: ui.Insets.xy(38.0, 22.0), style }) { mut v =>
+        let big = type_at(52.0, ui.FACE_BOLD)
+        big.letter_spacing = 8.0
+        big.tabular_digits = true
+        v.text("digits", s.code, v.style(ui.Style { color: .Some(ink(AMBER)), font: big }))
+    }
+    v.spacer("gap3", .Fixed(1.0), .Fixed(24.0))
+    v.row("wait", ui.Box { w: .Hug, gap: 12.0, align: .Center }) { mut v =>
+        ui.kit.spinner(mut v, "busy", 17.0, ink(DIM))
+        write(mut v, "words", "Waiting for approval", 14.5, ui.FACE_REGULAR, DIM)
+    }
+}

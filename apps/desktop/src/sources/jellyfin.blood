@@ -16,14 +16,19 @@ pub fn identity(v: std.json.Value) -> Option<(str, str)> {
     .Some((move id, move token))
 }
 pub fn views() -> strimi.Request { strimi.Request { path: "/UserViews" } }
-pub fn resume() -> strimi.Request { strimi.Request { path: "/UserItems/Resume?MediaTypes=Video" } }
-pub fn latest() -> strimi.Request { strimi.Request { path: "/Items/Latest?IncludeItemTypes=Movie,Episode" } }
+pub fn resume() -> strimi.Request { strimi.Request { path: "/UserItems/Resume?MediaTypes=Video&Fields=Overview" } }
+pub fn latest() -> strimi.Request { strimi.Request { path: "/Items/Latest?IncludeItemTypes=Movie,Episode&Fields=Overview" } }
 pub fn items(query: str) -> strimi.Request {
-    strimi.Request { path: "/Items?Recursive=true&IncludeItemTypes=Movie,Series&SearchTerm=${strimi.component(query)}" }
+    strimi.Request { path: "/Items?Recursive=true&IncludeItemTypes=Movie,Series&SortBy=SortName&SearchTerm=${strimi.component(query)}" }
 }
-pub fn episodes(id: str) -> strimi.Request { strimi.Request { path: "/Shows/${strimi.component(id)}/Episodes" } }
+pub fn episodes(id: str) -> strimi.Request { strimi.Request { path: "/Shows/${strimi.component(id)}/Episodes?Fields=Overview" } }
 pub fn detail(user: str, id: str) -> strimi.Request {
     strimi.Request { path: "/Users/${strimi.component(user)}/Items/${strimi.component(id)}" }
+}
+/// Artwork on the signed-in server, already close to the size on screen.
+pub fn picture(id: str, kind: str, tag: str, width: i64) -> str {
+    if id.is_empty() || tag.is_empty() { return "" }
+    "/Items/${strimi.component(id)}/Images/$kind?maxWidth=$width&quality=90&tag=${strimi.component(tag)}"
 }
 pub fn stream(id: str) -> str { "/Videos/${strimi.component(id)}/stream?static=true" }
 pub fn logout() -> strimi.Request { strimi.post("/Sessions/Logout", "{}") }

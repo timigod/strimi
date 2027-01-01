@@ -2,10 +2,12 @@ namespace strimi
 
 @derive(Copy, Eq)
 enum Page { Front, Connect, Jellyfin, Local, Pair, Home, Library, Browse, Search, Requests, Detail, Player }
+@derive(Copy, Eq) enum Verb { Request, Retry, Cancel }
 enum Msg {
     Go(Page), Address(str), Input(str), Pick(bool), Open, SignIn, Pair, Tick, Refresh,
-    Saved(u64), Forget(u64), Select(u64), Season(i64), Play, Request, Pause, Seek(i64),
-    Skip(i64), Audio, Subtitle, Track(i64), Next, Back, Fullscreen
+    Saved(u64), Forget(u64), Select(u64), Season(i64), Play, Resume(u64), Hero(bool), Change(Option<u64>, Verb),
+    Pause, Seek(i64), Scrub(f32, bool), Skip(i64), Audio, Subtitle, Track(i64), Next, Back, Fullscreen, Volume(i64), Mute,
+    Arrived, Stir, Resized(ui.WindowInfo), Menu, More, Turn(str, i64), Escape
 }
 struct Title {
     id: str = ""
@@ -17,23 +19,42 @@ struct Title {
     section: str = ""
     position: i64 = 0
     duration: i64 = 0
+    year: str = ""
+    rating: str = ""
+    genres: str = ""
+    label: str = ""
+    episode: str = ""
+    series: str = ""
+    season: i64 = 0
+    number: i64 = 0
+    played: bool = false
+    poster: str = ""
+    still: str = ""
+    backdrop: str = ""
+    phase: str = ""
+    progress: i64 = 0
+    wanted: bool = false
+    retry: bool = false
+    cancel: bool = false
+    unreleased: bool = false
 }
 struct State {
-    frame: ui.ImageId = ui.ImageId { raw: 0u32 }
     page: Page = .Front
     previous: Page = .Home
     address: str = ""
     input: str = ""
     notice: str = ""
     db: str = ""
+    cache: str = ""
     saved: Vec<store.Server> = []
     source: store.Server = store.Server {}
+    hero: Title = Title {}
     items: Vec<Title> = []
     selected: Title = Title {}
-    series: Title = Title {}
-    episode: u64 = 0
     episodes: Vec<Title> = []
     seasons: Vec<i64> = []
+    season: i64 = 0
+    playing: Title = Title {}
     next: Title = Title {}
     lease: server.Lease = server.Lease {}
     playback: player.State = player.State {}
@@ -41,179 +62,159 @@ struct State {
     subtitles: bool = false
     pairing: str = ""
     code: str = ""
-    ticks: u64 = 0
     sidecars: Vec<str> = []
     pending: Vec<Msg> = []
+    // Requests waiting for a worker, and pictures waiting for the window.
+    outbox: Vec<Job> = []
+    arrived: Vec<Art> = []
+    art: Map<str, Picture> = Map.new()
+    // A page visit or a playback. Later answers for an earlier one are dropped.
+    visit: u64 = 0
+    sitting: u64 = 0
+    loading: bool = false
+    reload: bool = false
+    busy: bool = false
+    polling: bool = false
+    menu: bool = false
+    wake: i32 = -1i32
+    rows: u64 = 6
+    turned: Vec<(str, u64)> = []
+    // The window, in points.
+    width: f32 = 1280.0
+    height: f32 = 800.0
+    scale: f32 = 1.0
+    full: f32 = 0.0
+    // The player.
+    frame: ui.ImageId = ui.ImageId { raw: 0u32 }
+    opening: bool = false
+    waiting: bool = false
+    muted: bool = false
+    volume: i64 = 100
+    quality: str = ""
+    scrub: f32 = -1.0
+    idle: u64 = 0
+    ticks: u64 = 0
 }
 
-fn ink(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
-fn label(mut v: ui.View<Msg>, key: str, value: str, size: f32, color: u32) {
-    let style = v.style(ui.Style { color: .Some(ink(color)), font: ui.Font.sized(size, ui.FACE_SEMIBOLD) })
-    v.text(key, value, style)
-}
-fn button(mut v: ui.View<Msg>, name: str, move msg: Msg, primary: bool = false) {
-    let style = v.style(ui.Style {
-        bg: .Some(ink(if primary { 0xF59E0B } else { 0x242429 }))
-        hover_bg: .Some(ink(if primary { 0xFFB63C } else { 0x34343B }))
-        color: .Some(ink(if primary { 0x0B0B0D } else { 0xF5F5F7 }))
-        radius: 10.0, pad: ui.Insets.xy(18.0, 14.0), font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD)
-    })
-    v.button_box(name, name, .Hug, .Fixed(48.0), style, move msg)
-}
-fn input(mut v: ui.View<Msg>, name: str, value: str, address: bool) {
-    label(mut v, name, name, 14.0, 0xBDBDC7)
-    let spec = ui.FieldSpec { h: .Fixed(48.0) }
-    if address { v.field("address", name, value, spec, { move x => .Address(move x) }) }
-    else { v.field("input", name, value, spec, { move x => .Input(move x) }) }
-}
-fn card(mut v: ui.View<Msg>, key: str, name: str, hint: str, move msg: Msg) {
-    let style = v.style(ui.Style { bg: .Some(ink(0x141418)), hover_bg: .Some(ink(0x242429)),
-        radius: 14.0, pad: ui.Insets.xy(24.0, 18.0) })
-    v.row(key, ui.Box { gap: 16.0, align: .Center, style }) { mut v =>
-        v.col("copy", ui.Box { gap: 6.0 }) { mut v =>
-            label(mut v, "title", name, 19.0, 0xF5F5F7)
-            if !hint.is_empty() { label(mut v, "hint", hint, 14.0, 0xA6A6B2) }
-        }
-        label(mut v, "arrow", "›", 24.0, 0xF59E0B)
-    }
-    v.on_click(move msg)
-}
-fn front(s: State, mut v: ui.View<Msg>) {
-    label(mut v, "headline", "Where do you want to watch from?", 30.0, 0xF5F5F7)
-    for i in 0..s.saved.len() {
-        v.row_ix(i, ui.Box { gap: 12.0, align: .Center }) { mut v =>
-            card(mut v, "saved", s.saved[i].url, "", .Saved(i))
-            button(mut v, "Forget", .Forget(i))
-        }
-    }
-    card(mut v, "server", "Strimi server", "Sign in with a code or approve in your browser", .Go(.Connect))
-    card(mut v, "direct", "Jellyfin server", "Sign in with your username and password", .Go(.Jellyfin))
-    card(mut v, "file", "On this computer", "Open a video or browse a folder", .Go(.Local))
-    v.row("quick", ui.Box { gap: 12.0 }) { mut v =>
-        button(mut v, "Open file", .Pick(false), true)
-        button(mut v, "Open folder", .Pick(true))
-    }
-    v.key(.Char { ch: 'o' }, ui.Mods { cmd: true }, .Pick(false))
-    v.key(.Char { ch: 'o' }, ui.Mods { ctrl: true }, .Pick(false))
-}
-fn shelf(s: State, mut v: ui.View<Msg>) {
-    v.row("tabs", ui.Box { gap: 10.0 }) { mut v =>
-        if !s.source.url.is_empty() {
-            button(mut v, "Home", .Go(.Home), s.page == .Home)
-            button(mut v, "Library", .Go(.Library), s.page == .Library)
-            if s.source.user.is_empty() { button(mut v, "Browse", .Go(.Browse), s.page == .Browse) }
-            button(mut v, "Search", .Go(.Search), s.page == .Search)
-            if s.source.user.is_empty() { button(mut v, "Requests", .Go(.Requests), s.page == .Requests) }
-        } else { label(mut v, "local", "On this computer", 26.0, 0xF5F5F7) }
-    }
-    if s.page == .Search {
-        input(mut v, "Search films and shows", s.input, false)
-        button(mut v, "Find titles", .Refresh, true)
-        v.key(.Enter, ui.Mods {}, .Refresh)
-    }
-    if s.items.is_empty() && s.page != .Search && s.notice.is_empty() { v.label("No titles here yet.") }
-    for i in 0..s.items.len() {
-        let t = s.items[i]
-        if i == 0 || s.items[i-1].section != t.section {
-            label(mut v, "section$i", t.section, 23.0, 0xF5F5F7)
-        }
-        let hint = if !t.status.is_empty() { t.status.clone() }
-            else if t.position > 0 { "Resume at ${stamp(t.position)}" }
-            else if t.id.is_empty() { "Available to request" } else { "" }
-        card(mut v, "title$i", t.name, hint, .Select(i))
-    }
-}
-fn detail(s: State, mut v: ui.View<Msg>) {
-    label(mut v, "title", s.selected.name, 31.0, 0xF5F5F7)
-    if !s.selected.summary.is_empty() { v.label(s.selected.summary) }
-    if s.selected.id.is_empty() {
-        if !s.selected.status.is_empty() { v.label(s.selected.status) }
-        else if s.selected.tmdb > 0 { button(mut v, "Request", .Request, true) }
-    } else if s.selected.kind != "tv" {
-        button(mut v, if s.selected.position > 0 { "Resume" } else { "Play" }, .Play, true)
-    }
-    if s.selected.kind != "tv" { return }
-    for n in s.seasons { button(mut v, "Season $n", .Season(n)) }
-    for i in 0..s.episodes.len() {
-        card(mut v, "episode$i", s.episodes[i].name, "Play episode", .Select(i))
-    }
-}
-fn stamp(ms: i64) -> str {
-    let secs = ms / 1000 % 60
-    let pad = if secs < 10 { "0" } else { "" }
-    "${ms / 60000}:$pad$secs"
-}
-fn hud(s: State, mut v: ui.View<Msg>) {
-    let p = s.playback
-    label(mut v, "title", s.selected.name, 32.0, 0xF5F5F7)
-    if !s.frame.is_none() { v.image("video", ui.Size.new(440.0, 247.5), s.frame) }
-    else { v.spacer("air", .Fill, .Fixed(54.0)) }
-    label(mut v, "time", "${stamp(p.position)} / ${stamp(p.duration)}", 20.0, 0xF59E0B)
-    ui.kit.slider(mut v, "timeline", "Seek", p.position.to_f32(),
-        ui.kit.SliderSpec { max: p.duration.to_f32(), width: 640.0, disabled: p.duration <= 0 }, .Dark,
-        { x => .Seek(x.to_i64()) })
-    v.row("play", ui.Box { gap: 12.0 }) { mut v =>
-        button(mut v, "Back 10s", .Skip(-10000))
-        button(mut v, if p.paused { "Play" } else { "Pause" }, .Pause, true)
-        button(mut v, "Forward 10s", .Skip(10000))
-        if !s.next.id.is_empty() { button(mut v, "Next episode", .Next) }
-    }
-    v.row("tracks", ui.Box { gap: 12.0 }) { mut v =>
-        button(mut v, if p.audio > 0 { "Audio ${p.audio}" } else { "Audio" }, .Audio)
-        button(mut v, if p.sub > 0 { "Subtitles ${p.sub}" } else { "Subtitles off" }, .Subtitle)
-        button(mut v, "Full screen", .Fullscreen)
-    }
-    if !s.tracks.is_empty() {
-        label(mut v, "choose", if s.subtitles { "Choose subtitles" } else { "Choose audio" }, 18.0, 0xF5F5F7)
-        for track in s.tracks {
-            button(mut v, track.label, .Track(track.id), track.id == (if s.subtitles { p.sub } else { p.audio }))
-        }
-    }
-    v.key(.Space, ui.Mods {}, .Pause)
-    v.key(.Left, ui.Mods {}, .Skip(-10000))
-    v.key(.Right, ui.Mods {}, .Skip(10000))
-    v.key(.Char { ch: 'a' }, ui.Mods {}, .Audio)
-    v.key(.Char { ch: 's' }, ui.Mods {}, .Subtitle)
-    v.key(.Char { ch: 'f' }, ui.Mods {}, .Fullscreen)
-    if !s.next.id.is_empty() { v.key(.Char { ch: 'n' }, ui.Mods {}, .Next) }
-}
+const QUIET_TICKS: u64 = 12
 
 fn draw(_id: u64, s: State, mut v: ui.View<Msg>) {
-    let root = v.style(ui.Style { bg: .Some(ink(0x0B0B0D)), pad: ui.Insets.xy(54.0, 36.0) })
-    v.col("root", ui.Box { h: .Fill, gap: 30.0, style: root }) { mut v =>
-        v.row("top", ui.Box { align: .Center, gap: 16.0 }) { mut v =>
-            label(mut v, "brand", "Strimi", 26.0, 0xF59E0B)
-            v.space()
-            if s.page != .Front { button(mut v, if !s.tracks.is_empty() { "Close" } else if s.page == .Player { "Stop" } else { "Back" }, .Back) }
+    if s.page == .Player { hud(s, mut v); return }
+    let root = v.style(ui.Style { bg: .Some(ink(PAGE)) })
+    v.stack("root", ui.Box { h: .Fill, style: root }) { mut v =>
+        match s.page {
+            .Front | .Connect | .Jellyfin | .Local | .Pair => entrance(s, mut v)
+            .Home => home(s, mut v)
+            .Detail => detail(s, mut v)
+            _ => wall(s, mut v)
         }
-        if !s.notice.is_empty() { label(mut v, "notice", s.notice, 15.0, 0xF59E0B) }
-        v.scroll("content", ui.Box { h: .Fill, gap: 16.0 }) { mut v =>
-            match s.page {
-                .Front => front(s, mut v)
-                .Connect | .Jellyfin => {
-                    input(mut v, "Server address", s.address, true)
-                    input(mut v, if s.page == .Connect { "One-time code" } else { "Username" }, s.input, false)
-                    v.row("actions", ui.Box { gap: 12.0 }) { mut v =>
-                        button(mut v, "Sign in", .SignIn, true)
-                        if s.page == .Connect { button(mut v, "Use browser approval", .Pair) }
-                    }
-                    v.key(.Enter, ui.Mods {}, .SignIn)
-                }
-                .Pair => {
-                    label(mut v, "pair", "Approve this code on your signed-in device", 22.0, 0xF5F5F7)
-                    v.label("${s.source.url}/api/auth/device/approve/browser")
-                    label(mut v, "digits", s.code, 48.0, 0xF59E0B)
-                }
-                .Local => {
-                    input(mut v, "File or folder path", s.input, false)
-                    button(mut v, "Open", .Open, true)
-                    v.key(.Enter, ui.Mods {}, .Open)
-                }
-                .Home | .Library | .Browse | .Search | .Requests => shelf(s, mut v)
-                .Detail => detail(s, mut v)
-                .Player => hud(s, mut v)
+        if !(s.page is .Front | .Connect | .Jellyfin | .Local | .Pair) { navigation(s, mut v) }
+        if !s.notice.is_empty() { notice(s, mut v) }
+    }
+    v.key(.Escape, ui.Mods {}, .Escape)
+    v.key(.Char { ch: 'o' }, ui.Mods { cmd: true }, .Pick(false))
+    v.key(.Char { ch: 'o' }, ui.Mods { ctrl: true }, .Pick(false))
+    if !s.source.url.is_empty() && !(s.page is .Front | .Connect | .Jellyfin | .Local | .Pair) {
+        v.key(.Char { ch: 'f' }, ui.Mods { cmd: true }, .Go(.Search))
+        v.key(.Char { ch: 'f' }, ui.Mods { ctrl: true }, .Go(.Search))
+    }
+}
+
+fn notice(s: State, mut v: ui.View<Msg>) {
+    v.col("notices", ui.Box { h: .Fill, align: .Center, justify: .End, pad: ui.Insets { bottom: 28.0 },
+        style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+        let style = v.style(ui.Style { bg: .Some(ink(0x2A262Eu32)), radius: 14.0, border_w: 1.0, border: .Some(glass(0.12)),
+            shadow_blur: 28.0, shadow_dy: 10.0, shadow_alpha: 0.5, fade_enter: true, fade_exit: true })
+        v.row("notice", ui.Box { w: .Hug, pad: ui.Insets.xy(20.0, 14.0), style }) { mut v =>
+            write(mut v, "words", s.notice, 15.0, ui.FACE_MEDIUM, TEXT)
+        }
+    }
+}
+
+fn place(url: str) -> str {
+    let at = std.text.find(url, "://") ?? return url.clone()
+    url[(at + 3)..url.len()].clone()
+}
+
+/// The bar across the top: the mark, the sections, then the server and the file button.
+fn navigation(s: State, mut v: ui.View<Msg>) {
+    let side = margin(s)
+    let back = ui.Style { gradient: .Some(ui.Gradient { from: shade(0.94), to: shade(0.0), vertical: true }) }
+    if s.page != .Home && s.page != .Detail { back = ui.Style { bg: .Some(ink(PAGE)) } }
+    let style = v.style(back)
+    v.row("nav", ui.Box { h: .Fixed(76.0), gap: 4.0, align: .Center, pad: ui.Insets.xy(side, 0.0), style }) { mut v =>
+        v.row("brand", ui.Box { w: .Hug, gap: 11.0, align: .Center }) { mut v =>
+            mark(mut v, "mark", 29.0)
+            if s.width >= 1000.0 { write(mut v, "name", "Strimi", 20.0, ui.FACE_BOLD, TEXT) }
+        }
+        v.spacer("lead", .Fixed(20.0), .Fixed(1.0))
+        if s.source.url.is_empty() { tab(mut v, "On this computer", true, .Go(.Library)) }
+        else {
+            let here = if s.page == .Detail { s.previous } else { s.page }
+            tab(mut v, "Home", here == .Home, .Go(.Home))
+            tab(mut v, "Library", here == .Library, .Go(.Library))
+            if s.source.user.is_empty() { tab(mut v, "Browse", here == .Browse, .Go(.Browse)) }
+            tab(mut v, "Search", here == .Search, .Go(.Search))
+            if s.source.user.is_empty() { tab(mut v, "Requests", here == .Requests, .Go(.Requests)) }
+        }
+        v.space()
+        pill(mut v, "Open file", .Some(.Folder), .Quiet, .Pick(false))
+        let chip = v.style(ui.Style { bg: .Some(smoke(if s.menu { 1.0 } else { 0.7 })), hover_bg: .Some(smoke(0.95)), radius: 12.0 })
+        v.row("source", ui.Box { w: .Hug, h: .Fixed(46.0), gap: 9.0, align: .Center, pad: ui.Insets { left: 14.0, right: 12.0 }, style: chip }) { mut v =>
+            v.on_click(.Menu)
+            icon(mut v, "kind", if s.source.url.is_empty() { .Laptop } else { .Server }, 18.0, AMBER)
+            let name = if s.source.url.is_empty() { "This computer" } else { place(s.source.url) }
+            line(mut v, "name", name, 14.5, ui.FACE_MEDIUM, TEXT, if s.width < 1100.0 { 110.0 } else { 190.0 })
+            icon(mut v, "open", .Down, 14.0, SOFT)
+        }
+    }
+    if s.menu { sources(s, mut v) }
+}
+
+fn tab(mut v: ui.View<Msg>, name: str, here: bool, move msg: Msg) {
+    let style = v.style(ui.Style { hover_bg: .Some(glass(0.08)), radius: 11.0 })
+    v.stack(name, ui.Box { w: .Hug, h: .Fixed(46.0), style }) { mut v =>
+        v.on_click(move msg)
+        v.row("words", ui.Box { w: .Hug, h: .Fill, align: .Center, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
+            write(mut v, "name", name, 15.5, if here { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, if here { TEXT } else { 0xB9B2AAu32 })
+        }
+        if here {
+            v.col("here", ui.Box { h: .Fill, justify: .End, align: .Center, pad: ui.Insets { bottom: 4.0 } }) { mut v =>
+                v.rect("line", ui.Box { w: .Fixed(20.0), h: .Fixed(3.0), style: v.style(ui.Style { bg: .Some(ink(AMBER)), radius: 1.5 }) })
             }
         }
     }
-    v.key(.Escape, ui.Mods {}, .Back)
+}
+
+/// Saved servers, this computer, and a way to add another.
+fn sources(s: State, mut v: ui.View<Msg>) {
+    v.col("sources", ui.Box { h: .Fill, align: .End, pad: ui.Insets { top: 70.0, right: margin(s) },
+        style: v.style(ui.Style { overlay: true }) }) { mut v =>
+        v.on_click(.Menu)
+        v.key(.Escape, ui.Mods {}, .Escape)
+        let style = v.style(ui.Style { bg: .Some(ink(0x211E25u32)), radius: 16.0, border_w: 1.0, border: .Some(glass(0.12)),
+            shadow_blur: 36.0, shadow_dy: 14.0, shadow_alpha: 0.55, fade_enter: true })
+        v.col("menu", ui.Box { w: .Fixed(330.0), gap: 2.0, pad: ui.Insets.all(8.0), style }) { mut v =>
+            for i in 0..s.saved.len() {
+                let here = s.saved[i].url == s.source.url
+                v.row_ix(i, ui.Box { align: .Center, gap: 4.0 }) { mut v =>
+                    choice(mut v, "pick", place(s.saved[i].url), .Server, here, .Saved(i), 214.0)
+                    round(mut v, "Forget this server", .Close, 44.0, .Quiet, .Forget(i))
+                }
+            }
+            choice(mut v, "computer", "On this computer", .Laptop, s.source.url.is_empty(), .Go(.Local), 250.0)
+            choice(mut v, "add", "Add a server", .Plus, false, .Go(.Front), 250.0)
+        }
+    }
+}
+
+fn choice(mut v: ui.View<Msg>, key: str, name: str, glyph: Icon, here: bool, move msg: Msg, width: f32) {
+    let style = v.style(ui.Style { hover_bg: .Some(glass(0.09)), radius: 10.0 })
+    v.row(key, ui.Box { h: .Fixed(46.0), gap: 12.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style }) { mut v =>
+        v.on_click(move msg)
+        icon(mut v, "glyph", glyph, 19.0, if here { AMBER } else { SOFT })
+        line(mut v, "name", name, 15.0, ui.FACE_MEDIUM, TEXT, width - 40.0)
+        v.space()
+        if here { icon(mut v, "here", .Check, 17.0, AMBER) }
+    }
 }

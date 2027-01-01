@@ -1,31 +1,69 @@
 namespace strimi
 
 fn windows(s: State, mut shell: ui.app.Shell<u64, Msg>) {
-    shell.window(1, "Strimi", 960.0, 680.0)
+    shell.window_with(1, "Strimi", ui.app.WindowSpec { kind: .Standard {
+        initial_size: ui.Size.new(1280.0, 800.0), min: .Some(ui.Size.new(760.0, 560.0)) } })
+    shell.on_change({ info => .Resized(info) })
+    if s.wake >= 0i32 { shell.fd(s.wake, .Arrived) }
     if s.page == .Pair { shell.every("approval", std.time.millis(2000), .Tick) }
-    if s.playback.running { shell.every("playback", std.time.millis(500), .Tick) }
+    if s.playback.running { shell.every("playback", std.time.millis(250), .Tick) }
 }
 
-fn queue(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
+fn queue(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     // The runner can deliver several keystrokes before returning to the effect loop.
     // Each field must see its latest value when the next key arrives.
     match move msg {
         .Address(value) => { s.address = move value; s.notice = "" }
         .Input(value) => { s.input = move value; s.notice = "" }
+        .Stir => s.idle = 0
+        .Fullscreen => full_screen(mut s, mut cmds)
+        .Escape => {
+            // Escape leaves full screen first, then the player.
+            if s.page == .Player && s.full > 0.0 && s.tracks.is_empty() { full_screen(mut s, mut cmds) }
+            else { s.pending.push(.Back) }
+        }
         other => s.pending.push(move other)
     }
 }
 
-fn update(mut s: State, move msg: Msg) needs { Native, player.Mpv, std.sys.Fs, std.sys.Random } {
-    if !(msg is .Tick) { s.notice = "" }
+fn full_screen(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    s.idle = 0
+    s.full = if s.full > 0.0 { 0.0 } else { s.width }
+    cmds.fullscreen()
+}
+
+fn update(mut s: State, move msg: Msg) needs { Native, Dialogs, player.Mpv, std.sys.Fs, std.sys.Random } {
+    if !(msg is .Tick | .Arrived | .Resized(_) | .Stir) { s.notice = ""; s.idle = 0 }
     match move msg {
         .Tick => tick(mut s)
-        .Address(_) | .Input(_) => {}
+        .Arrived => {
+            Native.drain()
+            let buf = Vec.filled<u8>(8192, 0)
+            let n = Dialogs.dropped(mut buf)
+            if n > 0 {
+                stop_playback(mut s)
+                open_local(mut s, std.text.from_utf8_slice(buf.view_of()[0..n]) ?? "")
+            }
+        }
+        .Resized(info) => {
+            if info.w < s.full { s.full = 0.0 }
+            if s.full > 0.0 { s.full = info.w }
+            s.width = info.w
+            s.height = info.h
+            s.scale = info.scale
+            player.Mpv.resize((info.w * info.scale).to_i64(), (info.h * info.scale).to_i64())
+        }
+        .Address(_) | .Input(_) | .Stir | .Fullscreen | .Escape => {}
+        .Menu => s.menu = !s.menu
+        .More => s.rows += 8
+        .Turn(name, by) => turn(mut s, name, by)
         .Go(page) => {
+            leave_page(mut s)
             s.page = page
             s.input = ""
-            if page == .Search { s.items.clear() }
-            if page is .Home | .Library | .Browse | .Requests { refresh(mut s) }
+            if page is .Front | .Connect | .Jellyfin | .Local { return }
+            if page == .Search { s.items.clear(); return }
+            if !s.source.url.is_empty() { refresh(mut s) }
         }
         .SignIn => connect(mut s, false)
         .Pair => connect(mut s, true)
@@ -36,48 +74,48 @@ fn update(mut s: State, move msg: Msg) needs { Native, player.Mpv, std.sys.Fs, s
                 refresh(mut s)
             }
         }
-        .Forget(i) => {
-            if i >= s.saved.len() { return }
-            let saved = s.saved[i].clone()
-            let req = if saved.user.is_empty() { server.logout() } else { jelly.logout() }
-            let r = api(saved, req)
-            if !r.ok() && r.status != 401 { s.notice = "Sign out on the server to end the remote session." }
-            if !store.forget(s.db, saved.url) { s.notice = "Could not forget this server." }
-            s.saved = store.saved(s.db)
-        }
+        .Forget(i) => forget(mut s, i)
         .Pick(folder) => {
             let buf = Vec.filled<u8>(8192, 0)
-            let n = Native.pick(folder, mut buf)
-            if n == 0 { s.page = .Local; return }
+            let n = Dialogs.pick(folder, mut buf)
+            if n == 0 { return }
             open_local(mut s, std.text.from_utf8_slice(buf.view_of()[0..n]) ?? "")
         }
         .Open => {
-            let path = s.input.trim()
+            let path = s.input.trim().clone()
             open_local(mut s, path)
         }
         .Refresh => refresh(mut s)
-        .Select(i) => {
+        .Select(i) => { if s.page == .Detail { play_episode(mut s, i) } else { select_title(mut s, i) } }
+        .Resume(i) => {
+            if i >= s.items.len() { return }
             s.next = Title {}
-            if s.page == .Detail && i < s.episodes.len() {
-                s.selected = s.episodes[i].clone()
-                s.episode = i
-                if i+1 < s.episodes.len() { s.next = s.episodes[i+1].clone() }
-                play(mut s)
-            } else { select_title(mut s, i) }
+            let t = s.items[i].clone()
+            s.selected = Title {}
+            s.episodes.clear()
+            play(mut s, move t)
+        }
+        .Hero(start) => {
+            let t = s.hero.clone()
+            if start {
+                s.next = Title {}
+                s.selected = Title {}
+                play(mut s, move t)
+            } else { show_title(mut s, move t) }
         }
         .Season(n) => {
-            let r = api(s.source, server.episodes(s.selected.id, n))
-            s.episodes.clear()
-            if !r.ok() { s.notice = "Could not load the episodes." }
-            append(mut s.episodes, prop(r.data, "episodes"), "Episodes")
+            s.season = n
+            if s.source.user.is_empty() { open_season(mut s) }
         }
-        .Request => {
-            let r = api(s.source, server.request(s.selected.kind, s.selected.tmdb))
-            s.notice = if r.ok() { "Requested." } else { "Could not request this title." }
+        .Change(index, verb) => change_request(mut s, index, verb)
+        .Play => {
+            s.next = Title {}
+            let t = s.selected.clone()
+            play(mut s, move t)
         }
-        .Play => play(mut s)
         .Pause => {
-            if player.command("cycle", "pause") { player.apply(mut s.playback, .Pause) }
+            if !s.tracks.is_empty() { s.tracks.clear() }
+            else if player.command("cycle", "pause") { player.apply(mut s.playback, .Pause) }
         }
         .Audio => choose(mut s, false)
         .Subtitle => choose(mut s, true)
@@ -88,35 +126,58 @@ fn update(mut s: State, move msg: Msg) needs { Native, player.Mpv, std.sys.Fs, s
             } else { s.notice = "Could not switch tracks." }
             s.tracks.clear()
         }
-        .Fullscreen => { let _ = player.command("cycle", "fullscreen") }
+        .Volume(level) => {
+            // Arrow keys send a step. The slider sends its level above 1000.
+            s.volume = std.num.clamp<i64>(if level >= 900 { level - 1000 } else { s.volume + level }, 0, 100)
+            if s.muted && player.command("cycle", "mute") { s.muted = false }
+            let _ = player.command("volume", "${s.volume}")
+        }
+        .Mute => { if player.command("cycle", "mute") { s.muted = !s.muted } }
         .Skip(delta) => {
             let pos = s.playback.position + delta
             seek(mut s, pos)
         }
+        .Scrub(part, done) => {
+            s.scrub = if done { -1.0 } else { part }
+            if done { let pos = (part.to_f64() * s.playback.duration.to_f64()).to_i64(); seek(mut s, pos) }
+        }
         .Seek(ms) => seek(mut s, ms)
-        .Next => {
-            if s.next.id.is_empty() { return }
-            stop_playback(mut s)
-            s.selected = s.next.clone()
-            s.next = Title {}
-            if !s.source.user.is_empty() && s.episode + 1 < s.episodes.len() {
-                s.episode += 1
-                if s.episode + 1 < s.episodes.len() { s.next = s.episodes[s.episode + 1].clone() }
-            }
-            play(mut s)
+        .Next => play_next(mut s)
+        .Back => back(mut s)
+    }
+}
+
+fn back(mut s: State) needs { player.Mpv, std.sys.Fs } {
+    if s.menu { s.menu = false; return }
+    if !s.tracks.is_empty() { s.tracks.clear(); return }
+    match s.page {
+        .Player => stop_playback(mut s)
+        .Detail => {
+            leave_page(mut s)
+            s.page = s.previous
+            if !s.source.url.is_empty() && (s.page == .Home || s.items.is_empty()) { refresh(mut s) }
         }
-        .Back => {
-            if !s.tracks.is_empty() { s.tracks.clear() }
-            else if s.playback.running { stop_playback(mut s) }
-            else if s.page == .Detail {
-                if !s.series.id.is_empty() && s.selected.id != s.series.id {
-                    s.selected = s.series.clone()
-                } else { s.page = s.previous }
-            }
-            else {
-                s = State { db: s.db.clone(), saved: s.saved.clone() }
-            }
-        }
+        .Connect | .Jellyfin | .Local | .Pair => { leave_page(mut s); s.pairing = ""; s.polling = false; s.busy = false; s.page = .Front }
+        .Front => {}
+        .Home => {}
+        _ => { if !s.source.url.is_empty() { s.page = .Home; refresh(mut s) } }
+    }
+}
+
+fn forget(mut s: State, i: u64) needs { Native, std.sys.Fs } {
+    if i >= s.saved.len() { return }
+    let saved = s.saved[i].clone()
+    let req = if saved.user.is_empty() { server.logout() } else { jelly.logout() }
+    s.outbox.push(Job { want: .Quiet, lane: .Playback, base: saved.url.clone(), header: credentials(saved), req: move req })
+    if !store.forget(s.db, saved.url) { s.notice = "Could not forget this server." }
+    Native.cache_trim(std.bytes.of_str(s.cache), std.bytes.of_str("${hashed(saved.url)}-"), 0)
+    s.saved = store.saved(s.db)
+    if s.source.url == saved.url {
+        leave_page(mut s)
+        s.source = store.Server {}
+        s.items.clear()
+        s.hero = Title {}
+        s.page = .Front
     }
 }
 
@@ -128,35 +189,146 @@ fn choose(mut s: State, subtitles: bool) needs { player.Mpv } {
 }
 
 fn seek(mut s: State, ms: i64) needs { player.Mpv } {
+    if !s.playback.running { return }
     player.apply(mut s.playback, .Seek(ms))
     if !player.command("seek", "${s.playback.position.to_f64() / 1000.0}") {
         s.notice = "Could not seek in this file."
     }
 }
 
-fn run() -> u8 needs { std.sys.Clock, ui.WindowHost, Native, player.Mpv, std.sys.Fs, std.sys.Env, std.sys.Random } {
+/// The window slot that film frames are shared through. Slots count from one.
+const FILM: u32 = 1u32
+
+/// Show the newest decoded frame. A Mac shares it with the window. Linux copies it.
+fn hang_frame(mut s: State, mut w: ui.Window, mut pixels: Vec<u8>) -> bool needs { player.Mpv, ui.WindowHost, ui.MacUnsafeHost } {
+    let .Some(slot) = ui.ExternalSlot.new(FILM) else { return false }
+    let shared = player.Mpv.surface()
+    if shared != 0 {
+        let ok = w.bind_external(slot, .Surface, shared, true)
+        player.Mpv.release(shared)
+        if ok { s.frame = ui.ImageId.external(slot) }
+        return ok
+    }
+    let need = std.num.max<u64>((s.width * s.scale).ceil().to_u64() * (s.height * s.scale).ceil().to_u64() * 4, 1024)
+    if pixels.len() < need { pixels = Vec.filled<u8>(need, 0) }
+    let (fw, fh) = (0i64, 0i64)
+    if !player.Mpv.take(mut pixels, mut fw, mut fh) { return false }
+    let view = pixels.view_of()[0..(fw * fh * 4).to_u64()]
+    let held = if s.frame.is_external() { ui.ImageId.none() } else { s.frame }
+    s.frame = if held.is_none() { w.upload_image(view, fw.to_u64(), fh.to_u64()) }
+        else { w.replace_image(held, view, fw.to_u64(), fh.to_u64()) }
+    !s.frame.is_none()
+}
+
+fn dispatch(mut s: State, playback: std.sync.Channel<Job>, page: std.sync.Channel<Job>, art: std.sync.Channel<Job>) {
+    while !s.outbox.is_empty() {
+        let job = s.outbox.remove(0) ?? break
+        let _ = match job.lane {
+            .Playback => playback.send(move job)
+            .Page => page.send(move job)
+            .Art => art.send(move job)
+        }
+    }
+}
+
+fn run() -> u8 needs { std.sys.Clock, ui.WindowHost, ui.MacUnsafeHost, Native, Dialogs, player.Mpv, std.sys.Fs, std.sys.Env, std.sys.Random, std.tasks.Tasks } {
     let args = std.os.args()
     if args.contains("--headless-render") { return render_fixture(args) }
     let home = std.os.env("HOME") ?? return 1u8
     let db = store.init("$home/.strimi-desktop")
-    let s = State { db: db.clone() }
+    let s = State { db: db.clone(), wake: Native.wake_fd() }
     if !db.is_empty() { s.saved = store.saved(db) }
     else { s.notice = "Could not open your private library." }
+    let cache = "$home/.strimi-desktop/art"
+    if !db.is_empty() && Native.cache_open(std.bytes.of_str(cache)) { s.cache = move cache }
     if args.len() > 0 && !args[0].starts_with("-") { open_local(mut s, args[0]) }
-    defer stop_playback(mut s)
+    // One saved server opens straight away. The menu switches to another.
+    else if s.saved.len() == 1 {
+        s.source = s.saved[0].clone()
+        s.page = .Home
+        refresh(mut s)
+    }
+
+    let playback = std.sync.Channel.new<Job>(0)
+    defer std.sync.Channel.release(move playback)
+    let page = std.sync.Channel.new<Job>(0)
+    defer std.sync.Channel.release(move page)
+    let art = std.sync.Channel.new<Job>(0)
+    defer std.sync.Channel.release(move art)
+    let done = std.sync.Channel.new<Done>(0)
+    defer std.sync.Channel.release(move done)
+    let sink = done.sink()
+    defer std.sync.Sink.release(move sink)
+    let code = 0u8
+    playback.with_receiver { a => page.with_receiver { b => art.with_receiver { c =>
+        scope {
+            let first = fork { work(a, sink) }
+            let second = fork { work(b, sink) }
+            let third = fork { work(b, sink) }
+            let fourth = fork { work(c, sink) }
+            let fifth = fork { work(c, sink) }
+            code = window_loop(mut s, playback, page, art, done)
+            std.sync.Channel.close(playback)
+            std.sync.Channel.close(page)
+            std.sync.Channel.close(art)
+            first.join_ok()
+            second.join_ok()
+            third.join_ok()
+            fourth.join_ok()
+            fifth.join_ok()
+        }
+    } } }
+    code
+}
+
+fn window_loop(mut s: State, playback: std.sync.Channel<Job>, page: std.sync.Channel<Job>, art: std.sync.Channel<Job>,
+    done: std.sync.Channel<Done>) -> u8 needs { ui.WindowHost, ui.MacUnsafeHost, Native, Dialogs, player.Mpv, std.sys.Fs, std.sys.Random } {
+    let pixels: Vec<u8> = []
     let runner = ui.app.Runner.open<u64, Msg>()
     defer runner.close()
+    for face in 0..4u64 {
+        let buf = Vec.filled<u8>(64, 0)
+        let n = Dialogs.font(face, mut buf)
+        if n > 0 { runner.font(cut(face.to_u8()), std.text.from_utf8_slice(buf.view_of()[0..n]) ?? "", 0u8) }
+    }
+    let code = 0u8
     while runner.next(mut s, windows, draw, queue) {
-        if runner.has_open_error(1) { return 2u8 }
+        if runner.has_open_error(1) { code = 2u8; break }
+        Dialogs.accept_drops()
+        let changed = false
         while !s.pending.is_empty() {
             let msg = s.pending.remove(0) ?? break
             update(mut s, move msg)
-            runner.invalidate_all()
+            changed = true
         }
+        loop {
+            match done.try_recv() {
+                .Ok(answer) => { land(mut s, move answer); changed = true }
+                .Err(_) => break
+            }
+        }
+        if changed { want_page_art(mut s) }
+        dispatch(mut s, playback, page, art)
+        if !s.arrived.is_empty() || s.page == .Player || !s.frame.is_none() {
+            let _ = runner.with_window(1, { mut w =>
+                hang_art(mut s, mut w)
+                if s.playback.running { if hang_frame(mut s, mut w, mut pixels) { changed = true } }
+                else if !s.frame.is_none() && s.page != .Player {
+                    if s.frame.is_external() { if ui.ExternalSlot.new(FILM) is .Some(slot) { w.clear_external(slot) } }
+                    else { w.release_image(s.frame) }
+                    s.frame = ui.ImageId.none()
+                }
+            })
+        }
+        if changed { runner.invalidate_all() }
     }
-    if runner.has_open_error(1) { 2u8 } else { 0u8 }
+    if runner.has_open_error(1) { code = 2u8 }
+    stop_playback(mut s)
+    Native.leave()
+    dispatch(mut s, playback, page, art)
+    code
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, Native, player.Mpv, ui.WindowHost } { run() }
+    provide { std.sys.Host, Native, Dialogs, player.Mpv, ui.WindowHost, ui.MacUnsafeHost, std.tasks.PoolTasks } { run() }
 }

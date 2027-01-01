@@ -1,10 +1,26 @@
 namespace strimi
 
-pub extern service Native {
-    fn request(method: [u8], url: [u8], header: [u8], body: [u8], mut out: [u8], mut cookie: [u8], mut status: i32) -> u64 = "strimi_request"
+/// Called from workers as well as the window, so every function here is thread safe.
+pub shareable extern service Native {
+    fn request(keep: bool, method: [u8], url: [u8], header: [u8], body: [u8], mut out: [u8], mut cookie: [u8], mut status: i32) -> u64 = "strimi_request"
     fn protect(dir: [u8], file: [u8]) -> bool = "strimi_protect"
+    fn cache_open(dir: [u8]) -> bool = "strimi_cache_open"
+    fn cache_read(file: [u8], mut out: [u8]) -> u64 = "strimi_cache_read"
+    fn cache_write(file: [u8], data: [u8]) -> bool = "strimi_cache_write"
+    fn cache_trim(dir: [u8], prefix: [u8], limit: u64) = "strimi_cache_trim"
+    fn wake_fd() -> i32 = "strimi_wake_fd"
+    fn wake() = "strimi_wake"
+    fn drain() = "strimi_drain"
+    fn leave() = "strimi_leave"
+}
+
+/// System panels. Only the window thread may open them.
+pub extern service Dialogs {
     fn pick(folder: bool, mut out: [u8]) -> u64 = "strimi_pick"
     fn password(mut out: [u8]) -> u64 = "strimi_password"
+    fn dropped(mut out: [u8]) -> u64 = "strimi_dropped"
+    fn accept_drops() = "strimi_accept_drops"
+    fn font(weight: u64, mut out: [u8]) -> u64 = "strimi_font"
 }
 
 pub struct Request {
@@ -48,15 +64,28 @@ pub fn text(v: std.json.Value, key: str) -> str { prop(v, key).as_str() ?? "" }
 pub fn number(v: std.json.Value, key: str) -> i64 { prop(v, key).as_i64() ?? 0 }
 pub fn quote(s: str) -> str { std.json.encode(s) }
 
-pub fn send(base: str, header: str, req: Request) -> Reply needs { Native } {
-    if base.is_empty() || !req.path.starts_with("/") { return Reply {} }
-    let out = Vec.filled<u8>(8388608, 0)
+pub struct Raw {
+    status: i32 = 0
+    cookie: str = ""
+    bytes: Vec<u8> = []
+}
+
+/// One bounded request. `keep` lets it finish while the window closes.
+pub fn fetch(base: str, header: str, req: Request, keep: bool, limit: u64) -> Raw needs { Native } {
+    if base.is_empty() || !req.path.starts_with("/") { return Raw {} }
+    let bytes = Vec.filled<u8>(limit, 0)
     let cookie = Vec.filled<u8>(256, 0)
     let status = 0i32
-    let n = Native.request(std.bytes.of_str(req.method), std.bytes.of_str("$base${req.path}"),
-        std.bytes.of_str(header), std.bytes.of_str(req.body), mut out, mut cookie, mut status)
+    let n = Native.request(keep, std.bytes.of_str(req.method), std.bytes.of_str("$base${req.path}"),
+        std.bytes.of_str(header), std.bytes.of_str(req.body), mut bytes, mut cookie, mut status)
+    bytes.truncate(n)
     let end = 0u64
     while end < cookie.len() && cookie[end] != 0 { end += 1 }
-    Reply { status, cookie: std.text.from_utf8_slice(cookie.view_of()[0..end]) ?? "",
-        data: std.json.Value.parse_bytes(out.view_of()[0..n]) ?? .Null }
+    Raw { status, cookie: std.text.from_utf8_slice(cookie.view_of()[0..end]) ?? "", bytes: move bytes }
+}
+
+pub fn send(base: str, header: str, req: Request, keep: bool = true) -> Reply needs { Native } {
+    let raw = fetch(base, header, req, keep, 8388608)
+    Reply { status: raw.status, cookie: raw.cookie.clone(),
+        data: std.json.Value.parse_bytes(raw.bytes.view_of()) ?? .Null }
 }
