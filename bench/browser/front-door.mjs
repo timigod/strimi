@@ -109,8 +109,12 @@ export async function wholeTitle(run) {
   await page.locator('.source h3', { hasText: 'Rotten Tomatoes' }).waitFor()
   check('critics are there to read', await page.locator('.source .quote').count() > 2)
   const captions = await page.locator('.source .quote figcaption').allTextContents()
-  check('a day that came in words stays as it was written', ['Yesterday', 'Dec 3, 2026', '2 October'].every((day) => captions.some((text) => text.endsWith(day)))
+  check('a day that came in words stays as it was written', captions.some((text) => text.endsWith('Aline Duarte, Northern PostYesterday'))
+    && captions.some((text) => text.endsWith('Otis Reed, Frame by FrameDec 3, 2026'))
     && !captions.some((text) => /undefined|NaN/.test(text)), captions)
+  const october = await page.evaluate(() => new Date().getFullYear()) === 2026 ? '2 October' : '2 October 2026'
+  check('a calendar date includes the year outside the current year', ['Maren', 'Nadia Frost, The Evening Reel', 'Hugh Balint, Slow Cinema Weekly', 'lampkeeper']
+    .every((by) => captions.some((text) => text.endsWith(by + october))), captions)
   const spoiler = page.locator('.spoiler').first()
   await spoiler.scrollIntoViewIfNeeded()
   await spoiler.click()
