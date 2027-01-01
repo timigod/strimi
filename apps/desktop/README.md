@@ -4,50 +4,67 @@ A native app for Apple Silicon Macs and x86_64 Linux. Sign in to Strimi with
 your phone or connect to Jellyfin directly. Films play inside the app window
 from the original file on the server.
 
-## Build
+## Quick Start
 
-Run from this directory. The installer needs the repository's Node runtime, curl,
-tar and either sha256sum or shasum. It checks the published hash against the
-checked-in hash before extracting. It never writes to a system directory.
+From the repository root, run `cd apps/desktop`, then follow the steps for your
+platform. Both need Node.js 22.13 or newer, curl, tar and either sha256sum or
+shasum. The installer verifies Blood 0.0.29 against the pinned SHA-256 hash
+and installs it under your home directory.
+
+### macOS (Apple Silicon)
+
+On macOS 15 or newer, install Xcode Command Line Tools 16.3 or newer and Homebrew.
+
+```sh
+brew install mpv
+scripts/install-blood.sh
+export PATH="$HOME/.local/share/blood/0.0.29:$PATH"
+blood pkg fetch
+blood build
+scripts/package-macos.sh
+```
+
+Open `artifacts/macos/Strimi.app`. The disk image is `artifacts/macos/Strimi.dmg`.
+
+**Local testing only.** The repository's licence policy rules out publishing
+the app or disk image built with Homebrew `mpv`. See the
+[third-party notices](THIRD_PARTY_NOTICES.md).
+
+### Linux (x86_64)
+
+Use Clang 19 or newer, a Vulkan driver and
+[wgpu-native v29.0.1.1](https://github.com/gfx-rs/wgpu-native/releases/tag/v29.0.1.1)
+installed under `/usr/local`. Install the development packages for curl, Wayland,
+xkbcommon, XCB, FreeType, HarfBuzz and Fontconfig. Playback needs `libmpv.so.2`
+and the Jellyfin password prompt needs GTK 3.
+See [Linux dependencies](#linux-dependencies) for package names.
 
 ```sh
 scripts/install-blood.sh
 export PATH="$HOME/.local/share/blood/0.0.29:$PATH"
-mkdir -p artifacts
 blood pkg fetch
+mkdir -p artifacts
+blood build -o artifacts/strimi
+./artifacts/strimi
 ```
 
-On the Linux verification host, these settings select the local compiler and
-shared libraries. The installer itself only installs the Blood release.
+## Linux dependencies
 
-```sh
-export BLOOD_CC="$HOME/.local/share/blood/0.0.29/native/usr/bin/strimi-clang"
-export LD_LIBRARY_PATH="$HOME/.local/share/blood/0.0.29/native/usr/lib/x86_64-linux-gnu:$HOME/.local/wgpu-native/lib"
-```
+On Ubuntu, the development packages are `libcurl4-openssl-dev`, `libwayland-dev`,
+`libxkbcommon-dev`, `libxcb1-dev`, `libxcb-randr0-dev`, `libxcb-render0-dev`,
+`libxcb-shm0-dev`, `libfreetype-dev`, `libharfbuzz-dev` and `libfontconfig-dev`.
+Install `libmpv2` for playback.
 
-For a standard Linux installation use Clang 19 or newer, libcurl4-openssl-dev,
-libwayland-dev, libxkbcommon-dev, libxcb1-dev, libxcb-randr0-dev,
-libxcb-render0-dev, libxcb-shm0-dev, libfreetype-dev, libharfbuzz-dev and libfontconfig-dev.
-Use Vulkan with wgpu-native v29.0.1.1. Blood clears CPATH. For a local wgpu
-install place the Clang wrapper in the same prefix's bin, with the headers under
-include/webgpu. See the [upstream Linux instructions](https://github.com/anomalyco/blood/blob/v0.0.29/pkg/ui/README.md).
-GTK 3 supplies the Linux password prompt for Jellyfin. Building from source on
-macOS needs Xcode Command Line Tools 16.3 or newer, the system curl SDK and
-`brew install mpv` on the build Mac. The packaged app includes its playback libraries.
-
-## Linux verification environment
-
-The host supplied XCB and GTK 3. Clang, libmpv, wgpu-native and the Wayland,
-xkbcommon, FreeType, HarfBuzz, Fontconfig, XCB RandR and curl development
-packages were missing from the system installation. The verification build used
-Clang 20.1.2 and Ubuntu libmpv2 0.37.0-1ubuntu4 with headers under the Blood
-prefix, and wgpu-native v29.0.1.1 under ~/.local/wgpu-native. The standalone
-mpv executable is absent and is never invoked. No native binaries are checked in.
-The host has no accessible render node. Mesa lavapipe renders the whole window.
+Blood clears `CPATH`. If you install wgpu-native outside `/usr/local`, set
+`BLOOD_CC` to a Clang wrapper in that installation's `bin` directory and put
+the headers under `include/webgpu`. See the
+[upstream Linux instructions](https://github.com/anomalyco/blood/blob/v0.0.29/pkg/ui/README.md)
+and the [Linux build in CI](../../.github/workflows/desktop-blood.yml).
 
 ## Run and check
 
 ```sh
+mkdir -p artifacts
 blood test
 blood build -o artifacts/strimi
 artifacts/strimi
@@ -135,12 +152,12 @@ that can be removed under You, Devices. Forget attempts remote sign-out first,
 then removes the saved server and its cached titles even if offline.
 
 Strimi playback sends `directPlay: true` to `POST /api/watch/leases` and uses
-only the resulting signed `directUrl`. Older servers without that field need the
-server change on this branch. No playlist fallback is used. Each new range goes
-through the existing lease gate. Revoking a lease blocks the next request. Bytes
-already delivered or in flight cannot be recalled. Jellyfin receives its own
-authorization header and static stream requests. Direct server accounts and
-Strimi cookies are separate.
+only the resulting signed `directUrl`.
+Requires a Strimi server with desktop direct-play support.
+No playlist fallback is used. Each new range goes through the existing lease
+gate. Revoking a lease blocks the next request. Bytes already delivered or in
+flight cannot be recalled. Jellyfin receives its own authorization header and
+static stream requests. Direct server accounts and Strimi cookies are separate.
 
 ## Implementation boundaries
 
@@ -184,3 +201,21 @@ Strimi cookies are separate.
   fidelity depend on the installed engine, content, display and audio device.
   Check these with real media on both platforms. Linux shows HDR films through the
   software output, which does not map HDR colours. Track choices do not sync across devices.
+
+## Linux verification environment
+
+The host supplied XCB and GTK 3. Clang, libmpv, wgpu-native and the Wayland,
+xkbcommon, FreeType, HarfBuzz, Fontconfig, XCB RandR and curl development
+packages were missing from the system installation. The verification build used
+Clang 20.1.2 and Ubuntu libmpv2 0.37.0-1ubuntu4 with headers under the Blood
+prefix, and wgpu-native v29.0.1.1 under ~/.local/wgpu-native. The standalone
+mpv executable is absent and is never invoked. No native binaries are checked in.
+The host has no accessible render node. Mesa lavapipe renders the whole window.
+
+These paths are specific to the verification host. The Blood installer does
+not install this compiler wrapper or the native libraries.
+
+```sh
+export BLOOD_CC="$HOME/.local/share/blood/0.0.29/native/usr/bin/strimi-clang"
+export LD_LIBRARY_PATH="$HOME/.local/share/blood/0.0.29/native/usr/lib/x86_64-linux-gnu:$HOME/.local/wgpu-native/lib"
+```
