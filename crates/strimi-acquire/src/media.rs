@@ -111,7 +111,10 @@ fn probe(
     if original.is_some() && info.tagged_audio && !info.wanted_audio {
         return Err(Error::NotImportable("missing target language".into()));
     }
-    if expected.is_some_and(|want| info.duration.is_none_or(|actual| !want.contains(&actual))) {
+    if let (Some(want), Some(actual)) = (expected, info.duration)
+        && actual > 0.0
+        && !want.contains(&actual)
+    {
         return Err(Error::NotImportable("unexpected runtime".into()));
     }
     Ok(())
@@ -251,7 +254,7 @@ fn timing(data: &[u8], probe: &mut Probe) -> Option<f64> {
             _ => return None,
         };
         let duration = ticks * scale;
-        if !duration.is_finite() || duration <= 0.0 {
+        if !duration.is_finite() || duration < 0.0 {
             return None;
         }
         probe.duration = Some(duration);
@@ -896,6 +899,40 @@ mod matroska_tests {
         let path = dir.path().join("film.mkv");
         fs::write(&path, data).unwrap();
         probe(&path, runtime.map(movie_runtime), Some("en"), false, false)
+    }
+
+    #[test]
+    fn episode_runtime_requires_a_positive_stored_duration() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("episode.mkv");
+        let tracks = metadata();
+        let fields = fields(&tracks).unwrap();
+        for ticks in [None, Some(0.0_f64), Some(24.0 * 60_000.0)] {
+            let info = ticks
+                .map(|n| element(b"\x44\x89", &n.to_be_bytes()))
+                .unwrap_or_default();
+            let segment = [
+                element(&INFO.to_be_bytes(), &info),
+                element(&TRACKS.to_be_bytes(), field(&fields, TRACKS).unwrap()),
+                cluster(1_440_000, 0),
+            ]
+            .concat();
+            fs::write(&path, movie(&segment)).unwrap();
+            let result = probe(
+                &path,
+                Some(46.0 * 60.0 * 0.55..=46.0 * 60.0 * 2.2),
+                Some("en"),
+                false,
+                false,
+            );
+            if ticks.is_some_and(|n| n > 0.0) {
+                assert!(
+                    matches!(result, Err(Error::NotImportable(reason)) if reason == "unexpected runtime")
+                );
+            } else {
+                result.unwrap();
+            }
+        }
     }
 
     #[test]
