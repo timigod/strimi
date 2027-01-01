@@ -8,9 +8,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::{
     config::FeedProtocol,
     feeds::Release,
+    languages::language,
     parser::{
-        Codec, EpisodeSpec, Hdr, ParsedRelease, Resolution, Source, parse, parse_for_episode,
-        title_key, title_words,
+        Codec, EpisodeSpec, Hdr, ParsedRelease, Resolution, Source, parse_for_target, title_key,
+        title_words,
     },
     types::{EpisodeKey, GIB, MIB, ProviderIds},
 };
@@ -610,9 +611,13 @@ pub fn score_release(
     }
 }
 
+fn same_language(tag: &str, original: &str) -> bool {
+    tag == original || language(tag).is_some_and(|code| Some(code) == language(original))
+}
+
 fn language_points(release: &Release, parsed: &ParsedRelease, target: &Target) -> i32 {
     let original = target.original_language.as_deref();
-    let wanted = |lang: &str| lang == original.unwrap_or("en");
+    let wanted = |lang: &str| same_language(lang, original.unwrap_or("en"));
     if parsed.possible_dub.is_some_and(|lang| !wanted(lang)) {
         return -1000;
     }
@@ -641,6 +646,8 @@ fn language_points(release: &Release, parsed: &ParsedRelease, target: &Target) -
         None if original == Some("en") => 200,
         None => 100,
         Some(first) if wanted(first) => 200,
+        // English on the feed can describe subtitles. Check the tracks at import.
+        Some("en") if parsed.languages.is_empty() => 100,
         Some(_) if foreign_last_resort => -500,
         Some(_) => -1000,
     }
@@ -655,7 +662,10 @@ fn refuse(
     if let Some(original) = target.original_language.as_deref()
         && original != "en"
         && !parsed.languages.is_empty()
-        && !parsed.languages.contains(&original)
+        && !parsed
+            .languages
+            .iter()
+            .any(|tag| same_language(tag, original))
         && (!parsed.is_dual_audio || parsed.languages.len() > 1)
     {
         return Some(RejectReason::WrongAudio);
@@ -737,11 +747,11 @@ impl Candidate {
 
 /// The fence and the score together.
 pub fn evaluate(release: &Release, target: &Target) -> Result<Candidate, RejectReason> {
-    let parsed = parse(&release.title);
+    let parsed = parse_for_target(&release.title, None, target.is_anime);
     let identity = matches_target(&parsed, &release.ids, target)?;
     let parsed = match identity.episodes.as_slice() {
         [episode] => match target.episode_map.episode_title(*episode) {
-            Some(title) => parse_for_episode(&release.title, Some(title)),
+            Some(title) => parse_for_target(&release.title, Some(title), target.is_anime),
             None => parsed,
         },
         _ => parsed,
@@ -834,7 +844,7 @@ pub fn rank_releases(releases: &[Release], target: &Target) -> Vec<Candidate> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::Link;
+    use crate::{parser::parse, types::Link};
 
     fn show(title: &str, wanted: Wanted) -> Target {
         Target {
@@ -913,6 +923,59 @@ mod tests {
             prefer_alternatives(&mut choices, &BTreeSet::new(), false, false);
             assert_eq!(choices[0].release.title, higher);
         }
+    }
+
+    #[test]
+    fn fansub_subtitle_codes_are_not_audio_tracks() {
+        let mut target = show("Jujutsu Kaisen", Wanted::Episode((1, 1)));
+        target.original_language = Some("ja".into());
+        target.is_anime = true;
+        for name in [
+            "[Erai-raws] Jujutsu Kaisen - 01 [1080p][ENG][FRE]",
+            "[Erai-raws] Jujutsu Kaisen - 01 [1080p][Multiple Subtitle][ENG][POR-BR][SPA-LA][SPA][ARA][FRE][GER][ITA][RUS]",
+            "Jujutsu Kaisen S01E01 [1080p][ENG][POR-BR]",
+        ] {
+            let candidate = evaluate(&release(name), &target).unwrap();
+            assert!(candidate.eligible(false), "{name}");
+            assert_eq!(
+                candidate.points,
+                points("Jujutsu Kaisen S01E01 [1080p]", &target)
+            );
+        }
+        target.title = "Hana-Kimi".into();
+        let dub = release("[Yameii] Hana-Kimi - S01E01 [English Dub] [CR WEB-DL 1080p]");
+        assert_eq!(
+            evaluate(&dub, &target).unwrap_err(),
+            RejectReason::WrongAudio
+        );
+    }
+
+    #[test]
+    fn an_english_feed_label_alone_does_not_rule_out_original_audio() {
+        let mut target = show("Signal", Wanted::Episode((1, 1)));
+        target.original_language = Some("ko".into());
+        let mut item = release("Signal.S01E01.1080p.WEB-DL");
+        item.language = Some("en");
+        let candidate = evaluate(&item, &target).unwrap();
+        assert!(candidate.eligible(false));
+        assert!(candidate.points < points("Signal.S01E01.KOREAN.1080p.WEB-DL", &target));
+        item.title = "Signal.S01E01.ENG.DUB.1080p.WEB-DL".into();
+        assert_eq!(
+            evaluate(&item, &target).unwrap_err(),
+            RejectReason::WrongAudio
+        );
+    }
+
+    #[test]
+    fn cantonese_dual_audio_matches_the_catalogue_alias() {
+        let mut target = show("River", Wanted::Episode((1, 1)));
+        let item = release("River.S01E01.CANTONESE.ENGLISH.DUAL.2160p.WEB-DL");
+        target.original_language = Some("zh".into());
+        let expected = evaluate(&item, &target).unwrap();
+        target.original_language = Some("cn".into());
+        let candidate = evaluate(&item, &target).unwrap();
+        assert!(candidate.eligible(true));
+        assert_eq!(candidate.points, expected.points);
     }
 
     #[test]

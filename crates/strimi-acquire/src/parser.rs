@@ -1042,16 +1042,24 @@ pub fn parse(name: &str) -> ParsedRelease {
 /// Parses a release name while skipping a known catalogue episode title right
 /// after the episode marker so episode prose never poses as a release tag.
 pub fn parse_for_episode(name: &str, episode_title: Option<&str>) -> ParsedRelease {
+    parse_for_target(name, episode_title, false)
+}
+
+pub(crate) fn parse_for_target(
+    name: &str,
+    episode_title: Option<&str>,
+    anime: bool,
+) -> ParsedRelease {
     let name = without_extension(name.trim());
     let (group, rest) = leading_group(name);
-    let mut parsed = parse_words(name, group, rest, episode_title);
+    let mut parsed = parse_words(name, group, rest, episode_title, anime);
     // `[REC].2007` has its title in the brackets, and only a year after them.
     let only_a_year = match parsed.title_tokens.as_slice() {
         [word] => parsed.year.is_none() && digits(word).is_some_and(is_year),
         _ => false,
     };
     if group.is_some() && only_a_year && parsed.episode_spec == EpisodeSpec::Movie {
-        parsed = parse_words(name, None, name, episode_title);
+        parsed = parse_words(name, None, name, episode_title, anime);
     }
     parsed.is_sample = is_sample(name);
     parsed
@@ -1094,6 +1102,7 @@ fn parse_words(
     leading: Option<&str>,
     rest: &str,
     episode_title: Option<&str>,
+    anime: bool,
 ) -> ParsedRelease {
     let words = words(&normalize(rest));
     let release_group = release_group(name, leading);
@@ -1230,6 +1239,7 @@ fn parse_words(
         tail_start..end,
         language_start,
         ep_span.as_ref(),
+        anime || leading.is_some(),
     );
     // Only a standalone label or technical marker is evidence about tracks.
     let explicit_raw = parsed
@@ -1251,6 +1261,22 @@ fn parse_words(
     parsed
 }
 
+// Fansubs often list subtitles as [ENG][POR-BR]. Only skip a code that
+// occupies the entire tag, so [ENG Dub] and [ENG Audio] still name tracks.
+fn bare_language_code(words: &[Word], index: usize) -> bool {
+    let word = &words[index];
+    if !word.gap.trim_end().ends_with('[') || !(2..=3).contains(&word.text.len()) {
+        return false;
+    }
+    let after = index + 1;
+    let regional = words
+        .get(after)
+        .is_some_and(|w| w.gap == "-" && w.text.len() == 2 && !is_audio_qualifier(&w.text));
+    words
+        .get(after + usize::from(regional))
+        .is_none_or(|next| next.gap.trim_start().starts_with(']'))
+}
+
 fn read_technical(
     parsed: &mut ParsedRelease,
     words: &[Word],
@@ -1258,6 +1284,7 @@ fn read_technical(
     metadata: std::ops::Range<usize>,
     language_start: usize,
     skip: Option<&std::ops::Range<usize>>,
+    fansub: bool,
 ) {
     let mut wide = false;
     let mut joined = false;
@@ -1300,6 +1327,7 @@ fn read_technical(
             && !subtitles
             && !region
             && let Some(language) = release_language(words, index, end)
+            && !(fansub && bare_language_code(words, index))
             && !parsed.languages.contains(&language)
         {
             parsed.languages.push(language);
@@ -1905,6 +1933,25 @@ mod tests {
             parse("[Subs] Show - 01 [1080p]").release_group.as_deref(),
             Some("Subs")
         );
+    }
+
+    #[test]
+    fn fansub_language_codes_only_describe_audio_when_qualified() {
+        let tags = parse("[Group] Show - 01 [1080p][ENG][POR-BR][SPA-LA][FRE]");
+        assert!(tags.languages.is_empty());
+        assert!(!tags.is_dual_audio);
+        for tag in [
+            "ENG Dub",
+            "ENG Dubbed",
+            "ENG Audio",
+            "Dual-Audio ENG",
+            "Dual Audio ENG",
+            "ENG-DL",
+        ] {
+            let name = format!("[Group] Show - 01 [1080p][{tag}][FRE]");
+            assert_eq!(parse(&name).languages, ["en"], "{name}");
+        }
+        assert_eq!(parse("Show.S01E01.1080p.[GER]").languages, ["de"]);
     }
 
     #[test]
