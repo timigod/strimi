@@ -460,6 +460,10 @@ async fn capabilities(State(app): State<Arc<App>>, headers: HeaderMap) -> Result
         (false, 0 | 1) => "solo",
         _ => "friends",
     };
+    let tv_host = app
+        .session(&headers)
+        .await?
+        .and_then(|_| connect::tv_host(&app, &headers));
     let streaming = app.upstream.is_some();
     let services = &app.config.services;
     let provider = app.bridges.ratings_provider();
@@ -476,7 +480,7 @@ async fn capabilities(State(app): State<Arc<App>>, headers: HeaderMap) -> Result
         "diary": { "available": true, "providers": diaries },
         "catalog": { "available": app.catalog.is_some() },
         "requests": { "available": requests, "unwatchedLimit": services.unwatched_limit },
-        "connect": { "available": streaming, "tvHost": connect::tv_host(&app, &headers) },
+        "connect": { "available": streaming, "tvHost": tv_host },
         "streaming": { "available": streaming, "burnIn": streaming },
         "push": { "available": true },
         "passkeys": { "available": true },

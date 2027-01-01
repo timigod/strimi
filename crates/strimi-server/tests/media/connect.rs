@@ -5,6 +5,22 @@ use strimi_server::config::Secret;
 use crate::world::{ADA, World, code, each};
 
 #[tokio::test]
+async fn only_a_live_session_can_see_the_configured_tv_host() {
+    let host = "living-room.internal:8096";
+    let world = World::with(|config, _| config.services.tv_host = Some(host.into())).await;
+    let ada = world.person("Ada", None).await;
+    let path = "/api/capabilities";
+    let public = reqwest::get(format!("{}{path}", ada.origin)).await.unwrap();
+    assert_eq!(public.status(), 200);
+    let body: Value = public.json().await.unwrap();
+    assert!(body["connect"]["tvHost"].is_null());
+    assert!(!body.to_string().contains(host));
+    assert_eq!(ada.ok(path).await["connect"]["tvHost"], host);
+    assert_eq!(ada.send(Method::DELETE, "/api/session", None).await.0, 204);
+    assert!(ada.ok(path).await["connect"]["tvHost"].is_null());
+}
+
+#[tokio::test]
 async fn the_guides_name_the_place_a_tv_connects_to() {
     let world = World::with(|config, _| config.services.tv_host = Some("tv.example".into())).await;
     let [_, ada, _] = world.people().await;
