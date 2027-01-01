@@ -11,7 +11,7 @@ main {
 }
 h1 { font-size: 1.65rem; }
 p { color: #c4c4cc; }
-input, button {
+input, button, .button {
   display: block;
   box-sizing: border-box;
   width: 100%;
@@ -27,10 +27,15 @@ input {
   font-size: 1.5rem;
   letter-spacing: 0.3em;
 }
-button {
+button, .button {
   background: #f59e0b;
   color: #0b0b0d;
   font-weight: 600;
   cursor: pointer;
   border: 0;
+}
+.button {
+  display: grid;
+  place-items: center;
+  text-decoration: none;
 }

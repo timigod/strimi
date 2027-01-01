@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use axum::{
     Json,
-    extract::{RawQuery, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    extract::State,
+    http::{HeaderMap, HeaderValue, StatusCode, Uri, header},
     response::{Html, IntoResponse, Response},
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -760,17 +760,35 @@ pub async fn device_start(
 pub async fn pair_page(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
-    RawQuery(query): RawQuery,
-) -> Result<Html<String>> {
-    app.require_session(&headers).await?;
-    let mut codes = url::form_urlencoded::parse(query.as_deref().unwrap_or_default().as_bytes())
+    uri: Uri,
+) -> Result<Response> {
+    if let Err(error) = app.require_session(&headers).await {
+        if uri.path() != "/pair" || error.status() != StatusCode::UNAUTHORIZED {
+            return Err(error);
+        }
+        return Ok((
+            StatusCode::UNAUTHORIZED,
+            Html(
+                r#"<!doctype html><html lang="en"><meta charset="utf-8">
+                <meta name="viewport" content="width=device-width, initial-scale=1">
+                <link rel="stylesheet" href="pair.css"><title>Sign in to Strimi first</title>
+                <main>
+                  <h1>Sign in to Strimi first</h1>
+                  <p>After signing in, return to Strimi Desktop and choose <strong>Continue in browser</strong> again.</p>
+                  <a class="button" href="/app">Sign in to Strimi</a>
+                </main></html>"#,
+            ),
+        ).into_response());
+    }
+    let mut codes = url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
         .filter_map(|(name, value)| (name == "code").then_some(value));
     let code = codes.next().filter(|value| {
         value.len() == 6 && value.bytes().all(|b| b.is_ascii_digit()) && codes.next().is_none()
     });
-    Ok(Html(
-        include_str!("pair.html").replace("{code}", code.as_deref().unwrap_or_default()),
-    ))
+    Ok(
+        Html(include_str!("pair.html").replace("{code}", code.as_deref().unwrap_or_default()))
+            .into_response(),
+    )
 }
 
 pub async fn pair_form(

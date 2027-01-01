@@ -2765,6 +2765,45 @@ async fn desktop_browser_approval_requires_a_same_site_signed_in_post() {
 }
 
 #[tokio::test]
+async fn only_the_signed_out_pair_page_offers_sign_in_without_the_code() {
+    let server = Server::start().await;
+    let url = format!("{}/pair?code=482913", server.origin);
+    let page = server.http.get(&url).send().await.unwrap();
+    assert_eq!(page.status(), 401);
+    assert_eq!(page.headers()[header::CACHE_CONTROL], "no-store");
+    assert_eq!(
+        page.headers()[header::CONTENT_TYPE],
+        "text/html; charset=utf-8"
+    );
+    let html = page.text().await.unwrap();
+    assert!(html.contains("pair.css"));
+    assert!(html.contains("Sign in to Strimi first"));
+    assert!(html.contains(r#"<a class="button" href="/app">Sign in to Strimi</a>"#));
+    assert!(!html.contains("482913"));
+    assert!(!html.contains("<form"));
+
+    for request in [
+        server
+            .http
+            .post(&url)
+            .header(header::ORIGIN, &server.origin)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body("code=482913"),
+        server.http.get(format!(
+            "{}/api/auth/device/approve/browser?code=482913",
+            server.origin
+        )),
+    ] {
+        let response = request.send().await.unwrap();
+        assert_eq!(response.status(), 401);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["error"]["code"], "sign_in_required");
+    }
+}
+
+#[tokio::test]
 async fn pair_prefills_only_six_digits_and_waits_for_explicit_approval() {
     let server = Server::start().await;
     assert_eq!(server.status("/pair?code=482913").await, 401);
