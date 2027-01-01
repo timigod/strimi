@@ -172,7 +172,10 @@ fn file_map(
         {
             return Err(Error::UnsafePath("invalid cloud file".into()));
         }
-        if !importer::is_video(path) || importer::parse_video_path(path, target).is_sample {
+        if !importer::is_video(path)
+            || crate::scoring::name_refusal(&importer::parse_video_path(path, target), target)
+                .is_some()
+        {
             continue;
         }
         let name = path
@@ -356,5 +359,44 @@ fn cloud_manifest_checks_every_companion_before_selecting_a_video() {
             matches!(file_map(&files,10,root,&show()),Err(Error::NotImportable(s)) if s=="suspect companion file")
         );
         files.pop();
+    }
+}
+
+#[cfg(test)]
+#[path = "../../tests/support/release_cases.rs"]
+mod release_cases;
+
+#[test]
+fn cloud_selection_uses_catalogue_and_track_evidence_before_flattening() {
+    for case in release_cases::cases() {
+        let mut target = show();
+        target.title = "River".into();
+        target.ids = crate::types::ProviderIds {
+            tvdb: Some(13),
+            imdb: Some("tt0000011".into()),
+            ..crate::types::ProviderIds::tmdb(10)
+        };
+        target.year = Some(2020);
+        target.original_language = Some("ja".into());
+        target.is_anime = case.anime;
+        target.episode_map = target
+            .episode_map
+            .with_episode_titles([((1, 1), case.episode.into())]);
+        let mut name = case.name;
+        if !name.ends_with(".mkv") {
+            name += ".mkv";
+        }
+        let parsed = importer::parse_video_path(Path::new(&name), &target);
+        assert_eq!(parsed.languages, case.languages, "{name}: {parsed:?}");
+        if !case.accepted {
+            assert!(!parsed.is_dual_audio, "{name}");
+        }
+        let file = CloudFile {
+            id: 1,
+            name: name.clone(),
+            size: 10,
+        };
+        let plan = file_map(&[file], 10, Path::new("private"), &target);
+        assert_eq!(plan.is_ok(), case.accepted, "{name}: {plan:?}");
     }
 }

@@ -34,6 +34,7 @@ struct Mock {
     delayed: Arc<AtomicBool>,
     indexed: Arc<AtomicBool>,
     label: Arc<Mutex<String>>,
+    release: Arc<Mutex<String>>,
     free: Arc<AtomicI64>,
     refusal: Arc<AtomicI64>,
     cached: Arc<AtomicBool>,
@@ -57,6 +58,7 @@ impl Mock {
             delayed: Default::default(),
             indexed: Arc::new(AtomicBool::new(true)),
             label: Default::default(),
+            release: Default::default(),
             free: Arc::new(AtomicI64::new(500)),
             refusal: Default::default(),
             cached: Default::default(),
@@ -110,6 +112,7 @@ impl Mock {
         }
         let response=match uri.path(){
                     "/rest"=>{status=StatusCode::TOO_MANY_REQUESTS;extra.insert("retry-after","10".parse().unwrap());String::new()}
+                    "/witness"=>format!("<rss><channel><item><title>{}</title><guid>release</guid><enclosure url='{url}/nzb2' length='1073741824'/></item></channel></rss>",state.release.lock().unwrap()),
                     "/nzbgeek"=>format!("<rss xmlns:x='urn:attr'><channel><item><title>{}</title><guid>drama</guid><enclosure url='{url}/nzb2' length='1073741824'/><x:attr name='tvdbid' value='83104'/></item></channel></rss>",series::DRAMA),
                     "/prowlarr-9-nyaa-si"=>format!("<rss xmlns:x='urn:attr'><channel><item><title>{}</title><guid>dub</guid><enclosure url='magnet:?xt=urn:btih:{HASH}' length='536870912'/><x:attr name='seeders' value='50'/></item></channel></rss>",series::DUB),
                     "/pages"=>{

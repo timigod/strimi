@@ -681,12 +681,9 @@ fn language_points(release: &Release, parsed: &ParsedRelease, target: &Target) -
     }
 }
 
-fn refuse(
-    release: &Release,
-    parsed: &ParsedRelease,
-    target: &Target,
-    episodes: usize,
-) -> Option<RejectReason> {
+/// Name evidence is identical for a feed, a completed file and a cloud manifest.
+/// Import still verifies actual tracks, even when the name says nothing.
+pub(crate) fn name_refusal(parsed: &ParsedRelease, target: &Target) -> Option<RejectReason> {
     if let Some(original) = target.original_language.as_deref()
         && original != "en"
         && !parsed.languages.is_empty()
@@ -700,6 +697,18 @@ fn refuse(
     }
     if parsed.is_sample {
         return Some(RejectReason::Sample);
+    }
+    None
+}
+
+fn refuse(
+    release: &Release,
+    parsed: &ParsedRelease,
+    target: &Target,
+    episodes: usize,
+) -> Option<RejectReason> {
+    if let Some(reason) = name_refusal(parsed, target) {
+        return Some(reason);
     }
     if is_other_media(release) {
         return Some(RejectReason::NotVideo);
@@ -785,10 +794,7 @@ fn guarded(target: &Target) -> bool {
 pub fn evaluate(release: &Release, target: &Target) -> Result<Candidate, RejectReason> {
     // Preserve slashes in ordinary feed titles. Only peel a title folder off a video.
     let path = std::path::Path::new(&release.title);
-    let parsed = if release.title.split_once('/').is_some_and(|(folder, _)| {
-        crate::parser::is_clip_title_folder(crate::importer::candidate_name(folder), target)
-    }) && crate::importer::is_video(path)
-    {
+    let parsed = if release.title.contains('/') && crate::importer::is_video(path) {
         crate::importer::parse_video_path(path, target)
     } else {
         parse_for_target(&release.title, target)

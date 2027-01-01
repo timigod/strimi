@@ -1,11 +1,10 @@
 //! Reads the name of a release.
 //!
-//! A name is cut into words. The title ends at the first word that is clearly
-//! not part of it: a season or episode, the year, or the start of the technical
-//! part. Only what comes after the title says anything about language or
-//! quality, so `The.French.Dispatch` is not a French release.
+//! Resolve identifiers and structural boundaries, mask catalogue titles,
+//! classify tracks and quality, then reject clips. The original spellings
+//! of masked words are unavailable to either downstream classifier.
 
-use std::{collections::HashMap, sync::LazyLock};
+use std::{collections::HashMap, ops::Range, sync::LazyLock};
 
 use isolang::Language;
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
@@ -121,8 +120,15 @@ pub struct ParsedRelease {
     pub(crate) words_before_year: Vec<String>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Role {
+    Unmasked,
+    CatalogueTitle,
+}
+
 #[derive(Debug)]
 struct Word {
+    role: Role,
     text: String,
     uppercase: bool,
     scene_case: bool,
@@ -138,6 +144,7 @@ impl Word {
     fn new(text: String, gap: String) -> Self {
         let uppercase = text.bytes().all(|b| b.is_ascii_uppercase());
         Self {
+            role: Role::Unmasked,
             uppercase,
             scene_case: text.bytes().skip(1).any(|b| b.is_ascii_uppercase()),
             text: text.to_lowercase(),
@@ -374,11 +381,7 @@ fn release_language(words: &[Word], index: usize, end: usize) -> Option<&'static
             && !next.is_technical()
             && !is_technical_in_company(&next.text)
     });
-    let next_to_audio = word.uppercase
-        && (index
-            .checked_sub(1)
-            .is_some_and(|prev| is_audio_qualifier(&words[prev].text))
-            || next.is_some_and(|next| is_audio_qualifier(&next.text)));
+    let next_to_audio = word.uppercase && audio_bound(&words[..end], index);
     if bracketed || locale_pair || next_to_audio {
         return Language::from_639_1(&word.text).and_then(|language| language.to_639_1());
     }
@@ -548,68 +551,67 @@ fn is_technical(word: &str) -> bool {
 /// Words that are technical only next to other technical words. `Cam`, `Web` and
 /// `German` all appear in titles.
 fn is_technical_in_company(word: &str) -> bool {
-    matches!(
-        word,
-        "web"
-            | "dl"
-            | "rip"
-            | "bd"
-            | "blu"
-            | "ray"
-            | "cam"
-            | "ts"
-            | "tc"
-            | "telecine"
-            | "scr"
-            | "screener"
-            | "r5"
-            | "dv"
-            | "dolby"
-            | "vision"
-            | "dual"
-            | "multi"
-            | "audio"
-            | "dubbed"
-            | "dub"
-            | "subbed"
-            | "sub"
-            | "subs"
-            | "nordic"
-            | "internal"
-            | "complete"
-            | "batch"
-            | "h"
-            | "x"
-            | "hdr10p"
-            | "imax"
-            | "extended"
-            | "uncut"
-            | "unrated"
-            | "remastered"
-            | "theatrical"
-            | "nf"
-            | "amzn"
-            | "dsnp"
-            | "hmax"
-            | "max"
-            | "hulu"
-            | "atvp"
-            | "pcok"
-            | "pmtp"
-            | "cr"
-            | "sdr"
-            | "raw"
-            | "raws"
-            | "dd51"
-            | "ddp51"
-            | "aac51"
-            | "ma"
-            | "hd"
-            | "2ch"
-            | "6ch"
-            | "8ch"
-            | "vp9"
-    )
+    subtitle_marker(word)
+        || matches!(
+            word,
+            "web"
+                | "dl"
+                | "rip"
+                | "bd"
+                | "blu"
+                | "ray"
+                | "cam"
+                | "ts"
+                | "tc"
+                | "telecine"
+                | "scr"
+                | "screener"
+                | "r5"
+                | "dv"
+                | "dolby"
+                | "vision"
+                | "dual"
+                | "multi"
+                | "audio"
+                | "dubbed"
+                | "dub"
+                | "multiple"
+                | "nordic"
+                | "internal"
+                | "complete"
+                | "batch"
+                | "h"
+                | "x"
+                | "hdr10p"
+                | "imax"
+                | "extended"
+                | "uncut"
+                | "unrated"
+                | "remastered"
+                | "theatrical"
+                | "nf"
+                | "amzn"
+                | "dsnp"
+                | "hmax"
+                | "max"
+                | "hulu"
+                | "atvp"
+                | "pcok"
+                | "pmtp"
+                | "cr"
+                | "sdr"
+                | "raw"
+                | "raws"
+                | "dd51"
+                | "ddp51"
+                | "aac51"
+                | "ma"
+                | "hd"
+                | "2ch"
+                | "6ch"
+                | "8ch"
+                | "vp9"
+        )
 }
 
 fn technical_pair(word: &str, next: &Word) -> bool {
@@ -625,7 +627,6 @@ fn technical_pair(word: &str, next: &Word) -> bool {
 fn is_media_spec(words: &[Word], index: usize, end: usize) -> bool {
     let word = words[index].text.as_str();
     (words[index].is_technical() && !matches!(word, "repack" | "proper"))
-        || provider_id(words, index).is_some()
         || words.get(index + 1).is_some_and(|next| {
             index + 1 < end
                 && (technical_pair(word, next) || layout_len(&words[index..end], None) > 0)
@@ -659,7 +660,6 @@ fn technical(words: &[Word], end: usize) -> Vec<bool> {
         let company = next_mark(index, &marks);
         let contextual = is_technical_in_company(word);
         marks[index] = words[index].is_technical()
-            || provider_id(words, index).is_some()
             || pair
             || layout
             || (company && contextual)
@@ -681,28 +681,27 @@ enum Known {
 }
 
 /// `tt0133093`, `tmdb-603`, `tmdbid=603` and `tvdb 81189`.
-fn provider_id(words: &[Word], index: usize) -> Option<Known> {
-    let word = words[index].text.as_str();
+fn provider_id(words: &[Word]) -> Option<(Known, usize)> {
+    let word = words.first()?.text.as_str();
     if let Some(number) = word.strip_prefix("tt")
         && (7..=10).contains(&number.len())
         && number.bytes().all(|byte| byte.is_ascii_digit())
     {
-        return Some(Known::Imdb(word.to_owned()));
+        return Some((Known::Imdb(word.to_owned()), 1));
     }
-    let number = || {
-        words
-            .get(index + 1)?
-            .text
-            .parse::<i64>()
-            .ok()
-            .filter(|id| *id > 0)
+    let value = &words.get(1)?.text;
+    let number = || value.parse::<i64>().ok().filter(|id| *id > 0);
+    let id = match word {
+        "tmdb" | "tmdbid" => Known::Tmdb(number()?),
+        "tvdb" | "tvdbid" => Known::Tvdb(number()?),
+        "imdb" | "imdbid" => {
+            let digits = value.strip_prefix("tt").unwrap_or(value);
+            digits.parse::<i64>().ok().filter(|id| *id > 0)?;
+            Known::Imdb(value.clone())
+        }
+        _ => return None,
     };
-    match word {
-        "tmdb" | "tmdbid" => number().map(Known::Tmdb),
-        "tvdb" | "tvdbid" => number().map(Known::Tvdb),
-        "imdb" | "imdbid" => number().map(|n| Known::Imdb(n.to_string())),
-        _ => None,
-    }
+    Some((id, 2))
 }
 
 /// Where the season or episode stands, and what it says.
@@ -1037,6 +1036,8 @@ fn release_group(name: &str, leading: Option<&str>) -> Option<String> {
             && !before.ends_with(' ');
         let word = group.to_ascii_lowercase();
         let taken = is_technical(&word)
+            || is_audio_qualifier(&word)
+            || subtitle_marker(&word)
             || matches!(word.as_str(), "dl" | "rip" | "ray" | "0ch" | "1ch")
             || season_and_episodes(&word).is_some()
             || season_word(&word).is_some()
@@ -1057,7 +1058,7 @@ fn leading_group(name: &str) -> (Option<&str>, &str) {
         && !group.bytes().all(|b| b.is_ascii_digit())
         && {
             let tokens = words(&normalize(group));
-            !tokens.is_empty() && provider_id(&tokens, 0).is_none()
+            !tokens.is_empty() && provider_id(&tokens).is_none()
         }
         && title.chars().any(char::is_alphanumeric)
     {
@@ -1198,17 +1199,55 @@ fn parse_words(
     titles: Titles<'_>,
     codes_are_subtitles: bool,
 ) -> ParsedRelease {
-    let all_words = words(&normalize(rest));
-    // A leading ID is neither a title word nor a possible year or episode.
-    let mut title_start = 0;
-    while title_start < all_words.len() && provider_id(&all_words, title_start).is_some() {
-        title_start += if all_words[title_start].text.starts_with("tt") {
-            1
-        } else {
-            2
+    let mut layout = structure(name, leading, words(&normalize(rest)));
+    layout.mask_catalogue(titles);
+    layout.read_metadata(leading, codes_are_subtitles);
+    layout.parsed.is_sample = layout.has_clip(name, leading);
+    layout.parsed
+}
+
+// Phase 1. Remove the entire identifier, including its numeric value, before
+// looking for years, episode numbers or technical boundaries.
+fn extract_ids(tokens: Vec<Word>) -> (ParsedRelease, Vec<Word>) {
+    let mut parsed = ParsedRelease::default();
+    let mut remaining = Vec::with_capacity(tokens.len());
+    let mut input = tokens.into_iter();
+    while !input.as_slice().is_empty() {
+        let Some((id, count)) = provider_id(input.as_slice()) else {
+            remaining.extend(input.next());
+            continue;
         };
+        input.nth(count - 1);
+        match id {
+            Known::Tmdb(id) => {
+                parsed.conflicting_ids |= parsed.ids.tmdb.replace(id).is_some_and(|old| old != id)
+            }
+            Known::Tvdb(id) => {
+                parsed.conflicting_ids |= parsed.ids.tvdb.replace(id).is_some_and(|old| old != id)
+            }
+            Known::Imdb(id) => {
+                let old = parsed.ids.imdb_number();
+                parsed.ids.imdb = Some(id);
+                parsed.conflicting_ids |= old.is_some() && old != parsed.ids.imdb_number();
+            }
+        }
     }
-    let words = &all_words[title_start..];
+    (parsed, remaining)
+}
+
+struct Layout {
+    parsed: ParsedRelease,
+    words: Vec<Word>,
+    title_end: usize,
+    metadata: Range<usize>,
+    matched_title: bool,
+    known_episode: bool,
+    matched_episode: bool,
+}
+
+fn structure(name: &str, leading: Option<&str>, tokens: Vec<Word>) -> Layout {
+    let (ids, tokens) = extract_ids(tokens);
+    let words = tokens.as_slice();
     let release_group = release_group(name, leading);
     let group_words = usize::from(words.last().is_some_and(|word| {
         word.gap.ends_with('-')
@@ -1220,7 +1259,7 @@ fn parse_words(
     let tech_marks = technical(words, end);
     let marker = find_marker(words, &tech_marks);
     let first_technical = (1..words.len())
-        .find(|&index| words[index].is_technical() || provider_id(words, index).is_some())
+        .find(|&index| words[index].is_technical())
         .unwrap_or(words.len());
 
     // The last year before the technical part. `Blade.Runner.2049.2017` has two.
@@ -1246,13 +1285,11 @@ fn parse_words(
     let soft_technical = (1..words.len())
         .find(|index| tech_marks[*index])
         .unwrap_or(words.len());
-    let first_id = (1..words.len()).find(|index| provider_id(words, *index).is_some());
     let title_end = match (before, &marker) {
         (Some(year), _) => year,
         (None, Some(marker)) => marker.start,
         (None, None) => soft_technical,
-    }
-    .min(first_id.unwrap_or(words.len()));
+    };
     let before_year = before.unwrap_or_else(|| {
         let year = after.unwrap_or(words.len());
         year.min(first_technical).min(soft_technical).max(title_end)
@@ -1260,78 +1297,10 @@ fn parse_words(
     let tail_start = marker
         .as_ref()
         .map_or(title_end, |marker| marker.end.max(title_end));
-    let media_start = (tail_start..end)
-        .find(|&index| is_media_spec(words, index, end))
-        .unwrap_or(end);
-    let metadata_word = |i: usize| {
-        let word = words[i].text.as_str();
-        words[i].is_technical()
-            || is_technical_in_company(word)
-            || is_audio_qualifier(word)
-            || AUDIO.contextual.contains(&word)
-            || locale_region(words, i, end)
-            || release_language(words, i, end).is_some()
-    };
-    let episode_title = match titles {
-        Titles::Episode(title) => title,
-        Titles::Catalogue(target) => marker
-            .as_ref()
-            .and_then(|m| target.episode_title_for(&m.spec)),
-    };
-    let ep_span = episode_title
-        .filter(|_| marker.is_some())
-        .and_then(|title| episode_span(words.get(tail_start..media_start)?, title))
-        .map(|span| tail_start + span.start..tail_start + span.end)
-        // A lone language beside unrelated prose can be a dub of a translated title.
-        .filter(|span| {
-            span.len() > 1
-                || release_language(words, span.start, end).is_none()
-                || (tail_start..media_start).all(|i| metadata_word(i) || words[i].text == "special")
-        });
-    // A film has no episode title slot. For TV, walk back from the first
-    // media spec (or the group boundary) until unaccounted prose intervenes.
-    let mut possible_dub = None;
-    let language_start = if marker.is_none() {
-        tail_start
-    } else {
-        let suffix = (tail_start..media_start)
-            .rfind(|&i| {
-                let word = words[i].text.as_str();
-                !(ep_span.as_ref().is_some_and(|span| span.contains(&i))
-                    || metadata_word(i)
-                    || (ep_span.is_some() && word == "special"))
-            })
-            .map_or(tail_start, |i| i + 1);
-        if suffix == tail_start || ep_span.is_some() {
-            suffix
-        } else {
-            // Without a title match, distinguish explicit scene syntax from
-            // ambiguous prose such as "Learning Italian".
-            (suffix..media_start)
-                .find(|&i| {
-                    let word = &words[i];
-                    let next = words.get(i + 1);
-                    let explicit = word.scene_case
-                        || word.tag_words > 0
-                        || is_audio_qualifier(&word.text)
-                        || next.is_some_and(|n| {
-                            n.audio
-                                || is_audio_qualifier(&n.text)
-                                || AUDIO.contextual.contains(&n.text.as_str())
-                        });
-                    if !explicit && episode_title.is_some() && possible_dub.is_none() {
-                        possible_dub = release_language(words, i, end);
-                    }
-                    explicit
-                })
-                .unwrap_or(media_start)
-        }
-    };
     let take = |end: usize| words[..end].iter().map(|word| word.text.clone()).collect();
 
-    let mut parsed = ParsedRelease {
+    let parsed = ParsedRelease {
         title_tokens: take(title_end),
-        possible_dub,
         anime_release: leading.is_some()
             && words.iter().any(|word| {
                 word.tag_words == 1
@@ -1350,171 +1319,296 @@ fn parse_words(
             _ => true,
         }),
         episode_spec: marker.map(|marker| marker.spec).unwrap_or_default(),
-        ..ParsedRelease::default()
+        ..ids
     };
-    // Use the same word offsets as the language and quality checks. Leading
-    // brackets and a trailing group can also contain explicit clip labels.
-    let matched = matches!(titles, Titles::Catalogue(t) if t.matches_title(&parsed));
-    // A bare label like Sample/ or sample.mkv has no release information.
-    let skip = if matched && words.len() > 1 {
-        title_end
-    } else {
-        0
-    };
-    parsed.is_sample = is_site(name, words)
-        || leading.is_some_and(|group| title_words(group).iter().any(|w| clip_word(w)))
-        || words.iter().enumerate().skip(skip).any(|(i, word)| {
-            if ep_span.as_ref().is_some_and(|span| span.contains(&i)) {
-                return false;
-            }
-            if !clip_word(&word.text) {
-                return false;
-            }
-            // Without a catalogue match, allow ambiguous episode prose such
-            // as "The Trailer" until a technical tag has begun.
-            matched
-                || episode_title.is_some()
-                || sample_word(&word.text)
-                || match parsed.episode_spec {
-                    EpisodeSpec::SingleEpisode { .. } | EpisodeSpec::MultiEpisode { .. } => {
-                        i == tail_start
-                            || (i > tail_start && tech_marks[tail_start..i].contains(&true))
-                    }
-                    _ => i >= title_end || i + 1 == words.len(),
+    Layout {
+        parsed,
+        words: tokens,
+        title_end,
+        metadata: tail_start.min(end)..end,
+        matched_title: false,
+        known_episode: false,
+        matched_episode: false,
+    }
+}
+
+// A masked word is an opaque separator. It cannot qualify a neighbour,
+// connect two unrelated tags, or contribute its spelling to a later phase.
+fn mask_title(words: &mut [Word]) {
+    for word in words {
+        *word = Word {
+            role: Role::CatalogueTitle,
+            ..Word::new(String::new(), String::new())
+        };
+    }
+}
+
+impl Layout {
+    // Phase 2. Preserve the identity in ParsedRelease and erase the matching
+    // spans in the stream used by all subsequent classifiers.
+    fn mask_catalogue(&mut self, titles: Titles<'_>) {
+        let episode = match titles {
+            Titles::Episode(title) => title,
+            Titles::Catalogue(target) => {
+                self.matched_title = target.matches_title(&self.parsed);
+                if self.matched_title && self.words.len() > 1 {
+                    mask_title(&mut self.words[..self.title_end]);
                 }
-        });
-    read_ids(&mut parsed, &all_words);
-    read_technical(
-        &mut parsed,
-        words,
-        &tech_marks,
-        tail_start..end,
-        language_start,
-        ep_span.as_ref(),
-        codes_are_subtitles,
-    );
-    // Only a standalone label or technical marker is evidence about tracks.
-    let explicit_raw = parsed
-        .release_group
-        .iter()
-        .map(String::as_str)
-        .chain(leading)
-        .any(|group| matches!(fold(group).as_str(), "raw" | "raws"))
-        || (tail_start..end.max(tail_start))
-            .filter(|index| !ep_span.as_ref().is_some_and(|span| span.contains(index)))
-            .any(|index| matches!(words[index].text.as_str(), "raw" | "raws"));
-    let readable = parsed.is_dual_audio
-        || parsed.languages.contains(&"en")
-        || words.iter().any(|word| word.text.starts_with("multisub"))
-        || words
-            .windows(2)
-            .any(|pair| pair[0].text == "multi" && pair[1].text.starts_with("sub"));
-    parsed.is_unsubbed_raw = explicit_raw && !readable;
-    parsed
-}
-
-// Fansubs often list subtitles as [ENG][POR-BR]. Only skip a code that
-// occupies the entire tag and has no adjacent audio qualifier.
-fn bare_language_code(words: &[Word], index: usize) -> bool {
-    let word = &words[index];
-    if !(2..=3).contains(&word.text.len()) {
-        return false;
-    }
-    // [Dub][ENG] names a track, but the DL in [WEB-DL][ENG] does not.
-    if index > 0 && words[index - 1].tag_words == 1 && is_audio_qualifier(&words[index - 1].text) {
-        return false;
-    }
-    let regional = words
-        .get(index + 1)
-        .is_some_and(|w| w.gap == "-" && w.text.len() == 2 && !is_audio_qualifier(&w.text));
-    word.tag_words == 1 + usize::from(regional)
-        && words
-            .get(index + word.tag_words)
-            .is_none_or(|next| !is_audio_qualifier(&next.text))
-}
-
-fn read_ids(parsed: &mut ParsedRelease, words: &[Word]) {
-    for index in 0..words.len() {
-        match provider_id(words, index) {
-            Some(Known::Tmdb(id)) => {
-                parsed.conflicting_ids |= parsed.ids.tmdb.replace(id).is_some_and(|old| old != id)
+                target.episode_title_for(&self.parsed.episode_spec)
             }
-            Some(Known::Tvdb(id)) => {
-                parsed.conflicting_ids |= parsed.ids.tvdb.replace(id).is_some_and(|old| old != id)
-            }
-            Some(Known::Imdb(id)) => {
-                let old = parsed.ids.imdb_number();
-                parsed.ids.imdb = Some(id);
-                parsed.conflicting_ids |= old.is_some() && old != parsed.ids.imdb_number();
-            }
-            None => {}
+        };
+        if self.parsed.episode_spec == EpisodeSpec::Movie {
+            return;
         }
+        let Some(title) = episode else { return };
+        self.known_episode = true;
+        let tail = &mut self.words[self.metadata.clone()];
+        let boundary = media_boundary(tail);
+        let Some(span) = episode_span(tail, title) else {
+            return;
+        };
+        // A single language may be an explicitly labelled track or part of
+        // a translated title. Resolve that ambiguity before committing a mask.
+        if span.len() == 1
+            && release_language(tail, span.start, tail.len()).is_some()
+            && (span.start >= boundary
+                || tail[span.start].tag_words > 0
+                || audio_bound(tail, span.start)
+                || (0..boundary).any(|i| !metadata_word(tail, i) && tail[i].text != "special"))
+        {
+            return;
+        }
+        mask_title(&mut tail[span]);
+        self.matched_episode = true;
+    }
+
+    // Phase 3. Only the unmasked tail can describe tracks and quality.
+    fn read_metadata(&mut self, leading: Option<&str>, codes_are_subtitles: bool) {
+        let words = &self.words[self.metadata.clone()];
+        let parsed = &mut self.parsed;
+        let start = if parsed.episode_spec == EpisodeSpec::Movie {
+            0
+        } else {
+            language_suffix(words, self.known_episode, self.matched_episode, parsed)
+        };
+        let subtitles = read_tracks(parsed, words, start, codes_are_subtitles);
+        read_quality(parsed, words);
+        let raw = parsed
+            .release_group
+            .as_deref()
+            .into_iter()
+            .chain(leading)
+            .any(|group| matches!(fold(group).as_str(), "raw" | "raws"))
+            || words
+                .iter()
+                .any(|word| matches!(word.text.as_str(), "raw" | "raws"));
+        parsed.is_unsubbed_raw =
+            raw && !subtitles && !parsed.is_dual_audio && !parsed.languages.contains(&"en");
+    }
+
+    // Phase 4. Groups count for clips even though they never describe tracks.
+    fn has_clip(&self, name: &str, leading: Option<&str>) -> bool {
+        if is_site(name, &self.words)
+            || leading.is_some_and(|group| title_words(group).iter().any(|w| clip_word(w)))
+        {
+            return true;
+        }
+        let mut in_specs = false;
+        for (i, word) in self.words.iter().enumerate() {
+            if clip_word(&word.text)
+                && (self.matched_title
+                    || self.known_episode
+                    || sample_word(&word.text)
+                    || match self.parsed.episode_spec {
+                        EpisodeSpec::SingleEpisode { .. } | EpisodeSpec::MultiEpisode { .. } => {
+                            i == self.metadata.start || in_specs
+                        }
+                        _ => i >= self.title_end || i + 1 == self.words.len(),
+                    })
+            {
+                return true;
+            }
+            in_specs |= i >= self.metadata.start && word.is_technical();
+        }
+        false
     }
 }
 
-fn read_technical(
-    parsed: &mut ParsedRelease,
+fn media_boundary(words: &[Word]) -> usize {
+    (0..words.len())
+        .find(|&i| is_media_spec(words, i, words.len()))
+        .unwrap_or(words.len())
+}
+
+fn metadata_word(words: &[Word], i: usize) -> bool {
+    let word = words[i].text.as_str();
+    words[i].is_technical()
+        || is_technical_in_company(word)
+        || is_audio_qualifier(word)
+        || AUDIO.contextual.contains(&word)
+        || locale_region(words, i, words.len())
+        || release_language(words, i, words.len()).is_some()
+}
+
+fn language_suffix(
     words: &[Word],
-    technical: &[bool],
-    metadata: std::ops::Range<usize>,
-    language_start: usize,
-    skip: Option<&std::ops::Range<usize>>,
-    codes_are_subtitles: bool,
-) {
-    let mut wide = false;
-    let mut joined = false;
-    let end = metadata.end;
-    // Unmatched episode prose breaks the suffix, but cannot erase an
-    // earlier bracketed tag or an explicit language and audio marker.
-    let explicit = move |i: usize| {
-        words[i].tag_words > 0
-            || (i > metadata.start
-                && is_audio_qualifier(&words[i - 1].text)
-                && !(words[i - 1].text == "dl" && i >= 2 && words[i - 2].text == "web"))
-            || (i + 1 < end && is_audio_qualifier(&words[i + 1].text))
+    known: bool,
+    matched: bool,
+    parsed: &mut ParsedRelease,
+) -> usize {
+    let media_start = media_boundary(words);
+    let suffix = (0..media_start)
+        .rfind(|&i| {
+            let word = words[i].text.as_str();
+            !(words[i].role == Role::CatalogueTitle
+                || metadata_word(words, i)
+                || (matched && word == "special"))
+        })
+        .map_or(0, |i| i + 1);
+    if suffix == 0 || matched {
+        suffix
+    } else {
+        // Without a title match, distinguish explicit scene syntax from
+        // ambiguous prose such as "Learning Italian".
+        (suffix..media_start)
+            .find(|&i| {
+                let word = &words[i];
+                let next = words.get(i + 1);
+                let explicit = word.scene_case
+                    || word.tag_words > 0
+                    || is_audio_qualifier(&word.text)
+                    || next.is_some_and(|n| {
+                        n.audio
+                            || is_audio_qualifier(&n.text)
+                            || AUDIO.contextual.contains(&n.text.as_str())
+                    });
+                if !explicit && known && parsed.possible_dub.is_none() && !subtitle_bound(words, i)
+                {
+                    parsed.possible_dub = release_language(words, i, words.len());
+                }
+                explicit
+            })
+            .unwrap_or(media_start)
+    }
+}
+
+fn subtitle_marker(word: &str) -> bool {
+    matches!(
+        word,
+        "sub"
+            | "subs"
+            | "subtitle"
+            | "subtitles"
+            | "subbed"
+            | "multisub"
+            | "multisubs"
+            | "multisubtitles"
+    )
+}
+
+// Delimiters do not change audio binding. The DL in WEB-DL belongs to the source.
+fn audio_bound(words: &[Word], index: usize) -> bool {
+    let qualifier = |i: usize| {
+        words.get(i).is_some_and(|w| {
+            is_audio_qualifier(&w.text) && !(w.text == "dl" && i > 0 && words[i - 1].text == "web")
+        })
     };
-    // A single catalogue word can coincide with a tag, as in [GER] or
-    // ENGLISH.DUB. Keep genuine episode spans, including all-caps titles.
-    let in_title =
-        |i| skip.is_some_and(|span| span.contains(&i) && !(span.len() == 1 && explicit(i)));
-    let audio_slot = |i: usize| {
-        !in_title(i)
-            && (i >= language_start || explicit(i) || i == metadata.start && words[i].scene_case)
+    index.checked_sub(1).is_some_and(qualifier) || qualifier(index + 1)
+}
+
+// A label inside the same pair takes precedence over adjacent tags.
+// Thus [ENG][DUB][Japanese Subs] names just one audio track.
+fn subtitle_bound(words: &[Word], i: usize) -> bool {
+    let next = words.get(i + 1);
+    if words[i].tag_words > 1 && next.is_some_and(|w| subtitle_marker(&w.text)) {
+        return true;
+    }
+    if audio_bound(words, i) {
+        return false;
+    }
+    next.is_some_and(|w| subtitle_marker(&w.text))
+        || (i > 0 && subtitle_marker(&words[i - 1].text) && words[i - 1].tag_words > 1)
+}
+
+enum Track {
+    Other,
+    Subtitle,
+    Multiple,
+    Code(&'static str),
+    Audio(&'static str),
+}
+
+fn track(words: &[Word], i: usize, start: usize) -> Track {
+    let token = &words[i];
+    let word = token.text.as_str();
+    let next = words.get(i + 1);
+    let sub = next.is_some_and(|w| subtitle_marker(&w.text));
+    if subtitle_marker(word) || (matches!(word, "multi" | "multiple" | "dual") && sub) {
+        return Track::Subtitle;
+    }
+    if matches!(word, "dual" | "multi") || (word == "dl" && (i == 0 || words[i - 1].text != "web"))
+    {
+        return Track::Multiple;
+    }
+    let bound = audio_bound(words, i);
+    if locale_region(words, i, words.len())
+        || !(i >= start || bound || token.tag_words > 0 || i == 0 && token.scene_case)
+    {
+        return Track::Other;
+    }
+    let Some(code) = release_language(words, i, words.len()) else {
+        return Track::Other;
     };
-    // A lone [ITA] is a dub label. Fansub subtitle lists include English.
-    let codes_are_subtitles = codes_are_subtitles
-        && metadata.clone().any(|i| {
-            audio_slot(i)
-                && bare_language_code(words, i)
-                && release_language(words, i, end) == Some("en")
-        });
-    for index in metadata.clone() {
-        if in_title(index) {
-            continue;
+    if subtitle_bound(words, i) {
+        return Track::Subtitle;
+    }
+    if bound {
+        return Track::Audio(code);
+    }
+    let regional = next.is_some_and(|w| w.gap == "-" && w.text.len() == 2);
+    if (2..=3).contains(&word.len()) && token.tag_words == 1 + usize::from(regional) {
+        return Track::Code(code);
+    }
+    Track::Audio(code)
+}
+
+fn read_tracks(parsed: &mut ParsedRelease, words: &[Word], start: usize, anime: bool) -> bool {
+    let tracks: Vec<_> = (0..words.len())
+        .filter(|&i| words[i].role == Role::Unmasked)
+        .map(|i| track(words, i, start))
+        .collect();
+    let fansubs = anime && tracks.iter().any(|tag| matches!(tag, Track::Code("en")));
+    let mut subtitles = false;
+    for tag in tracks {
+        match tag {
+            Track::Subtitle => subtitles = true,
+            Track::Multiple => parsed.is_dual_audio = true,
+            Track::Code(_) if fansubs => subtitles = true,
+            Track::Audio(language) | Track::Code(language) => {
+                if !parsed.languages.contains(&language) {
+                    parsed.languages.push(language);
+                }
+            }
+            Track::Other => {}
         }
-        let word = words[index].text.as_str();
+    }
+    parsed.is_dual_audio |= parsed.languages.len() > 1;
+    parsed.foreign_first_dl = parsed
+        .languages
+        .first()
+        .is_some_and(|language| !matches!(*language, "en" | "ja"));
+    subtitles
+}
+
+fn read_quality(parsed: &mut ParsedRelease, words: &[Word]) {
+    let technical = technical(words, words.len());
+    let mut wide = false;
+    for (index, token) in words.iter().enumerate() {
+        let word = token.text.as_str();
         parsed.anime_release |= word == "crunchyroll"
             || word == "cr"
                 && words.get(index + 1).is_some_and(|w| w.text == "web")
                 && words.get(index + 2).is_some_and(|w| w.text == "dl");
-        // A region in PT-BR is not a second language. Format markers
-        // such as DV and TS also have unrelated two-letter ISO codes.
-        let region = index > 0
-            && words[index].gap == "-"
-            && Language::from_639_1(&words[index - 1].text).is_some()
-            && word.len() == 2;
-        let subtitles = words.get(index + 1).is_some_and(|next| {
-            matches!(next.text.as_str(), "sub" | "subs" | "subtitles" | "subbed")
-        });
-        if audio_slot(index)
-            && !subtitles
-            && !region
-            && let Some(language) = release_language(words, index, end)
-            && !(codes_are_subtitles && bare_language_code(words, index))
-            && !parsed.languages.contains(&language)
-        {
-            parsed.languages.push(language);
-        }
         if !technical[index] {
             continue;
         }
@@ -1547,23 +1641,10 @@ fn read_technical(
             }
             _ => {}
         }
-        // `DL` means two languages, except in `WEB-DL`. `Multi Subs` is not audio.
-        let after_web = index > 0 && words[index - 1].text == "web";
-        joined |= match word {
-            "dual" => true,
-            "dl" => !after_web,
-            "multi" => !next.is_some_and(|next| next.starts_with("sub")),
-            _ => false,
-        };
     }
     if wide && parsed.resolution == Resolution::Unknown {
         parsed.resolution = Resolution::Uhd2160;
     }
-    parsed.is_dual_audio = joined || parsed.languages.len() > 1;
-    parsed.foreign_first_dl = parsed
-        .languages
-        .first()
-        .is_some_and(|language| !matches!(*language, "en" | "ja"));
 }
 
 fn source(word: &str, next: Option<&str>) -> Option<Source> {

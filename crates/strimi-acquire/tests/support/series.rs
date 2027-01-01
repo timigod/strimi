@@ -387,3 +387,98 @@ fn catalogue_titles_and_real_clips_rank_and_import_consistently() {
         }
     }
 }
+
+#[path = "release_cases.rs"]
+mod release_cases;
+
+struct SingleEpisode(Target);
+impl Metadata for SingleEpisode {
+    fn lookup(&self, _: MediaType, _: i64) -> BoxFuture<'_, Result<CatalogueTitle>> {
+        Box::pin(async {
+            Ok(CatalogueTitle {
+                target: self.0.clone(),
+                details: Sidecars::default(),
+                air_times: BTreeMap::from([((1, 1), 1)]),
+                anime_ids: BTreeMap::new(),
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn worker_ranking_and_import_agree_on_catalogue_and_track_evidence() {
+    let japanese = episode(include_bytes!("../data/subtitled.mkv"), b"rus", 24);
+    let service = tempdir().unwrap();
+    let mock = Mock::new(service.path()).await;
+    for case in release_cases::cases() {
+        let mut wanted = target();
+        wanted.episode_map =
+            EpisodeMap::new([(1, 1)]).with_episode_titles([((1, 1), case.episode.into())]);
+        wanted.is_anime = case.anime;
+        wanted.original_language = Some("ja".into());
+        let name = case.name;
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let mut cfg = mock.config(root);
+        cfg.feeds.truncate(1);
+        cfg.feeds[0].url = format!("{}/witness", mock.base).parse().unwrap();
+        *mock.release.lock().unwrap() = name.clone();
+        let feed = FeedSet::new(&cfg.feeds, Arc::new(|| 1000)).unwrap();
+        let found = feed
+            .search_tv(&TvQuery {
+                ids: wanted.ids.clone(),
+                title: wanted.title.clone(),
+                season: Some(1),
+                episode: Some(1),
+            })
+            .await;
+        assert_eq!(found.releases.len(), 1, "{name}");
+        let ranked = rank_releases(&found.releases, &wanted);
+        assert_eq!(
+            ranked.len(),
+            usize::from(case.accepted),
+            "{name} anime={} tracks={:?}",
+            case.anime,
+            case.languages
+        );
+
+        let mut engine = AcquireEngine::new(
+            Connection::open_in_memory().unwrap(),
+            cfg.clone(),
+            SingleEpisode(wanted.clone()),
+            mock.clone(),
+        )
+        .unwrap();
+        engine.request_tv(10, &[1], "viewer").await.unwrap();
+        let before = mock.hits("mode=addurl");
+        let report = engine.tick().await.unwrap();
+        assert!(report.errors.is_empty(), "{name}: {report:?}");
+        assert_eq!(
+            report.submitted,
+            usize::from(case.accepted),
+            "{name}: {report:?}"
+        );
+        assert_eq!(
+            mock.hits("mode=addurl") - before,
+            usize::from(case.accepted),
+            "{name}"
+        );
+
+        let done = root.join("done");
+        let file = done.join(if name.ends_with(".mkv") {
+            name.clone()
+        } else {
+            format!("job/{name}.mkv")
+        });
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, &japanese).unwrap();
+        let result = import_completed(&cfg.roots, &done, &file, &wanted, &Sidecars::default());
+        assert_eq!(result.is_ok(), case.accepted, "{name}: {result:?}");
+        if let Ok(imported) = result {
+            assert_eq!(imported.files[0].episodes, ranked[0].episodes);
+            assert_eq!(fs::read(&imported.files[0].path).unwrap(), japanese);
+        } else {
+            assert!(matches!(result, Err(Error::NotImportable(_))));
+        }
+    }
+}

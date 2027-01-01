@@ -4,7 +4,7 @@ use crate::{
     Error, Result,
     config::MediaRoots,
     parser::{self, EpisodeSpec, ParsedRelease, VIDEO_EXTENSIONS},
-    scoring::{Target, Wanted, matches_target},
+    scoring::{Target, Wanted, matches_target, name_refusal},
     types::{EpisodeKey, MIB, ProviderIds},
 };
 use serde::{Deserialize, Serialize};
@@ -576,7 +576,13 @@ fn video_episodes(parsed: &ParsedRelease, target: &Target) -> Result<Vec<Episode
         .episodes)
 }
 
-fn scan(path: &Path, files: &mut Vec<(PathBuf, u64)>, root: &Path, target: &Target) -> Result<()> {
+struct Video {
+    path: PathBuf,
+    size: u64,
+    parsed: ParsedRelease,
+}
+
+fn scan(path: &Path, files: &mut Vec<Video>, root: &Path, target: &Target) -> Result<()> {
     let meta = fs::symlink_metadata(path)?;
     if meta.is_symlink() {
         return Err(Error::UnsafePath(path.display().to_string()));
@@ -590,12 +596,15 @@ fn scan(path: &Path, files: &mut Vec<(PathBuf, u64)>, root: &Path, target: &Targ
         }
     } else {
         check_companion(path)?;
-        if meta.is_file()
-            && meta.len() > 0
-            && is_video(path)
-            && !parse_video_path(path.strip_prefix(root).map_err(|_| invalid())?, target).is_sample
-        {
-            files.push((path.to_owned(), meta.len()))
+        if meta.is_file() && meta.len() > 0 && is_video(path) {
+            let parsed = parse_video_path(path.strip_prefix(root).map_err(|_| invalid())?, target);
+            if !parsed.is_sample {
+                files.push(Video {
+                    path: path.to_owned(),
+                    size: meta.len(),
+                    parsed,
+                });
+            }
         }
     }
     Ok(())
@@ -679,26 +688,21 @@ pub(crate) fn prepare(
     if let Some(limit) = budget
         && files
             .iter()
-            .try_fold(limit, |remaining, (_, len)| remaining.checked_sub(*len))
+            .try_fold(limit, |remaining, file| remaining.checked_sub(file.size))
             .is_none()
     {
         return Err(Error::NotImportable("videos exceed reserved bytes".into()));
     }
-    files.sort();
-    if files.iter().any(|(_, size)| *size >= 15 * MIB) {
-        files.retain(|(_, size)| *size >= 15 * MIB)
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    if files.iter().any(|file| file.size >= 15 * MIB) {
+        files.retain(|file| file.size >= 15 * MIB)
     }
     if files.is_empty() || movie && files.len() != 1 {
         return Err(invalid());
     }
     let mut seen = BTreeSet::new();
     let mut work = vec![];
-    for (path, size) in files {
-        let name = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .ok_or_else(invalid)?;
-        let parsed = parser::parse_for_target(candidate_name(name), target);
+    for Video { path, size, parsed } in files {
         if superseded.is_some()
             && !matches!(
                 parsed.resolution,
@@ -714,6 +718,9 @@ pub(crate) fn prepare(
             continue;
         }
         crate::media::validate(&path, target, &keys, require_uhd)?;
+        if let Some(reason) = name_refusal(&parsed, target) {
+            return Err(Error::NotImportable(reason.to_string()));
+        }
         if keys.iter().any(|k| !seen.insert(*k)) {
             return Err(invalid());
         }
