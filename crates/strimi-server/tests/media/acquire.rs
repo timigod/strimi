@@ -154,6 +154,33 @@ async fn native_orphans_offer_a_real_request_and_never_fake_a_retry() {
 }
 
 #[tokio::test]
+async fn shared_upcoming_request_without_an_order_allows_withdrawal_then_cancellation() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = make_world(json!({"roots":roots(dir.path())})).await;
+    let [owner, ada, ben] = world.people().await;
+    tick(&owner).await;
+    world.asked("Ada", "movie", 8, 3600);
+    world.asked("Ben", "movie", 8, 3600);
+    let detail = ada.ok("/api/catalog/movie/8").await;
+    assert_eq!(detail["request"]["canWithdraw"], true);
+    assert_eq!(
+        ada.post("/api/requests/cancel", title(8)).await,
+        (200, json!({"ok":true,"withdrawn":true}))
+    );
+    let remaining = "SELECT count(*) FROM external_requesters WHERE tmdb_id=8";
+    assert_eq!(world.one::<i64>(remaining), 1);
+    assert_eq!(
+        ben.ok("/api/catalog/movie/8").await["request"]["phase"],
+        "upcoming"
+    );
+    assert_eq!(
+        ben.post("/api/requests/cancel", title(8)).await,
+        (200, json!({"ok":true}))
+    );
+    assert_eq!(world.one::<i64>(remaining), 0);
+}
+
+#[tokio::test]
 async fn recent_and_upcoming_asks_survive_reconciliation_without_an_order() {
     let dir = tempfile::tempdir().unwrap();
     let world = make_world(json!({"roots":roots(dir.path())})).await;

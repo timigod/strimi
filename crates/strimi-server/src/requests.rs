@@ -2001,7 +2001,8 @@ pub async fn cancel(
         if desk.order(title).is_none() && !desk.asks.contains_key(&title) {
             return Err(NOT_ASKED);
         }
-        let standing = desk.standing(title, &shelf, None);
+        let briefs = app.briefs(vec![title]).await;
+        let standing = desk.standing(title, &shelf, briefs.get(&title));
         if standing
             .as_ref()
             .is_some_and(|s| can_withdraw(&desk, &session, title, s, &shelf))
