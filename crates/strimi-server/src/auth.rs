@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use axum::{
     Json,
-    extract::State,
+    extract::{RawQuery, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{Html, IntoResponse, Response},
 };
@@ -760,9 +760,17 @@ pub async fn device_start(
 pub async fn pair_page(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
-) -> Result<Html<&'static str>> {
+    RawQuery(query): RawQuery,
+) -> Result<Html<String>> {
     app.require_session(&headers).await?;
-    Ok(Html(include_str!("pair.html")))
+    let mut codes = url::form_urlencoded::parse(query.as_deref().unwrap_or_default().as_bytes())
+        .filter_map(|(name, value)| (name == "code").then_some(value));
+    let code = codes.next().filter(|value| {
+        value.len() == 6 && value.bytes().all(|b| b.is_ascii_digit()) && codes.next().is_none()
+    });
+    Ok(Html(
+        include_str!("pair.html").replace("{code}", code.as_deref().unwrap_or_default()),
+    ))
 }
 
 pub async fn pair_form(

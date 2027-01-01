@@ -24,6 +24,13 @@ try {
       const { code, pollToken } = await start.json()
       await page.goto(device + 'approve/browser')
       const input = page.getByLabel('Desktop code')
+      if (await input.inputValue() !== '') throw new Error('Expected an empty manual code')
+      await page.goto(server.origin + '/pair?code=48a913')
+      if (await input.inputValue() !== '') throw new Error('Unexpected prefill for invalid code')
+      await page.goto(server.origin + '/pair?code=' + code)
+      if (await input.inputValue() !== code) throw new Error('Missing desktop code')
+      await page.getByText('Check that the code matches your own computer.', { exact: false }).waitFor()
+      if ((await submit('poll', { pollToken })).status !== 202) throw new Error('Approval must wait for a tap')
       const approve = page.getByRole('button', { name: 'Approve sign-in' })
       for (const control of [input, approve]) {
         const box = await control.boundingBox()

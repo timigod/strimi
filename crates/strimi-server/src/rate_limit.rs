@@ -81,7 +81,11 @@ fn home(ip: IpAddr) -> IpAddr {
 
 pub async fn check(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
     let limit = f64::from(app.config.services.rate_limit);
-    let path = request.uri().path();
+    // Both browser forms and JSON approvals spend the same allowance.
+    let path = match request.uri().path() {
+        "/pair" => "/auth/device/approve",
+        path => path,
+    };
     let reads = matches!(*request.method(), Method::GET | Method::HEAD);
     let group = GROUPS.iter().position(|(start, _)| path.starts_with(start));
     let ip = address_of(request.extensions(), request.headers());
