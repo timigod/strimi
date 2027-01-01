@@ -325,6 +325,7 @@ async fn start_media() -> (Arc<Media>, String) {
                 )
             }),
         )
+        .route("/jf/Videos/{id}/stream", get(segment))
         .route("/jf/Videos/{id}/hls1/main/{segment}", get(segment))
         .route(
             "/jf/Videos/{id}/{source}/Subtitles/{index}/0/{file}",
@@ -2441,4 +2442,78 @@ async fn a_stalled_encoder_stop_does_not_delay_a_local_lapse() {
     .await
     .unwrap();
     wait.notify_one();
+}
+
+#[tokio::test]
+async fn original_ranges_share_the_proxy_and_server_lease_fences() {
+    let server = Server::start().await;
+    let person = server.sign_in("Ada").await;
+    assert!(person.lease(json!({})).await.get("directUrl").is_none());
+    for expire in [false, true] {
+        let lease = person
+            .lease(json!({"directPlay":true, "maxBitrate":null}))
+            .await;
+        let url = lease["directUrl"].as_str().unwrap();
+        assert!(url.starts_with("/stream/v1/") && url.ends_with("/original.bin"));
+        let gate = server.gate(url).send().await.unwrap();
+        assert_eq!(gate.status(), 200);
+        assert_eq!(
+            gate.headers()["x-gate-path"],
+            "/jf/Videos/item-1/stream?static=true&MediaSourceId=src"
+        );
+        assert_eq!(
+            gate.headers()["x-gate-content-type"],
+            "application/octet-stream"
+        );
+        let bytes = server
+            .http
+            .get(format!("{}{url}", server.origin))
+            .header(header::RANGE, "bytes=10-19")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bytes.status(), 206);
+        assert_eq!(bytes.headers()[header::CONTENT_RANGE], "bytes 10-19/256");
+        assert_eq!(
+            bytes.bytes().await.unwrap().as_ref(),
+            &(10..20u8).collect::<Vec<_>>()
+        );
+        let id = lease["leaseId"].as_str().unwrap().to_owned();
+        if expire {
+            let path = url.to_owned();
+            let expiry = lease["expiresAt"].as_i64().unwrap();
+            server
+                .app
+                .db
+                .write(move |db| {
+                    assert!(matches!(
+                        authorize(db, &path, expiry),
+                        Err(Error::Refused {
+                            status: StatusCode::UNAUTHORIZED,
+                            ..
+                        })
+                    ));
+                    db.execute(
+                        "UPDATE watch_leases SET live_until=? WHERE lease_id=?",
+                        rusqlite::params![now(), id],
+                    )?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        } else {
+            assert_eq!(
+                person
+                    .status(
+                        Method::POST,
+                        &format!("/api/watch/leases/{id}/revoke"),
+                        json!({})
+                    )
+                    .await,
+                204
+            );
+        }
+        assert_eq!(server.status(url).await, 403);
+        assert_eq!(server.gate_status(url).await, 403);
+    }
 }

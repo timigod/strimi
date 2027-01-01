@@ -241,6 +241,7 @@ pub fn content_type(extension: &str) -> &'static str {
         "ttc" => "font/collection",
         "woff" => "font/woff",
         "woff2" => "font/woff2",
+        // Includes original.bin, whose container is probed by the player.
         _ => "application/octet-stream",
     }
 }

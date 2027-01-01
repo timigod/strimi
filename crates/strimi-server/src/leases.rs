@@ -48,6 +48,8 @@ pub struct LeaseRequest {
     burn_in_index: Option<i32>,
     #[serde(default)]
     hevc: bool,
+    #[serde(default)]
+    direct_play: bool,
     /// Moves an open lease to its next generation. Its old addresses stop.
     replaces: Option<LeaseRef>,
 }
@@ -73,6 +75,8 @@ pub struct Lease {
     max_bitrate: Option<u32>,
     burn_in_index: Option<i32>,
     master_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    direct_url: Option<String>,
     audio: Vec<AudioTrack>,
     subtitles: Vec<SubtitleTrack>,
     fonts: Vec<Font>,
@@ -402,6 +406,9 @@ impl Plan<'_> {
     }
 
     fn play_method(&self) -> Option<&'static str> {
+        if self.request.direct_play {
+            return Some("DirectPlay");
+        }
         if !self.copy_video() || self.request.max_bitrate.is_some() {
             return Some("Transcode");
         }
@@ -479,6 +486,12 @@ pub async fn create(
     let upstream = app.require_upstream()?;
     let viewer = app.viewer(&session)?;
     require_item_id(&request.item_id)?;
+    if request.direct_play && (request.max_bitrate.is_some() || request.burn_in_index.is_some()) {
+        return Err(Error::bad_request(
+            "bad_direct_play",
+            "Play the original without a quality limit or burned subtitles.",
+        ));
+    }
     if request
         .max_bitrate
         .is_some_and(|rate| !(VIDEO_FLOOR + AUDIO_FLOOR..=200_000_000).contains(&rate))
@@ -594,6 +607,21 @@ pub async fn create(
         &format!("master.m3u8?{}", plan.master_query()),
         "master.m3u8",
     )?;
+    // A whole original is one seekable resource under the same gate as a segment.
+    let direct_url = if request.direct_play {
+        let query = form_urlencoded::Serializer::new(String::new())
+            .append_pair("static", "true")
+            .append_pair("MediaSourceId", &source.id)
+            .finish();
+        Some(minter.mint(
+            Kind::Segment,
+            &base,
+            &format!("stream?{query}"),
+            "original.bin",
+        )?)
+    } else {
+        None
+    };
     let subtitles = subtitle_tracks(&mut minter, &base, source, audio_index)?;
     let fonts = fonts(&mut minter, &base, source)?;
     let trickplay = item
@@ -658,6 +686,7 @@ pub async fn create(
         max_bitrate: request.max_bitrate,
         burn_in_index: request.burn_in_index,
         master_url,
+        direct_url,
         audio,
         subtitles,
         fonts,

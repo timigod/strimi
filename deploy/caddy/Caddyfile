@@ -31,7 +31,7 @@
 	@internal path /api/internal /api/internal/*
 	respond @internal 404
 
-	@media path_regexp ^/stream/v1/[^?]+\.(ts|m4s|mp4|aac|jpg|ttf|otf|ttc|woff|woff2)$
+	@media path_regexp ^/stream/v1/[^?]+\.(bin|ts|m4s|mp4|aac|jpg|ttf|otf|ttc|woff|woff2)$
 
 	# route keeps this order. Left to itself, Caddy would rewrite first.
 	route @media {
