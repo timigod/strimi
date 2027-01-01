@@ -99,6 +99,7 @@ pub struct App {
     /// When somebody last asked to look for a title again.
     pub looked_for: Mutex<HashMap<Title, i64>>,
     pub buckets: Buckets,
+    pub(crate) pairings: auth::Pairings,
 }
 
 /// A diary of many years fits in this.
@@ -155,6 +156,7 @@ impl App {
             playback,
             looked_for: Mutex::default(),
             buckets: Buckets::default(),
+            pairings: auth::Pairings::default(),
             finishes: Notify::new(),
             config,
             db,
@@ -277,6 +279,13 @@ pub fn router(app: Arc<App>) -> Router {
             "/session",
             get(auth::show).post(auth::sign_in).delete(auth::sign_out),
         )
+        .route("/auth/device/start", post(auth::device_start))
+        .route("/auth/device/approve", post(auth::device_approve))
+        .route(
+            "/auth/device/approve/browser",
+            get(auth::pair_page).post(auth::pair_form),
+        )
+        .route("/auth/device/poll", post(auth::device_poll))
         .route("/session/demo", post(auth::start_demo))
         .route("/session/everywhere", post(auth::sign_out_everywhere))
         .route(

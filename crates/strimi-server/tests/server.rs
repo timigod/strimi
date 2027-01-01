@@ -2517,3 +2517,155 @@ async fn original_ranges_share_the_proxy_and_server_lease_fences() {
         assert_eq!(server.gate_status(url).await, 403);
     }
 }
+
+async fn pairing(server: &Server) -> (Value, Value) {
+    let result = server
+        .http
+        .post(format!("{}/api/auth/device/start", server.origin))
+        .json(&json!({"deviceName":"Living room Mac"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(result.status(), 201);
+    assert_eq!(result.headers()[header::CACHE_CONTROL], "no-store");
+    let body: Value = result.json().await.unwrap();
+    let code = body["code"].as_str().unwrap();
+    assert!(code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit()));
+    assert!(body["pollToken"].as_str().unwrap().len() >= 40);
+    (json!({"code":code}), json!({"pollToken":body["pollToken"]}))
+}
+
+#[tokio::test]
+async fn desktop_approval_opens_one_named_revocable_session() {
+    let server = Server::start().await;
+    let ada = server.sign_in("Ada").await;
+    let (code, token) = pairing(&server).await;
+    let post = |endpoint: &str, body: &Value| {
+        server
+            .http
+            .post(format!("{}/api/auth/device/{endpoint}", server.origin))
+            .json(body)
+            .send()
+    };
+    assert_eq!(post("poll", &token).await.unwrap().status(), 202);
+    assert_eq!(
+        post("poll", &json!({"pollToken":code["code"]}))
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    assert_eq!(post("approve", &code).await.unwrap().status(), 401);
+    let approve = "/api/auth/device/approve";
+    assert_eq!(
+        ada.status(Method::POST, approve, json!({"code":"bad"}))
+            .await,
+        401
+    );
+    assert_eq!(ada.status(Method::POST, approve, code.clone()).await, 204);
+    assert_eq!(ada.status(Method::POST, approve, code).await, 401);
+    let (one, two) = tokio::join!(post("poll", &token), post("poll", &token));
+    let mut responses = [one.unwrap(), two.unwrap()];
+    responses.sort_by_key(|r| r.status());
+    assert_eq!(responses[0].status(), 200);
+    assert_eq!(responses[1].status(), 401);
+    let desktop = Person {
+        origin: server.origin.clone(),
+        http: server.http.clone(),
+        cookie: responses[0].headers()[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned(),
+    };
+    assert_eq!(desktop.me().await, ada.me().await);
+    let listing = ada.json("/api/devices").await;
+    let mac = listing["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["name"] == "Living room Mac")
+        .unwrap();
+    assert_eq!(mac["current"], false);
+    let lease = desktop
+        .lease(json!({"directPlay":true,"maxBitrate":null}))
+        .await;
+    let url = lease["directUrl"].as_str().unwrap();
+    assert_eq!(server.gate_status(url).await, 200);
+    let remove = format!("/api/devices/web/{}", mac["id"].as_str().unwrap());
+    assert_eq!(ada.status(Method::DELETE, &remove, json!({})).await, 200);
+    assert_eq!(server.gate_status(url).await, 403);
+    assert!(desktop.me().await["user"]["name"].is_null());
+    assert_eq!(ada.me().await["user"]["name"], "Ada");
+}
+
+#[tokio::test]
+async fn desktop_checks_device_limit_and_approver_at_collection() {
+    let server = Server::start().await;
+    let ada = server.sign_in("Ada").await;
+    server
+        .app
+        .db
+        .write(|db| {
+            db.execute("UPDATE users SET device_limit=1", [])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    for revoke in [false, true] {
+        let (code, token) = pairing(&server).await;
+        assert_eq!(
+            ada.status(Method::POST, "/api/auth/device/approve", code)
+                .await,
+            204
+        );
+        if revoke {
+            assert_eq!(
+                ada.status(Method::DELETE, "/api/session", json!({})).await,
+                204
+            );
+        }
+        let poll = || {
+            server
+                .http
+                .post(format!("{}/api/auth/device/poll", server.origin))
+                .json(&token)
+                .send()
+        };
+        assert_eq!(
+            poll().await.unwrap().status(),
+            if revoke { 401 } else { 409 }
+        );
+        assert_eq!(poll().await.unwrap().status(), 401);
+    }
+}
+
+#[tokio::test]
+async fn desktop_browser_approval_requires_a_same_site_signed_in_post() {
+    let server = Server::start().await;
+    let path = "/api/auth/device/approve/browser";
+    assert_eq!(server.status(path).await, 401);
+    let person = server.sign_in("Ada").await;
+    let (code, token) = pairing(&server).await;
+    let form = |origin: &str| {
+        person
+            .send(Method::POST, path)
+            .header(header::ORIGIN, origin)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(format!("code={}", code["code"].as_str().unwrap()))
+            .send()
+    };
+    assert_eq!(form("https://elsewhere.test").await.unwrap().status(), 403);
+    assert_eq!(form(&server.origin).await.unwrap().status(), 200);
+    let response = server
+        .http
+        .post(format!("{}/api/auth/device/poll", server.origin))
+        .json(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert!(response.headers().contains_key(header::SET_COOKIE));
+}

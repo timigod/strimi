@@ -80,6 +80,13 @@ pub struct Caller {
 }
 
 impl Caller {
+    /// Pairing always adds a new session, even if the poll carried a cookie.
+    pub(crate) fn desktop(mut self, label: String) -> Self {
+        self.session_hash = None;
+        self.label = label;
+        self
+    }
+
     /// Uses the name somebody gave their device, when they gave one.
     pub fn named(mut self, label: Option<&str>) -> Self {
         if let Some(label) = label.and_then(|label| line(label, MAX_LABEL)) {
