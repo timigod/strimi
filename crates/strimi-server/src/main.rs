@@ -75,7 +75,20 @@ More than the library, all optional:
                                    services of your own for the same
   STRIMI_UNWATCHED_REQUEST_LIMIT   titles somebody may have waiting, 5
   STRIMI_RATE_LIMIT                writes a minute from one address, 240 or
-                                   0 for no limit";
+                                   0 for no limit
+
+Acquisition settings
+  Set STRIMI_ACQUIRE_CONFIG to a JSON file path or STRIMI_ACQUIRE_CONFIG_JSON
+  to the JSON itself. Use only one. The required roots object looks like this
+  {\"roots\":{\"movies_dir\":\"/media/movies\",\"tv_dir\":\"/media/tv\",\"staging_dir\":\"/media/staging\"}}
+  Use separate absolute folders on the same filesystem.
+
+  Optional sections and the fields each needs
+    feeds[]   id, name, protocol (newznab or torznab), url. api_key is optional.
+    sabnzbd   url, api_key, complete_dir
+    debrid    provider (torbox), url (HTTPS), api_key, download_dir
+  Keep download folders separate from the library. Subtitles and retention
+  have defaults. Run strimi-server acquire status to check the setup.";
 
 type Failure = Box<dyn std::error::Error>;
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(4);

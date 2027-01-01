@@ -294,7 +294,7 @@ impl Config {
 }
 
 fn load_acquire() -> Result<Option<strimi_acquire::AcquireConfig>, String> {
-    let text = match (
+    let (source, text) = match (
         env::var_os("STRIMI_ACQUIRE_CONFIG"),
         env::var_os("STRIMI_ACQUIRE_CONFIG_JSON"),
     ) {
@@ -303,15 +303,20 @@ fn load_acquire() -> Result<Option<strimi_acquire::AcquireConfig>, String> {
                 "Set only one of STRIMI_ACQUIRE_CONFIG and STRIMI_ACQUIRE_CONFIG_JSON".into(),
             );
         }
-        (Some(path), None) => {
-            fs::read_to_string(path).map_err(|error| format!("STRIMI_ACQUIRE_CONFIG: {error}"))?
-        }
-        (None, Some(text)) => text
-            .into_string()
-            .map_err(|_| "STRIMI_ACQUIRE_CONFIG_JSON needs UTF-8")?,
+        (Some(path), None) => (
+            "STRIMI_ACQUIRE_CONFIG",
+            fs::read_to_string(path).map_err(|error| format!("STRIMI_ACQUIRE_CONFIG: {error}"))?,
+        ),
+        (None, Some(text)) => (
+            "STRIMI_ACQUIRE_CONFIG_JSON",
+            text.into_string()
+                .map_err(|_| "STRIMI_ACQUIRE_CONFIG_JSON needs UTF-8")?,
+        ),
         _ => return Ok(None),
     };
-    strimi_acquire::AcquireConfig::from_json(&text).map(Some).map_err(|_| "Invalid STRIMI_ACQUIRE_CONFIG or STRIMI_ACQUIRE_CONFIG_JSON. Check the JSON, service addresses and absolute media folders.".into())
+    strimi_acquire::AcquireConfig::from_json(&text)
+        .map(Some)
+        .map_err(|error| format!("Invalid {source} {error}. See strimi-server acquire --help."))
 }
 
 impl std::fmt::Debug for Config {

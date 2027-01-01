@@ -840,7 +840,8 @@ pub async fn cli(config: Config, execute: Option<bool>) -> Result<Value> {
     let cfg = config
         .acquire
         .as_ref()
-        .ok_or_else(|| Error::Internal("set STRIMI_ACQUIRE_CONFIG first".into()))?;
+        .ok_or(Error::bad_request("acquire_disabled",
+            "Acquisition is off. Set STRIMI_ACQUIRE_CONFIG to a JSON file path or STRIMI_ACQUIRE_CONFIG_JSON to the settings. See strimi-server acquire --help."))?;
     let Some(execute) = execute else {
         return read_status(&config.data_dir.join("acquire.db"), cfg);
     };
