@@ -374,36 +374,41 @@ impl Atom {
         file.read_exact(&mut out)?;
         Ok(out)
     }
-    fn children(self, file: &mut File) -> Result<Vec<Self>> {
-        let mut list = vec![];
-        let mut pos = self.start;
-        while pos < self.end {
-            let head = self.read::<8>(file, pos - self.start)?;
-            let n = u32::from_be_bytes(head[..4].try_into().unwrap());
-            let (size, width) = match n {
-                0 => (self.end - pos, 8),
-                1 => (
-                    u64::from_be_bytes(self.read(file, pos - self.start + 8)?),
-                    16,
-                ),
-                _ => (u64::from(n), 8),
-            };
-            if size < width || size > self.end - pos || list.len() >= 256 {
-                return Err(Error::NotImportable("invalid movie atom".into()));
-            }
-            list.push(Self {
-                tag: head[4..].try_into().unwrap(),
-                start: pos + width,
-                end: pos + size,
-            });
-            pos += size;
+    // Consume one whole box at a time. Even a long run of tiny fragments
+    // needs only a cursor, and a zero size consumes the rest of the parent.
+    fn next_child(&mut self, file: &mut File) -> Result<Option<Self>> {
+        if self.start == self.end {
+            return Ok(None);
         }
-        Ok(list)
+        let head = self.read::<8>(file, 0)?;
+        let remaining = self.end - self.start;
+        let (size, width) = match u32::from_be_bytes(head[..4].try_into().unwrap()) {
+            0 => (remaining, 8),
+            1 => (u64::from_be_bytes(self.read(file, 8)?), 16),
+            n => (u64::from(n), 8),
+        };
+        if size < width || size > remaining {
+            return Err(Error::NotImportable("invalid movie atom".into()));
+        }
+        let child = Self {
+            tag: head[4..].try_into().unwrap(),
+            start: self.start + width,
+            end: self.start + size,
+        };
+        self.start = child.end;
+        Ok(Some(child))
+    }
+    fn find(mut self, file: &mut File, matches: impl Fn(&Self) -> bool) -> Result<Option<Self>> {
+        let mut found = None;
+        while let Some(child) = self.next_child(file)? {
+            if found.is_none() && matches(&child) {
+                found = Some(child);
+            }
+        }
+        Ok(found)
     }
     fn child(self, file: &mut File, tag: &[u8; 4]) -> Result<Self> {
-        self.children(file)?
-            .into_iter()
-            .find(|a| &a.tag == tag)
+        self.find(file, |a| &a.tag == tag)?
             .ok_or_else(|| Error::NotImportable("missing movie atom".into()))
     }
     fn timing(self, file: &mut File) -> Result<(Option<f64>, u64)> {
@@ -427,45 +432,48 @@ impl Atom {
 }
 
 fn bmff(file: &mut File, size: u64, info: &mut Probe) -> Result<bool> {
-    let atoms = Atom {
+    let root = Atom {
         tag: *b"root",
         start: 0,
         end: size,
+    };
+    let mut atoms = root;
+    let mut movie = None;
+    let mut has_data = false;
+    let mut first = true;
+    while let Some(atom) = atoms.next_child(file)? {
+        if first && !matches!(&atom.tag, b"ftyp" | b"moov" | b"wide" | b"free" | b"mdat") {
+            return Ok(false);
+        }
+        first = false;
+        match &atom.tag {
+            b"moov" if movie.replace(atom).is_some() => return Ok(false),
+            b"mdat" => has_data |= atom.end - atom.start > 8,
+            _ => {}
+        }
     }
-    .children(file)?;
-    if atoms
-        .first()
-        .is_none_or(|a| !matches!(&a.tag, b"ftyp" | b"moov" | b"wide" | b"free" | b"mdat"))
-        || !atoms
-            .iter()
-            .any(|a| &a.tag == b"mdat" && a.end - a.start > 8)
-    {
-        return Ok(false);
-    }
-    let mut movies = atoms.iter().filter(|a| &a.tag == b"moov");
-    let Some(movie) = movies.next() else {
+    let Some(mut movie) = movie.filter(|_| has_data) else {
         return Ok(false);
     };
-    if movies.next().is_some() {
-        return Ok(false);
-    }
     let duration = movie.child(file, b"mvhd")?.timing(file)?.0;
-    for track in movie.children(file)?.iter().filter(|a| &a.tag == b"trak") {
+    while let Some(track) = movie.next_child(file)? {
+        if &track.tag != b"trak" {
+            continue;
+        }
         let media = track.child(file, b"mdia")?;
         let handler = media.child(file, b"hdlr")?.read::<4>(file, 8)?;
         let header = media.child(file, b"mdhd")?;
         let (seconds, offset) = header.timing(file)?;
         if matches!(&handler, b"vide" | b"soun") {
-            let table = media.child(file, b"minf")?.child(file, b"stbl")?;
+            let mut table = media.child(file, b"minf")?.child(file, b"stbl")?;
             let desc = table.child(file, b"stsd")?;
             if u32::from_be_bytes(desc.read(file, 4)?) == 0 || desc.end - desc.start < 16 {
                 return Ok(false);
             }
-            for a in table
-                .children(file)?
-                .iter()
-                .filter(|a| matches!(&a.tag, b"stco" | b"co64"))
-            {
+            while let Some(a) = table.next_child(file)? {
+                if !matches!(&a.tag, b"stco" | b"co64") {
+                    continue;
+                }
                 let count = u32::from_be_bytes(a.read(file, 4)?);
                 if count == 0 {
                     continue;
@@ -476,9 +484,11 @@ fn bmff(file: &mut File, size: u64, info: &mut Probe) -> Result<bool> {
                 } else {
                     u64::from_be_bytes(a.read(file, 8 + last * 8)?)
                 };
-                if !atoms
-                    .iter()
-                    .any(|m| &m.tag == b"mdat" && (m.start..m.end).contains(&at))
+                if root
+                    .find(file, |m| {
+                        &m.tag == b"mdat" && (m.start..m.end).contains(&at)
+                    })?
+                    .is_none()
                 {
                     return Ok(false);
                 }
@@ -491,7 +501,7 @@ fn bmff(file: &mut File, size: u64, info: &mut Probe) -> Result<bool> {
                         start: desc.start + 8,
                         ..desc
                     };
-                    if let Some(entry) = entries.children(file)?.first()
+                    if let Some(entry) = entries.find(file, |_| true)?
                         && matches!(
                             &entry.tag,
                             b"avc1"
@@ -514,10 +524,7 @@ fn bmff(file: &mut File, size: u64, info: &mut Probe) -> Result<bool> {
                 info.duration = seconds.or(duration);
             } else {
                 // A meaningful extended BCP 47 tag supersedes the legacy field.
-                let extended = media
-                    .children(file)?
-                    .into_iter()
-                    .find(|a| &a.tag == b"elng");
+                let extended = media.find(file, |a| &a.tag == b"elng")?;
                 if let Some(atom) = extended
                     && (5..=260).contains(&(atom.end - atom.start))
                 {
@@ -681,6 +688,44 @@ mod language_tests {
         assert!(matches!(probe(&path, None, Some("en"), false, false),
             Err(Error::NotImportable(reason)) if reason == "missing target language"));
         probe(&path, None, Some("de"), false, false).unwrap();
+    }
+
+    #[test]
+    fn fragmented_movies_check_language_duration_and_the_final_box() {
+        let [(_, mut bytes), ..] = fixtures("ger");
+        for _ in 0..240 {
+            bytes.extend_from_slice(b"\0\0\0\x18moof\0\0\0\x10mfhd\0\0\0\0\0\0\0\x01");
+            bytes.extend_from_slice(b"\0\0\0\x18mdat");
+            bytes.extend_from_slice(&[0; 16]);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        for ext in ["mp4", "mov", "m4v"] {
+            let path = dir.path().join(format!("episode.{ext}"));
+            std::fs::write(&path, &bytes).unwrap();
+            probe(&path, None, Some("de"), false, true).unwrap();
+            assert!(matches!(probe(&path, None, Some("ja"), false, true),
+                Err(Error::NotImportable(reason)) if reason == "missing target language"));
+            assert!(
+                probe(
+                    &path,
+                    Some(Runtime::Episode(1440.0)),
+                    Some("de"),
+                    false,
+                    true
+                )
+                .is_err()
+            );
+            for tail in [
+                b"\0\0\0\x01free".as_slice(),
+                b"\0\0\0\x07free",
+                b"\0\0\0\x01free\xff\xff\xff\xff\xff\xff\xff\xff",
+            ] {
+                std::fs::write(&path, [bytes.as_slice(), tail].concat()).unwrap();
+                assert!(!contains_video(&path).unwrap());
+            }
+            std::fs::write(&path, [bytes.as_slice(), b"\0\0\0\0free"].concat()).unwrap();
+            assert!(contains_video(&path).unwrap());
+        }
     }
 
     #[test]
