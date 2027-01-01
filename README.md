@@ -119,11 +119,11 @@ docker compose up -d strimi
 
 Running `retention` without flags also previews the plan. Neither a preview nor `retention --execute` starts downloads. **Setting `retention.execute` to `true` enables permanent deletion with `--execute` and automatic cleanup while the server runs.** Keep a backup of anything you cannot replace.
 
-**Remove from Strimi** is a separate action. When the owner confirms it, Strimi can delete a title's files for everyone even when automatic cleanup is disabled.
+**Remove from Strimi** is a separate action. The owner can delete a title for everyone only when Strimi manages all its files and nobody is watching. This also works when automatic cleanup is disabled.
 
 ### Connect existing request services
 
-Leave `STRIMI_ACQUIRE_CONFIG` and `STRIMI_ACQUIRE_CONFIG_JSON` unset to use Seerr for requests and its catalog. Connect Radarr for movies or Sonarr for shows to see progress, retry or cancel requests, and remove titles with their files. Add each URL under `strimi.environment` and reference its key from the private `.env` file, as in the [installation guide](https://strimi.org/install#connect-existing-request-services).
+Leave `STRIMI_ACQUIRE_CONFIG` and `STRIMI_ACQUIRE_CONFIG_JSON` unset to use Seerr for requests and its catalog. Connect Radarr for movies or Sonarr for shows to see progress and retry or cancel requests. Strimi cannot remove library files managed by these services. Add each URL under `strimi.environment` and reference its key from the private `.env` file, as in the [installation guide](https://strimi.org/install#connect-existing-request-services).
 
 | Service | Settings |
 | --- | --- |

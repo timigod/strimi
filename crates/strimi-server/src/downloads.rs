@@ -343,19 +343,9 @@ impl Downloads {
         // One may have landed while the others were being stopped.
         match self.entry(title).await? {
             Some(entry) if entry.has_files || !entry.coming.is_empty() => Ok(false),
-            Some(entry) => entry.delete(false).await.map(|()| true),
+            Some(entry) => entry.delete_empty().await.map(|()| true),
             None => Ok(true),
         }
-    }
-
-    /// Deletes a title with everything it has. False when it was not there.
-    pub async fn remove(&self, title: Title) -> Result<bool> {
-        let Some(entry) = self.entry(title).await? else {
-            return Ok(false);
-        };
-        entry.stop_transfers().await?;
-        entry.delete(true).await?;
-        Ok(true)
     }
 
     /// Mark the grab that produced this exact file as failed, then request
@@ -477,14 +467,13 @@ impl Entry<'_> {
         Ok(())
     }
 
-    async fn delete(&self, files: bool) -> Result<()> {
+    async fn delete_empty(&self) -> Result<()> {
         let excluded = if self.path.contains("/movie/") {
             "addImportExclusion"
         } else {
             "addImportListExclusion"
         };
-        let files = if files { "true" } else { "false" };
-        let query = [("deleteFiles", files), (excluded, "false")];
+        let query = [("deleteFiles", "false"), (excluded, "false")];
         self.remote.delete(&self.path, &query).await
     }
 }

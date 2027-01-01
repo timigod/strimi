@@ -297,7 +297,7 @@ async fn a_show_goes_on_with_the_episode_that_was_begun() {
 }
 
 #[tokio::test]
-async fn only_the_owner_removes_a_title_everywhere() {
+async fn external_downloads_and_requests_do_not_grant_ownership() {
     let world = World::full().await;
     let stand = &world.stand;
     stand.add([
@@ -324,32 +324,22 @@ async fn only_the_owner_removes_a_title_everywhere() {
     let wrong = json!({ "mediaType": "tv", "itemId": "stays" });
     assert_eq!(timi.post(path, wrong).await.0, 400);
 
-    let (status, answer) = timi.post(path, body.clone()).await;
-    assert_eq!(status, 200, "{answer}");
-    assert_eq!(
-        answer,
-        json!({ "ok": true, "removed": { "library": true, "downloads": true, "requests": true } })
+    for request in [body, json!({"mediaType":"movie","itemId":"stays"})] {
+        let (status, answer) = timi.post(path, request).await;
+        assert_eq!((status, code(&answer)), (409, "unverified_files"));
+    }
+    assert!(
+        stand
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|c| !c.what.starts_with("DELETE "))
     );
-    let deleted = &stand.calls_to("DELETE /radarr/api/v3/movie/70")[0];
-    assert_eq!(deleted.query["deleteFiles"], "true");
-    assert_eq!(stand.items.lock().unwrap().len(), 1);
+    assert_eq!(stand.items.lock().unwrap().len(), 2);
     assert_eq!(
         world.one::<i64>("SELECT COUNT(*) FROM external_requesters"),
-        0
-    );
-
-    // Whatever is gone already is no reason to fail.
-    stand.answer("GET /radarr/api/v3/movie", 200, json!([]));
-    stand.answer("GET /seerr/api/v1/movie/7", 200, json!({ "id": 7 }));
-    let (status, answer) = timi.post(path, body).await;
-    assert_eq!((status, code(&answer)), (404, "title_not_found"));
-    let (status, answer) = timi
-        .post(path, json!({ "mediaType": "movie", "itemId": "stays" }))
-        .await;
-    assert_eq!(
-        (status, &answer["removed"]["library"]),
-        (200, &json!(true)),
-        "{answer}"
+        1
     );
 }
 
@@ -444,18 +434,18 @@ async fn two_movie_copies_share_one_card_and_one_protected_removal() {
     }
     world.stand.sessions.lock().unwrap().clear();
     let (status, reply) = owner.post(path, request).await;
-    assert_eq!(status, 200, "{reply}");
+    assert_eq!((status, code(&reply)), (409, "unverified_files"));
     assert_eq!(
         each(&owner.ok("/api/library/items").await["items"], "itemId"),
-        ["other", "show"]
+        ["first", "other", "show"]
     );
-    for id in ["first", "second"] {
-        assert_eq!(
-            world
-                .stand
-                .calls_to(&format!("DELETE /jf/Items/{id}"))
-                .len(),
-            1
-        );
-    }
+    assert!(
+        world
+            .stand
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|c| !c.what.starts_with("DELETE "))
+    );
 }

@@ -669,8 +669,58 @@ async fn owner_removal_blocks_active_viewer() {
         assert!(w.stand.calls_to("DELETE /jf/Items/one").is_empty());
     }
     w.stand.sessions.lock().unwrap().clear();
-    assert_eq!(owner.post(REMOVE, force).await.0, 200);
-    assert_eq!(w.stand.calls_to("DELETE /jf/Items/one").len(), 1);
+    let (status, reply) = owner.post(REMOVE, force).await;
+    assert_eq!(status, 409);
+    assert_eq!(reply["error"]["code"], "unverified_files");
+    assert!(w.stand.calls_to("DELETE /jf/Items/one").is_empty());
+}
+
+#[tokio::test]
+async fn unmanaged_movie_and_multi_season_series_never_authorize_deletion() {
+    let w = World::start().await;
+    assert!(w.app.config.acquire.is_none());
+    let [owner, _, _] = w.people().await;
+    let dir = tempfile::tempdir().unwrap();
+    let paths =
+        ["Film.mkv", "Season 01/One.mkv", "Season 02/Two.mkv"].map(|name| dir.path().join(name));
+    w.stand
+        .add([disk_item(film("film", "Film", 7, 1), &paths[0])]);
+    let mut rows = show("river", "River", 10, 1, 2);
+    rows[1]["ChildCount"] = json!(1);
+    rows[1]["RecursiveItemCount"] = json!(1);
+    rows.push(json!({"Id":"river-s2","Name":"Season 2","Type":"Season","SeriesId":"river","IndexNumber":2,"RecursiveItemCount":1,"ChildCount":1}));
+    rows[2] = disk_item(rows[2].clone(), &paths[1]);
+    rows[3] = disk_item(rows[3].clone(), &paths[2]);
+    rows[3]["ParentIndexNumber"] = json!(2);
+    rows[3]["IndexNumber"] = json!(1);
+    w.stand.add(rows);
+    for (kind, id, item) in [("movie", 7, "film"), ("tv", 10, "river")] {
+        for request in [
+            json!({"mediaType":kind,"tmdbId":id}),
+            json!({"mediaType":kind,"itemId":item,"force":true}),
+        ] {
+            let (status, reply) = owner.post(REMOVE, request).await;
+            assert_eq!(status, 409, "{reply}");
+            assert_eq!(reply["error"]["code"], "unverified_files");
+            assert!(
+                reply["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("manages all")
+            );
+        }
+    }
+    for path in paths {
+        assert_eq!(fs::read(path).unwrap(), b"film");
+    }
+    assert!(
+        w.stand
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|c| !c.what.starts_with("DELETE "))
+    );
 }
 
 async fn native(root: &Path) -> World {
@@ -2527,6 +2577,33 @@ async fn refuses_mixed_files(w: &World, owner: &Browser, kind: &str, paths: &[&P
         assert_eq!(snapshot(), before);
         assert_eq!(bytes(), originals);
     }
+}
+
+#[tokio::test]
+async fn an_unplayable_file_in_another_season_still_needs_ownership() {
+    let dir = tempfile::tempdir().unwrap();
+    let w = native(dir.path()).await;
+    let [owner, _, _] = w.people().await;
+    let owned = dir
+        .path()
+        .join("tv/River [tmdbid-10]/Season 01/River [tmdbid-10] - S01E01.mkv");
+    let other = dir.path().join("other/Season 02/River.S02E01.mkv");
+    let mut rows = show("river", "River", 10, 1, 2);
+    rows[2] = disk_item(rows[2].clone(), &owned);
+    rows[3] = disk_item(rows[3].clone(), &other);
+    rows[3]["ParentIndexNumber"] = json!(2);
+    rows[3]["IndexNumber"] = json!(1);
+    rows[3]["RunTimeTicks"] = json!(0);
+    w.stand.add(rows);
+    refuses_mixed_files(&w, &owner, "tv", &[&owned, &other]).await;
+    assert!(
+        w.stand
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|call| !call.what.starts_with("DELETE /jf/Items/"))
+    );
 }
 
 #[tokio::test]
