@@ -101,13 +101,25 @@ fn form(s: State, mut v: ui.View<Msg>) {
     }
 }
 
+const BROWSER_ERROR: str = "Could not open a browser. Enter the address on a signed-in device."
+
+fn pair_url(base: str, code: str) -> str { "$base/pair?code=$code" }
+
+fn pair_code(code: str) -> bool {
+    if code.len() != 6 { return false }
+    for i in 0..code.len() {
+        if code.byte(i) < 48 || code.byte(i) > 57 { return false }
+    }
+    true
+}
+
 fn pairing(s: State, mut v: ui.View<Msg>) {
     centred(mut v, "headline", "Approve this computer", 28.0, ui.FACE_BOLD, TEXT)
     v.describe_heading()
     v.spacer("gap", .Fixed(1.0), .Fixed(26.0))
     centred(mut v, "one", "On a device that is already signed in, open", 15.5, ui.FACE_REGULAR, SOFT)
     v.spacer("gap1", .Fixed(1.0), .Fixed(8.0))
-    centred(mut v, "where", "${place(s.source.url)}/api/auth/device/approve/browser", 15.5, ui.FACE_SEMIBOLD, TEXT)
+    centred(mut v, "where", "${place(s.source.url)}/pair", 15.5, ui.FACE_SEMIBOLD, TEXT)
     v.spacer("gap2", .Fixed(1.0), .Fixed(24.0))
     let style = v.style(ui.Style { bg: .Some(glass(0.06)), radius: 18.0, border_w: 1.0, border: .Some(glass(0.1)) })
     v.row("code", ui.Box { w: .Hug, pad: ui.Insets.xy(38.0, 22.0), style }) { mut v =>
@@ -117,6 +129,8 @@ fn pairing(s: State, mut v: ui.View<Msg>) {
         v.text("digits", s.code, v.style(ui.Style { color: .Some(ink(AMBER)), font: big }))
     }
     v.spacer("gap3", .Fixed(1.0), .Fixed(24.0))
+    pill(mut v, "Open in browser", .None, .Amber, .Browser)
+    v.spacer("gap4", .Fixed(1.0), .Fixed(22.0))
     v.row("wait", ui.Box { w: .Hug, gap: 12.0, align: .Center }) { mut v =>
         ui.kit.spinner(mut v, "busy", 17.0, ink(DIM))
         write(mut v, "words", "Waiting for approval", 14.5, ui.FACE_REGULAR, DIM)

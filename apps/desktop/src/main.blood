@@ -38,6 +38,7 @@ fn update(mut s: State, move msg: Msg) needs { Native, Dialogs, player.Mpv, std.
         .Tick => tick(mut s)
         .Arrived => {
             Native.drain()
+            if Dialogs.browser_failed() && s.page == .Pair { s.notice = BROWSER_ERROR }
             let buf = Vec.filled<u8>(8192, 0)
             let n = Dialogs.dropped(mut buf)
             if n > 0 {
@@ -67,6 +68,11 @@ fn update(mut s: State, move msg: Msg) needs { Native, Dialogs, player.Mpv, std.
         }
         .SignIn => connect(mut s, false)
         .Pair => connect(mut s, true)
+        .Browser => {
+            if s.page == .Pair && !Dialogs.open_browser(std.bytes.of_str(pair_url(s.source.url, s.code))) {
+                s.notice = BROWSER_ERROR
+            }
+        }
         .Saved(i) => {
             if i < s.saved.len() {
                 s.source = s.saved[i].clone()

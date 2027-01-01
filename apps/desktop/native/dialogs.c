@@ -1,4 +1,12 @@
 // The desktop may already have GTK 3. The path field works without it.
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <dlfcn.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -91,3 +99,45 @@ uint64_t strimi_password(char *out, size_t cap) {
 // Nothing can be dropped on a Linux window yet. The open button covers it.
 uint64_t strimi_dropped(char *out, size_t cap) { (void)out; (void)cap; return 0; }
 void strimi_accept_drops(void) {}
+
+void strimi_wake(void);
+static atomic_bool browser_failed;
+
+bool strimi_browser_failed(void) { return atomic_exchange(&browser_failed, false); }
+
+// Some launchers wait for the browser to close. Reap them off the window thread.
+static void *open_page(void *arg) {
+    char *args[] = {"xdg-open", arg, NULL};
+    pid_t child = fork();
+    if (child == 0) {
+        int fd = open("/dev/null", O_RDWR);
+        if (fd < 0) _exit(127);
+        for (int i = 0; i < 3; ++i) dup2(fd, i);
+        if (fd > 2) close(fd);
+        execvp("xdg-open", args);
+        _exit(127);
+    }
+    free(arg);
+    int status = 0;
+    pid_t done = -1;
+    if (child > 0) {
+        do { done = waitpid(child, &status, 0); } while (done < 0 && errno == EINTR);
+    }
+    if (done < 0 || !WIFEXITED(status) || WEXITSTATUS(status)) {
+        fputs("Could not open the approval page in a browser.\n", stderr);
+        atomic_store(&browser_failed, true);
+        strimi_wake();
+    }
+    return NULL;
+}
+
+bool strimi_launch_browser(const char *url) {
+    pthread_t worker;
+    char *copy = strdup(url);
+    if (!copy || pthread_create(&worker, NULL, open_page, copy)) {
+        free(copy);
+        return false;
+    }
+    pthread_detach(worker);
+    return true;
+}

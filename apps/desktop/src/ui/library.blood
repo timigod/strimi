@@ -422,7 +422,7 @@ fn land(mut s: State, move done: Done) needs { Native, player.Mpv, std.sys.Fs } 
         }
         .Pairing => {
             s.busy = false
-            if r.ok() && text(r.data, "code").len() == 6 && !text(r.data, "pollToken").is_empty() {
+            if r.ok() && pair_code(text(r.data, "code")) && !text(r.data, "pollToken").is_empty() {
                 s.page = .Pair
                 s.code = text(r.data, "code")
                 s.pairing = text(r.data, "pollToken")

@@ -84,3 +84,12 @@ uint64_t strimi_font(uint64_t weight, char *out, size_t cap) {
     (void)weight; (void)out; (void)cap;
     return 0;
 }
+
+bool strimi_launch_browser(const char *url) {
+    @autoreleasepool {
+        NSURL *page = [NSURL URLWithString:[NSString stringWithUTF8String:url]];
+        return page && [NSWorkspace.sharedWorkspace openURL:page];
+    }
+}
+
+bool strimi_browser_failed(void) { return false; }
