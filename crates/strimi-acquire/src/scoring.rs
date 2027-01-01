@@ -618,7 +618,7 @@ fn same_language(tag: &str, original: &str) -> bool {
 fn language_points(release: &Release, parsed: &ParsedRelease, target: &Target) -> i32 {
     let original = target.original_language.as_deref();
     let wanted = |lang: &str| same_language(lang, original.unwrap_or("en"));
-    if parsed.possible_dub.is_some_and(|lang| !wanted(lang)) {
+    if parsed.languages.is_empty() && parsed.possible_dub.is_some_and(|lang| !wanted(lang)) {
         return -1000;
     }
     let title_foreign_only =
@@ -639,8 +639,9 @@ fn language_points(release: &Release, parsed: &ParsedRelease, target: &Target) -
         return 150;
     }
     // Explicitly named foreign tracks cannot imply another, unlisted track.
-    let foreign_last_resort =
-        parsed.is_dual_audio && !(title_foreign_only && parsed.languages.len() > 1);
+    let foreign_last_resort = parsed.is_dual_audio
+        && (!title_foreign_only
+            || (parsed.languages.len() == 1 && original.unwrap_or("en") == "en"));
     match first {
         // Nothing is said, so it is most likely the original.
         None if original == Some("en") => 200,
@@ -1938,6 +1939,62 @@ mod tests {
         let sails = show("Black Sails", Wanted::Episode((1, 2)));
         let ep2 = release("Black.Sails.S01E02.II.1080p.BluRay.x264-GRP");
         assert_eq!(evaluate(&ep2, &sails).unwrap().points, plain_pts);
+    }
+
+    #[test]
+    fn explicit_audio_survives_both_sides_of_translated_episode_titles() {
+        for year in [2007, 2026] {
+            for anime in [false, true] {
+                let mut target = show("HANA-KIMI", Wanted::Episode((1, 1)));
+                target.year = Some(year);
+                target.original_language = Some("ja".into());
+                target.is_anime = anime;
+                let item =
+                    |tag: &str| release(&format!("HANA-KIMI.{year}.S01E01.{tag}.1080p.WEB-DL-GRP"));
+                for (tag, prose, episode) in [
+                    ("[GER]", "Der.Anfang", "Pilot"),
+                    ("[ITA]", "La.Vie", "Pilot"),
+                    ("[SPA]", "El.Viaje", "The Journey"),
+                    ("[ENG][DUB]", "Die.Reise", "The Journey"),
+                    ("[Dub][ENG]", "Die.Reise", "The Journey"),
+                    ("[English Dub]", "Die.Reise", "The Journey"),
+                    ("GERMAN.DUB", "Der.Anfang", "Pilot"),
+                    ("GERMAN.DL", "Der.Anfang", "Pilot"),
+                    ("FRENCH.DUBBED", "Le.Depart", "Pilot"),
+                ] {
+                    target.episode_map =
+                        EpisodeMap::new([(1, 1)]).with_episode_titles([((1, 1), episode.into())]);
+                    for text in [format!("{tag}.{prose}"), format!("{prose}.{tag}")] {
+                        let dub = item(&text);
+                        assert!(
+                            rank_releases(&[dub], &target).is_empty(),
+                            "{year} anime={anime}: {text}"
+                        );
+                    }
+                    assert_eq!(
+                        rank_releases(&[item(&format!("[JPN].{prose}"))], &target).len(),
+                        1,
+                        "{year} {anime} {prose}: {:?}",
+                        evaluate(&item(&format!("[JPN].{prose}")), &target)
+                    );
+                }
+                for (title, prose) in [
+                    ("The French Connection (Part 1)", "French.Connection"),
+                    ("The Italian Job Part I", "Italian.Job"),
+                    ("The Italian Job (1)", "The.Italian.Job"),
+                    ("German Dreams", "German.Dreams"),
+                    ("The Spanish Prisoner", "The.Spanish.Prisoner"),
+                ] {
+                    target.episode_map =
+                        EpisodeMap::new([(1, 1)]).with_episode_titles([((1, 1), title.into())]);
+                    assert_eq!(rank_releases(&[item(prose)], &target).len(), 1, "{title}");
+                }
+                assert_eq!(
+                    rank_releases(&[item("[ENG][FRE].Die.Reise")], &target).len(),
+                    usize::from(anime)
+                );
+            }
+        }
     }
 
     #[test]

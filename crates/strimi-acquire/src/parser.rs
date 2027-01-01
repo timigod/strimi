@@ -1312,12 +1312,26 @@ fn read_technical(
         }
     }
     let end = metadata.end;
+    // Unmatched episode prose breaks the suffix, but cannot erase an
+    // earlier bracketed tag or an explicit language and audio marker.
+    let explicit = move |i: usize| {
+        words[i].gap.trim_end().ends_with('[')
+            || (i > metadata.start
+                && is_audio_qualifier(&words[i - 1].text)
+                && !(words[i - 1].text == "dl" && i >= 2 && words[i - 2].text == "web"))
+            || (i + 1 < end && is_audio_qualifier(&words[i + 1].text))
+    };
+    let in_title = |i| skip.is_some_and(|span| span.contains(&i));
+    let audio_slot = |i| !in_title(i) && (i >= language_start || explicit(i));
     // A lone [ITA] is a dub label. Fansub subtitle lists include English.
     let codes_are_subtitles = codes_are_subtitles
-        && (language_start..end)
-            .any(|i| bare_language_code(words, i) && release_language(words, i, end) == Some("en"));
+        && metadata.clone().any(|i| {
+            audio_slot(i)
+                && bare_language_code(words, i)
+                && release_language(words, i, end) == Some("en")
+        });
     for index in metadata {
-        if skip.is_some_and(|span| span.contains(&index)) {
+        if in_title(index) {
             continue;
         }
         let word = words[index].text.as_str();
@@ -1334,7 +1348,7 @@ fn read_technical(
         let subtitles = words.get(index + 1).is_some_and(|next| {
             matches!(next.text.as_str(), "sub" | "subs" | "subtitles" | "subbed")
         });
-        if index >= language_start
+        if audio_slot(index)
             && !subtitles
             && !region
             && let Some(language) = release_language(words, index, end)
