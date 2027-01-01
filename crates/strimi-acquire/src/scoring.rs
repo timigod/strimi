@@ -956,6 +956,57 @@ mod tests {
     }
 
     #[test]
+    fn unmatched_prose_never_confirms_a_track() {
+        let lupin = Target {
+            title: "Lupin".into(),
+            year: Some(2021),
+            episode_map: EpisodeMap::new([(1, 1)])
+                .with_episode_titles([((1, 1), "Chapter 1".into())]),
+            ..river("fr")
+        };
+        for (target, prose) in [
+            (&lupin, "The.One.Where.Joey.Speaks.French"),
+            (&river("ja"), "Turning.Japanese"),
+        ] {
+            for tail in [
+                format!("{prose}.1080p"),
+                format!("{prose}.DDP5.1.1080p"),
+                format!("{prose}.AAC2.0.1080p"),
+                format!("{prose}.1080p.DDP5.1"),
+                format!("{}.1080p", prose.to_uppercase()),
+            ] {
+                let name = format!(
+                    "{}.{}.S01E01.[ENG].{tail}.WEB-DL-GRP",
+                    target.title,
+                    target.year.unwrap()
+                );
+                let parsed = parse_for_target(&name, target);
+                assert_eq!(parsed.languages, ["en"], "{name}");
+                assert!(!parsed.is_dual_audio, "{name}");
+                assert_eq!(
+                    evaluate(&release(&name), target).unwrap_err(),
+                    RejectReason::WrongAudio,
+                    "{name}"
+                );
+            }
+        }
+        for target in [&river("en"), &lupin] {
+            let name = format!(
+                "{}.{}.S01E01.Nobody.Speaks.German.DDP5.1.1080p.WEB-DL-GRP",
+                target.title,
+                target.year.unwrap()
+            );
+            let parsed = parse_for_target(&name, target);
+            assert!(parsed.languages.is_empty(), "{name}");
+            assert_eq!(parsed.possible_dub, Some("de"), "{name}");
+            assert!(
+                !evaluate(&release(&name), target).unwrap().eligible(false),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
     fn provider_ids_do_not_hide_trailing_groups() {
         let tvdb = ProviderIds {
             tvdb: Some(13),

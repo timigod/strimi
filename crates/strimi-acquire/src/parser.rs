@@ -1488,19 +1488,23 @@ fn language_suffix(
     } else {
         // Without a title match, distinguish explicit scene syntax from
         // ambiguous prose such as "Learning Italian".
+        let prose_all_caps = words[..suffix]
+            .iter()
+            .filter(|w| !w.in_tag && w.text.bytes().any(|b| b.is_ascii_alphabetic()))
+            .all(|w| w.scene_case || w.uppercase);
         (suffix..media_start)
             .find(|&i| {
                 let word = &words[i];
-                let next = words.get(i + 1);
-                let explicit = word.scene_case
+                let explicit = (word.scene_case && !prose_all_caps)
                     || word.tag_words > 0
                     || is_audio_qualifier(&word.text)
-                    || next.is_some_and(|n| {
-                        n.audio
-                            || is_audio_qualifier(&n.text)
-                            || AUDIO.contextual.contains(&n.text.as_str())
-                    });
-                if !explicit && known && parsed.possible_dub.is_none() && !subtitle_bound(words, i)
+                    || words
+                        .get(i + 1)
+                        .is_some_and(|n| is_audio_qualifier(&n.text));
+                if !explicit
+                    && (known || parsed.languages.is_empty())
+                    && parsed.possible_dub.is_none()
+                    && !subtitle_bound(words, i)
                 {
                     parsed.possible_dub = release_language(words, i, words.len());
                 }
@@ -2480,14 +2484,33 @@ mod tests {
     }
 
     #[test]
+    fn codecs_do_not_confirm_a_language_after_unmatched_prose() {
+        for tail in [
+            "Der.Lehrer.german.AAC",
+            "Der.Lehrer.German.AC3",
+            "Der.Lehrer.German.EAC3",
+            "Der.Lehrer.German.Atmos",
+            "DER.LEHRER.GERMAN.DDP5.1",
+            "A.LESSON.IN.GERMAN",
+        ] {
+            let name = format!("Blue.S01E05.{tail}.1080p.WEB-DL");
+            for title in [None, Some("Pilot")] {
+                let parsed = parse_for_episode(&name, title);
+                assert!(parsed.languages.is_empty(), "{name}");
+                assert_eq!(parsed.possible_dub, Some("de"), "{name}");
+            }
+        }
+    }
+
+    #[test]
     fn audio_labels_after_unmatched_prose_survive_scene_tags() {
         for (tag, code) in [
             ("German.DL", "de"),
             ("German.Dubbed", "de"),
             ("[German]", "de"),
             ("Audio.german", "de"),
-            ("german.AAC", "de"),
-            ("German.AC3", "de"),
+            ("GERMAN.AAC", "de"),
+            ("GERMAN.AC3", "de"),
             ("iTALiAN", "it"),
             ("SPANiSH", "es"),
             ("iTA", "it"),
