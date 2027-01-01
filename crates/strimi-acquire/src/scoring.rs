@@ -1954,6 +1954,10 @@ mod tests {
                 for (tag, prose, episode) in [
                     ("[GER]", "Der.Anfang", "Pilot"),
                     ("[ITA]", "La.Vie", "Pilot"),
+                    ("ITALIAN", "La.Vita", "Pilot"),
+                    ("GERMAN", "Originaltitel", "Pilot"),
+                    ("[GER]", "Pilot", "Ger"),
+                    ("ENGLISH.DUB", "Die.Reise", "English"),
                     ("[SPA]", "El.Viaje", "The Journey"),
                     ("[ENG][DUB]", "Die.Reise", "The Journey"),
                     ("[Dub][ENG]", "Die.Reise", "The Journey"),
@@ -1983,6 +1987,8 @@ mod tests {
                     ("The Italian Job Part I", "Italian.Job"),
                     ("The Italian Job (1)", "The.Italian.Job"),
                     ("German Dreams", "German.Dreams"),
+                    ("German", "GERMAN"),
+                    ("The French Connection Part One", "French.Connection"),
                     ("The Spanish Prisoner", "The.Spanish.Prisoner"),
                 ] {
                     target.episode_map =

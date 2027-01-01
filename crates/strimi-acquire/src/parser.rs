@@ -1321,8 +1321,14 @@ fn read_technical(
                 && !(words[i - 1].text == "dl" && i >= 2 && words[i - 2].text == "web"))
             || (i + 1 < end && is_audio_qualifier(&words[i + 1].text))
     };
-    let in_title = |i| skip.is_some_and(|span| span.contains(&i));
-    let audio_slot = |i| !in_title(i) && (i >= language_start || explicit(i));
+    // A single catalogue word can coincide with a tag, as in [GER] or
+    // ENGLISH.DUB. Keep genuine episode spans, including all-caps titles.
+    let in_title =
+        |i| skip.is_some_and(|span| span.contains(&i) && !(span.len() == 1 && explicit(i)));
+    let audio_slot = |i: usize| {
+        !in_title(i)
+            && (i >= language_start || explicit(i) || i == metadata.start && words[i].scene_case)
+    };
     // A lone [ITA] is a dub label. Fansub subtitle lists include English.
     let codes_are_subtitles = codes_are_subtitles
         && metadata.clone().any(|i| {
@@ -1330,7 +1336,7 @@ fn read_technical(
                 && bare_language_code(words, i)
                 && release_language(words, i, end) == Some("en")
         });
-    for index in metadata {
+    for index in metadata.clone() {
         if in_title(index) {
             continue;
         }
