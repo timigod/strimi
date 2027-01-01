@@ -935,6 +935,74 @@ mod tests {
     }
 
     #[test]
+    fn catalogue_prefixes_survive_scoring_and_import() {
+        use crate::{
+            config::MediaRoots,
+            importer::{Sidecars, import_completed},
+        };
+
+        let mut well = show("(Un)well", Wanted::Episode((1, 1)));
+        well.year = Some(2020);
+        let mut hana = show("HANA-KIMI", Wanted::Episode((1, 1)));
+        hana.year = Some(2007);
+        hana.ids = ProviderIds::tmdb(83104);
+        let rec2 = film("[REC] 2", 2009);
+        for (target, name) in [
+            (
+                &well,
+                "(Un)well.S01E01.Essential.Oils.1080p.NF.WEB-DL-GRP.mkv",
+            ),
+            (
+                &well,
+                "(Un)well (2020) S01E01 Essential Oils 1080p WEB-DL-GRP.mkv",
+            ),
+            (&well, "(Group) (Un)well.S01E01.1080p.WEB-DL.mkv"),
+            (
+                &film("(Re)Assignment", 2016),
+                "(Re)Assignment.2016.1080p.BluRay.x264-GRP.mkv",
+            ),
+            (
+                &film("(Dis)Honesty: The Truth About Lies", 2015),
+                "(Dis)Honesty.The.Truth.About.Lies.2015.1080p.WEB-DL-GRP.mkv",
+            ),
+            (
+                &film("(500) Days of Summer", 2009),
+                "(500).Days.of.Summer.2009.1080p.BluRay.x264-GRP.mkv",
+            ),
+            (&film("[REC]", 2007), "[REC].2007.1080p.BluRay.x264-GRP.mkv"),
+            (&rec2, "[REC].2.2009.1080p.BluRay.x264-GRP.mkv"),
+            (&rec2, "[SubsPlease] [REC].2.2009.1080p.mkv"),
+            (
+                &hana,
+                "{tmdb-83104} HANA-KIMI.2007.S01E01.Special.Delivery.1080p.WEB-DL-GRP.mkv",
+            ),
+        ] {
+            let candidate = evaluate(&release(name), target)
+                .unwrap_or_else(|reason| panic!("{name}: {reason:?}"));
+            assert!(candidate.eligible(false), "{name}");
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let roots = MediaRoots {
+                movies_dir: root.join("movies"),
+                tv_dir: root.join("tv"),
+                staging_dir: root.join("stage"),
+            };
+            let job = root.join(name);
+            let video = include_bytes!("../tests/data/video.mkv");
+            std::fs::write(&job, video).unwrap();
+            let imported = import_completed(&roots, root, &job, target, &Sidecars::default())
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert_eq!(imported.files.len(), 1, "{name}");
+            assert_eq!(imported.files[0].episodes, candidate.episodes, "{name}");
+            assert_eq!(
+                std::fs::read(&imported.files[0].path).unwrap(),
+                video,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
     fn an_english_series_id_does_not_outrank_a_better_torrent_without_ids_or_year() {
         let mut target = show("The Bear", Wanted::Episode((1, 1)));
         target.year = Some(2022);

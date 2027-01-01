@@ -698,7 +698,7 @@ pub(crate) fn prepare(
             .file_name()
             .and_then(|s| s.to_str())
             .ok_or_else(invalid)?;
-        let parsed = parser::parse(candidate_name(name));
+        let parsed = parser::parse_for_target(candidate_name(name), target);
         if superseded.is_some()
             && !matches!(
                 parsed.resolution,

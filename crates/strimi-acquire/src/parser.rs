@@ -1052,6 +1052,7 @@ fn leading_group(name: &str) -> (Option<&str>, &str) {
     if let Some(open) = trimmed.chars().next()
         && let Some(close) = closing_bracket(open)
         && let Some((group, title)) = trimmed[open.len_utf8()..].split_once(close)
+        && (open == '[' || !title.starts_with(char::is_alphanumeric))
         && !group.is_empty()
         && !group.bytes().all(|b| b.is_ascii_digit())
         && {
@@ -1092,14 +1093,26 @@ pub(crate) fn parse_for_target(name: &str, target: &Target) -> ParsedRelease {
 fn parse_with(name: &str, titles: Titles<'_>, codes_are_subtitles: bool) -> ParsedRelease {
     let name = without_extension(name.trim());
     let (group, rest) = leading_group(name);
-    let mut parsed = parse_words(name, group, rest, titles, codes_are_subtitles);
-    // `[REC].2007` has its title in the brackets, and only a year after them.
-    let only_a_year = match parsed.title_tokens.as_slice() {
-        [word] => parsed.year.is_none() && digits(word).is_some_and(is_year),
-        _ => false,
-    };
-    if group.is_some() && only_a_year && parsed.episode_spec == EpisodeSpec::Movie {
-        parsed = parse_words(name, None, name, titles, codes_are_subtitles);
+    let parsed = parse_words(name, group, rest, titles, codes_are_subtitles);
+    if group.is_none() {
+        return parsed;
+    }
+    // Keep a real group when the remaining title matches. Otherwise the
+    // brackets may belong to the catalogue title itself, as in `[REC] 2`.
+    if let Titles::Catalogue(target) = titles {
+        if !target.matches_title(&parsed) {
+            let full = parse_words(name, None, name, titles, codes_are_subtitles);
+            if target.matches_title(&full) {
+                return full;
+            }
+        }
+    } else if parsed.episode_spec == EpisodeSpec::Movie
+        && parsed.year.is_none()
+        && let [word] = parsed.title_tokens.as_slice()
+        && digits(word).is_some_and(is_year)
+    {
+        // Without a catalogue, keep the title in `[REC].2007`.
+        return parse_words(name, None, name, titles, codes_are_subtitles);
     }
     parsed
 }
@@ -1185,7 +1198,17 @@ fn parse_words(
     titles: Titles<'_>,
     codes_are_subtitles: bool,
 ) -> ParsedRelease {
-    let words = words(&normalize(rest));
+    let all_words = words(&normalize(rest));
+    // A leading ID is neither a title word nor a possible year or episode.
+    let mut title_start = 0;
+    while title_start < all_words.len() && provider_id(&all_words, title_start).is_some() {
+        title_start += if all_words[title_start].text.starts_with("tt") {
+            1
+        } else {
+            2
+        };
+    }
+    let words = &all_words[title_start..];
     let release_group = release_group(name, leading);
     let group_words = usize::from(words.last().is_some_and(|word| {
         word.gap.ends_with('-')
@@ -1194,10 +1217,10 @@ fn parse_words(
                 .is_some_and(|group| group.eq_ignore_ascii_case(&word.text))
     }));
     let end = words.len() - group_words;
-    let tech_marks = technical(&words, end);
-    let marker = find_marker(&words, &tech_marks);
+    let tech_marks = technical(words, end);
+    let marker = find_marker(words, &tech_marks);
     let first_technical = (1..words.len())
-        .find(|&index| words[index].is_technical() || provider_id(&words, index).is_some())
+        .find(|&index| words[index].is_technical() || provider_id(words, index).is_some())
         .unwrap_or(words.len());
 
     // The last year before the technical part. `Blade.Runner.2049.2017` has two.
@@ -1208,14 +1231,14 @@ fn parse_words(
         marker.as_ref().map(|marker| &marker.spec),
         Some(EpisodeSpec::Daily { .. })
     );
-    let before = find_year(&words, 1, limit);
+    let before = find_year(words, 1, limit);
     let after = marker
         .as_ref()
         .filter(|_| before.is_none() && !is_daily)
-        .and_then(|marker| find_year(&words, marker.end, words.len()))
+        .and_then(|marker| find_year(words, marker.end, words.len()))
         .or_else(|| {
             (before.is_none() && marker.is_none())
-                .then(|| find_year(&words, first_technical, words.len()))
+                .then(|| find_year(words, first_technical, words.len()))
                 .flatten()
         });
     let year_at = before.or(after);
@@ -1223,7 +1246,7 @@ fn parse_words(
     let soft_technical = (1..words.len())
         .find(|index| tech_marks[*index])
         .unwrap_or(words.len());
-    let first_id = (1..words.len()).find(|index| provider_id(&words, *index).is_some());
+    let first_id = (1..words.len()).find(|index| provider_id(words, *index).is_some());
     let title_end = match (before, &marker) {
         (Some(year), _) => year,
         (None, Some(marker)) => marker.start,
@@ -1238,7 +1261,7 @@ fn parse_words(
         .as_ref()
         .map_or(title_end, |marker| marker.end.max(title_end));
     let media_start = (tail_start..end)
-        .find(|&index| is_media_spec(&words, index, end))
+        .find(|&index| is_media_spec(words, index, end))
         .unwrap_or(end);
     let metadata_word = |i: usize| {
         let word = words[i].text.as_str();
@@ -1246,8 +1269,8 @@ fn parse_words(
             || is_technical_in_company(word)
             || is_audio_qualifier(word)
             || AUDIO.contextual.contains(&word)
-            || locale_region(&words, i, end)
-            || release_language(&words, i, end).is_some()
+            || locale_region(words, i, end)
+            || release_language(words, i, end).is_some()
     };
     let episode_title = match titles {
         Titles::Episode(title) => title,
@@ -1262,7 +1285,7 @@ fn parse_words(
         // A lone language beside unrelated prose can be a dub of a translated title.
         .filter(|span| {
             span.len() > 1
-                || release_language(&words, span.start, end).is_none()
+                || release_language(words, span.start, end).is_none()
                 || (tail_start..media_start).all(|i| metadata_word(i) || words[i].text == "special")
         });
     // A film has no episode title slot. For TV, walk back from the first
@@ -1297,7 +1320,7 @@ fn parse_words(
                                 || AUDIO.contextual.contains(&n.text.as_str())
                         });
                     if !explicit && episode_title.is_some() && possible_dub.is_none() {
-                        possible_dub = release_language(&words, i, end);
+                        possible_dub = release_language(words, i, end);
                     }
                     explicit
                 })
@@ -1338,7 +1361,7 @@ fn parse_words(
     } else {
         0
     };
-    parsed.is_sample = is_site(name, &words)
+    parsed.is_sample = is_site(name, words)
         || leading.is_some_and(|group| title_words(group).iter().any(|w| clip_word(w)))
         || words.iter().enumerate().skip(skip).any(|(i, word)| {
             if ep_span.as_ref().is_some_and(|span| span.contains(&i)) {
@@ -1360,9 +1383,10 @@ fn parse_words(
                     _ => i >= title_end || i + 1 == words.len(),
                 }
         });
+    read_ids(&mut parsed, &all_words);
     read_technical(
         &mut parsed,
-        &words,
+        words,
         &tech_marks,
         tail_start..end,
         language_start,
@@ -1409,17 +1433,7 @@ fn bare_language_code(words: &[Word], index: usize) -> bool {
             .is_none_or(|next| !is_audio_qualifier(&next.text))
 }
 
-fn read_technical(
-    parsed: &mut ParsedRelease,
-    words: &[Word],
-    technical: &[bool],
-    metadata: std::ops::Range<usize>,
-    language_start: usize,
-    skip: Option<&std::ops::Range<usize>>,
-    codes_are_subtitles: bool,
-) {
-    let mut wide = false;
-    let mut joined = false;
+fn read_ids(parsed: &mut ParsedRelease, words: &[Word]) {
     for index in 0..words.len() {
         match provider_id(words, index) {
             Some(Known::Tmdb(id)) => {
@@ -1436,6 +1450,19 @@ fn read_technical(
             None => {}
         }
     }
+}
+
+fn read_technical(
+    parsed: &mut ParsedRelease,
+    words: &[Word],
+    technical: &[bool],
+    metadata: std::ops::Range<usize>,
+    language_start: usize,
+    skip: Option<&std::ops::Range<usize>>,
+    codes_are_subtitles: bool,
+) {
+    let mut wide = false;
+    let mut joined = false;
     let end = metadata.end;
     // Unmatched episode prose breaks the suffix, but cannot erase an
     // earlier bracketed tag or an explicit language and audio marker.
@@ -2088,6 +2115,9 @@ mod tests {
                 "{tag}"
             );
         }
+        assert_eq!(title("(Un)well.S01E01.1080p"), "un well");
+        assert_eq!(title("{Re}Assignment.2016.1080p"), "re assignment");
+        assert_eq!(title("[Group]Show.S01E01.1080p"), "show");
         assert_eq!(title("(500) Days of Summer (2009)"), "500 days of summer");
         for name in [
             "[Group] Show S01E01 [C2EBF1FD]",
@@ -2109,6 +2139,26 @@ mod tests {
         assert_eq!(show.title_tokens, ["hana", "kimi"]);
         assert_eq!(show.episode_spec, single(1, 1));
         assert!(show.languages.is_empty());
+    }
+
+    #[test]
+    fn leading_ids_are_metadata_even_when_the_number_looks_like_a_year() {
+        for (suffix, group) in [("-GRP", Some("GRP")), ("", None)] {
+            let parsed = parse(&format!(
+                "{{tmdb-83104}} HANA-KIMI.2007.S01E01.Special.Delivery.1080p.WEB-DL{suffix}.mkv"
+            ));
+            assert_eq!(parsed.ids.tmdb, Some(83104));
+            assert_eq!(parsed.title_tokens, ["hana", "kimi"]);
+            assert_eq!(parsed.words_before_year, ["hana", "kimi"]);
+            assert_eq!(parsed.release_group.as_deref(), group);
+        }
+        for id in ["tt0133093", "{imdb-133093}"] {
+            let parsed = parse(&format!("{id} [tvdb-1999] River.S01E01.1080p"));
+            assert_eq!(parsed.ids.imdb_number(), Some(133_093));
+            assert_eq!(parsed.ids.tvdb, Some(1999));
+            assert_eq!(parsed.year, None);
+            assert_eq!(parsed.title_tokens, ["river"]);
+        }
     }
 
     #[test]
