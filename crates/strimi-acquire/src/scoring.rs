@@ -1961,6 +1961,52 @@ mod tests {
     }
 
     #[test]
+    fn paired_audio_tags_survive_translated_and_exact_episode_titles() {
+        for year in [2007, 2026] {
+            for anime in [false, true] {
+                let mut target = show("HANA-KIMI", Wanted::Episode((1, 1)));
+                target.year = Some(year);
+                target.original_language = Some("ja".into());
+                target.is_anime = anime;
+                target.episode_map = target
+                    .episode_map
+                    .with_episode_titles([((1, 1), "The Journey".into())]);
+                for (open, close) in [('[', ']'), ('(', ')'), ('{', '}')] {
+                    let tag = |text: &str| format!("{open}{text}{close}");
+                    let check = |tags: String, accepted: bool| {
+                        for prose in ["Die.Reise", "The.Journey"] {
+                            for text in [format!("{tags}.{prose}"), format!("{prose}.{tags}")] {
+                                let name =
+                                    format!("HANA-KIMI.{year}.S01E01.{text}.1080p.WEB-DL-GRP");
+                                let item = release(&name);
+                                let result = evaluate(&item, &target);
+                                assert_eq!(
+                                    result.err(),
+                                    (!accepted).then_some(RejectReason::WrongAudio),
+                                    "anime={anime}: {name}"
+                                );
+                                assert_eq!(
+                                    rank_releases(&[item], &target).len(),
+                                    usize::from(accepted),
+                                    "anime={anime}: {name}"
+                                );
+                            }
+                        }
+                    };
+                    for language in ["German", "Ger", "de"] {
+                        check(tag(language), false);
+                    }
+                    for language in ["FRE", "SPA"] {
+                        let list = tag("ENG") + &tag(language);
+                        check(list.clone(), anime);
+                        check(list + &tag("DUB") + &tag("GER"), false);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn explicit_audio_survives_both_sides_of_translated_episode_titles() {
         for year in [2007, 2026] {
             for anime in [false, true] {

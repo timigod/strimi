@@ -128,6 +128,8 @@ struct Word {
     scene_case: bool,
     /// Part of an explicit audio spec, including separated channel digits.
     audio: bool,
+    /// Number of words in a paired tag starting here, or zero otherwise.
+    tag_words: usize,
     /// What stood between this word and the one before.
     gap: String,
 }
@@ -140,6 +142,7 @@ impl Word {
             scene_case: text.bytes().skip(1).any(|b| b.is_ascii_uppercase()),
             text: text.to_lowercase(),
             audio: false,
+            tag_words: 0,
             gap,
         }
     }
@@ -207,7 +210,17 @@ fn normalize(text: &str) -> String {
     folded
 }
 
+fn closing_bracket(open: char) -> Option<char> {
+    match open {
+        '[' => Some(']'),
+        '(' => Some(')'),
+        '{' => Some('}'),
+        _ => None,
+    }
+}
+
 fn words(normalized: &str) -> Vec<Word> {
+    let mut tag = None;
     let mut found = Vec::new();
     let (mut text, mut gap) = (String::new(), String::new());
     for letter in normalized.chars() {
@@ -220,6 +233,18 @@ fn words(normalized: &str) -> Vec<Word> {
                 std::mem::take(&mut text),
                 std::mem::take(&mut gap),
             ));
+        }
+        // Record the pair here, while the last closing delimiter is still
+        // available even when there is no following word.
+        if let Some(close) = closing_bracket(letter) {
+            tag = Some((found.len(), close));
+        } else if let Some((start, close)) = tag
+            && letter == close
+        {
+            if start < found.len() {
+                found[start].tag_words = found.len() - start;
+            }
+            tag = None;
         }
         gap.push(letter);
     }
@@ -341,7 +366,7 @@ fn release_language(words: &[Word], index: usize, end: usize) -> Option<&'static
         return None;
     }
     let next = words.get(index + 1).filter(|_| index + 1 < end);
-    let bracketed = word.gap.ends_with('[') && next.is_none_or(|next| next.gap.starts_with(']'));
+    let bracketed = word.tag_words == 1;
     let locale_pair = next.is_some_and(|next| {
         next.gap == "-"
             && next.text.len() == 2
@@ -1001,7 +1026,10 @@ fn find_year(words: &[Word], from: usize, to: usize) -> Option<usize> {
 /// The group stands last behind a dash, or first in brackets.
 fn release_group(name: &str, leading: Option<&str>) -> Option<String> {
     let trailing = name.rsplit_once('-').and_then(|(before, group)| {
-        let group = group.split(['[', '(', ' ']).next().unwrap_or_default();
+        let group = group
+            .split(|c| c == ' ' || closing_bracket(c).is_some())
+            .next()
+            .unwrap_or_default();
         let plausible = (2..=20).contains(&group.len())
             && group.bytes().all(|byte| byte.is_ascii_alphanumeric())
             && !group.bytes().all(|byte| byte.is_ascii_digit())
@@ -1021,9 +1049,15 @@ fn release_group(name: &str, leading: Option<&str>) -> Option<String> {
 /// Splits `[Group] Title` into both parts.
 fn leading_group(name: &str) -> (Option<&str>, &str) {
     let trimmed = name.trim_start();
-    if let Some(rest) = trimmed.strip_prefix('[')
-        && let Some((group, title)) = rest.split_once(']')
+    if let Some(open) = trimmed.chars().next()
+        && let Some(close) = closing_bracket(open)
+        && let Some((group, title)) = trimmed[open.len_utf8()..].split_once(close)
         && !group.is_empty()
+        && !group.bytes().all(|b| b.is_ascii_digit())
+        && {
+            let tokens = words(&normalize(group));
+            !tokens.is_empty() && provider_id(&tokens, 0).is_none()
+        }
         && title.chars().any(char::is_alphanumeric)
     {
         return (Some(group.trim()), title);
@@ -1255,7 +1289,7 @@ fn parse_words(
                     let word = &words[i];
                     let next = words.get(i + 1);
                     let explicit = word.scene_case
-                        || word.gap.ends_with('[')
+                        || word.tag_words > 0
                         || is_audio_qualifier(&word.text)
                         || next.is_some_and(|n| {
                             n.audio
@@ -1276,10 +1310,10 @@ fn parse_words(
         title_tokens: take(title_end),
         possible_dub,
         anime_release: leading.is_some()
-            && name.split('[').skip(2).any(|part| {
-                part.split_once(']').is_some_and(|(tag, _)| {
-                    tag.len() == 8 && tag.bytes().all(|b| b.is_ascii_hexdigit())
-                })
+            && words.iter().any(|word| {
+                word.tag_words == 1
+                    && word.text.len() == 8
+                    && word.text.bytes().all(|b| b.is_ascii_hexdigit())
             }),
         words_before_year: take(before_year),
         year: year_at
@@ -1359,27 +1393,20 @@ fn parse_words(
 // occupies the entire tag and has no adjacent audio qualifier.
 fn bare_language_code(words: &[Word], index: usize) -> bool {
     let word = &words[index];
-    let Some(before) = word.gap.trim_end().strip_suffix('[') else {
-        return false;
-    };
     if !(2..=3).contains(&word.text.len()) {
         return false;
     }
     // [Dub][ENG] names a track, but the DL in [WEB-DL][ENG] does not.
-    if before.trim() == "]"
-        && index > 0
-        && words[index - 1].gap.trim_end().ends_with('[')
-        && is_audio_qualifier(&words[index - 1].text)
-    {
+    if index > 0 && words[index - 1].tag_words == 1 && is_audio_qualifier(&words[index - 1].text) {
         return false;
     }
-    let after = index + 1;
     let regional = words
-        .get(after)
+        .get(index + 1)
         .is_some_and(|w| w.gap == "-" && w.text.len() == 2 && !is_audio_qualifier(&w.text));
-    words.get(after + usize::from(regional)).is_none_or(|next| {
-        next.gap.trim_start().starts_with(']') && !is_audio_qualifier(&next.text)
-    })
+    word.tag_words == 1 + usize::from(regional)
+        && words
+            .get(index + word.tag_words)
+            .is_none_or(|next| !is_audio_qualifier(&next.text))
 }
 
 fn read_technical(
@@ -1413,7 +1440,7 @@ fn read_technical(
     // Unmatched episode prose breaks the suffix, but cannot erase an
     // earlier bracketed tag or an explicit language and audio marker.
     let explicit = move |i: usize| {
-        words[i].gap.trim_end().ends_with('[')
+        words[i].tag_words > 0
             || (i > metadata.start
                 && is_audio_qualifier(&words[i - 1].text)
                 && !(words[i - 1].text == "dl" && i >= 2 && words[i - 2].text == "web"))
@@ -2046,6 +2073,42 @@ mod tests {
             parse("[Subs] Show - 01 [1080p]").release_group.as_deref(),
             Some("Subs")
         );
+    }
+
+    #[test]
+    fn paired_tags_include_the_last_word_and_preserve_years_and_ids() {
+        for tag in ["[de]", "(de)", "{de}"] {
+            assert_eq!(parse(&format!("Show.S01E01.1080p.{tag}")).languages, ["de"]);
+        }
+        for tag in ["[de)", "(de}", "{de]", "(de"] {
+            assert!(
+                parse(&format!("Show.S01E01.1080p.{tag}"))
+                    .languages
+                    .is_empty(),
+                "{tag}"
+            );
+        }
+        assert_eq!(title("(500) Days of Summer (2009)"), "500 days of summer");
+        for name in [
+            "[Group] Show S01E01 [C2EBF1FD]",
+            "(Group) Show S01E01 (C2EBF1FD)",
+            "{Group} Show S01E01 {C2EBF1FD}",
+        ] {
+            let parsed = parse(name);
+            assert_eq!(parsed.release_group.as_deref(), Some("Group"));
+            assert!(parsed.anime_release);
+        }
+        let film = parse("Featurette (2020) {tmdb-1234} 1080p");
+        assert_eq!(film.year, Some(2020));
+        assert_eq!(film.ids.tmdb, Some(1234));
+        assert_eq!(film.title_tokens, ["featurette"]);
+        assert!(film.languages.is_empty());
+        let show = parse("HANA-KIMI (2007) {tvdb-1234} S01E01 1080p");
+        assert_eq!(show.year, Some(2007));
+        assert_eq!(show.ids.tvdb, Some(1234));
+        assert_eq!(show.title_tokens, ["hana", "kimi"]);
+        assert_eq!(show.episode_spec, single(1, 1));
+        assert!(show.languages.is_empty());
     }
 
     #[test]
