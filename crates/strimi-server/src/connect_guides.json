@@ -904,6 +904,25 @@
           ]
         },
         {
+          "id": "strimi-desktop",
+          "name": "Strimi Desktop",
+          "tags": [
+            "Native app",
+            "Mac and Linux"
+          ],
+          "why": "Sign in with your phone or a browser on your computer.",
+          "steps": [
+            {
+              "text": "Open **Strimi** on your Mac or Linux computer and enter this server address.",
+              "address": "{origin}"
+            },
+            {
+              "text": "On your phone, open **Connect**, then **Computer** and **Strimi Desktop**. Enter the 6-digit code from your computer below and tap **Sign in this device**. Or choose **Use a browser on this computer** in Strimi Desktop.",
+              "slot": "code"
+            }
+          ]
+        },
+        {
           "id": "sodalite",
           "name": "Sodalite for Mac",
           "tags": [

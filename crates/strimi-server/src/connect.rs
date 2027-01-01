@@ -1,4 +1,4 @@
-//! Getting Strimi onto a TV: the guides, the six digits a TV shows, and a name
+//! Getting Strimi onto a device: the guides, the six digits it shows, and a name
 //! and password for apps that cannot show any.
 
 use std::sync::Arc;
@@ -36,11 +36,11 @@ const NOT_LINKED: Error = Error::new(
     "viewer_not_linked",
     "Your account is not linked to the library yet.",
 );
-const BAD_CODE: Error = Error::bad_request("bad_code", "Enter the 6 digits your TV shows.");
+const BAD_CODE: Error = Error::bad_request("bad_code", "Enter the 6 digits shown on your device.");
 const NO_SUCH_CODE: Error = Error::new(
     StatusCode::NOT_FOUND,
     "code_not_found",
-    "That code did not work. Check it, or get a new one on your TV.",
+    "That code did not work. Check it, or get a new one on your device.",
 );
 const BUSY: Error = Error::new(
     StatusCode::CONFLICT,
@@ -53,6 +53,7 @@ struct Addresses {
     scheme: String,
     host: String,
     site: String,
+    origin: String,
 }
 
 impl Addresses {
@@ -62,6 +63,7 @@ impl Addresses {
 
     fn fill_in(&self, text: &str) -> String {
         text.replace("{address}", &self.full())
+            .replace("{origin}", &self.origin)
             .replace("{scheme}", &self.scheme)
             .replace("{host}", &self.host)
             .replace("{site}", &self.site)
@@ -73,18 +75,15 @@ impl App {
     fn addresses(&self, headers: &HeaderMap) -> Result<Addresses> {
         let origin = self.site(headers)?.origin;
         let (scheme, site) = origin.split_once("://").unwrap_or(("https", &origin));
-        let site = site.to_owned();
-        Ok(match &self.config.services.tv_host {
-            Some(host) => Addresses {
-                scheme: "https".into(),
-                host: host.clone(),
-                site,
-            },
-            None => Addresses {
-                scheme: scheme.into(),
-                host: site.clone(),
-                site,
-            },
+        let (scheme, host) = match self.config.services.tv_host.as_deref() {
+            Some(host) => ("https", host),
+            None => (scheme, site),
+        };
+        Ok(Addresses {
+            scheme: scheme.into(),
+            host: host.into(),
+            site: site.into(),
+            origin,
         })
     }
 }
@@ -133,9 +132,8 @@ pub async fn quick_connect(
     if code.len() != 6 || !code.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err(BAD_CODE);
     }
-    let account = session.upstream_user_id.clone().ok_or(NOT_LINKED)?;
     App::to_the_end(async move {
-        // Two TVs at once must not both take the last place.
+        // Check the limit before approving either kind of code.
         let turn = app.turns.try_take(format!("connect:{}", session.user_id));
         let _turn = turn.ok_or(BUSY)?;
         if let Some(limit) = session.me.device_limit {
@@ -153,9 +151,14 @@ pub async fn quick_connect(
                 return Ok((StatusCode::CONFLICT, Json(refusal)).into_response());
             }
         }
+        if app.approve_desktop_code(&code, &session) {
+            // device_poll records sign_in when the desktop collects its session.
+            return Ok(Json(json!({ "ok": true })).into_response());
+        }
+        let account = session.upstream_user_id.as_deref().ok_or(NOT_LINKED)?;
         if !app
             .require_upstream()?
-            .authorize_code(&code, &account)
+            .authorize_code(&code, account)
             .await?
         {
             return Err(NO_SUCH_CODE);
@@ -466,6 +469,7 @@ mod tests {
             scheme: "https".into(),
             host: "tv.example".into(),
             site: "watch.example".into(),
+            origin: "http://watch.example".into(),
         };
         let mut guides: Value = serde_json::from_str(GUIDES).unwrap();
         fill_in(&mut guides, &addresses);
@@ -473,6 +477,7 @@ mod tests {
         assert!(!text.contains("{host}") && !text.contains("{site}"));
         assert!(!text.contains("{address}") && !text.contains("{length}"));
         assert!(text.contains("https://tv.example"));
+        assert!(text.contains("http://watch.example"));
         assert!(text.contains("type the 10 characters"));
         assert!(text.contains("Open **watch.example** in Safari"));
         let ids: Vec<&str> = guides["guides"]

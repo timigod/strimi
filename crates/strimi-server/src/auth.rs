@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use axum::{
     Json,
-    extract::{RawQuery, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    extract::State,
+    http::{HeaderMap, HeaderValue, StatusCode, Uri, header},
     response::{Html, IntoResponse, Response},
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -760,17 +760,36 @@ pub async fn device_start(
 pub async fn pair_page(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
-    RawQuery(query): RawQuery,
-) -> Result<Html<String>> {
-    app.require_session(&headers).await?;
-    let mut codes = url::form_urlencoded::parse(query.as_deref().unwrap_or_default().as_bytes())
+    uri: Uri,
+) -> Result<Response> {
+    if let Err(error) = app.require_session(&headers).await {
+        if uri.path() != "/pair" || error.status() != StatusCode::UNAUTHORIZED {
+            return Err(error);
+        }
+        return Ok((
+            StatusCode::UNAUTHORIZED,
+            Html(
+                r#"<!doctype html><html lang="en"><meta charset="utf-8">
+                <meta name="viewport" content="width=device-width, initial-scale=1">
+                <link rel="stylesheet" href="pair.css"><title>Sign in to Strimi first</title>
+                <main>
+                  <h1>Sign in to Strimi first</h1>
+                  <p>After signing in on your phone, open <strong>Connect</strong>, then <strong>Computer</strong> and <strong>Strimi Desktop</strong>. Enter the 6-digit code shown on your computer.</p>
+                  <p>Or choose <strong>Use a browser on this computer</strong> in Strimi Desktop.</p>
+                  <a class="button" href="/app">Sign in to Strimi</a>
+                </main></html>"#,
+            ),
+        ).into_response());
+    }
+    let mut codes = url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
         .filter_map(|(name, value)| (name == "code").then_some(value));
     let code = codes.next().filter(|value| {
         value.len() == 6 && value.bytes().all(|b| b.is_ascii_digit()) && codes.next().is_none()
     });
-    Ok(Html(
-        include_str!("pair.html").replace("{code}", code.as_deref().unwrap_or_default()),
-    ))
+    Ok(
+        Html(include_str!("pair.html").replace("{code}", code.as_deref().unwrap_or_default()))
+            .into_response(),
+    )
 }
 
 pub async fn pair_form(
@@ -797,20 +816,31 @@ pub async fn pair_form(
     ))
 }
 
+impl App {
+    pub(crate) fn approve_desktop_code(&self, code: &str, session: &Session) -> bool {
+        use subtle::ConstantTimeEq;
+        let hash = sha256(code.as_bytes());
+        let mut entries = self.pairings.live(now());
+        let Some(entry) = entries
+            .iter_mut()
+            .find(|e| bool::from(e.code.ct_eq(&hash)) && e.approval.is_none())
+        else {
+            return false;
+        };
+        entry.approval = Some(session.clone());
+        true
+    }
+}
+
 pub async fn device_approve(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
     Json(body): Json<SignIn>,
 ) -> Result<StatusCode> {
-    use subtle::ConstantTimeEq;
     let session = app.require_session(&headers).await?;
-    let hash = sha256(body.code.as_bytes());
-    let mut entries = app.pairings.live(now());
-    let entry = entries
-        .iter_mut()
-        .find(|e| bool::from(e.code.ct_eq(&hash)) && e.approval.is_none())
-        .ok_or(PAIR_REFUSED)?;
-    entry.approval = Some(session);
+    if !app.approve_desktop_code(&body.code, &session) {
+        return Err(PAIR_REFUSED);
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

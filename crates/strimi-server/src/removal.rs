@@ -100,49 +100,21 @@ async fn take_out(
         body.media_type,
     )
     .await?;
-    if (app.acquire.is_some() || body.media_type == MediaType::Tv)
-        && (!shelf.complete
-            || (app.acquire.is_some() && scope.unverified)
-            || (app.acquire.is_none() && scope.grouped))
-    {
+    // Only the importer can prove ownership across every copy and season.
+    // No external service gets permission to delete a title or its files.
+    let native = app.acquire.as_ref().ok_or(NOT_OWNED)?;
+    let title = title.ok_or(NOT_OWNED)?;
+    if !shelf.complete || scope.unverified || (item.is_some() && scope.files.is_empty()) {
         return Err(NOT_OWNED);
     }
-    // First whoever would fetch it again, and last the note that it was wanted.
-    let downloads = if let Some(native) = &app.acquire {
-        let indexed = scope.files.into_iter().collect();
-        let removed = native.remove(title.ok_or(NOT_FOUND)?, indexed).await?;
-        if !removed && item.is_some() {
-            return Err(NOT_FOUND);
-        }
-        removed
-    } else {
-        match title {
-            Some(title) => app.downloads.remove(title).await?,
-            None => false,
-        }
-    };
-    if app.acquire.is_none()
-        && let Some(upstream) = &app.upstream
-    {
-        if let Some(item) = item {
-            // Playback protects the wider alias group. Only a matching
-            // movie number authorizes deleting a second library item.
-            for id in &scope.movie_copies {
-                if *id != item.id {
-                    upstream.delete_item(id).await?;
-                }
-            }
-            upstream.delete_item(&item.id).await?;
-        } else if downloads && let Err(error) = upstream.refresh_library().await {
-            // It looks at its folders by itself too, only later.
-            eprintln!("the library was not refreshed: {error}");
-        }
+    let downloads = native
+        .remove(title, scope.files.into_iter().collect())
+        .await?;
+    if !downloads && item.is_some() {
+        return Err(NOT_OWNED);
     }
     app.caches.shelves.clear();
-    let requests = match title {
-        Some(title) => app.withdraw(title).await?,
-        None => false,
-    };
+    let requests = app.withdraw(title).await?;
     if item.is_none() && !downloads && !requests {
         return Err(NOT_FOUND);
     }
@@ -170,19 +142,17 @@ pub(crate) const NO_COPY: Error = Error::new(
 pub(crate) const NOT_OWNED: Error = Error::new(
     StatusCode::CONFLICT,
     "unverified_files",
-    "Strimi cannot safely remove all the files for this title. Nothing was removed.",
+    "Strimi can only remove titles when it manages all their files. Nothing was removed.",
 );
 
 #[derive(Default)]
 struct Scope {
-    movie_copies: Vec<String>,
     ids: HashSet<String>,
     unrelated: HashSet<String>,
     providers: HashSet<(String, String)>,
     folders: HashSet<PathBuf>,
     files: HashSet<PathBuf>,
     unverified: bool,
-    grouped: bool,
 }
 
 fn providers(row: &LibraryItem) -> impl Iterator<Item = (String, String)> + '_ {
@@ -297,6 +267,17 @@ pub(crate) async fn is_playing(db: &crate::db::Db, up: &Upstream, title: Title) 
     playing(db, up, &scope, title.media_type).await
 }
 
+// Playback metadata may be missing or stale while a file is still on disk.
+// Only an unplayable placeholder without any file evidence can be ignored.
+fn needs_inventory(ep: &LibraryItem) -> bool {
+    ep.path.is_some()
+        || ep
+            .media_sources
+            .as_ref()
+            .is_some_and(|sources| !sources.is_empty())
+        || ep.playable_in(ep.series_id.as_deref().unwrap_or_default())
+}
+
 async fn title_scope(
     up: &Upstream,
     viewer: &Viewer,
@@ -326,9 +307,6 @@ async fn title_scope(
             return Err(NO_COPY);
         }
         if scope.ids.contains(&row.id) || title.is_some() && row.title() == title {
-            if !tv && title.is_some() && row.title() == title {
-                scope.movie_copies.push(row.id.clone());
-            }
             scope.include(row);
         }
     }
@@ -347,7 +325,7 @@ async fn title_scope(
             break;
         }
     }
-    scope.grouped = scope.ids.len() > 1;
+    let grouped = scope.ids.len() > 1;
     for row in &rows {
         if !scope.ids.contains(&row.id) && row.title().is_some() && title.is_some() {
             scope.unrelated.insert(row.id.clone());
@@ -358,13 +336,13 @@ async fn title_scope(
         if let Some(id) = item {
             for ep in up.episodes(viewer, id, None).await? {
                 let parent = ep.series_id.as_deref().unwrap_or(id);
-                if ep.playable_in(parent) && !scope.unrelated.contains(parent) {
+                if needs_inventory(&ep) && !scope.unrelated.contains(parent) {
                     scope.playable(&ep);
                 }
             }
         }
         for ep in &episodes {
-            if !ep.playable_in(ep.series_id.as_deref().unwrap_or_default()) {
+            if !needs_inventory(ep) {
                 continue;
             }
             if scope.contains(ep) {
@@ -379,7 +357,7 @@ async fn title_scope(
         }
         // A second folder without episode paths cannot prove importer ownership.
         for row in rows.iter().filter(|r| scope.ids.contains(&r.id)) {
-            if row.path.as_ref().map_or(scope.grouped, |folder| {
+            if row.path.as_ref().map_or(grouped, |folder| {
                 !scope.files.iter().any(|file| file.starts_with(folder))
                     && crate::acquire::tagged(folder) != title.map(|t| t.tmdb_id)
             }) {

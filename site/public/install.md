@@ -270,7 +270,7 @@ You need a TMDB API key for the catalog and a private `acquire.json` file:
 - Downloads use a lower speed limit during playback. `idle_speed_mbps` defaults to 50 and `streaming_speed_mbps` defaults to 35.
 - Large packs wait when free space falls below 150 GiB. Set `min_free_gib` in `sabnzbd` to change this limit.
 - Omit `feeds`, `sabnzbd`, or `subtitles` if you do not use them. Configure a cloud download service under `debrid`.
-- Unknown fields and invalid paths stop startup with a general error. Strimi reports `Invalid STRIMI_ACQUIRE_CONFIG or STRIMI_ACQUIRE_CONFIG_JSON. Check the JSON, service addresses and absolute media folders.`
+- Unknown fields and invalid paths stop startup. Strimi identifies the field without printing its value. For a configuration file, the message reads `Invalid STRIMI_ACQUIRE_CONFIG configuration: <field error>. See strimi-server acquire --help.`
 
 Every field and default is defined in [config.rs]({{REPO}}/blob/main/crates/strimi-acquire/src/config.rs).
 

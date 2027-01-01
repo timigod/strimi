@@ -8,9 +8,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::{
     config::FeedProtocol,
     feeds::Release,
+    languages::language,
     parser::{
-        Codec, EpisodeSpec, Hdr, ParsedRelease, Resolution, Source, parse, parse_for_episode,
-        title_key, title_words,
+        Codec, EpisodeSpec, Hdr, ParsedRelease, Resolution, Source, parse_for_target, title_key,
+        title_words,
     },
     types::{EpisodeKey, GIB, MIB, ProviderIds},
 };
@@ -67,6 +68,7 @@ pub fn quality_profile(seasons: &[SeasonSize]) -> QualityProfile {
 pub struct EpisodeMap {
     // Catalogue hints travel with the mapping when a search narrows the target.
     pub(crate) runtime_seconds: Option<u32>,
+    runtimes: BTreeMap<EpisodeKey, u32>,
     pub(crate) silent: bool,
     native: BTreeSet<EpisodeKey>,
     absolute: BTreeMap<u32, EpisodeKey>,
@@ -143,6 +145,21 @@ impl EpisodeMap {
         }
         self.alternate = alternate;
         self
+    }
+
+    pub fn with_episode_runtimes(mut self, seconds: BTreeMap<EpisodeKey, u32>) -> Self {
+        self.runtimes = seconds;
+        self
+    }
+
+    /// Sum the actual mapped episodes. Only use the series length for gaps.
+    pub fn runtime_for(&self, keys: &[EpisodeKey]) -> Option<u32> {
+        if keys.is_empty() {
+            return self.runtime_seconds;
+        }
+        keys.iter().try_fold(0u32, |sum, key| {
+            sum.checked_add(self.runtimes.get(key).copied().or(self.runtime_seconds)?)
+        })
     }
 
     /// Canonical episode titles from the catalogue so episode prose is never read as release tags.
@@ -280,6 +297,33 @@ pub struct Target {
 }
 
 impl Target {
+    pub(crate) fn codes_are_subtitles(&self) -> bool {
+        self.is_anime && self.original_language.as_deref().is_some_and(|l| l != "en")
+    }
+
+    pub(crate) fn matches_title(&self, parsed: &ParsedRelease) -> bool {
+        matches!(
+            compare_titles(parsed, self, self.wanted == Wanted::Movie),
+            TitleMatch::Same | TitleMatch::Country(_)
+        )
+    }
+
+    pub(crate) fn episode_title_for(&self, spec: &EpisodeSpec) -> Option<&str> {
+        if self.wanted == Wanted::Movie || self.episode_map.titles.is_empty() {
+            return None;
+        }
+        if !matches!(
+            spec,
+            EpisodeSpec::SingleEpisode { .. }
+                | EpisodeSpec::AbsoluteEpisode(_)
+                | EpisodeSpec::Daily { .. }
+        ) {
+            return None;
+        }
+        let keys = self.episode_map.resolve(spec).ok()?;
+        self.episode_map.episode_title(*keys.first()?)
+    }
+
     /// Expected duration of a film or one episode. Zero means unknown.
     pub fn with_runtime_seconds(mut self, seconds: u32) -> Self {
         self.episode_map.runtime_seconds = (seconds > 0).then_some(seconds);
@@ -297,6 +341,8 @@ impl Target {
 pub enum RejectReason {
     #[error("it carries the id of another title")]
     ConflictingId,
+    #[error("it advertises a dub without the original audio")]
+    WrongAudio,
     #[error("it has another title")]
     WrongTitle,
     #[error("it is from another year")]
@@ -592,37 +638,67 @@ pub fn score_release(
     }
 }
 
+fn same_language(tag: &str, original: &str) -> bool {
+    tag == original || language(tag).is_some_and(|code| Some(code) == language(original))
+}
+
 fn language_points(release: &Release, parsed: &ParsedRelease, target: &Target) -> i32 {
     let original = target.original_language.as_deref();
-    let wanted = |lang: &str| lang == "en" || Some(lang) == original;
+    let wanted = |lang: &str| same_language(lang, original.unwrap_or("en"));
+    if parsed.languages.is_empty() && parsed.possible_dub.is_some_and(|lang| !wanted(lang)) {
+        return -1000;
+    }
     let title_foreign_only =
         !parsed.languages.is_empty() && !parsed.languages.iter().any(|lang| wanted(lang));
-    let first = if title_foreign_only {
-        parsed.languages.first().copied()
-    } else {
-        release
-            .language
-            .or_else(|| parsed.languages.first().copied())
-    };
-    // Both voices, which is what most people want of anime.
+    let first = parsed
+        .languages
+        .iter()
+        .copied()
+        .find(|lang| wanted(lang))
+        .or_else(|| parsed.languages.first().copied())
+        .or(release.language.as_deref());
+    // Reward dual audio only when the listed tracks can include the original.
     let is_anime_dual = parsed.is_dual_audio
-        && (target.is_anime || original == Some("ja"))
-        && first.is_none_or(|first| matches!(first, "en" | "ja"));
+        && target.is_anime
+        && (parsed.languages.is_empty() || !title_foreign_only)
+        && first.is_none_or(|first| first == "en" || wanted(first));
     if is_anime_dual {
         return 150;
     }
-    // Two or more explicitly named foreign tracks (such as GERMAN.FRENCH) never
-    // include English or the original language, even though is_dual_audio is set.
-    let foreign_last_resort =
-        parsed.is_dual_audio && !(title_foreign_only && parsed.languages.len() > 1);
+    // Explicitly named foreign tracks cannot imply another, unlisted track.
+    let foreign_last_resort = parsed.is_dual_audio
+        && (!title_foreign_only
+            || (parsed.languages.len() == 1 && original.unwrap_or("en") == "en"));
     match first {
         // Nothing is said, so it is most likely the original.
         None if original == Some("en") => 200,
         None => 100,
         Some(first) if wanted(first) => 200,
+        // English on the feed can describe subtitles. Check the tracks at import.
+        Some("en") if parsed.languages.is_empty() => 100,
         Some(_) if foreign_last_resort => -500,
         Some(_) => -1000,
     }
+}
+
+/// Name evidence is identical for a feed, a completed file and a cloud manifest.
+/// Import still verifies actual tracks, even when the name says nothing.
+pub(crate) fn name_refusal(parsed: &ParsedRelease, target: &Target) -> Option<RejectReason> {
+    if let Some(original) = target.original_language.as_deref()
+        && original != "en"
+        && !parsed.languages.is_empty()
+        && !parsed
+            .languages
+            .iter()
+            .any(|tag| same_language(tag, original))
+        && (!parsed.is_dual_audio || parsed.languages.len() > 1)
+    {
+        return Some(RejectReason::WrongAudio);
+    }
+    if parsed.is_sample {
+        return Some(RejectReason::Sample);
+    }
+    None
 }
 
 fn refuse(
@@ -631,8 +707,8 @@ fn refuse(
     target: &Target,
     episodes: usize,
 ) -> Option<RejectReason> {
-    if parsed.is_sample {
-        return Some(RejectReason::Sample);
+    if let Some(reason) = name_refusal(parsed, target) {
+        return Some(reason);
     }
     if is_other_media(release) {
         return Some(RejectReason::NotVideo);
@@ -693,6 +769,7 @@ pub struct Candidate {
     pub resolution: Resolution,
     pub cached: bool,
     pub(crate) fallback_audio: bool,
+    confirmed_series: bool,
     pub release: Release,
     pub episodes: Vec<EpisodeKey>,
     pub points: i32,
@@ -705,17 +782,38 @@ impl Candidate {
     }
 }
 
+fn guarded(target: &Target) -> bool {
+    !target.is_anime
+        && target
+            .original_language
+            .as_deref()
+            .is_some_and(|l| l != "en")
+}
+
 /// The fence and the score together.
 pub fn evaluate(release: &Release, target: &Target) -> Result<Candidate, RejectReason> {
-    let parsed = parse(&release.title);
-    let identity = matches_target(&parsed, &release.ids, target)?;
-    let parsed = match identity.episodes.as_slice() {
-        [episode] => match target.episode_map.episode_title(*episode) {
-            Some(title) => parse_for_episode(&release.title, Some(title)),
-            None => parsed,
-        },
-        _ => parsed,
+    // Preserve slashes in ordinary feed titles. Only peel a title folder off a video.
+    let path = std::path::Path::new(&release.title);
+    let parsed = if release.title.contains('/') && crate::importer::is_video(path) {
+        crate::importer::parse_video_path(path, target)
+    } else {
+        parse_for_target(&release.title, target)
     };
+    let identity = matches_target(&parsed, &release.ids, target)?;
+    if !target.is_anime
+        && !identity.by_id
+        && target.wanted != Wanted::Movie
+        && (parsed.anime_release
+            || release.categories.contains(&5070)
+            || release
+                .feed_id
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|part| {
+                    part.eq_ignore_ascii_case("nyaa") || part.eq_ignore_ascii_case("subsplease")
+                }))
+    {
+        return Err(RejectReason::WrongTitle);
+    }
     let score = score_release(release, &parsed, target, identity.episodes.len());
     if let Some(reason) = score.rejected {
         return Err(reason);
@@ -723,6 +821,10 @@ pub fn evaluate(release: &Release, target: &Target) -> Result<Candidate, RejectR
     Ok(Candidate {
         resolution: parsed.resolution,
         cached: false,
+        confirmed_series: target.wanted != Wanted::Movie
+            && (!guarded(target)
+                || identity.by_id
+                || (parsed.year.is_some() && parsed.year == target.year)),
         fallback_audio: language_points(release, &parsed, target) < 0,
         release: release.clone(),
         episodes: identity.episodes,
@@ -750,7 +852,8 @@ pub(crate) fn prefer_alternatives(
         }
     }
     // Source, codec and feed bonuses can exceed the gap between resolutions.
-    // Rank movie tiers first, keeping last-resort audio behind usable audio.
+    // Keep usable audio first. For non-English live action, a matching series
+    // ID or premiere year takes precedence over a cached remake.
     candidates.sort_by_key(|c| {
         let uhd = movie && c.resolution == Resolution::Uhd2160;
         let protocol = if !uhd {
@@ -762,7 +865,13 @@ pub(crate) fn prefer_alternatives(
         } else {
             0
         };
-        std::cmp::Reverse((!movie || !c.fallback_audio, uhd, protocol, c.points))
+        std::cmp::Reverse((
+            !c.fallback_audio,
+            c.confirmed_series,
+            uhd,
+            protocol,
+            c.points,
+        ))
     });
 }
 
@@ -773,14 +882,15 @@ pub fn rank_releases(releases: &[Release], target: &Target) -> Vec<Candidate> {
         .filter_map(|release| evaluate(release, target).ok())
         .filter(|candidate| candidate.points > 0)
         .collect();
-    candidates.sort_by_key(|candidate| std::cmp::Reverse(candidate.points));
+    candidates
+        .sort_by_key(|c| std::cmp::Reverse((!c.fallback_audio, c.confirmed_series, c.points)));
     candidates
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::Link;
+    use crate::{parser::parse, types::Link};
 
     fn show(title: &str, wanted: Wanted) -> Target {
         Target {
@@ -827,6 +937,471 @@ mod tests {
             grabs: None,
             categories: Vec::new(),
             language: None,
+        }
+    }
+
+    fn river(language: &str) -> Target {
+        Target {
+            ids: ProviderIds {
+                tvdb: Some(13),
+                imdb: Some("tt0000011".into()),
+                ..ProviderIds::tmdb(10)
+            },
+            year: Some(2020),
+            original_language: Some(language.into()),
+            episode_map: EpisodeMap::new([(1, 1), (1, 2), (1, 3), (2, 1)])
+                .with_episode_titles([((1, 1), "Pilot".into())]),
+            ..show("River", Wanted::Episode((1, 1)))
+        }
+    }
+
+    #[test]
+    fn unmatched_prose_never_confirms_a_track() {
+        let lupin = Target {
+            title: "Lupin".into(),
+            year: Some(2021),
+            episode_map: EpisodeMap::new([(1, 1)])
+                .with_episode_titles([((1, 1), "Chapter 1".into())]),
+            ..river("fr")
+        };
+        for (target, prose) in [
+            (&lupin, "The.One.Where.Joey.Speaks.French"),
+            (&river("ja"), "Turning.Japanese"),
+        ] {
+            for tail in [
+                format!("{prose}.1080p"),
+                format!("{prose}.DDP5.1.1080p"),
+                format!("{prose}.AAC2.0.1080p"),
+                format!("{prose}.1080p.DDP5.1"),
+                format!("{}.1080p", prose.to_uppercase()),
+            ] {
+                let name = format!(
+                    "{}.{}.S01E01.[ENG].{tail}.WEB-DL-GRP",
+                    target.title,
+                    target.year.unwrap()
+                );
+                let parsed = parse_for_target(&name, target);
+                assert_eq!(parsed.languages, ["en"], "{name}");
+                assert!(!parsed.is_dual_audio, "{name}");
+                assert_eq!(
+                    evaluate(&release(&name), target).unwrap_err(),
+                    RejectReason::WrongAudio,
+                    "{name}"
+                );
+            }
+        }
+        for target in [&river("en"), &lupin] {
+            let name = format!(
+                "{}.{}.S01E01.Nobody.Speaks.German.DDP5.1.1080p.WEB-DL-GRP",
+                target.title,
+                target.year.unwrap()
+            );
+            let parsed = parse_for_target(&name, target);
+            assert!(parsed.languages.is_empty(), "{name}");
+            assert_eq!(parsed.possible_dub, Some("de"), "{name}");
+            assert!(
+                !evaluate(&release(&name), target).unwrap().eligible(false),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn provider_ids_do_not_hide_trailing_groups() {
+        let tvdb = ProviderIds {
+            tvdb: Some(13),
+            ..Default::default()
+        };
+        let imdb = ProviderIds {
+            imdb: Some("tt0000011".into()),
+            ..Default::default()
+        };
+        for (group, suffix, ids) in [
+            ("GER", " [tvdb-13]", &tvdb),
+            ("GER", ".{tvdb-13}", &tvdb),
+            ("GER", ".(tvdb-13)", &tvdb),
+            ("GER", ".tvdb-13", &tvdb),
+            ("ITA", " {tmdb-10}", &ProviderIds::tmdb(10)),
+            ("FRE", " [imdb-tt0000011]", &imdb),
+            ("GRP", " [imdb-tt0000011]", &imdb),
+        ] {
+            let name = format!("River.2020.S01E01.Pilot.1080p.WEB-DL-{group}{suffix}");
+            let parsed = crate::parser::parse_for_episode(&name, Some("Pilot"));
+            assert_eq!(parsed.release_group.as_deref(), Some(group), "{name}");
+            assert_eq!(&parsed.ids, ids, "{name}");
+            assert!(parsed.languages.is_empty(), "{name}");
+            for lang in ["en", "ja"] {
+                assert!(
+                    evaluate(&release(&name), &river(lang))
+                        .unwrap()
+                        .eligible(false),
+                    "{name}"
+                );
+            }
+        }
+        let mut matrix = film("The Matrix", 1999);
+        matrix.ids = ProviderIds {
+            imdb: Some("tt0133093".into()),
+            ..ProviderIds::tmdb(603)
+        };
+        for (suffix, ids) in [
+            ("", &ProviderIds::tmdb(603)),
+            (" [imdb-tt0133093]", &matrix.ids),
+        ] {
+            let name = format!("The.Matrix.1999.1080p.BluRay-GER {{tmdb-603}}{suffix}");
+            let parsed = parse(&name);
+            assert_eq!(parsed.release_group.as_deref(), Some("GER"), "{name}");
+            assert_eq!(&parsed.ids, ids, "{name}");
+            assert!(parsed.languages.is_empty(), "{name}");
+            assert!(
+                evaluate(&release(&name), &matrix).unwrap().eligible(false),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn provider_ids_do_not_hide_leading_groups() {
+        let mut anime = river("ja");
+        anime.is_anime = true;
+        for (group, title) in [
+            (
+                "Erai-raws",
+                "River.2020.S01E01.Pilot.1080p.WEB-DL.[ENG][FRE]",
+            ),
+            ("SubsPlease", "River - 01 (1080p) [ABCD1234]"),
+        ] {
+            for id in [
+                "{tvdb-13}",
+                "[tvdb-13]",
+                "(tvdb-13)",
+                "tvdb-13",
+                "tmdb-10.tvdb-13",
+            ] {
+                let name = format!("{id} [{group}] {title}");
+                let parsed = parse(&name);
+                assert_eq!(parsed.release_group.as_deref(), Some(group), "{name}");
+                assert_eq!(parsed.title_tokens, ["river"], "{name}");
+                assert_eq!(parsed.ids.tvdb, Some(13), "{name}");
+                assert!(
+                    evaluate(&release(&name), &anime).unwrap().eligible(false),
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn catalogue_prefixes_survive_scoring_and_import() {
+        use crate::{
+            config::MediaRoots,
+            importer::{Sidecars, import_completed},
+        };
+
+        let mut well = show("(Un)well", Wanted::Episode((1, 1)));
+        well.year = Some(2020);
+        let mut hana = show("HANA-KIMI", Wanted::Episode((1, 1)));
+        hana.year = Some(2007);
+        hana.ids = ProviderIds::tmdb(83104);
+        let rec2 = film("[REC] 2", 2009);
+        for (target, name) in [
+            (
+                &well,
+                "(Un)well.S01E01.Essential.Oils.1080p.NF.WEB-DL-GRP.mkv",
+            ),
+            (
+                &well,
+                "(Un)well (2020) S01E01 Essential Oils 1080p WEB-DL-GRP.mkv",
+            ),
+            (&well, "(Group) (Un)well.S01E01.1080p.WEB-DL.mkv"),
+            (
+                &film("(Re)Assignment", 2016),
+                "(Re)Assignment.2016.1080p.BluRay.x264-GRP.mkv",
+            ),
+            (
+                &film("(Dis)Honesty: The Truth About Lies", 2015),
+                "(Dis)Honesty.The.Truth.About.Lies.2015.1080p.WEB-DL-GRP.mkv",
+            ),
+            (
+                &film("(500) Days of Summer", 2009),
+                "(500).Days.of.Summer.2009.1080p.BluRay.x264-GRP.mkv",
+            ),
+            (&film("[REC]", 2007), "[REC].2007.1080p.BluRay.x264-GRP.mkv"),
+            (&rec2, "[REC].2.2009.1080p.BluRay.x264-GRP.mkv"),
+            (&rec2, "[SubsPlease] [REC].2.2009.1080p.mkv"),
+            (
+                &hana,
+                "{tmdb-83104} HANA-KIMI.2007.S01E01.Special.Delivery.1080p.WEB-DL-GRP.mkv",
+            ),
+        ] {
+            let candidate = evaluate(&release(name), target)
+                .unwrap_or_else(|reason| panic!("{name}: {reason:?}"));
+            assert!(candidate.eligible(false), "{name}");
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let roots = MediaRoots {
+                movies_dir: root.join("movies"),
+                tv_dir: root.join("tv"),
+                staging_dir: root.join("stage"),
+            };
+            let job = root.join(name);
+            let video = include_bytes!("../tests/data/video.mkv");
+            std::fs::write(&job, video).unwrap();
+            let imported = import_completed(&roots, root, &job, target, &Sidecars::default())
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert_eq!(imported.files.len(), 1, "{name}");
+            assert_eq!(imported.files[0].episodes, candidate.episodes, "{name}");
+            assert_eq!(
+                std::fs::read(&imported.files[0].path).unwrap(),
+                video,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_english_series_id_does_not_outrank_a_better_torrent_without_ids_or_year() {
+        let mut target = show("The Bear", Wanted::Episode((1, 1)));
+        target.year = Some(2022);
+        let mut usenet = release("The.Bear.S01E01.480p.HDTV.x264-GRP");
+        usenet.ids.tvdb = target.ids.tvdb;
+        usenet.feed_priority = 1;
+        let mut torrent = release("The.Bear.S01E01.1080p.WEB-DL.H264-GRP");
+        torrent.protocol = FeedProtocol::Torznab;
+        torrent.feed_priority = 1;
+        torrent.seeders = Some(20);
+
+        let mut choices = rank_releases(&[usenet, torrent], &target);
+        assert_eq!(choices.len(), 2);
+        assert_eq!((choices[0].points, choices[1].points), (629, 389));
+        prefer_alternatives(&mut choices, &BTreeSet::new(), false, false);
+        assert_eq!(choices[0].release.protocol, FeedProtocol::Torznab);
+    }
+
+    #[test]
+    fn bracketed_foreign_codes_rule_out_dubs_of_english_originals() {
+        let mut shrek = film("Shrek", 2001);
+        shrek.is_anime = true;
+        let mut simpsons = show("The Simpsons", Wanted::Episode((1, 1)));
+        simpsons.is_anime = true;
+        let blue = show("Blue", Wanted::Episode((1, 1)));
+        for (target, name, expected) in [
+            (&shrek, "Shrek (2001) [1080p BluRay][ITA]", -581),
+            (&simpsons, "The.Simpsons.S01E01.1080p.WEB-DL.[SPA]", -591),
+            (&simpsons, "The Simpsons S01E01 [1080p WEB-DL][ITA]", -591),
+            (&simpsons, "The Simpsons S01E01 [1080p][GER]", -681),
+            (&blue, "[TGx] Blue S01E01 1080p WEB-DL [GER]", -591),
+        ] {
+            let mut item = release(name);
+            item.protocol = FeedProtocol::Torznab;
+            item.feed_priority = 1;
+            item.seeders = Some(20);
+            let candidate = evaluate(&item, target).unwrap();
+            assert_eq!(candidate.points, expected, "{name}");
+            assert!(!candidate.eligible(false), "{name}");
+        }
+    }
+
+    #[test]
+    fn bracketed_codes_name_audio_unless_an_anime_release_lists_english() {
+        let mut amelie = film("Amelie", 2001);
+        amelie.original_language = Some("fr".into());
+        let mut parasite = film("Parasite", 2019);
+        parasite.original_language = Some("ko".into());
+        let mut lupin = show("Lupin", Wanted::Episode((1, 1)));
+        lupin.original_language = Some("fr".into());
+        let mut spirited = film("Spirited Away", 2001);
+        spirited.original_language = Some("ja".into());
+        spirited.is_anime = true;
+        for (target, name, wanted) in [
+            (&amelie, "Amelie (2001) [1080p BluRay][ITA]", false),
+            (&amelie, "Amelie (2001) [1080p BluRay][FRE]", true),
+            (&parasite, "Parasite (2019) [2160p BluRay][GER]", false),
+            (&lupin, "Lupin S01E01 [1080p WEB-DL][GER]", false),
+            (&lupin, "[TGx] Lupin S01E01 [1080p WEB-DL][GER]", false),
+            (&lupin, "Lupin S01E01 [1080p WEB-DL][FRE][ENG]", true),
+            (&spirited, "Spirited Away (2001) [1080p BluRay][ITA]", false),
+            (
+                &spirited,
+                "Spirited Away (2001) [1080p BluRay][ENG][FRE]",
+                true,
+            ),
+        ] {
+            assert_eq!(evaluate(&release(name), target).is_ok(), wanted, "{name}");
+        }
+    }
+
+    #[test]
+    fn matching_tvdb_releases_compete_on_quality_even_when_one_omits_the_year() {
+        for (title, year, lower, higher) in [
+            (
+                "Doctor Who",
+                2005,
+                "Doctor.Who.2005.S01E01.480p.DVDRip.x264-GRP",
+                "Doctor.Who.S01E01.1080p.BluRay.x264-GRP",
+            ),
+            (
+                "Charmed",
+                2018,
+                "Charmed.2018.S01E01.720p.HDTV.x264-GRP",
+                "Charmed.S01E01.2160p.WEB-DL.x265-GRP",
+            ),
+        ] {
+            let mut target = show(title, Wanted::Episode((1, 1)));
+            target.year = Some(year);
+            let releases = [lower, higher].map(|name| {
+                let mut item = release(name);
+                item.ids.tvdb = target.ids.tvdb;
+                item
+            });
+            let mut choices = rank_releases(&releases, &target);
+            assert_eq!(choices.len(), 2);
+            assert_eq!(choices[0].release.title, higher);
+            prefer_alternatives(&mut choices, &BTreeSet::new(), false, false);
+            assert_eq!(choices[0].release.title, higher);
+        }
+    }
+
+    #[test]
+    fn fansub_subtitle_codes_are_not_audio_tracks() {
+        let mut target = show("Jujutsu Kaisen", Wanted::Episode((1, 1)));
+        target.original_language = Some("ja".into());
+        target.is_anime = true;
+        for name in [
+            "[Erai-raws] Jujutsu Kaisen - 01 [1080p][ENG][FRE]",
+            "[Erai-raws] Jujutsu Kaisen - 01 [1080p][Multiple Subtitle]",
+            "[Erai-raws] Jujutsu Kaisen - 01 [1080p][Multiple Subtitle][ENG][POR-BR][SPA-LA][SPA][ARA][FRE][GER][ITA][RUS]",
+            "Jujutsu Kaisen S01E01 [1080p][ENG][POR-BR]",
+        ] {
+            let candidate = evaluate(&release(name), &target).unwrap();
+            assert!(candidate.eligible(false), "{name}");
+            assert_eq!(
+                candidate.points,
+                points("Jujutsu Kaisen S01E01 [1080p]", &target)
+            );
+        }
+        for tags in [
+            "[English Dub]",
+            "[ENG DUB]",
+            "[ENG][DUB]",
+            "[Dub][ENG]",
+            "[ENG][DUBBED]",
+            "[GER][DUB]",
+        ] {
+            let name = format!("[Group] Jujutsu Kaisen - 01 [1080p]{tags}");
+            assert_eq!(
+                evaluate(&release(&name), &target).unwrap_err(),
+                RejectReason::WrongAudio,
+                "{name}"
+            );
+        }
+        target.title = "Hana-Kimi".into();
+        let dub = release("[Yameii] Hana-Kimi - S01E01 [English Dub] [CR WEB-DL 1080p]");
+        assert_eq!(
+            evaluate(&dub, &target).unwrap_err(),
+            RejectReason::WrongAudio
+        );
+    }
+
+    #[test]
+    fn an_english_feed_label_alone_does_not_rule_out_original_audio() {
+        let mut target = show("Signal", Wanted::Episode((1, 1)));
+        target.original_language = Some("ko".into());
+        let mut item = release("Signal.S01E01.1080p.WEB-DL");
+        item.language = Some("en".into());
+        let candidate = evaluate(&item, &target).unwrap();
+        assert!(candidate.eligible(false));
+        assert!(candidate.points < points("Signal.S01E01.KOREAN.1080p.WEB-DL", &target));
+        item.title = "Signal.S01E01.ENG.DUB.1080p.WEB-DL".into();
+        assert_eq!(
+            evaluate(&item, &target).unwrap_err(),
+            RejectReason::WrongAudio
+        );
+    }
+
+    #[test]
+    fn cantonese_dual_audio_matches_the_catalogue_alias() {
+        let mut target = show("River", Wanted::Episode((1, 1)));
+        let item = release("River.S01E01.CANTONESE.ENGLISH.DUAL.2160p.WEB-DL");
+        target.original_language = Some("zh".into());
+        let expected = evaluate(&item, &target).unwrap();
+        target.original_language = Some("cn".into());
+        let candidate = evaluate(&item, &target).unwrap();
+        assert!(candidate.eligible(true));
+        assert_eq!(candidate.points, expected.points);
+    }
+
+    #[test]
+    fn confirmed_series_beats_a_cached_text_collision_even_without_dub_or_anime_tags() {
+        let mut target = show("HANA-KIMI", Wanted::Episode((1, 1)));
+        target.year = Some(2007);
+        target.ids.tvdb = Some(83104);
+        target.original_language = Some("ja".into());
+        let mut exact = release("HANA-KIMI.2007.S01E01.1080p.VIKI.WEB-DL");
+        let mut other = release("Hana-Kimi.S01E01.2160p.BluRay.HDR.x265");
+        for tvdb in [target.ids.tvdb, None] {
+            exact.ids.tvdb = tvdb;
+            let ranked = rank_releases(&[other.clone(), exact.clone()], &target);
+            assert_eq!(ranked.len(), 2);
+            assert_eq!(ranked[0].release.title, exact.title);
+        }
+        exact.ids.tvdb = target.ids.tvdb;
+        other.protocol = FeedProtocol::Torznab;
+        other.infohash = Some("cached".into());
+        let mut choices = [
+            evaluate(&other, &target).unwrap(),
+            evaluate(&exact, &target).unwrap(),
+        ];
+        prefer_alternatives(
+            &mut choices,
+            &BTreeSet::from(["cached".into()]),
+            false,
+            false,
+        );
+        assert!(choices[1].cached && choices[1].points > choices[0].points);
+        assert_eq!(choices[0].release.title, exact.title);
+        other.title = "Hana-Kimi.2026.S01E01.1080p".into();
+        assert_eq!(
+            evaluate(&other, &target).unwrap_err(),
+            RejectReason::WrongYear
+        );
+    }
+
+    #[test]
+    fn animation_signals_require_catalogue_confirmation_for_live_action() {
+        let mut target = show("Hana-Kimi", Wanted::Episode((1, 1)));
+        target.original_language = Some("ja".into());
+        for (feed, name) in [
+            ("other", "Hana-Kimi.S01E01.CR.WEB-DL.1080p"),
+            ("other", "Hana-Kimi.S01E01.Crunchyroll.1080p"),
+            ("other", "[Group] Hana-Kimi S01E01 [1080p] [C2EBF1FD]"),
+            ("prowlarr-9-nyaa-si", "Hana-Kimi.S01E01.1080p"),
+            ("SubsPlease", "Hana-Kimi.S01E01.1080p"),
+        ] {
+            let mut item = release(name);
+            item.feed_id = feed.into();
+            assert_eq!(
+                evaluate(&item, &target).unwrap_err(),
+                RejectReason::WrongTitle,
+                "{name}"
+            );
+            item.ids.tvdb = target.ids.tvdb;
+            assert!(evaluate(&item, &target).unwrap().eligible(false), "{name}");
+        }
+        for original in ["ja", "ko", "fr", "es"] {
+            target.original_language = Some(original.into());
+            for tag in ["[English Dub]", "ENG.DUB", "ENGLISH.DUBBED", "English Dub"] {
+                let mut item = release(&format!("Hana-Kimi.S01E01.{tag}.1080p.WEB-DL"));
+                item.ids.tvdb = target.ids.tvdb;
+                item.language = Some(original.into());
+                assert_eq!(parse(&item.title).languages, ["en"]);
+                assert_eq!(
+                    evaluate(&item, &target).unwrap_err(),
+                    RejectReason::WrongAudio
+                );
+            }
+            let subs = release("Hana-Kimi.S01E01.[English Subs].1080p.WEB-DL");
+            assert!(evaluate(&subs, &target).unwrap().eligible(false));
         }
     }
 
@@ -1268,7 +1843,7 @@ mod tests {
         let mut tagged = release("Movie.2019.DUBLADO.1080p.BluRay.x264-GRP");
         let parsed = parse(&tagged.title);
         assert_eq!(score_release(&tagged, &parsed, &target, 1).points, plain);
-        tagged.language = Some("pt");
+        tagged.language = Some("pt".into());
         assert_eq!(score_release(&tagged, &parsed, &target, 1).points, only);
         assert!(
             both > 0 && only < 0,
@@ -1360,7 +1935,7 @@ mod tests {
             "GERMAN DDP7.1",
         ] {
             let mut item = release(&format!("River.2020.{audio}.2160p.WEB-DL.x264"));
-            item.language = Some("en");
+            item.language = Some("en".into());
             let candidate = evaluate(&item, &target).unwrap();
             assert_eq!(candidate.resolution, Resolution::Uhd2160);
             assert!(candidate.points < 0, "{audio}");
@@ -1434,7 +2009,7 @@ mod tests {
         german.original_language = Some("de".into());
         let check = |name: &str| {
             let mut item = release(name);
-            item.language = Some("en");
+            item.language = Some("en".into());
             let dub =
                 evaluate(&item, &english).unwrap_or_else(|reason| panic!("{name}: {reason:?}"));
             assert!(!dub.eligible(false) && !dub.eligible(true), "{name}");
@@ -1592,9 +2167,9 @@ mod tests {
         let target = film("Movie", 2019);
         let plain = release("Movie.2019.1080p.BluRay.x264-GRP");
         let mut german_dl = release("Movie.2019.GERMAN.DL.1080p.BluRay.x264-GRP");
-        german_dl.language = Some("en");
+        german_dl.language = Some("en".into());
         let mut german_only = release("Movie.2019.GERMAN.1080p.BluRay.x264-GRP");
-        german_only.language = Some("en");
+        german_only.language = Some("en".into());
         let plain_pts = evaluate(&plain, &target).unwrap().points;
         let german_dl_pts = evaluate(&german_dl, &target).unwrap().points;
         let german_only_pts = evaluate(&german_only, &target).unwrap().points;
@@ -1608,6 +2183,209 @@ mod tests {
         let sails = show("Black Sails", Wanted::Episode((1, 2)));
         let ep2 = release("Black.Sails.S01E02.II.1080p.BluRay.x264-GRP");
         assert_eq!(evaluate(&ep2, &sails).unwrap().points, plain_pts);
+    }
+
+    #[test]
+    fn paired_audio_tags_survive_translated_and_exact_episode_titles() {
+        for year in [2007, 2026] {
+            for anime in [false, true] {
+                let mut target = show("HANA-KIMI", Wanted::Episode((1, 1)));
+                target.year = Some(year);
+                target.original_language = Some("ja".into());
+                target.is_anime = anime;
+                target.episode_map = target
+                    .episode_map
+                    .with_episode_titles([((1, 1), "The Journey".into())]);
+                for (open, close) in [('[', ']'), ('(', ')'), ('{', '}')] {
+                    let tag = |text: &str| format!("{open}{text}{close}");
+                    let check = |tags: String, accepted: bool| {
+                        for prose in ["Die.Reise", "The.Journey"] {
+                            for text in [format!("{tags}.{prose}"), format!("{prose}.{tags}")] {
+                                let name =
+                                    format!("HANA-KIMI.{year}.S01E01.{text}.1080p.WEB-DL-GRP");
+                                let item = release(&name);
+                                let result = evaluate(&item, &target);
+                                assert_eq!(
+                                    result.err(),
+                                    (!accepted).then_some(RejectReason::WrongAudio),
+                                    "anime={anime}: {name}"
+                                );
+                                assert_eq!(
+                                    rank_releases(&[item], &target).len(),
+                                    usize::from(accepted),
+                                    "anime={anime}: {name}"
+                                );
+                            }
+                        }
+                    };
+                    for language in ["German", "Ger", "de"] {
+                        check(tag(language), false);
+                    }
+                    for language in ["FRE", "SPA"] {
+                        let list = tag("ENG") + &tag(language);
+                        check(list.clone(), anime);
+                        check(list + &tag("DUB") + &tag("GER"), false);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_audio_survives_both_sides_of_translated_episode_titles() {
+        for year in [2007, 2026] {
+            for anime in [false, true] {
+                let mut target = show("HANA-KIMI", Wanted::Episode((1, 1)));
+                target.year = Some(year);
+                target.original_language = Some("ja".into());
+                target.is_anime = anime;
+                let item =
+                    |tag: &str| release(&format!("HANA-KIMI.{year}.S01E01.{tag}.1080p.WEB-DL-GRP"));
+                for (tag, prose, episode) in [
+                    ("[GER]", "Der.Anfang", "Pilot"),
+                    ("[ITA]", "La.Vie", "Pilot"),
+                    ("ITALIAN", "La.Vita", "Pilot"),
+                    ("GERMAN", "Originaltitel", "Pilot"),
+                    ("[GER]", "Pilot", "Ger"),
+                    ("ENGLISH.DUB", "Die.Reise", "English"),
+                    ("[SPA]", "El.Viaje", "The Journey"),
+                    ("[ENG][DUB]", "Die.Reise", "The Journey"),
+                    ("[Dub][ENG]", "Die.Reise", "The Journey"),
+                    ("[English Dub]", "Die.Reise", "The Journey"),
+                    ("GERMAN.DUB", "Der.Anfang", "Pilot"),
+                    ("GERMAN.DL", "Der.Anfang", "Pilot"),
+                    ("FRENCH.DUBBED", "Le.Depart", "Pilot"),
+                ] {
+                    target.episode_map =
+                        EpisodeMap::new([(1, 1)]).with_episode_titles([((1, 1), episode.into())]);
+                    for text in [format!("{tag}.{prose}"), format!("{prose}.{tag}")] {
+                        let dub = item(&text);
+                        assert!(
+                            rank_releases(&[dub], &target).is_empty(),
+                            "{year} anime={anime}: {text}"
+                        );
+                    }
+                    assert_eq!(
+                        rank_releases(&[item(&format!("[JPN].{prose}"))], &target).len(),
+                        1,
+                        "{year} {anime} {prose}: {:?}",
+                        evaluate(&item(&format!("[JPN].{prose}")), &target)
+                    );
+                }
+                for (title, prose) in [
+                    ("The French Connection (Part 1)", "French.Connection"),
+                    ("The Italian Job Part I", "Italian.Job"),
+                    ("The Italian Job (1)", "The.Italian.Job"),
+                    ("German Dreams", "German.Dreams"),
+                    ("German", "GERMAN"),
+                    ("The French Connection Part One", "French.Connection"),
+                    ("The Spanish Prisoner", "The.Spanish.Prisoner"),
+                ] {
+                    target.episode_map =
+                        EpisodeMap::new([(1, 1)]).with_episode_titles([((1, 1), title.into())]);
+                    assert_eq!(rank_releases(&[item(prose)], &target).len(), 1, "{title}");
+                }
+                assert_eq!(
+                    rank_releases(&[item("[ENG][FRE].Die.Reise")], &target).len(),
+                    usize::from(anime)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn translated_episode_prose_cannot_hide_a_dub() {
+        let mut target = show("Alpha", Wanted::Episode((1, 1)));
+        target.episode_map =
+            EpisodeMap::new([(1, 1)]).with_episode_titles([((1, 1), "The Teacher".into())]);
+        let plain = release("Alpha.S01E01.1080p.WEB-DL.x264-GRP");
+        for suffix in [
+            "Der.Lehrer.German.1080p.BluRay.x264-WvF",
+            "Le.Prof.French.1080p.BluRay.x264-GRP",
+            "Der.Lehrer.German.DL.1080p.WEB-DL",
+            "Der.Lehrer.German.Dubbed.1080p.WEB-DL",
+            "Il.Prof.iTALiAN.1080p.WEB-DL",
+            "GERMAN.AMZN.WEB-DL.1080p",
+            "Der.Anfang.German.1080p.WEB-DL",
+            "Pilot.German.1080p.WEB-DL",
+        ] {
+            let mut dub = release(&format!("Alpha.S01E01.{suffix}"));
+            dub.language = Some("en".into());
+            let ranked = rank_releases(&[dub.clone(), plain.clone()], &target);
+            assert_eq!(ranked[0].release.title, plain.title, "{suffix}");
+            let candidate = evaluate(&dub, &target).unwrap();
+            assert!(candidate.fallback_audio, "{suffix}");
+            if !suffix.contains("German.DL.") {
+                assert!(candidate.points < 0, "{suffix}");
+            }
+        }
+    }
+
+    #[test]
+    fn catalogue_spellings_keep_originals_and_reject_adjacent_dubs() {
+        let item = |prose: &str| release(&format!("Alpha.S01E01.{prose}.1080p.WEB-DL-GRP"));
+        for original in ["en", "ja"] {
+            let mut target = show("Alpha", Wanted::Episode((1, 1)));
+            target.original_language = Some(original.into());
+            let plain = evaluate(&release("Alpha.S01E01.1080p.WEB-DL-GRP"), &target)
+                .unwrap()
+                .points;
+            for (title, prose) in [
+                ("German & Proud", "GERMAN.AND.PROUD"),
+                ("German & Proud", "GERMAN.PROUD"),
+                ("Russian Sleep, The", "RUSSIAN.SLEEP"),
+                ("The German Part One", "The.German"),
+                ("The German Part I", "The.German"),
+                ("Italian, The", "The.Italian"),
+                ("German, A", "A.German"),
+                ("Italian, An", "An.Italian"),
+            ] {
+                target.episode_map =
+                    EpisodeMap::new([(1, 1)]).with_episode_titles([((1, 1), title.into())]);
+                let ranked = rank_releases(&[item(prose)], &target);
+                assert_eq!(ranked.len(), 1, "{original}: {title} as {prose}");
+                assert_eq!(ranked[0].points, plain, "{original}: {title} as {prose}");
+                for dub in [
+                    format!("GERMAN.{prose}"),
+                    format!("[GER].{prose}"),
+                    format!("{prose}.GERMAN"),
+                    format!("{prose}.[ITA]"),
+                ] {
+                    assert!(
+                        rank_releases(&[item(&dub)], &target).is_empty(),
+                        "{original}: {title} as {dub}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn catalogue_variants_cannot_hide_dubs_of_unrelated_prose_or_films() {
+        for original in ["en", "ja"] {
+            let mut target = show("Alpha", Wanted::Episode((1, 1)));
+            target.original_language = Some(original.into());
+            for (title, prose) in [
+                ("Pilot", "Der.Anfang.GERMAN"),
+                ("The German Part One", "Der.Anfang.GERMAN"),
+                ("German, The", "GERMAN.Der.Anfang"),
+                ("Ger, The", "[GER].The.German"),
+                ("The German Part I", "GERMAN.DUB"),
+            ] {
+                target.episode_map =
+                    EpisodeMap::new([(1, 1)]).with_episode_titles([((1, 1), title.into())]);
+                let dub = release(&format!("Alpha.S01E01.{prose}.1080p.WEB-DL-GRP"));
+                assert!(
+                    rank_releases(&[dub], &target).is_empty(),
+                    "{original}: {title} as {prose}"
+                );
+            }
+        }
+
+        let mut amelie = film("Amelie", 2001);
+        amelie.original_language = Some("fr".into());
+        let dub = release("Amelie (2001) [1080p BluRay][ITA]");
+        assert!(rank_releases(&[dub], &amelie).is_empty());
     }
 
     #[test]
@@ -1659,7 +2437,7 @@ mod tests {
             "River.S01E01.The.German.GER.1080p.WEB-DL.x264-GRP",
         ] {
             let mut rel = release(name);
-            rel.language = Some("en");
+            rel.language = Some("en".into());
             assert!(
                 evaluate(&rel, &river).unwrap().points < 0,
                 "{name} should be negative"
@@ -1673,7 +2451,7 @@ mod tests {
             "Example.S01E01.GERMAN.FRENCH.DUAL.1080p.WEB-DL.x264-GRP",
         ] {
             let mut rel = release(name);
-            rel.language = Some("en");
+            rel.language = Some("en".into());
             assert!(
                 evaluate(&rel, &english_show).unwrap().points < 0,
                 "{name} should be negative"

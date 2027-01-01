@@ -507,16 +507,6 @@ impl Upstream {
             .await
     }
 
-    /// Deletes a title and its files. One already gone is no error.
-    pub async fn delete_item(&self, item_id: &str) -> Result<()> {
-        let request = self.manage(Method::DELETE, &format!("Items/{item_id}"), &[])?;
-        let response = request.send().await?;
-        if response.status() != StatusCode::NOT_FOUND {
-            response.error_for_status()?;
-        }
-        Ok(())
-    }
-
     pub(crate) async fn inventory_page(&self, path: &str, query: &[(&str, &str)]) -> Result<Value> {
         let request = self.manage(Method::GET, path, query)?;
         let response = Self::send(request).await?;

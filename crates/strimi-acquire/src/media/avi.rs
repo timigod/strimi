@@ -37,11 +37,12 @@ impl Chunk {
         let header = self.read::<8>(file)?;
         let len = u64::from(u32::from_le_bytes(header[4..].try_into().unwrap()));
         let start = self.start + 8;
-        if len + len % 2 > self.end - start {
+        if len > self.end - start {
             return Err(invalid());
         }
         let end = start + len;
-        self.start = end + len % 2;
+        // Some writers omit the last alignment byte at the parent boundary.
+        self.start = (end + len % 2).min(self.end);
         Ok(Some(Self {
             tag: header[..4].try_into().unwrap(),
             start,
@@ -154,7 +155,13 @@ pub(super) fn probe(file: &mut File, size: u64, info: &mut Probe) -> Result<bool
     };
     let mut avi = Avi::default();
     let mut expected = b"AVI ";
-    while let Some(chunk) = root.next(file)? {
+    while root.start < root.end {
+        // Padding and unrelated trailers have no RIFF length field. Continue
+        // to validate every actual AVIX segment, including its INFO tags.
+        if avi.video_data && (root.end - root.start < 4 || &root.read::<4>(file)? != b"RIFF") {
+            break;
+        }
+        let chunk = root.next(file)?.ok_or_else(invalid)?;
         if &chunk.tag != b"RIFF" {
             return Ok(false);
         }
@@ -196,6 +203,23 @@ pub(super) fn probe(file: &mut File, size: u64, info: &mut Probe) -> Result<bool
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trailers_and_unpadded_final_chunks_preserve_track_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("movie.avi");
+        let video = include_bytes!("../../tests/data/video.avi").as_slice();
+        for trailer in [b"\0\0\0\0".as_slice(), &[0; 128], b"TAG", b"JUNKtrailer"] {
+            std::fs::write(&path, [video, trailer].concat()).unwrap();
+            super::super::probe(&path, None, Some("en"), false, false).unwrap();
+        }
+        let segment = b"RIFF\x1b\0\0\0AVIXLIST\x0f\0\0\0INFOIAS1\x03\0\0\0ger";
+        std::fs::write(&path, [video, segment].concat()).unwrap();
+        super::super::probe(&path, None, Some("de"), false, false).unwrap();
+        assert!(super::super::probe(&path, None, Some("en"), false, false).is_err());
+        std::fs::write(&path, [video, b"RIFF"].concat()).unwrap();
+        assert!(super::super::probe(&path, None, Some("en"), false, false).is_err());
+    }
 
     #[test]
     fn late_stream_headers_and_continuation_lists_are_bounded_by_their_segment() {

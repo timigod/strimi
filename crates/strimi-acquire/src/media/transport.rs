@@ -124,7 +124,12 @@ pub(super) fn transport(file: &mut File, size: u64, info: &mut Probe) -> Result<
     let Some(stride) = [188usize, 192].into_iter().find(|&n| {
         size.is_multiple_of(n as u64)
             && head.len() >= 3 * n
-            && head.chunks_exact(n).take(3).all(|p| p[n - 188] == 0x47)
+            && head
+                .chunks_exact(n)
+                .take(3)
+                .filter(|p| p[n - 188] == 0x47)
+                .count()
+                >= 2
     }) else {
         return Ok(false);
     };
@@ -138,6 +143,7 @@ pub(super) fn transport(file: &mut File, size: u64, info: &mut Probe) -> Result<
     for pat in [true, false] {
         file.rewind()?;
         let mut left = size;
+        let mut skipped = false;
         let mut sections = HashMap::<u16, Sections>::new();
         while left > 0 {
             let n = left.min(buffer.len() as u64) as usize;
@@ -145,20 +151,29 @@ pub(super) fn transport(file: &mut File, size: u64, info: &mut Probe) -> Result<
             left -= n as u64;
             for frame in buffer[..n].chunks_exact(stride) {
                 let packet = &frame[stride - 188..];
-                if packet[0] != 0x47 || packet[1] & 0x80 != 0 || packet[3] & 0x30 == 0 {
-                    return Ok(false);
-                }
-                if packet[3] & 0x10 == 0 {
-                    continue;
-                }
-                let start = if packet[3] & 0x20 == 0 {
+                let control = packet[3] & 0x30;
+                let start = if control & 0x20 == 0 {
                     4
                 } else {
-                    5 + packet[4] as usize
+                    5 + usize::from(packet[4])
                 };
-                let Some(data) = packet.get(start..) else {
-                    return Ok(false);
+                let damaged = match control {
+                    0 => true,
+                    0x20 => start != packet.len(),
+                    _ => start >= packet.len(),
                 };
+                if packet[0] != 0x47 || packet[1] & 0x80 != 0 || damaged {
+                    if skipped {
+                        return Ok(false);
+                    }
+                    skipped = true;
+                    sections.clear();
+                    continue;
+                }
+                if control == 0x20 {
+                    continue;
+                }
+                let data = &packet[start..];
                 let pid = word(&packet[1..]) & 0x1fff;
                 if pat && pid == 0 {
                     let read = sections.entry(pid).or_default().push(packet, data, |s| {
@@ -290,5 +305,61 @@ fn program_maps_between_large_runs_of_padding_still_count() {
             matches!(super::probe(&path, None, Some("en"), false, false),
             Err(super::Error::NotImportable(reason)) if reason == "missing target language")
         );
+    }
+}
+
+#[test]
+fn one_damaged_packet_does_not_hide_the_program_language() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("movie.ts");
+    let ts = include_bytes!("../../tests/data/ger.ts");
+    for header in [[0, 0x1f, 0xff, 0x10], [0x47, 0x9f, 0xff, 0x10]] {
+        let mut packet = [0xff; 188];
+        packet[..4].copy_from_slice(&header);
+        std::fs::write(&path, [packet.as_slice(), ts].concat()).unwrap();
+        super::probe(&path, None, Some("de"), false, false).unwrap();
+        assert!(
+            matches!(super::probe(&path, None, Some("en"), false, false),
+            Err(super::Error::NotImportable(reason)) if reason == "missing target language")
+        );
+    }
+}
+
+#[test]
+fn a_single_lost_payload_bit_or_bad_adaptation_length_is_recoverable() {
+    let dir = tempfile::tempdir().unwrap();
+    let ts = include_bytes!("../../tests/data/ger.ts");
+    for (ext, prefix) in [("ts", 0), ("m2ts", 4)] {
+        let path = dir.path().join(format!("one-bit.{ext}"));
+        let stride = prefix + 188;
+        let mut recording = Vec::new();
+        for packet in ts.as_chunks::<188>().0 {
+            recording.extend_from_slice(&[0; 4][..prefix]);
+            recording.extend_from_slice(packet);
+        }
+        // Extend the video PID with payload-only packets through packet 201.
+        for n in recording.len() / stride..202 {
+            recording.extend_from_slice(&[0; 4][..prefix]);
+            recording.extend_from_slice(&[0x47, 1, 0, 0x10 | (n as u8 & 15)]);
+            recording.extend_from_slice(&[0xff; 184]);
+        }
+        let at = 200 * stride + prefix;
+        for (control, length) in [(0, None), (0x30, Some(255)), (0x20, Some(2))] {
+            let mut bytes = recording.clone();
+            bytes[at + 3] ^= 0x10;
+            bytes[at + 3] |= control;
+            if let Some(length) = length {
+                bytes[at + 4] = length;
+            }
+            std::fs::write(&path, &bytes).unwrap();
+            super::probe(&path, None, Some("de"), false, false).unwrap();
+            assert!(
+                matches!(super::probe(&path, None, Some("ja"), false, false),
+                Err(super::Error::NotImportable(reason)) if reason == "missing target language")
+            );
+            bytes[at + stride] = 0;
+            std::fs::write(&path, &bytes).unwrap();
+            assert!(!super::contains_video(&path).unwrap());
+        }
     }
 }

@@ -237,7 +237,9 @@ async function visit(browser, engine, view, theme) {
     say((await themed()) === theme, 'the theme button does nothing')
     await page.reload()
     say((await themed()) === theme, 'the theme is forgotten')
-    say((await page.locator('.flip').getAttribute('aria-label')) === `Use the ${theme === 'dark' ? 'light' : 'dark'} theme`, 'the theme button does not say where it goes')
+    const nextLabel = `Use the ${theme === 'dark' ? 'light' : 'dark'} theme`
+    await page.getByRole('button', { name: nextLabel, exact: true }).waitFor({ timeout: 5000 })
+    say((await page.locator('.flip').getAttribute('aria-label')) === nextLabel, 'the theme button does not say where it goes')
     await ready()
 
     say((await page.locator('[data-scene]').count()) === SCENES.length, 'a scene is missing')
@@ -418,7 +420,9 @@ async function watchStories(browser, engine, view) {
   await page.goto(site.url)
   for (const [name, first, last] of [['friends', 'link', 'in'], ['request', 'missing', 'ready'], ['tv', 'code', 'on']]) {
     const scene = page.locator(`[data-scene="${name}"]`)
-    check((await scene.getAttribute('data-step')) === first, `${where}: ${name} does not start at the beginning`)
+    // The server renders the last step. With motion enabled, each scene rewinds on mount.
+    await page.locator(`[data-scene="${name}"][data-step="${first}"]`).waitFor({ state: 'attached', timeout: 5000 })
+      .catch(() => check(false, `${where}: ${name} does not start at the beginning`))
     await scene.evaluate((element) => element.scrollIntoView({ block: 'center', behavior: 'instant' }))
     await page.waitForFunction(([id, step]) => document.querySelector(`[data-scene="${id}"]`).dataset.step === step, [name, last], { timeout: 40_000 })
       .catch(() => check(false, `${where}: ${name} never gets to the end`))

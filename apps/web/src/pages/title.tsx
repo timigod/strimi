@@ -225,11 +225,10 @@ function Actions(props: { title: Hub; place: Playable | undefined }): JSX.Elemen
   const remove = async (): Promise<void> => {
     setBusy(true)
     const { title, library } = props.title
-    const done = await attempt(() => call('POST', '/owner/media/remove', { mediaType: props.title.mediaType, ...(props.title.tmdbId && { tmdbId: props.title.tmdbId }), ...(library.itemId && { itemId: library.itemId }) }))
+    const done = await attempt(() => call('POST', '/owner/media/remove', { mediaType: props.title.mediaType, ...(props.title.tmdbId && { tmdbId: props.title.tmdbId }), ...(library.itemId && { itemId: library.itemId }) }).finally(removal.close))
     setBusy(false)
     if (!done) return
     refreshTitles()
-    removal.close()
     toast(`${title} was removed`)
     back()
   }
@@ -301,7 +300,7 @@ function Actions(props: { title: Hub; place: Playable | undefined }): JSX.Elemen
       </div>
       <EntryEditor ref={(handle) => (editor = handle)} onSaved={refreshTitles} />
       <Dialog label={`Remove ${props.title.title}?`} ref={(handle) => (removal = handle)}>
-        <p>It goes for everybody, and the files are deleted.</p>
+        <p>This deletes the files for everyone. Strimi can only remove titles when it manages all their files and nobody is watching.</p>
         <div class="buttons">
           <button class="button danger" type="button" disabled={busy()} onClick={remove}>Remove from Strimi</button>
           <button class="button" type="button" onClick={() => removal.close()}>Keep it</button>

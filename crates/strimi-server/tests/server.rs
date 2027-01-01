@@ -2535,6 +2535,110 @@ async fn pairing(server: &Server) -> (Value, Value) {
     (json!({"code":code}), json!({"pollToken":body["pollToken"]}))
 }
 
+fn desktop_session(server: &Server, response: &reqwest::Response) -> Person {
+    Person {
+        origin: server.origin.clone(),
+        http: server.http.clone(),
+        cookie: response.headers()[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned(),
+    }
+}
+
+async fn poll_desktop(server: &Server, token: &Value) -> reqwest::Response {
+    server
+        .http
+        .post(format!("{}/api/auth/device/poll", server.origin))
+        .json(token)
+        .send()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn quick_connect_approves_a_desktop_once_without_a_library_account() {
+    let server = Server::with(|config| config.upstream = None).await;
+    let ada = server.sign_in("Ada").await;
+    let ben = server.sign_in("Ben").await;
+    let (code, token) = pairing(&server).await;
+    let (first, last) = code["code"].as_str().unwrap().split_at(3);
+    let path = "/api/connect/quick-connect";
+    let approved = ada
+        .send(Method::POST, path)
+        .json(&json!({"code":format!("{first} {last}")}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(approved.status(), 200);
+    assert_eq!(approved.json::<Value>().await.unwrap(), json!({"ok":true}));
+
+    // A second approval falls through to TV sign-in and cannot replace Ada.
+    let replay = ben
+        .send(Method::POST, path)
+        .json(&code)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay.status(), 403);
+    assert_eq!(
+        replay.json::<Value>().await.unwrap()["error"]["code"],
+        "viewer_not_linked"
+    );
+    let poll = poll_desktop(&server, &token).await;
+    assert_eq!(poll.status(), 200);
+    assert_eq!(desktop_session(&server, &poll).me().await, ada.me().await);
+    assert_eq!(poll_desktop(&server, &token).await.status(), 401);
+    let activity = ada.json("/api/manage/activity").await;
+    let events = activity["events"].as_array().unwrap();
+    assert_eq!(events.len(), 3); // Two browsers and one desktop.
+    assert_eq!(events[0]["name"], "Ada");
+    assert_eq!(events[0]["event"], "sign_in");
+}
+
+#[tokio::test]
+async fn quick_connect_leaves_the_desktop_pending_until_there_is_room() {
+    let server = Server::start().await;
+    let ada = server.sign_in_as("Ada", Some("jf-ada")).await;
+    let other = server.sign_in_as("Ada", Some("jf-ada")).await;
+    server
+        .app
+        .db
+        .write(|db| {
+            db.execute("UPDATE users SET device_limit=2", [])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let (code, token) = pairing(&server).await;
+    let path = "/api/connect/quick-connect";
+    let full = ada
+        .send(Method::POST, path)
+        .json(&code)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(full.status(), 409);
+    let body: Value = full.json().await.unwrap();
+    assert_eq!(body["error"]["code"], "device_limit_reached");
+    assert_eq!(body["limit"], 2);
+    assert_eq!(body["devices"].as_array().unwrap().len(), 2);
+    assert_eq!(poll_desktop(&server, &token).await.status(), 202);
+
+    assert_eq!(
+        other
+            .status(Method::DELETE, "/api/session", json!({}))
+            .await,
+        204
+    );
+    assert_eq!(ada.status(Method::POST, path, code).await, 200);
+    assert_eq!(poll_desktop(&server, &token).await.status(), 200);
+    assert!(server.media.requests("QuickConnect/Authorize").is_empty());
+}
+
 #[tokio::test]
 async fn desktop_approval_opens_one_named_revocable_session() {
     let server = Server::start().await;
@@ -2569,17 +2673,7 @@ async fn desktop_approval_opens_one_named_revocable_session() {
     responses.sort_by_key(|r| r.status());
     assert_eq!(responses[0].status(), 200);
     assert_eq!(responses[1].status(), 401);
-    let desktop = Person {
-        origin: server.origin.clone(),
-        http: server.http.clone(),
-        cookie: responses[0].headers()[header::SET_COOKIE]
-            .to_str()
-            .unwrap()
-            .split(';')
-            .next()
-            .unwrap()
-            .to_owned(),
-    };
+    let desktop = desktop_session(&server, &responses[0]);
     assert_eq!(desktop.me().await, ada.me().await);
     let listing = ada.json("/api/devices").await;
     let mac = listing["devices"]
@@ -2627,18 +2721,11 @@ async fn desktop_checks_device_limit_and_approver_at_collection() {
                 204
             );
         }
-        let poll = || {
-            server
-                .http
-                .post(format!("{}/api/auth/device/poll", server.origin))
-                .json(&token)
-                .send()
-        };
         assert_eq!(
-            poll().await.unwrap().status(),
+            poll_desktop(&server, &token).await.status(),
             if revoke { 401 } else { 409 }
         );
-        assert_eq!(poll().await.unwrap().status(), 401);
+        assert_eq!(poll_desktop(&server, &token).await.status(), 401);
     }
 }
 
@@ -2675,6 +2762,45 @@ async fn desktop_browser_approval_requires_a_same_site_signed_in_post() {
         .unwrap();
     assert_eq!(response.status(), 200);
     assert!(response.headers().contains_key(header::SET_COOKIE));
+}
+
+#[tokio::test]
+async fn only_the_signed_out_pair_page_offers_sign_in_without_the_code() {
+    let server = Server::start().await;
+    let url = format!("{}/pair?code=482913", server.origin);
+    let page = server.http.get(&url).send().await.unwrap();
+    assert_eq!(page.status(), 401);
+    assert_eq!(page.headers()[header::CACHE_CONTROL], "no-store");
+    assert_eq!(
+        page.headers()[header::CONTENT_TYPE],
+        "text/html; charset=utf-8"
+    );
+    let html = page.text().await.unwrap();
+    assert!(html.contains("pair.css"));
+    assert!(html.contains("Sign in to Strimi first"));
+    assert!(html.contains(r#"<a class="button" href="/app">Sign in to Strimi</a>"#));
+    assert!(!html.contains("482913"));
+    assert!(!html.contains("<form"));
+
+    for request in [
+        server
+            .http
+            .post(&url)
+            .header(header::ORIGIN, &server.origin)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body("code=482913"),
+        server.http.get(format!(
+            "{}/api/auth/device/approve/browser?code=482913",
+            server.origin
+        )),
+    ] {
+        let response = request.send().await.unwrap();
+        assert_eq!(response.status(), 401);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["error"]["code"], "sign_in_required");
+    }
 }
 
 #[tokio::test]

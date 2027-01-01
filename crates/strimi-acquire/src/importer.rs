@@ -3,8 +3,8 @@
 use crate::{
     Error, Result,
     config::MediaRoots,
-    parser::{self, EpisodeSpec, VIDEO_EXTENSIONS},
-    scoring::{Target, Wanted, matches_target},
+    parser::{self, EpisodeSpec, ParsedRelease, VIDEO_EXTENSIONS},
+    scoring::{Target, Wanted, matches_target, name_refusal},
     types::{EpisodeKey, MIB, ProviderIds},
 };
 use serde::{Deserialize, Serialize};
@@ -523,24 +523,88 @@ pub(crate) fn candidate_name(name: &str) -> &str {
         .unwrap_or(name)
 }
 
-fn scan(path: &Path, files: &mut Vec<(PathBuf, u64)>, sample: bool) -> Result<()> {
+// Inspect every component below the trusted root, even when a downloader
+// gives us a single file inside a sample directory rather than the whole job.
+pub(crate) fn parse_video_path(relative: &Path, target: &Target) -> ParsedRelease {
+    let mut parts = relative.iter();
+    let leaf = parts.next_back().unwrap_or_default().to_string_lossy();
+    let mut video = parser::parse_for_target(candidate_name(&leaf), target);
+    for (depth, part) in parts.enumerate() {
+        let part = part.to_string_lossy();
+        let folder = candidate_name(&part);
+        // The video must identify itself without borrowing the folder name.
+        if depth == 0
+            && parser::is_clip_title_folder(folder, target)
+            && video_episodes(&video, target).is_ok()
+        {
+            continue;
+        }
+        if parser::parse_for_target(folder, target).is_sample {
+            video.is_sample = true;
+            break;
+        }
+    }
+    video
+}
+
+// An individual file in a season download identifies its own episodes.
+fn video_episodes(parsed: &ParsedRelease, target: &Target) -> Result<Vec<EpisodeKey>> {
+    let mut check;
+    let wanted = if let Wanted::Season { season, .. } = &target.wanted {
+        if matches!(
+            parsed.episode_spec,
+            EpisodeSpec::SeasonPack { .. } | EpisodeSpec::AbsolutePack(..)
+        ) {
+            return Err(invalid());
+        }
+        let mapped = target
+            .episode_map
+            .resolve(&parsed.episode_spec)
+            .map_err(|_| invalid())?;
+        let first = *mapped.first().ok_or_else(invalid)?;
+        if mapped.iter().any(|k| k.0 != *season) {
+            return Err(invalid());
+        }
+        check = target.clone();
+        check.wanted = Wanted::Episode(first);
+        &check
+    } else {
+        target
+    };
+    Ok(matches_target(parsed, &ProviderIds::default(), wanted)
+        .map_err(|_| invalid())?
+        .episodes)
+}
+
+struct Video {
+    path: PathBuf,
+    size: u64,
+    parsed: ParsedRelease,
+}
+
+fn scan(path: &Path, files: &mut Vec<Video>, root: &Path, target: &Target) -> Result<()> {
     let meta = fs::symlink_metadata(path)?;
     if meta.is_symlink() {
         return Err(Error::UnsafePath(path.display().to_string()));
     }
-    let name = path
-        .file_name()
+    path.file_name()
         .and_then(|s| s.to_str())
         .ok_or_else(invalid)?;
-    let sample = sample || parser::is_sample(candidate_name(name));
     if meta.is_dir() {
         for child in fs::read_dir(path)? {
-            scan(&child?.path(), files, sample)?
+            scan(&child?.path(), files, root, target)?
         }
     } else {
         check_companion(path)?;
-        if !sample && meta.is_file() && meta.len() > 0 && is_video(path) {
-            files.push((path.to_owned(), meta.len()))
+        if meta.is_file() && meta.len() > 0 && is_video(path) {
+            let parsed = parse_video_path(path.strip_prefix(root).map_err(|_| invalid())?, target);
+            if !parsed.is_sample {
+                files.push(Video {
+                    path: path.to_owned(),
+                    size: meta.len(),
+                    parsed,
+                });
+            }
         }
     }
     Ok(())
@@ -620,30 +684,25 @@ pub(crate) fn prepare(
     }
     let folder = root.join(&title);
     let mut files = vec![];
-    scan(job, &mut files, false)?;
+    scan(job, &mut files, source_root, target)?;
     if let Some(limit) = budget
         && files
             .iter()
-            .try_fold(limit, |remaining, (_, len)| remaining.checked_sub(*len))
+            .try_fold(limit, |remaining, file| remaining.checked_sub(file.size))
             .is_none()
     {
         return Err(Error::NotImportable("videos exceed reserved bytes".into()));
     }
-    files.sort();
-    if files.iter().any(|(_, size)| *size >= 15 * MIB) {
-        files.retain(|(_, size)| *size >= 15 * MIB)
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    if files.iter().any(|file| file.size >= 15 * MIB) {
+        files.retain(|file| file.size >= 15 * MIB)
     }
     if files.is_empty() || movie && files.len() != 1 {
         return Err(invalid());
     }
     let mut seen = BTreeSet::new();
     let mut work = vec![];
-    for (path, size) in files {
-        let name = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .ok_or_else(invalid)?;
-        let parsed = parser::parse(candidate_name(name));
+    for Video { path, size, parsed } in files {
         if superseded.is_some()
             && !matches!(
                 parsed.resolution,
@@ -652,32 +711,16 @@ pub(crate) fn prepare(
         {
             return Err(Error::NotImportable("lower resolution movie".into()));
         }
-        let mut check = target.clone();
-        if let Wanted::Season { season, episodes } = &target.wanted {
-            if matches!(
-                parsed.episode_spec,
-                EpisodeSpec::SeasonPack { .. } | EpisodeSpec::AbsolutePack(..)
-            ) {
-                return Err(invalid());
-            }
-            let mapped = target
-                .episode_map
-                .resolve(&parsed.episode_spec)
-                .map_err(|_| invalid())?;
-            let first = *mapped.first().ok_or_else(invalid)?;
-            if mapped.iter().any(|k| k.0 != *season) {
-                return Err(invalid());
-            }
-            check.wanted = Wanted::Episode(first);
-            matches_target(&parsed, &ProviderIds::default(), &check).map_err(|_| invalid())?;
-            if mapped.iter().all(|k| !episodes.contains(&k.1)) {
-                continue;
-            }
+        let keys = video_episodes(&parsed, target)?;
+        if let Wanted::Season { episodes, .. } = &target.wanted
+            && keys.iter().all(|k| !episodes.contains(&k.1))
+        {
+            continue;
         }
-        let keys = matches_target(&parsed, &ProviderIds::default(), &check)
-            .map_err(|_| invalid())?
-            .episodes;
-        crate::media::validate(&path, target, keys.len().max(1), require_uhd)?;
+        crate::media::validate(&path, target, &keys, require_uhd)?;
+        if let Some(reason) = name_refusal(&parsed, target) {
+            return Err(Error::NotImportable(reason.to_string()));
+        }
         if keys.iter().any(|k| !seen.insert(*k)) {
             return Err(invalid());
         }

@@ -46,7 +46,7 @@ if (process.argv[1] === import.meta.filename) {
   const kib = (bytes) => `${(bytes / 1024).toFixed(2)} KiB`
   for (const [file, bytes] of Object.entries(shell)) console.log(`  shell  ${kib(bytes).padStart(11)}  ${file}`)
   for (const [file, bytes] of Object.entries(lazy)) console.log(`  later  ${kib(bytes).padStart(11)}  ${file}`)
-  if (total > SHELL_BUDGET) {
+  if (total >= SHELL_BUDGET) {
     console.error(`The shell is ${kib(total)} gzipped. The budget is ${kib(SHELL_BUDGET)}.`)
     process.exit(1)
   }

@@ -581,7 +581,12 @@ fn v06_unlabelled_foreign_only_audio_rejected_while_dual_audio_and_english_pass(
             );
         }
         movie(&und, "mkv", target.clone()).unwrap();
-        movie(VIDEO, "mkv", target).unwrap();
+        if original == Some("ja") {
+            assert!(matches!(movie(VIDEO, "mkv", target),
+                Err(Error::NotImportable(reason)) if reason == "missing target language"));
+        } else {
+            movie(VIDEO, "mkv", target).unwrap();
+        }
     }
     for (original, tag) in [
         ("ja", b"jpn"),

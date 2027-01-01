@@ -61,10 +61,17 @@ export async function makePasskey(base: string, body: object): Promise<boolean> 
 /** Signs in with a passkey this device or this person's phone already has. */
 export async function usePasskey(): Promise<boolean> {
   const { ceremony, options } = await call<Ceremony<Request>>('POST', '/passkeys/login/options', {})
-  const credential = await ask(navigator.credentials.get({
-    publicKey: { ...options, challenge: bytes(options.challenge), allowCredentials: named(options.allowCredentials) },
-  }))
-  if (!credential) return false
+  // Some browsers expose PublicKeyCredential without a working credentials.get.
+  // A missing method, a dismissed prompt and a null result have the same way out.
+  let credential: PublicKeyCredential | null
+  try {
+    credential = await navigator.credentials.get({
+      publicKey: { ...options, challenge: bytes(options.challenge), allowCredentials: named(options.allowCredentials ?? []) },
+    }) as PublicKeyCredential | null
+  } catch {
+    credential = null
+  }
+  if (!credential) throw new ApiError(0, 'passkey_unavailable', 'Could not use a passkey. Sign in with a one-time code or open your invite link.')
   const { clientDataJSON, authenticatorData, signature, userHandle } = credential.response as AuthenticatorAssertionResponse
   await call('POST', '/passkeys/login/verify', {
     ceremony,

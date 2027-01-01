@@ -3,6 +3,7 @@ import { startMediaServer } from '../lib/media-server.mjs'
 import { HELD_ON_TO, REFUSED, startOtherServices } from '../lib/other-services.mjs'
 import { client, freePort, startStrimi } from '../lib/strimi.mjs'
 import { FILMS } from '../lib/world.mjs'
+import { measureSignIn } from './viewer-reality.mjs'
 import { choose, until } from './one-thing.mjs'
 import { noOverflow, openPage, openSettings, openTitle, tooLow, videoIs } from './walk.mjs'
 
@@ -109,8 +110,12 @@ export async function wholeTitle(run) {
   await page.locator('.source h3', { hasText: 'Rotten Tomatoes' }).waitFor()
   check('critics are there to read', await page.locator('.source .quote').count() > 2)
   const captions = await page.locator('.source .quote figcaption').allTextContents()
-  check('a day that came in words stays as it was written', ['Yesterday', 'Dec 3, 2026', '2 October'].every((day) => captions.some((text) => text.endsWith(day)))
+  check('a day that came in words stays as it was written', captions.some((text) => text.endsWith('Aline Duarte, Northern PostYesterday'))
+    && captions.some((text) => text.endsWith('Otis Reed, Frame by FrameDec 3, 2026'))
     && !captions.some((text) => /undefined|NaN/.test(text)), captions)
+  const october = await page.evaluate(() => new Date().getFullYear()) === 2026 ? '2 October' : '2 October 2026'
+  check('a calendar date includes the year outside the current year', ['Maren', 'Nadia Frost, The Evening Reel', 'Hugh Balint, Slow Cinema Weekly', 'lampkeeper']
+    .every((by) => captions.some((text) => text.endsWith(by + october))), captions)
   const spoiler = page.locator('.spoiler').first()
   await spoiler.scrollIntoViewIfNeeded()
   await spoiler.click()
@@ -461,7 +466,89 @@ export async function roomForOneMore(run) {
   }
 }
 
-/** The owner lets somebody in, looks after them, and takes a film away. Alone, since it changes what others see. */
+/** Exercise both sides of sign-in and removal against an isolated library. */
+export async function coldEntry(run) {
+  const { page, context, check, engine, shot } = run
+  const media = await startMediaServer()
+  const others = await startOtherServices()
+  const port = await freePort()
+  const origin = `http://localhost:${port}`
+  const strimi = await startStrimi({ mediaOrigin: media.origin, port, more: { ...others.env, STRIMI_PUBLIC_URL: origin } })
+  const cold = await context.browser().newContext({ viewport: run.viewport, colorScheme: 'light' })
+  try {
+    const cookie = await strimi.signIn('Timi', 'jf-timi')
+    const [name, value] = cookie.split('=')
+    await context.addCookies([{ name, value, url: origin, httpOnly: true, sameSite: 'Lax' }])
+    const owner = client(strimi.origin, cookie)
+    const { url: link } = (await owner('POST', '/api/manage/invites', { label: 'Test guest' })).body
+    cold.setDefaultTimeout(12_000)
+    const guest = await cold.newPage()
+    const light = async (selector, state) => {
+      const theme = await guest.locator(selector).evaluate((el) => {
+        const style = getComputedStyle(el)
+        return [style.colorScheme, style.backgroundColor, style.color]
+      })
+      check(state + ' uses the light palette', theme[0] === 'light' && theme[1] === 'rgb(246, 243, 238)' && theme[2] === 'rgb(27, 24, 21)', theme)
+      await shot('cold-' + state, guest)
+    }
+    await measureSignIn(guest, origin, check, run.measured)
+    await light('.entry', 'sign-in')
+    // WebKit may expose PublicKeyCredential without a credentials container.
+    if (engine === 'chromium') await guest.evaluate(() => {
+      Object.defineProperty(navigator, 'credentials', { configurable: true, value: undefined })
+    })
+    await button(guest, 'Use your passkey').click()
+    const guidance = await guest.getByRole('alert').innerText()
+    check('unavailable passkey offers both ways back in', guidance.includes('one-time code') && guidance.includes('invite link'), guidance)
+    await shot('cold-passkey', guest)
+    await button(guest, 'Use a code instead').click()
+    await guest.getByLabel('One-time code').waitFor()
+    await guest.goto(link)
+    await heading(guest, 'You are invited').waitFor()
+    await light('.entry', 'invite')
+    const pair = await guest.goto(origin + '/pair')
+    await light('html', 'pair')
+    const directions = ['Connect', 'Computer', 'Strimi Desktop', '6-digit code', 'Use a browser on this computer']
+    const instructions = await guest.locator('main').innerText()
+    check('signed-out pairing explains both desktop options', pair.status() === 401 && directions.every((step) => instructions.includes(step)), instructions)
+    await guest.getByRole('link', { name: 'Sign in to Strimi' }).click()
+    await heading(guest, 'Sign in').waitFor()
+    await page.goto(origin + '/app/connect')
+    await page.getByRole('link', { name: 'Computer', exact: true }).click()
+    await page.locator('.app', { hasText: 'Strimi Desktop' }).click()
+    await page.locator('input[name=tv-code]').waitFor()
+    const guide = await page.locator('.steps').innerText()
+    check('the desktop guide gives the same directions beside the code field', directions.every((step) => guide.includes(step)), guide)
+    await button(page, 'Sign in this device').scrollIntoViewIfNeeded()
+    await shot('desktop-guide')
+
+    await page.goto(`${origin}/app/title/movie/9004`)
+    await button(page, 'Remove').click()
+    await shot('dark-remove')
+    const { itemId } = (await owner('GET', '/api/library/items')).body.items.find((item) => item.title === 'Nine Quiet Rooms')
+    const { leaseId } = (await owner('POST', '/api/watch/leases', { itemId, maxBitrate: 4_000_000 })).body
+    await button(dialog(page), 'Remove from Strimi').click()
+    await said(page, 'Someone is watching this now.')
+    check('a removal refusal has no sheet underneath it', await dialog(page).count() === 0)
+    await shot('dark-remove-refused')
+    await owner('POST', `/api/watch/leases/${leaseId}/revoke`)
+    await page.locator('.toast').last().waitFor({ state: 'hidden' })
+    await button(page, 'Remove').click()
+    await button(dialog(page), 'Remove from Strimi').click()
+    await said(page, 'Strimi can only remove titles when it manages all their files.')
+    await shot('unmanaged-removal')
+    const left = (await owner('GET', '/api/library/items')).body.items
+    check('an unmanaged movie stays in the library', left.some((item) => item.itemId === itemId) &&
+      !media.requests.some((request) => request.method === 'DELETE' && request.url.pathname.startsWith('/Items/')))
+    check('no server error was logged', strimi.errors.length === 0, strimi.errors)
+  } finally {
+    await cold.close()
+    await strimi.stop()
+    await Promise.all([media.close(), others.close()])
+  }
+}
+
+/** The owner lets somebody in and looks after them. */
 export async function runningIt(run) {
   const { page, context, check, engine, shot } = run
   const media = await startMediaServer()
@@ -591,13 +678,6 @@ export async function runningIt(run) {
     await sound(own, 'the sign-ins')
     await shot('dark-sign-ins')
 
-    await page.goto(`${origin}/app/title/movie/9004`)
-    await button(page, 'Remove').click()
-    await shot('dark-remove')
-    await button(dialog(page), 'Remove from Strimi').click()
-    await said(page, 'Nine Quiet Rooms was removed')
-    const left = (await client(strimi.origin, cookie)('GET', '/api/library/items')).body.items
-    check('a film that is removed is gone', left.length > 5 && left.every((item) => item.title !== 'Nine Quiet Rooms'), left.length)
     check('no server error was logged', strimi.errors.length === 0, strimi.errors)
   } finally {
     await Promise.all(guests.map((guest) => guest.close()))

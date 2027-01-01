@@ -14,7 +14,7 @@ import { startOtherServices } from '../lib/other-services.mjs'
 import { main, round } from '../lib/report.mjs'
 import { client, startStrimi } from '../lib/strimi.mjs'
 import { anotherApp, darkAndLight, edges, endOfFilm, fullScreen, longSilence, lostPicture, mouseDrags, quickChoices, slowStart, subtitlesOnAPhone, timeline } from './one-thing.mjs'
-import { atHome, catalogUpdates, connecting, onItsOwn, roomForOneMore, runningIt, whatWasWatched, wholeTitle } from './front-door.mjs'
+import { atHome, catalogUpdates, coldEntry, connecting, onItsOwn, roomForOneMore, runningIt, whatWasWatched, wholeTitle } from './front-door.mjs'
 import { manyTracks, sessionRanOut, signUnderTheTitle, waysOut, wordsBesideThePanel } from './real-files.mjs'
 import { recovery, revocation } from './slow-network.mjs'
 import { walk } from './walk.mjs'
@@ -86,7 +86,7 @@ await main('browser', 480_000, async ({ check, measured }) => {
     const tryInPage = async (attempt, server, mediaServer, engine, size, run) => {
       const name = `${engine}-${size}`
       const label = run === walk ? name : `${name}-${run.name}`
-      if (only === 'acquisition' ? run !== nativeAcquisition : only === 'viewer' ? !run.name.startsWith('viewer') : only === 'episodes' ? !episodes.includes(run) : only && !label.startsWith(only)) return
+      if (only === 'hardening' ? run !== coldEntry : only === 'acquisition' ? run !== nativeAcquisition : only === 'viewer' ? !run.name.startsWith('viewer') : only === 'episodes' ? !episodes.includes(run) : only && !label.startsWith(only)) return
       const viewport = VIEWPORTS[size]
       const context = await browsers[engine].newContext({
         viewport, hasTouch: size !== 'desktop', isMobile: size !== 'desktop', colorScheme: 'dark',
@@ -189,6 +189,8 @@ await main('browser', 480_000, async ({ check, measured }) => {
       [strimi, media, engine, 'phone', whatWasWatched],
       [strimi, media, engine, 'phone', roomForOneMore],
       [strimi, media, engine, 'desktop', roomForOneMore],
+      [strimi, media, engine, 'desktop', coldEntry],
+      [strimi, media, engine, 'phone', coldEntry],
       [strimi, media, engine, 'desktop', runningIt],
       [strimi, media, engine, 'phone', runningIt],
       [slowStrimi, slowMedia, engine, 'phone', onItsOwn],

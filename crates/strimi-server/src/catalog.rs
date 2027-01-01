@@ -139,6 +139,7 @@ struct RawSeason {
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 struct RawEpisode {
+    runtime: Option<i64>,
     id: Option<i64>,
     #[serde(alias = "anidb_episode_id")]
     anidb_episode_id: Option<u64>,
@@ -262,6 +263,7 @@ pub struct Season {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Episode {
+    pub runtime: Option<i64>,
     pub id: Option<i64>,
     pub anidb_episode_id: Option<u64>,
     pub number: i64,
@@ -295,6 +297,7 @@ pub struct Detail {
     pub brief: Brief,
     pub runtime: Option<i64>,
     pub genres: Vec<String>,
+    pub animated: bool,
     pub tagline: Option<String>,
     pub trailer_key: Option<String>,
     pub cast: Vec<Value>,
@@ -411,6 +414,7 @@ impl RawEpisode {
     fn episode(self) -> Option<Episode> {
         let number = self.episode_number.filter(|number| *number > 0)?;
         Some(Episode {
+            runtime: self.runtime.filter(|minutes| *minutes > 0),
             id: self.id,
             anidb_episode_id: self.anidb_episode_id,
             number,
@@ -457,6 +461,11 @@ impl RawDetail {
                 let lengths = self.episode_run_time?;
                 lengths.into_iter().find(|length| minutes(length))
             }),
+            animated: self
+                .genres
+                .iter()
+                .flatten()
+                .any(|genre| genre.id == 16 || genre.name == "Animation"),
             genres: (self.genres.unwrap_or_default().into_iter())
                 .map(|genre| genre.name)
                 .take(4)

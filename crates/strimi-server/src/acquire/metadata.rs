@@ -84,6 +84,8 @@ impl ServerMetadata {
         let mut air_times = BTreeMap::new();
         let mut episodes = BTreeMap::new();
         let mut anime_ids = BTreeMap::new();
+        let mut runtimes = BTreeMap::new();
+        let seconds = |minutes: i64| u32::try_from(minutes).ok()?.checked_mul(60);
         let mut dates = vec![];
         if kind == MediaType::Tv {
             for season in detail.seasons {
@@ -99,6 +101,9 @@ impl ServerMetadata {
                         u32::try_from(season.number).map_err(incomplete)?,
                         u32::try_from(episode.number).map_err(incomplete)?,
                     );
+                    if let Some(runtime) = episode.runtime.and_then(seconds) {
+                        runtimes.insert(key, runtime);
+                    }
                     let date = episode.air_date.unwrap_or_default();
                     let mut at = 0;
                     if let Ok(d) = date.parse::<jiff::civil::Date>() {
@@ -128,7 +133,9 @@ impl ServerMetadata {
                 }
             }
         }
-        let mut episode_map = EpisodeMap::new(air_times.keys().copied()).with_dates(dates);
+        let mut episode_map = EpisodeMap::new(air_times.keys().copied())
+            .with_dates(dates)
+            .with_episode_runtimes(runtimes);
         if let Some(group) = detail.episode_groups.iter().find(|g| g.kind == 2)
             && let Ok(order) = catalog.absolute_order(group).await
             && order.len() == air_times.len()
@@ -165,9 +172,7 @@ impl ServerMetadata {
         if !episode_titles.is_empty() {
             episode_map = episode_map.with_episode_titles(episode_titles);
         }
-        let is_anime = !anime_ids.is_empty()
-            || (detail.language.as_deref() == Some("ja")
-                && detail.genres.iter().any(|g| g == "Animation"));
+        let is_anime = detail.animated || !anime_ids.is_empty();
         let brief = detail.brief;
         let mut target = Target {
             ids: ids.clone(),
@@ -181,12 +186,7 @@ impl ServerMetadata {
             wanted: Wanted::Movie,
             episode_map,
         };
-        if kind == MediaType::Movie
-            && let Some(seconds) = detail
-                .runtime
-                .and_then(|minutes| u32::try_from(minutes).ok())
-                .and_then(|minutes| minutes.checked_mul(60))
-        {
+        if let Some(seconds) = detail.runtime.and_then(seconds) {
             target = target.with_runtime_seconds(seconds);
         }
         let details = Sidecars {
@@ -232,9 +232,18 @@ mod tests {
         let base = format!("http://{}/", listener.local_addr().unwrap());
         let app = Router::new().fallback(|uri:Uri| async move {
             match uri.path() {
+                "/tv/7030" => Json(json!({"id":7030,"name":"HANA-KIMI","first_air_date":"2007-07-03",
+                    "original_language":"ja","external_ids":{"tvdb_id":83104},"episode_run_time":[46],
+                    "genres":[{"id":18,"name":"Drama"},{"id":35,"name":"Comedy"}],
+                    "seasons":[{"season_number":1,"episode_count":2}]})),
+                "/tv/7030/season/1" => Json(json!({"episodes":[
+                    {"episode_number":1,"runtime":53},{"episode_number":2,"runtime":null}]})),
+                "/tv/95557" => Json(json!({"id":95557,"name":"INVINCIBLE","original_language":"en",
+                    "genres":[{"id":16,"name":"Animation"}]})),
                 "/tv/1429" => {
                     assert!(uri.query().unwrap().contains("alternative_titles"));
-                    Json(json!({"id":1429,"name":"Attack on Titan",
+                    Json(json!({"id":1429,"name":"Attack on Titan","original_language":"ja",
+                        "genres":[{"id":16,"name":"Animation"}],
                         "alternative_titles":{"results":[{"title":"Shingeki no Kyojin"},{"title":"AOT"}]},
                         "seasons":[{"season_number":3,"episode_count":1}]}))
                 }
@@ -251,6 +260,25 @@ mod tests {
         );
         let meta = ServerMetadata::new(Some(Catalog::new(remote, false)));
         let mut target = meta.load(MediaType::Tv, 1429).await.unwrap().target;
+        assert!(target.is_anime);
+        assert!(
+            meta.load(MediaType::Tv, 95557)
+                .await
+                .unwrap()
+                .target
+                .is_anime
+        );
+        let drama = meta.load(MediaType::Tv, 7030).await.unwrap().target;
+        assert!(!drama.is_anime);
+        assert_eq!(drama.year, Some(2007));
+        assert_eq!(drama.ids.tvdb, Some(83104));
+        assert_eq!(drama.original_language.as_deref(), Some("ja"));
+        assert_eq!(drama.episode_map.runtime_for(&[(1, 1)]), Some(53 * 60));
+        assert_eq!(drama.episode_map.runtime_for(&[(1, 2)]), Some(46 * 60));
+        assert_eq!(
+            drama.episode_map.runtime_for(&[(1, 1), (1, 2)]),
+            Some(99 * 60)
+        );
         target.wanted = Wanted::Episode((3, 4));
         assert_eq!(target.aliases, ["Shingeki no Kyojin", "AOT"]);
         let release = parse("Shingeki.no.Kyojin.S03E04.1080p.WEB-DL.x264");

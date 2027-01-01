@@ -5,6 +5,22 @@ use strimi_server::config::Secret;
 use crate::world::{ADA, World, code, each};
 
 #[tokio::test]
+async fn only_a_live_session_can_see_the_configured_tv_host() {
+    let host = "living-room.internal:8096";
+    let world = World::with(|config, _| config.services.tv_host = Some(host.into())).await;
+    let ada = world.person("Ada", None).await;
+    let path = "/api/capabilities";
+    let public = reqwest::get(format!("{}{path}", ada.origin)).await.unwrap();
+    assert_eq!(public.status(), 200);
+    let body: Value = public.json().await.unwrap();
+    assert!(body["connect"]["tvHost"].is_null());
+    assert!(!body.to_string().contains(host));
+    assert_eq!(ada.ok(path).await["connect"]["tvHost"], host);
+    assert_eq!(ada.send(Method::DELETE, "/api/session", None).await.0, 204);
+    assert!(ada.ok(path).await["connect"]["tvHost"].is_null());
+}
+
+#[tokio::test]
 async fn the_guides_name_the_place_a_tv_connects_to() {
     let world = World::with(|config, _| config.services.tv_host = Some("tv.example".into())).await;
     let [_, ada, _] = world.people().await;
@@ -26,6 +42,20 @@ async fn the_guides_name_the_place_a_tv_connects_to() {
         "computer",
     ];
     assert_eq!(each(&guides["guides"], "id"), devices);
+    let computer = guides["guides"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|guide| guide["id"] == "computer")
+        .unwrap();
+    let apps = &computer["apps"];
+    assert_eq!(
+        each(apps, "id"),
+        ["browser", "strimi-desktop", "sodalite", "infuse"]
+    );
+    assert_eq!(apps[1]["name"], "Strimi Desktop");
+    assert_eq!(apps[1]["steps"][0]["address"], "https://watch.example");
+    assert_eq!(apps[1]["steps"][1]["slot"], "code");
     let text = guides.to_string();
     for said in [
         "turn off **Direct Mode** (use Library Mode)",
@@ -58,15 +88,27 @@ async fn a_tv_is_let_in_with_its_six_digits() {
     let kit = world.person("Kit", None).await;
     let path = "/api/connect/quick-connect";
     for bad in ["12345", "1234567", "12345a", "", "١٢٣٤٥٦"] {
-        assert_eq!(ada.post(path, json!({ "code": bad })).await.0, 400, "{bad}");
+        let (status, answer) = ada.post(path, json!({ "code": bad })).await;
+        assert_eq!((status, code(&answer)), (400, "bad_code"), "{bad}");
+        assert_eq!(
+            answer["error"]["message"],
+            "Enter the 6 digits shown on your device."
+        );
     }
     let (status, answer) = ada.post(path, json!({ "code": "654321" })).await;
     assert_eq!((status, code(&answer)), (404, "code_not_found"));
+    assert_eq!(
+        answer["error"]["message"],
+        "That code did not work. Check it, or get a new one on your device."
+    );
     let (status, answer) = ada.post(path, json!({ "code": "123 456" })).await;
     assert_eq!((status, &answer), (200, &json!({ "ok": true })));
     let events = "SELECT COUNT(*) FROM access_events WHERE event = 'tv_connected'";
     assert_eq!(world.one::<i64>(events), 1);
     let calls = world.stand.calls_to("POST /jf/QuickConnect/Authorize");
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].query["code"], "654321");
+    assert_eq!(calls[1].query["code"], "123456");
     assert_eq!(calls.last().unwrap().query["userId"], ADA);
     let (status, answer) = kit.post(path, json!({ "code": "123456" })).await;
     assert_eq!((status, code(&answer)), (403, "viewer_not_linked"));

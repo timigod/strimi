@@ -34,6 +34,7 @@ struct Mock {
     delayed: Arc<AtomicBool>,
     indexed: Arc<AtomicBool>,
     label: Arc<Mutex<String>>,
+    release: Arc<Mutex<String>>,
     free: Arc<AtomicI64>,
     refusal: Arc<AtomicI64>,
     cached: Arc<AtomicBool>,
@@ -57,6 +58,7 @@ impl Mock {
             delayed: Default::default(),
             indexed: Arc::new(AtomicBool::new(true)),
             label: Default::default(),
+            release: Default::default(),
             free: Arc::new(AtomicI64::new(500)),
             refusal: Default::default(),
             cached: Default::default(),
@@ -110,6 +112,9 @@ impl Mock {
         }
         let response=match uri.path(){
                     "/rest"=>{status=StatusCode::TOO_MANY_REQUESTS;extra.insert("retry-after","10".parse().unwrap());String::new()}
+                    "/witness"=>format!("<rss><channel><item><title>{}</title><guid>release</guid><enclosure url='{url}/nzb2' length='1073741824'/></item></channel></rss>",state.release.lock().unwrap()),
+                    "/nzbgeek"=>format!("<rss xmlns:x='urn:attr'><channel><item><title>{}</title><guid>drama</guid><enclosure url='{url}/nzb2' length='1073741824'/><x:attr name='tvdbid' value='83104'/></item></channel></rss>",series::DRAMA),
+                    "/prowlarr-9-nyaa-si"=>format!("<rss xmlns:x='urn:attr'><channel><item><title>{}</title><guid>dub</guid><enclosure url='magnet:?xt=urn:btih:{HASH}' length='536870912'/><x:attr name='seeders' value='50'/></item></channel></rss>",series::DUB),
                     "/pages"=>{
                         let offset=q["offset"].parse::<usize>().unwrap();
                         let items=if offset==0{"<item/>".repeat(100)}else{format!("<item><title>River.2020.1080p.WEB-DL</title><guid>good</guid><link>{url}/nzb2</link></item>")};
@@ -163,6 +168,8 @@ impl Mock {
                     "/broken"=>{status=StatusCode::SERVICE_UNAVAILABLE;String::new()}
                     "/frontier"|"/debrid"=>{
                         let mut xml=String::from("<rss xmlns:x='urn:attr'><channel>");
+                        // Only the Usenet feed supplies a series ID.
+                        let series_id=if uri.path()=="/debrid" {""} else {"<x:attr name='tmdbid' value='10'/>"};
                         let requested=q.get("ep").and_then(|s|s.parse::<u32>().ok());
                         let episodes=match requested {Some(n @ (3|4))=>vec![n], None=>vec![12,4],_=>vec![]};
                         for ep in episodes {
@@ -170,7 +177,7 @@ impl Mock {
                                 vec![format!("magnet:?xt=urn:btih:{}", "a".repeat(40)),format!("magnet:?xt=urn:btih:{HASH}")]
                             } else {vec![format!("{url}/nzb{ep}"),format!("{url}/repost{ep}")]};
                             for (i,link) in links.iter().enumerate() {
-                                xml+=&format!("<item><title>River.S01E{ep:02}.1080p.WEB-DL.x264</title><guid>item{ep}-{i}</guid><enclosure url='{link}' length='1073741824'/><x:attr name='seeders' value='7'/><x:attr name='tmdbid' value='10'/></item>");
+                                xml+=&format!("<item><title>River.S01E{ep:02}.1080p.WEB-DL.x264</title><guid>item{ep}-{i}</guid><enclosure url='{link}' length='1073741824'/><x:attr name='seeders' value='7'/>{series_id}</item>");
                             }
                         }
                         xml+"</channel></rss>"
@@ -307,6 +314,8 @@ fn target() -> Target {
 }
 #[path = "support/avi.rs"]
 mod avi;
+#[path = "support/series.rs"]
+mod series;
 
 struct Catalogue;
 impl Metadata for Catalogue {
@@ -2004,7 +2013,7 @@ async fn the_alternate_preference_expires_after_six_hours_and_is_episode_specifi
 }
 
 #[tokio::test]
-async fn incomplete_pivots_to_cached_transfer_and_holds_until_indexed_in_order() {
+async fn incomplete_pivots_to_cached_torrent_without_ids_and_holds_until_indexed_in_order() {
     let d = tempdir().unwrap();
     let root = d.path();
     let m = Mock::new(root).await;
@@ -2473,10 +2482,12 @@ async fn check_movie_language(
     .unwrap()
     .with_worker_wait(IMPORT_WAIT);
     if upgrade {
-        let mut english = HD.to_vec();
-        let at = english.windows(4).rposition(|w| w == b"mdhd").unwrap() + 24;
-        english[at..at + 2].copy_from_slice(&0x15c7u16.to_be_bytes());
-        import_fast_movie(root, &m, &clock, &mut engine, &english).await;
+        let mut hd = HD.to_vec();
+        let at = hd.windows(4).rposition(|w| w == b"mdhd").unwrap() + 24;
+        let code = isolang::Language::from_639_1(original).unwrap().to_639_3();
+        let packed = code.bytes().fold(0u16, |n, b| (n << 5) | u16::from(b - 96));
+        hd[at..at + 2].copy_from_slice(&packed.to_be_bytes());
+        import_fast_movie(root, &m, &clock, &mut engine, &hd).await;
     } else {
         engine.request_movie(10, "viewer").await.unwrap();
     }

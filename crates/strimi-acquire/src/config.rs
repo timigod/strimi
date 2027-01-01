@@ -212,28 +212,58 @@ impl RetentionConfig {
         let part = |value: f64| (0.0..=1.0).contains(&value);
         if !(part(self.high_pct) && part(self.low_pct) && self.low_pct < self.high_pct) {
             return Err(Error::Config(
-                "the low waterline has to be below the high one, both between 0 and 1".into(),
+                "retention.low_pct must be less than retention.high_pct, both between 0 and 1"
+                    .into(),
             ));
         }
         if !(part(self.prefetch_max_used_pct) && part(self.prefetch_progress_pct)) {
             return Err(Error::Config(
-                "the limits for fetching early have to be between 0 and 1".into(),
+                "retention.prefetch_max_used_pct and retention.prefetch_progress_pct must be between 0 and 1".into(),
             ));
         }
         Ok(())
     }
 }
 
+fn field_error(path: &str, error: &serde_json::Error) -> Error {
+    let position = format!("line {}, column {}", error.line(), error.column());
+    let mut field = path.trim_matches('.').to_owned();
+    // Missing and duplicate keys are reported at the enclosing object.
+    let message = error.to_string();
+    for kind in ["missing", "duplicate"] {
+        if let Some((key, _)) = message
+            .strip_prefix(&format!("{kind} field `"))
+            .and_then(|rest| rest.split_once('`'))
+            && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            if !field.is_empty() {
+                field.push('.');
+            }
+            field.push_str(key);
+            return Error::Config(format!("{kind} field {field} ({position})"));
+        }
+    }
+    if field.is_empty()
+        || !field
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.[]".contains(&b))
+    {
+        return Error::Config(format!("invalid JSON at {position}"));
+    }
+    if message.starts_with("unknown field `") {
+        return Error::Config(format!("unknown field {field} ({position})"));
+    }
+    Error::Config(format!("check {field} at {position}"))
+}
+
 impl AcquireConfig {
     pub fn from_json(text: &str) -> Result<Self> {
-        // The parser's own message can quote the value it did not like.
-        let config: Self = serde_json::from_str(text).map_err(|error| {
-            Error::Config(format!(
-                "not understood at line {}, column {}",
-                error.line(),
-                error.column()
-            ))
-        })?;
+        // Report field paths and positions only. Decoder messages can contain
+        // the entire submitted value, including credentials.
+        let mut decoder = serde_json::Deserializer::from_str(text);
+        let config: Self = serde_path_to_error::deserialize(&mut decoder)
+            .map_err(|err| field_error(&err.path().to_string(), err.inner()))?;
+        decoder.end().map_err(|err| field_error("", &err))?;
         config.validate()?;
         Ok(config)
     }
@@ -248,43 +278,49 @@ impl AcquireConfig {
         self.roots.validate()?;
         self.retention.validate()?;
         let mut seen = HashSet::new();
-        for feed in &self.feeds {
+        for (index, feed) in self.feeds.iter().enumerate() {
             if feed.id.trim().is_empty() || !seen.insert(feed.id.as_str()) {
                 return Err(Error::Config(format!(
-                    "every feed needs its own id, and {:?} is not one",
-                    feed.id
+                    "feeds[{index}].id must be nonempty and unique"
                 )));
             }
-            web_address(&feed.url, &feed.name)?;
+            web_address(&feed.url, &format!("feeds[{index}].url"))?;
         }
         if let Some(sabnzbd) = &self.sabnzbd {
-            web_address(&sabnzbd.url, "SABnzbd")?;
-            absolute(&sabnzbd.complete_dir)?;
+            web_address(&sabnzbd.url, "sabnzbd.url")?;
+            absolute(&sabnzbd.complete_dir, "sabnzbd.complete_dir")?;
             if sabnzbd.idle_speed_mbps == 0 || sabnzbd.streaming_speed_mbps == 0 {
-                return Err(Error::Config("a speed limit of 0 stops everything".into()));
+                return Err(Error::Config(
+                    "sabnzbd.idle_speed_mbps and sabnzbd.streaming_speed_mbps must be positive"
+                        .into(),
+                ));
             }
         }
         if let Some(debrid) = &self.debrid {
-            absolute(&debrid.download_dir)?;
+            absolute(&debrid.download_dir, "debrid.download_dir")?;
             if !debrid.url.is_private() {
-                return Err(Error::Config(
-                    "the cloud service has to be reached over HTTPS".into(),
-                ));
+                return Err(Error::Config("debrid.url requires HTTPS".into()));
             }
         }
         let subtitles = &self.subtitles;
         if subtitles.opensubtitles_api_key.is_some() && !subtitles.opensubtitles_url.is_private() {
-            return Err(Error::Config("subtitle service requires HTTPS".into()));
+            return Err(Error::Config(
+                "subtitles.opensubtitles_url requires HTTPS".into(),
+            ));
         }
-        for root in self
-            .sabnzbd
-            .iter()
-            .map(|v| &v.complete_dir)
-            .chain(self.debrid.iter().map(|v| &v.download_dir))
-        {
-            for library in [&self.roots.movies_dir, &self.roots.tv_dir] {
-                if root.starts_with(library) || library.starts_with(root) {
-                    return Err(Error::Config("download and library folders overlap".into()));
+        for (name, root) in [
+            (
+                "sabnzbd.complete_dir",
+                self.sabnzbd.as_ref().map(|v| &v.complete_dir),
+            ),
+            (
+                "debrid.download_dir",
+                self.debrid.as_ref().map(|v| &v.download_dir),
+            ),
+        ] {
+            if let Some(root) = root {
+                for (other, library) in self.roots.library_dirs() {
+                    separate(name, root, other, library)?;
                 }
             }
         }
@@ -293,13 +329,14 @@ impl AcquireConfig {
                 || subtitles.animetosho_storage_url.is_none())
         {
             return Err(Error::Config(
-                "AnimeTosho needs both its feed and its storage address".into(),
+                "set both subtitles.animetosho_feed_url and subtitles.animetosho_storage_url"
+                    .into(),
             ));
         }
-        for language in &subtitles.languages {
+        for (index, language) in subtitles.languages.iter().enumerate() {
             if language.len() != 2 || !language.bytes().all(|byte| byte.is_ascii_lowercase()) {
                 return Err(Error::Config(format!(
-                    "{language:?} is not a two letter language"
+                    "subtitles.languages[{index}] must have two lowercase letters"
                 )));
             }
         }
@@ -308,34 +345,47 @@ impl AcquireConfig {
 }
 
 impl MediaRoots {
-    /// Two roots that overlap would let one kind of clean-up reach the other.
+    fn library_dirs(&self) -> [(&'static str, &Path); 2] {
+        [
+            ("roots.movies_dir", &self.movies_dir),
+            ("roots.tv_dir", &self.tv_dir),
+        ]
+    }
+
     pub fn validate(&self) -> Result<()> {
-        let roots = [&self.movies_dir, &self.tv_dir, &self.staging_dir];
-        for (index, root) in roots.into_iter().enumerate() {
-            absolute(root)?;
-            for other in &roots[index + 1..] {
-                if root.starts_with(other) || other.starts_with(root) {
-                    return Err(Error::Config(format!(
-                        "{} and {} overlap",
-                        root.display(),
-                        other.display()
-                    )));
-                }
+        let [movies, tv] = self.library_dirs();
+        let roots = [
+            movies,
+            tv,
+            ("roots.staging_dir", self.staging_dir.as_path()),
+        ];
+        for (index, (name, root)) in roots.into_iter().enumerate() {
+            absolute(root, name)?;
+            for &(other, path) in &roots[index + 1..] {
+                separate(name, root, other, path)?;
             }
         }
         Ok(())
     }
 }
 
-fn absolute(path: &Path) -> Result<()> {
+fn separate(name: &str, path: &Path, other: &str, folder: &Path) -> Result<()> {
+    if path.starts_with(folder) || folder.starts_with(path) {
+        return Err(Error::Config(format!(
+            "{name} and {other} must not overlap"
+        )));
+    }
+    Ok(())
+}
+
+fn absolute(path: &Path, field: &str) -> Result<()> {
     let climbs = path
         .components()
         .any(|part| matches!(part, std::path::Component::ParentDir));
     // A root of `/` would make every path on the machine look like media.
     if !path.is_absolute() || climbs || path.parent().is_none() {
         return Err(Error::Config(format!(
-            "{} has to be a full path to a folder",
-            path.display()
+            "{field} must be an absolute folder path below the filesystem root, without .."
         )));
     }
     Ok(())

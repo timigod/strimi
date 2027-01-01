@@ -42,7 +42,6 @@ enum Command {
     TickNow,
     RetentionPlan,
     RetentionRun(bool),
-    StatusSnapshot,
 }
 type Message = (Command, oneshot::Sender<Result<Value>>);
 #[derive(Clone)]
@@ -173,13 +172,9 @@ impl Worker {
             DELETE FROM server_file_releases WHERE path=OLD.path;
           END;")?;
         let (tx, rx) = mpsc::channel(64);
-        let mut initial = Snapshot::read(
-            engine.connection(),
-            cfg,
-            engine.feed_health(),
-            &Value::Null,
-            &Value::Null,
-        )?;
+        let mut initial = Snapshot::read(engine.connection(), cfg, None)?;
+        let last_success = initial.status["lastSuccessAt"].as_i64();
+        let failures = initial.status["consecutiveFailures"].as_u64().unwrap_or(0);
         initial.status["ok"] = json!(false);
         let (snapshots, read) = watch::channel(initial);
         Ok((
@@ -191,8 +186,8 @@ impl Worker {
                 rx,
                 snapshots,
                 last_tick: Value::Null,
-                last_success: None,
-                failures: 0,
+                last_success,
+                failures,
                 plan: Value::Null,
             },
             AcquireHandle {
@@ -218,9 +213,7 @@ impl Worker {
         let mut snapshot = Snapshot::read(
             self.engine.connection(),
             &self.cfg,
-            self.engine.feed_health(),
-            &self.last_tick,
-            &self.plan,
+            Some((self.engine.feed_health(), &self.last_tick, &self.plan)),
         )?;
         retain_stall_errors(&mut snapshot.status, &self.snapshots.borrow().status);
         let ok = snapshot.status["stalledJobs"] == 0 && self.last_tick["errors"] == 0;
@@ -240,6 +233,7 @@ impl Worker {
                 .unmatched_count
                 .load(std::sync::atomic::Ordering::Acquire)
         );
+        snapshot.persist_health(self.engine.connection())?;
         self.snapshots.send_replace(snapshot);
         Ok(())
     }
@@ -358,7 +352,14 @@ impl Worker {
                 .request_tv(id, &seasons, &by)
                 .await
                 .map_err(internal)?,
-            Command::Retry(t) => self.engine.retry(kind(t), t.tmdb_id).map_err(internal)?,
+            Command::Retry(t) => {
+                self.engine
+                    .retry(kind(t), t.tmdb_id)
+                    .map_err(|err| match err {
+                        strimi_acquire::Error::NotFound(_) => requests::NOT_ASKED,
+                        other => internal(other),
+                    })?
+            }
             Command::Cancel(t) => {
                 let files = library::scan_files(
                     &self.cfg.roots,
@@ -367,7 +368,7 @@ impl Worker {
                 )
                 .map_err(internal)?;
                 let db = self.engine.connection();
-                if t.is_movie() {
+                let cancelled = if t.is_movie() {
                     let exists: bool = db.query_row(
                         "SELECT EXISTS(SELECT 1 FROM acquire_files WHERE media_type='movie' AND tmdb_id=?)",
                         [t.tmdb_id], |r| r.get(0),
@@ -375,7 +376,7 @@ impl Worker {
                     if exists || !files.is_empty() {
                         return Err(requests::ALREADY_HERE);
                     }
-                    self.engine.cancel(kind(t), t.tmdb_id).map_err(internal)?;
+                    self.engine.cancel(kind(t), t.tmdb_id)
                 } else {
                     // A new import in the middle of publication must finish indexing.
                     let publishing: bool = db.query_row(
@@ -387,9 +388,14 @@ impl Worker {
                         return Err(requests::ALREADY_HERE);
                     }
                     let occupied = files.values().map(|((_, _, sn), _)| *sn).collect();
-                    self.engine
-                        .cancel_refill(t.tmdb_id, &occupied)
-                        .map_err(internal)?;
+                    self.engine.cancel_refill(t.tmdb_id, &occupied)
+                };
+                // The order may have disappeared since the request snapshot.
+                match cancelled {
+                    Ok(()) => {}
+                    Err(strimi_acquire::Error::NotFound(_)) if files.is_empty() => {}
+                    Err(strimi_acquire::Error::NotFound(_)) => return Err(requests::ALREADY_HERE),
+                    Err(other) => return Err(internal(other)),
                 }
             }
             Command::RemoveTitle(t, paths) => return self.remove(t, paths),
@@ -430,10 +436,6 @@ impl Worker {
                 let r = self.engine.retention(execute).await.map_err(internal)?;
                 self.plan = plan(&r);
                 return Ok(self.plan.clone());
-            }
-            Command::StatusSnapshot => {
-                self.publish(false)?;
-                return Ok(self.snapshots.borrow().status.clone());
             }
         }
         Ok(json!({"ok":true}))
@@ -795,28 +797,61 @@ pub async fn probe(config: Config) -> Value {
     json!({"ok": !checks.is_empty() && checks.iter().all(|c| c["ok"]==true), "checks":checks})
 }
 
+fn read_status(path: &Path, cfg: &AcquireConfig) -> Result<Value> {
+    if !path.try_exists().map_err(internal)? {
+        return Snapshot::empty(cfg);
+    }
+
+    let read = |mut db: Connection| {
+        let tx = db.transaction()?;
+        Ok(Snapshot::read(&tx, cfg, None)?.status)
+    };
+    let ro = OpenFlags::SQLITE_OPEN_READ_ONLY;
+    // SQLite opens WAL sidecars lazily on the first query, even on a
+    // read-only connection. Only enter WAL mode if both already exist.
+    if let Ok(db) = Connection::open_with_flags(path, ro | OpenFlags::SQLITE_OPEN_NO_MUTEX)
+        && path.with_extension("db-wal").is_file()
+        && path.with_extension("db-shm").is_file()
+    {
+        match read(db) {
+            Err(Error::Database(err))
+                if matches!(
+                    err.sqlite_error_code(),
+                    Some(
+                        rusqlite::ErrorCode::CannotOpen
+                            | rusqlite::ErrorCode::ReadOnly
+                            | rusqlite::ErrorCode::SystemIoFailure
+                    )
+                ) => {}
+            result => return result,
+        }
+    }
+    let absolute = std::path::absolute(path).map_err(internal)?;
+    let mut uri =
+        url::Url::from_file_path(absolute).map_err(|_| internal("invalid database path"))?;
+    uri.set_query(Some("mode=ro&immutable=1"));
+    read(Connection::open_with_flags(
+        uri.as_str(),
+        ro | OpenFlags::SQLITE_OPEN_URI,
+    )?)
+}
+
 pub async fn cli(config: Config, execute: Option<bool>) -> Result<Value> {
     let cfg = config
         .acquire
         .as_ref()
-        .ok_or_else(|| Error::Internal("set STRIMI_ACQUIRE_CONFIG first".into()))?;
-    let path = config.data_dir.join("acquire.db");
-    if execute.is_none() && path.try_exists().map_err(internal)? {
-        let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        return Ok(Snapshot::read(&db, cfg, vec![], &Value::Null, &Value::Null)?.status);
+        .ok_or(Error::bad_request("acquire_disabled",
+            "Acquisition is off. Set STRIMI_ACQUIRE_CONFIG to a JSON file path or STRIMI_ACQUIRE_CONFIG_JSON to the settings. See strimi-server acquire --help."))?;
+    let Some(execute) = execute else {
+        return read_status(&config.data_dir.join("acquire.db"), cfg);
     };
-    if let Some(run) = execute {
-        allowed(cfg, run)?;
-    }
+    allowed(cfg, execute)?;
     let catalog = crate::app::find_catalog(&config.services, &crate::remote::client()?, true);
     let up = config.upstream.map(Upstream::new).transpose()?;
     let db = crate::db::Db::open(&config.data_dir)?;
     let (mut worker, _) = Worker::open(&config.data_dir, db, Default::default(), cfg, catalog, up)?;
-    let Some(execute) = execute else {
-        return worker.apply(Command::StatusSnapshot).await;
-    };
     let mut result = worker.apply(Command::RetentionRun(execute)).await?;
-    result["disk"] = worker.apply(Command::StatusSnapshot).await?["disk"].clone();
+    result["disk"] = snapshot::disk(cfg)?;
     worker.library.flush().await.map_err(internal)?;
     Ok(result)
 }

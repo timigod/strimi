@@ -451,3 +451,68 @@ async fn ratings_probe_checks_the_empty_batch_without_disclosing_the_service() {
         assert_eq!(report["checks"][0]["reason"], json!(reason));
     }
 }
+
+#[test]
+fn acquisition_help_and_diagnostics_only_expose_field_names() {
+    let run = |args: &[&str], settings: Option<&str>| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_strimi-server"));
+        cmd.env_clear().args(args);
+        if let Some(text) = settings {
+            cmd.env("STRIMI_ACQUIRE_CONFIG_JSON", text);
+        }
+        let result = cmd.output().unwrap();
+        let output = format!(
+            "{}{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(
+            !output.contains("internal:")
+                && !output.contains("password.password")
+                && !output.contains("private-value")
+                && !output.contains("https://")
+        );
+        (result.status.success(), output)
+    };
+    for args in [
+        &["--help"][..],
+        &["acquire", "--help"],
+        &["acquire", "status", "--help"],
+    ] {
+        let (success, help) = run(args, None);
+        assert!(success);
+        for field in [
+            "STRIMI_ACQUIRE_CONFIG",
+            "STRIMI_ACQUIRE_CONFIG_JSON",
+            "roots",
+            "movies_dir",
+            "tv_dir",
+            "staging_dir",
+            "complete_dir",
+            "download_dir",
+        ] {
+            assert!(help.contains(field), "{field}");
+        }
+    }
+    let status = ["acquire", "status"];
+    let (ok, off) = run(&status, None);
+    assert!(!ok && off.contains("Acquisition is off") && off.contains("STRIMI_ACQUIRE_CONFIG"));
+    let roots = json!({"movies_dir":"/movies","tv_dir":"/tv","staging_dir":"/stage"});
+    for (input, field) in [
+        ("{".into(), "line 1"),
+        (r#"{"roots":{"movies_dir":"private-value","tv_dir": } }"#.into(), "roots.tv_dir"),
+        ("{}".into(), "roots"),
+        (r#"{"roots":{"movies_dir":"/private"}}"#.into(), "roots.tv_dir"),
+        (r#"{"roots":{"movies_dir":"/private","tv_dir":"/tv"}}"#.into(), "roots.staging_dir"),
+        (json!({"roots":roots,"password":"private-value"}).to_string(), "password"),
+        (json!({"roots":roots,"feeds":[{"id":"private-value","protocol":"private-value"}]}).to_string(), "feeds[0].protocol"),
+        (json!({"roots":roots,"sabnzbd":{"api_key":"private-value","url":"https://private-value"}}).to_string(), "sabnzbd.complete_dir"),
+        (json!({"roots":roots,"debrid":{"url":"https://private-value","api_key":123}}).to_string(), "debrid.api_key"),
+        (json!({"roots":roots,"subtitles":{"languages":["private-value"]}}).to_string(), "subtitles.languages[0]"),
+        (json!({"roots":{"movies_dir":"private-value","tv_dir":"/tv","staging_dir":"/stage"}}).to_string(), "roots.movies_dir"),
+        (format!("{} private", json!({"roots":roots})), "invalid JSON"),
+    ] {
+        let (ok, output) = run(&status, Some(&input));
+        assert!(!ok && output.contains(field), "{field}: {output}");
+    }
+}
