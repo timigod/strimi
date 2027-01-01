@@ -4,9 +4,9 @@ name: Desktop
 on:
   push:
     branches: [main, desktop-blood]
-    paths: ['apps/desktop/**']
+    paths: ['apps/desktop/**', '.github/workflows/desktop-blood.yml']
   pull_request:
-    paths: ['apps/desktop/**']
+    paths: ['apps/desktop/**', '.github/workflows/desktop-blood.yml']
 
 permissions:
   contents: read
@@ -37,19 +37,27 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y clang-20 lld-20 ffmpeg libmpv2 libcurl4-openssl-dev libwayland-dev \
             libxkbcommon-dev libxcb1-dev libxcb-randr0-dev libxcb-render0-dev libxcb-shm0-dev \
-            libfreetype-dev libharfbuzz-dev libfontconfig-dev mesa-vulkan-drivers
+            libfreetype-dev libharfbuzz-dev libfontconfig-dev fonts-dejavu-core \
+            libvulkan1 mesa-vulkan-drivers locales
+          sudo locale-gen en_US.UTF-8
       - name: Graphics library
         run: |
           curl -fsSL -o "$RUNNER_TEMP/wgpu.zip" \
             "https://github.com/gfx-rs/wgpu-native/releases/download/$WGPU_VERSION/wgpu-linux-x86_64-release.zip"
           echo "$WGPU_SHA256  $RUNNER_TEMP/wgpu.zip" | sha256sum -c -
           unzip -q "$RUNNER_TEMP/wgpu.zip" -d "$RUNNER_TEMP/wgpu"
-          printf '%s\n' '#!/bin/sh' \
-            "exec clang-20 -Wno-unused-command-line-argument -DUI_LINUX_HAS_WGPU=1 -I$RUNNER_TEMP/wgpu/include -I/usr/include/freetype2 -I/usr/include/harfbuzz -L$RUNNER_TEMP/wgpu/lib -Wl,-rpath,$RUNNER_TEMP/wgpu/lib \"\$@\"" \
-            > "$RUNNER_TEMP/blood-cc"
-          chmod +x "$RUNNER_TEMP/blood-cc"
-          echo "BLOOD_CC=$RUNNER_TEMP/blood-cc" >> "$GITHUB_ENV"
-          echo "LD_LIBRARY_PATH=$RUNNER_TEMP/wgpu/lib" >> "$GITHUB_ENV"
+          # Blood only accepts external headers from trusted include roots.
+          sudo install -D -m 0644 -t /usr/local/include/webgpu "$RUNNER_TEMP"/wgpu/include/webgpu/*.h
+          sudo install -m 0644 -t /usr/local/lib "$RUNNER_TEMP"/wgpu/lib/libwgpu_native.{a,so}
+          cat > "$RUNNER_TEMP/blood-cc" <<'EOF'
+          #!/bin/sh
+          exec clang-20 -Wno-unused-command-line-argument -DUI_LINUX_HAS_WGPU=1 \
+            -I/usr/local/include -I/usr/include/freetype2 -I/usr/include/harfbuzz \
+            -L/usr/local/lib -Wl,-rpath,/usr/local/lib "$@"
+          EOF
+          sudo install -m 0755 "$RUNNER_TEMP/blood-cc" /usr/local/bin/blood-cc
+          sudo ldconfig
+          echo "BLOOD_CC=/usr/local/bin/blood-cc" >> "$GITHUB_ENV"
       - name: Blood
         run: |
           scripts/install-blood.sh
