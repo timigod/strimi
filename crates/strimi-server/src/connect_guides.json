@@ -904,6 +904,25 @@
           ]
         },
         {
+          "id": "strimi-desktop",
+          "name": "Strimi Desktop",
+          "tags": [
+            "Native app",
+            "Mac and Linux"
+          ],
+          "why": "Fast native player. Sign in through your browser, or with a 6-digit code.",
+          "steps": [
+            {
+              "text": "Open **Strimi** on your Mac or Linux computer and enter this server address.",
+              "address": "{origin}"
+            },
+            {
+              "text": "Select **Continue in browser** to approve right away, or enter the 6-digit code shown in Strimi below and select **Sign in this device**.",
+              "slot": "code"
+            }
+          ]
+        },
+        {
           "id": "sodalite",
           "name": "Sodalite for Mac",
           "tags": [

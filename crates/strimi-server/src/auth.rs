@@ -797,20 +797,31 @@ pub async fn pair_form(
     ))
 }
 
+impl App {
+    pub(crate) fn approve_desktop_code(&self, code: &str, session: &Session) -> bool {
+        use subtle::ConstantTimeEq;
+        let hash = sha256(code.as_bytes());
+        let mut entries = self.pairings.live(now());
+        let Some(entry) = entries
+            .iter_mut()
+            .find(|e| bool::from(e.code.ct_eq(&hash)) && e.approval.is_none())
+        else {
+            return false;
+        };
+        entry.approval = Some(session.clone());
+        true
+    }
+}
+
 pub async fn device_approve(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
     Json(body): Json<SignIn>,
 ) -> Result<StatusCode> {
-    use subtle::ConstantTimeEq;
     let session = app.require_session(&headers).await?;
-    let hash = sha256(body.code.as_bytes());
-    let mut entries = app.pairings.live(now());
-    let entry = entries
-        .iter_mut()
-        .find(|e| bool::from(e.code.ct_eq(&hash)) && e.approval.is_none())
-        .ok_or(PAIR_REFUSED)?;
-    entry.approval = Some(session);
+    if !app.approve_desktop_code(&body.code, &session) {
+        return Err(PAIR_REFUSED);
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
