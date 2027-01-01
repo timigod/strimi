@@ -45,9 +45,9 @@ pub(crate) fn validate(
     let expected = target.episode_map.runtime_for(episodes).map(|seconds| {
         let want = f64::from(seconds);
         if episodes.is_empty() {
-            movie_runtime(want)
+            Runtime::Movie(want)
         } else {
-            want * 0.55..=want * 2.2
+            Runtime::Episode(want)
         }
     });
     let original = target.original_language.as_deref().unwrap_or("en");
@@ -70,13 +70,26 @@ pub fn contains_video(path: &Path) -> Result<bool> {
     }
 }
 
-fn movie_runtime(want: f64) -> std::ops::RangeInclusive<f64> {
-    want * 0.5..=want * 2.5
+enum Runtime {
+    Movie(f64),
+    Episode(f64),
+}
+
+impl Runtime {
+    fn accepts(self, duration: Option<f64>) -> bool {
+        match self {
+            Self::Movie(want) => duration.is_some_and(|d| (want * 0.5..=want * 2.5).contains(&d)),
+            // Live and fragmented episodes may omit duration or store zero.
+            Self::Episode(want) => {
+                duration.is_none_or(|d| d == 0.0 || (want * 0.55..=want * 2.2).contains(&d))
+            }
+        }
+    }
 }
 
 fn probe(
     path: &Path,
-    expected: Option<std::ops::RangeInclusive<f64>>,
+    expected: Option<Runtime>,
     original: Option<&str>,
     silent: bool,
     require_uhd: bool,
@@ -111,10 +124,7 @@ fn probe(
     if original.is_some() && info.tagged_audio && !info.wanted_audio {
         return Err(Error::NotImportable("missing target language".into()));
     }
-    if let (Some(want), Some(actual)) = (expected, info.duration)
-        && actual > 0.0
-        && !want.contains(&actual)
-    {
+    if expected.is_some_and(|want| !want.accepts(info.duration)) {
         return Err(Error::NotImportable("unexpected runtime".into()));
     }
     Ok(())
@@ -898,7 +908,7 @@ mod matroska_tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("film.mkv");
         fs::write(&path, data).unwrap();
-        probe(&path, runtime.map(movie_runtime), Some("en"), false, false)
+        probe(&path, runtime.map(Runtime::Movie), Some("en"), false, false)
     }
 
     #[test]
@@ -920,7 +930,7 @@ mod matroska_tests {
             fs::write(&path, movie(&segment)).unwrap();
             let result = probe(
                 &path,
-                Some(46.0 * 60.0 * 0.55..=46.0 * 60.0 * 2.2),
+                Some(Runtime::Episode(46.0 * 60.0)),
                 Some("en"),
                 false,
                 false,
@@ -968,7 +978,14 @@ mod matroska_tests {
         file.write_all_at(&head, 0).unwrap();
         file.write_all_at(&tail, head.len() as u64 + padding)
             .unwrap();
-        probe(&path, Some(movie_runtime(7200.0)), Some("en"), false, false).unwrap();
+        probe(
+            &path,
+            Some(Runtime::Movie(7200.0)),
+            Some("en"),
+            false,
+            false,
+        )
+        .unwrap();
     }
 
     #[test]
