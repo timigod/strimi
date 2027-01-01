@@ -88,10 +88,19 @@ async fn a_tv_is_let_in_with_its_six_digits() {
     let kit = world.person("Kit", None).await;
     let path = "/api/connect/quick-connect";
     for bad in ["12345", "1234567", "12345a", "", "١٢٣٤٥٦"] {
-        assert_eq!(ada.post(path, json!({ "code": bad })).await.0, 400, "{bad}");
+        let (status, answer) = ada.post(path, json!({ "code": bad })).await;
+        assert_eq!((status, code(&answer)), (400, "bad_code"), "{bad}");
+        assert_eq!(
+            answer["error"]["message"],
+            "Enter the 6 digits shown on your device."
+        );
     }
     let (status, answer) = ada.post(path, json!({ "code": "654321" })).await;
     assert_eq!((status, code(&answer)), (404, "code_not_found"));
+    assert_eq!(
+        answer["error"]["message"],
+        "That code did not work. Check it, or get a new one on your device."
+    );
     let (status, answer) = ada.post(path, json!({ "code": "123 456" })).await;
     assert_eq!((status, &answer), (200, &json!({ "ok": true })));
     let events = "SELECT COUNT(*) FROM access_events WHERE event = 'tv_connected'";

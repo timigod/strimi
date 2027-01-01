@@ -36,11 +36,11 @@ const NOT_LINKED: Error = Error::new(
     "viewer_not_linked",
     "Your account is not linked to the library yet.",
 );
-const BAD_CODE: Error = Error::bad_request("bad_code", "Enter the 6 digits your TV shows.");
+const BAD_CODE: Error = Error::bad_request("bad_code", "Enter the 6 digits shown on your device.");
 const NO_SUCH_CODE: Error = Error::new(
     StatusCode::NOT_FOUND,
     "code_not_found",
-    "That code did not work. Check it, or get a new one on your TV.",
+    "That code did not work. Check it, or get a new one on your device.",
 );
 const BUSY: Error = Error::new(
     StatusCode::CONFLICT,
