@@ -43,7 +43,7 @@ fn front(s: State, mut v: ui.View<Msg>) {
                 v.spacer("edge", .Fixed(10.0), .Fixed(1.0))
             }
         }
-        door(mut v, "server", "Strimi", "Sign in with a code, or approve in your browser", .Server, .Go(.Connect))
+        door(mut v, "server", "Strimi", "Sign in through your browser", .Server, .Go(.Connect))
         door(mut v, "direct", "Jellyfin", "Sign in with your username and password", .Film, .Go(.Jellyfin))
         door(mut v, "file", "On this computer", "Choose a folder or type a path", .Laptop, .Go(.Local))
     }
@@ -72,6 +72,10 @@ fn door(mut v: ui.View<Msg>, key: str, name: str, hint: str, glyph: Icon, move m
     }
 }
 
+fn sign_in_action(s: State) -> Msg {
+    if s.page == .Connect && !s.use_code { .Pair } else { .SignIn }
+}
+
 fn form(s: State, mut v: ui.View<Msg>) {
     let wide = std.num.min<f32>(s.width - 56.0, 480.0)
     let name = match s.page { .Connect => "Sign in to Strimi", .Jellyfin => "Sign in to Jellyfin", _ => "Open from this computer" }
@@ -90,18 +94,30 @@ fn form(s: State, mut v: ui.View<Msg>) {
             return
         }
         entry(mut v, "Server address", s.address, true, wide)
-        entry(mut v, if s.page == .Connect { "One-time code" } else { "Username" }, s.input, false, wide)
+        if s.page == .Jellyfin { entry(mut v, "Username", s.input, false, wide) }
+        else if s.use_code { entry(mut v, "Invite or recovery code", s.input, false, wide) }
         v.spacer("air", .Fixed(1.0), .Fixed(4.0))
-        v.row("actions", ui.Box { gap: 12.0, align: .Center }) { mut v =>
-            pill(mut v, if s.page == .Connect { "Sign in" } else { "Continue" }, .None, .Amber, .SignIn)
-            if s.page == .Connect { pill(mut v, "Approve in browser", .None, .Glass, .Pair) }
+        let label = if s.page == .Jellyfin { "Continue" } else if s.use_code { "Sign in" } else { "Continue in browser" }
+        v.row("actions", ui.Box { gap: 12.0, align: .Center, justify: if s.page == .Connect { .Center } else { .Start } }) { mut v =>
+            pill(mut v, label, .None, .Amber, sign_in_action(s))
             if s.busy { ui.kit.spinner(mut v, "busy", 20.0, ink(AMBER)) }
         }
-        v.key(.Enter, ui.Mods {}, .SignIn)
+        if s.page == .Connect {
+            v.row("alternative", ui.Box { justify: .Center }) { mut v =>
+                pill(mut v, if s.use_code { "Back to browser sign-in" } else { "Use an invite or recovery code" }, .None, .Quiet, .ToggleCode)
+            }
+        }
+        v.key(.Enter, ui.Mods {}, sign_in_action(s))
     }
 }
 
 const BROWSER_ERROR: str = "Could not open a browser. Enter the address on a signed-in device."
+
+fn open_approval(mut s: State) needs { Dialogs } {
+    if s.interactive && s.page == .Pair && !Dialogs.open_browser(std.bytes.of_str(pair_url(s.source.url, s.code))) {
+        s.notice = BROWSER_ERROR
+    }
+}
 
 fn pair_url(base: str, code: str) -> str { "$base/pair?code=$code" }
 
@@ -117,7 +133,7 @@ fn pairing(s: State, mut v: ui.View<Msg>) {
     centred(mut v, "headline", "Approve this computer", 28.0, ui.FACE_BOLD, TEXT)
     v.describe_heading()
     v.spacer("gap", .Fixed(1.0), .Fixed(26.0))
-    centred(mut v, "one", "On a device that is already signed in, open", 15.5, ui.FACE_REGULAR, SOFT)
+    centred(mut v, "one", "Approve in your browser, or open", 15.5, ui.FACE_REGULAR, SOFT)
     v.spacer("gap1", .Fixed(1.0), .Fixed(8.0))
     centred(mut v, "where", "${place(s.source.url)}/pair", 15.5, ui.FACE_SEMIBOLD, TEXT)
     v.spacer("gap2", .Fixed(1.0), .Fixed(24.0))
@@ -126,7 +142,7 @@ fn pairing(s: State, mut v: ui.View<Msg>) {
         let big = type_at(52.0, ui.FACE_BOLD)
         big.letter_spacing = 8.0
         big.tabular_digits = true
-        v.text("digits", s.code, v.style(ui.Style { color: .Some(ink(AMBER)), font: big }))
+        v.text("digits", "${s.code[0..3]} ${s.code[3..6]}", v.style(ui.Style { color: .Some(ink(AMBER)), font: big }))
     }
     v.spacer("gap3", .Fixed(1.0), .Fixed(24.0))
     pill(mut v, "Open in browser", .None, .Amber, .Browser)

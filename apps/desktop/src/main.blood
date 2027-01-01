@@ -66,13 +66,16 @@ fn update(mut s: State, move msg: Msg) needs { Native, Dialogs, player.Mpv, std.
             if page == .Search { s.items.clear(); return }
             if !s.source.url.is_empty() { refresh(mut s) }
         }
+        .ToggleCode => {
+            if s.page != .Connect { return }
+            s.visit += 1
+            s.busy = false
+            s.input = ""
+            s.use_code = !s.use_code
+        }
         .SignIn => connect(mut s, false)
         .Pair => connect(mut s, true)
-        .Browser => {
-            if s.page == .Pair && !Dialogs.open_browser(std.bytes.of_str(pair_url(s.source.url, s.code))) {
-                s.notice = BROWSER_ERROR
-            }
-        }
+        .Browser => open_approval(mut s)
         .Saved(i) => {
             if i < s.saved.len() {
                 s.source = s.saved[i].clone()
@@ -163,7 +166,7 @@ fn back(mut s: State) needs { player.Mpv, std.sys.Fs } {
             s.page = s.previous
             if !s.source.url.is_empty() && (s.page == .Home || s.items.is_empty()) { refresh(mut s) }
         }
-        .Connect | .Jellyfin | .Local | .Pair => { leave_page(mut s); s.pairing = ""; s.polling = false; s.busy = false; s.page = .Front }
+        .Connect | .Jellyfin | .Local | .Pair => { leave_page(mut s); s.page = .Front }
         .Front => {}
         .Home => {}
         _ => { if !s.source.url.is_empty() { s.page = .Home; refresh(mut s) } }
@@ -242,7 +245,7 @@ fn run() -> u8 needs { std.sys.Clock, ui.WindowHost, ui.MacUnsafeHost, Native, D
     if args.contains("--headless-render") { return render_fixture(args) }
     let home = std.os.env("HOME") ?? return 1u8
     let db = store.init("$home/.strimi-desktop")
-    let s = State { db: db.clone(), wake: Native.wake_fd() }
+    let s = State { interactive: true, db: db.clone(), wake: Native.wake_fd() }
     if !db.is_empty() { s.saved = store.saved(db) }
     else { s.notice = "Could not open your private library." }
     let cache = "$home/.strimi-desktop/art"

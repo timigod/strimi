@@ -84,7 +84,7 @@ fn ask(mut s: State, move want: Want, move req: Request, lane: Lane = .Page) {
 }
 
 /// Answer everything now, one request at a time. The window uses workers instead.
-fn settle(mut s: State) needs { Native, player.Mpv, std.sys.Fs } {
+fn settle(mut s: State) needs { Native, Dialogs, player.Mpv, std.sys.Fs } {
     while !s.outbox.is_empty() {
         let job = s.outbox.remove(0) ?? break
         land(mut s, perform(move job))
@@ -92,6 +92,14 @@ fn settle(mut s: State) needs { Native, player.Mpv, std.sys.Fs } {
 }
 
 fn leave_page(mut s: State) {
+    if s.page is .Connect | .Pair | .Jellyfin {
+        s.input = ""
+        s.pairing = ""
+        s.code = ""
+        s.polling = false
+        s.busy = false
+    }
+    s.use_code = false
     s.visit += 1
     s.loading = false
     s.menu = false
@@ -348,10 +356,11 @@ fn signed_in(mut s: State) needs { Native, std.sys.Fs } {
 }
 
 fn connect(mut s: State, pair: bool) needs { Dialogs, std.sys.Random } {
+    if s.busy { return }
     let url = base_url(s.address)
     if url.is_empty() { s.notice = "Enter a server address."; return }
     if s.page == .Jellyfin && s.input.trim().is_empty() { s.notice = "Enter your username."; return }
-    if s.page == .Connect && !pair && s.input.trim().is_empty() { s.notice = "Enter the code, or approve in your browser."; return }
+    if s.page == .Connect && !pair && s.input.trim().is_empty() { s.notice = "Enter your invite or recovery code."; return }
     s.source = store.Server { url: url.clone() }
     s.visit += 1
     let (want, header, req) = if s.page == .Jellyfin {
@@ -367,8 +376,16 @@ fn connect(mut s: State, pair: bool) needs { Dialogs, std.sys.Random } {
     s.outbox.push(Job { want: move want, visit: s.visit, base: move url, header: move header, req: move req })
 }
 
+fn pairing_error(status: i32) -> str {
+    if status == 404 || status == 405 || status == 501 { return "This Strimi server needs an update before desktop sign-in works." }
+    if status == 429 { return "Too many attempts. Wait a moment and try again." }
+    if status >= 500 { return "This server returned an error. Try again in a moment." }
+    if status == 0 { return "Could not reach this server. Check the address and try again." }
+    "This server did not accept desktop sign-in. Check the address and try again."
+}
+
 /// Put one finished answer on screen. Answers for a page already left are dropped.
-fn land(mut s: State, move done: Done) needs { Native, player.Mpv, std.sys.Fs } {
+fn land(mut s: State, move done: Done) needs { Native, Dialogs, player.Mpv, std.sys.Fs } {
     match done.want {
         .Art(key) => { s.arrived.push(Art { key: key.clone(), status: done.reply.status, w: done.w, h: done.h, pixels: done.pixels.clone() }); return }
         .Lease | .Source => { land_source(mut s, done); return }
@@ -426,7 +443,8 @@ fn land(mut s: State, move done: Done) needs { Native, player.Mpv, std.sys.Fs } 
                 s.page = .Pair
                 s.code = text(r.data, "code")
                 s.pairing = text(r.data, "pollToken")
-            } else { s.notice = "Could not reach this server. Check the address and try again." }
+                open_approval(mut s)
+            } else { s.notice = pairing_error(r.status) }
         }
         .Poll => {
             s.polling = false

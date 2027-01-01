@@ -4,7 +4,7 @@ For people watching films and series on an Apple Silicon Mac or Linux x86_64 des
 
 ## The first three jobs
 
-1. Open Strimi. Connect a Strimi server with a one-time code or browser approval,
+1. Open Strimi. Sign in through a browser or use an invite or recovery code,
    sign in to Jellyfin directly, or drop or open a local MKV or MP4 right away.
 2. Browse Home, Continue Watching and Library, or search. Request a missing title.
    Click a title to start the original file immediately at the last synced position.

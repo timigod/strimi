@@ -4,7 +4,7 @@ namespace strimi
 enum Page { Front, Connect, Jellyfin, Local, Pair, Home, Library, Browse, Search, Requests, Detail, Player }
 @derive(Copy, Eq) enum Verb { Request, Retry, Cancel }
 enum Msg {
-    Go(Page), Address(str), Input(str), Pick(bool), Open, SignIn, Pair, Browser, Tick, Refresh,
+    Go(Page), Address(str), Input(str), Pick(bool), Open, SignIn, ToggleCode, Pair, Browser, Tick, Refresh,
     Saved(u64), Forget(u64), Select(u64), Season(i64), Play, Resume(u64), Hero(bool), Change(Option<u64>, Verb),
     Pause, Seek(i64), Scrub(f32, bool), Skip(i64), Audio, Subtitle, Track(i64), Next, Back, Fullscreen, Volume(i64), Mute,
     Arrived, Stir, Resized(ui.WindowInfo), Menu, More, Turn(str, i64), Escape
@@ -41,6 +41,8 @@ struct Title {
 struct State {
     page: Page = .Front
     previous: Page = .Home
+    interactive: bool = false
+    use_code: bool = false
     address: str = ""
     input: str = ""
     notice: str = ""

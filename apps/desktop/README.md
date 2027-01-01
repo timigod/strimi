@@ -109,11 +109,16 @@ build. It does not check native libraries or grant distribution rights.
 
 ## Connections
 
-Use HTTPS for remote servers. The one-time code goes to `POST /api/session`.
-For browser approval, open `/pair` on a signed-in device and enter the six digits.
-**Open in browser** fills in the code on this computer. Check that it matches
-before choosing **Approve sign-in**. Opening the link never grants access.
-The shortcut accepts HTTPS and local HTTP on localhost, loopback, private or
+Use HTTPS for remote servers. Enter the server address and choose **Continue in
+browser**. The approval page opens with the six digits filled in. Check that they
+match the desktop before choosing **Approve sign-in**. Opening the link never
+grants access. **Open in browser** reopens the page. You can also open `/pair`
+on a signed-in device and enter the six digits there.
+
+For an invite or recovery code, choose **Use an invite or recovery code**.
+**Sign in** sends that code to `POST /api/session`.
+
+The browser shortcut accepts HTTPS and local HTTP on localhost, loopback, private or
 link-local IP addresses. The old `/api/auth/device/approve/browser` URL still works.
 Approval expires after two minutes.
 Restarting the server clears pending approvals. The desktop gets a normal session

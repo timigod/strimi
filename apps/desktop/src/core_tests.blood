@@ -202,7 +202,7 @@ test "loopback server collects a desktop session and ends a signed original leas
 }
 
 test "loopback direct library plays without a server lease" {
-    provide { std.sys.Host, Native, player.Mpv } {
+    provide { std.sys.Host, Native, Dialogs, player.Mpv } {
         let base = std.os.env("STRIMI_TEST_JELLYFIN") ?? return
         assert base.starts_with("http://127.0.0.1:")
         let auth = send(base, jelly.header("desktop", ""), jelly.login("Test viewer", "fixture"))
@@ -255,7 +255,7 @@ test "direct server items point at their own artwork and never leave the server"
 }
 
 test "a page that was left ignores its late answer" {
-    provide { std.sys.Host, Native, player.Mpv } {
+    provide { std.sys.Host, Native, Dialogs, player.Mpv } {
         let s = State { page: .Library, source: store.Server { url: "https://a.test", token: "strimi_session=x" } }
         refresh(mut s)
         let first = s.visit
@@ -270,7 +270,7 @@ test "a page that was left ignores its late answer" {
 }
 
 test "leaving before a stream opens gives its lease back" {
-    provide { std.sys.Host, Native, player.Mpv } {
+    provide { std.sys.Host, Native, Dialogs, player.Mpv } {
         let s = State { page: .Library, source: store.Server { url: "https://a.test", token: "strimi_session=x" } }
         play(mut s, Title { id: "1", name: "Film", kind: "movie" })
         assert s.page == .Player && s.opening && s.outbox.len() == 1
@@ -355,5 +355,70 @@ test "browser approval opens only a six digit code on HTTPS or local HTTP" {
         for code in ["", "12345", "1234567", "12a456", "123456&x=1"] {
             assert !Dialogs.browser_url(std.bytes.of_str(pair_url("https://a.test", code)))
         }
+    }
+}
+
+test "Strimi defaults to browser approval and forgets code mode on Back" {
+    provide { std.sys.Host, Native, Dialogs, player.Mpv } {
+        let s = State { address: "media.example.test" }
+        update(mut s, .Go(.Connect))
+        assert !s.use_code && sign_in_action(s) is .Pair
+        update(mut s, sign_in_action(s))
+        assert s.outbox.len() == 1 && s.outbox[0].want is .Pairing
+        let visit = s.visit
+        update(mut s, .ToggleCode)
+        assert s.use_code && !s.busy && sign_in_action(s) is .SignIn
+        let late = std.json.Value.parse(r#"{"code":"000123","pollToken":"fixture"}"#)?
+        land(mut s, Done { want: .Pairing, visit, reply: Reply { status: 201, data: move late } })
+        assert s.page == .Connect && s.pairing.is_empty()
+        s.input = "example"
+        update(mut s, sign_in_action(s))
+        assert s.outbox.len() == 2 && s.outbox[1].want is .SignIn
+        update(mut s, .ToggleCode)
+        assert !s.use_code && s.input.is_empty() && s.address == "media.example.test"
+        update(mut s, .ToggleCode)
+        update(mut s, .Back)
+        assert s.page == .Front && !s.use_code
+        update(mut s, .Go(.Connect))
+        assert sign_in_action(s) is .Pair
+        update(mut s, .Go(.Jellyfin))
+        assert sign_in_action(s) is .SignIn
+    }
+}
+
+test "pairing distinguishes older servers, throttling, refusal and network failure" {
+    provide { std.sys.Host, Native, Dialogs, player.Mpv } {
+        let update_needed = "This Strimi server needs an update before desktop sign-in works."
+        for example in [(404i32, update_needed.clone()), (405i32, update_needed.clone()), (501i32, update_needed),
+            (0i32, "Could not reach this server. Check the address and try again."),
+            (429i32, "Too many attempts. Wait a moment and try again."),
+            (500i32, "This server returned an error. Try again in a moment."),
+            (403i32, "This server did not accept desktop sign-in. Check the address and try again.")] {
+            let s = State { page: .Connect, busy: true }
+            land(mut s, Done { want: .Pairing, reply: Reply { status: example.0 } })
+            assert s.page == .Connect && !s.busy && s.notice == example.1
+        }
+    }
+}
+
+test "only a complete pairing builds the browser link and keeps leading zeroes" {
+    provide { std.sys.Host, Native, Dialogs, player.Mpv } {
+        let s = State { page: .Connect, address: "https://media.example.test/screen" }
+        for code in ["", "12345", "1234567", "12a456", "123456&x=1", " 12345"] {
+            assert !pair_code(code)
+            let data = std.json.Value.parse("{\"code\":${quote(code)},\"pollToken\":\"fixture\"}")?
+            land(mut s, Done { want: .Pairing, reply: Reply { status: 201, data: move data } })
+            assert s.page == .Connect && s.code.is_empty() && s.pairing.is_empty()
+        }
+        let incomplete = std.json.Value.parse(r#"{"code":"000123"}"#)?
+        land(mut s, Done { want: .Pairing, reply: Reply { status: 201, data: move incomplete } })
+        assert s.page == .Connect && s.pairing.is_empty()
+        update(mut s, .Pair)
+        let data = std.json.Value.parse(r#"{"code":"000123","pollToken":"fixture"}"#)?
+        land(mut s, Done { want: .Pairing, visit: s.visit, reply: Reply { status: 201, data: move data } })
+        assert s.page == .Pair && s.pairing == "fixture" && !s.interactive && s.notice.is_empty()
+        assert pair_url(s.source.url, s.code) == "https://media.example.test/screen/pair?code=000123"
+        update(mut s, .Back)
+        assert s.page == .Front && s.code.is_empty() && s.pairing.is_empty()
     }
 }

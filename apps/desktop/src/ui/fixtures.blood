@@ -15,8 +15,8 @@ fn render_fixture(args: Vec<str>) -> u8 needs { ui.WindowHost, ui.MacUnsafeHost,
     else {
         s.source = store.Server {}
         s.saved = []
-        if args.contains("--sign-in") { s.page = .Connect }
-        if args.contains("--pair") { s.page = .Pair; s.code = "482913"; s.source.url = "https://media.example.test" }
+        if args.contains("--sign-in") { s.page = .Connect; s.use_code = args.contains("--use-code") }
+        if args.contains("--pair") { s.page = .Pair; s.code = "482916"; s.source.url = "https://media.example.test" }
     }
     let window = ui.Window.open(s.width, s.height, "Strimi", .Dark, .Standard {})
     if !window.is_open() { return 2u8 }
