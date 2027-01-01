@@ -53,6 +53,7 @@ fn update(mut s: State, move msg: Msg) needs { Native, Dialogs, player.Mpv, std.
         .More => s.rows += 8
         .Turn(name, by) => turn(mut s, name, by)
         .Go(page) => {
+            if s.page == .Player { stop_playback(mut s) }
             if page == .Jellyfin { s.previous = s.page }
             leave_page(mut s)
             s.page = if page == .Front { start_page(s) } else { page }
@@ -73,6 +74,7 @@ fn update(mut s: State, move msg: Msg) needs { Native, Dialogs, player.Mpv, std.
         .Browser => open_approval(mut s)
         .Saved(i) => {
             if i < s.saved.len() {
+                if s.page == .Player { stop_playback(mut s) }
                 s.source = s.saved[i].clone()
                 s.page = .Home
                 refresh(mut s)
@@ -178,14 +180,19 @@ fn back(mut s: State) needs { player.Mpv, std.sys.Fs } {
 fn forget(mut s: State, i: u64) needs { Native, std.sys.Fs } {
     if i >= s.saved.len() { return }
     let saved = s.saved[i].clone()
+    if !store.forget(s.db, saved.url) { s.notice = "Could not forget this server."; return }
     let req = if saved.user.is_empty() { server.logout() } else { jelly.logout() }
     s.outbox.push(Job { want: .Quiet, lane: .Playback, base: saved.url.clone(), header: credentials(saved), req: move req })
-    if !store.forget(s.db, saved.url) { s.notice = "Could not forget this server." }
-    Native.cache_trim(std.bytes.of_str(s.cache), std.bytes.of_str("${hashed(saved.url)}-"), 0)
     s.saved = store.saved(s.db)
+    forget_art(mut s, saved.url)
     if s.source.url == saved.url {
         leave_page(mut s)
         s.source = store.Server {}
+        s.selected = Title {}
+        s.playing = Title {}
+        s.next = Title {}
+        s.episodes.clear()
+        s.seasons.clear()
         s.items.clear()
         s.hero = Title {}
     }
@@ -286,9 +293,24 @@ fn run() -> u8 needs { std.sys.Clock, ui.WindowHost, ui.MacUnsafeHost, Native, D
             third.join_ok()
             fourth.join_ok()
             fifth.join_ok()
+            finish_workers(mut s, done)
         }
     } } }
     code
+}
+
+/// Once all senders have finished, no lease can arrive behind this drain.
+/// Never apply page results, start playback or save artwork after closing.
+fn finish_workers(mut s: State, done: std.sync.Channel<Done>) needs { Native, player.Mpv, std.sys.Fs } {
+    loop {
+        match done.try_recv() {
+            .Ok(answer) => if answer.want is .Lease { land_source(mut s, answer) }
+            .Err(_) => break
+        }
+    }
+    for job in s.outbox { let _ = send(job.base, job.header, job.req) }
+    s.outbox.clear()
+    for url in s.forgotten.keys() { trim_forgotten(s, url) }
 }
 
 fn window_loop(mut s: State, playback: std.sync.Channel<Job>, page: std.sync.Channel<Job>, art: std.sync.Channel<Job>,
@@ -325,7 +347,7 @@ fn window_loop(mut s: State, playback: std.sync.Channel<Job>, page: std.sync.Cha
             if lights != s.lights { s.lights = lights; changed = true }
         })
         dispatch(mut s, playback, page, art)
-        if !s.arrived.is_empty() || s.page == .Player || !s.frame.is_none() {
+        if !s.arrived.is_empty() || !s.discard.is_empty() || s.page == .Player || !s.frame.is_none() {
             let _ = runner.with_window(1, { mut w =>
                 hang_art(mut s, mut w)
                 if s.playback.running { if hang_frame(mut s, mut w, mut pixels) { changed = true } }

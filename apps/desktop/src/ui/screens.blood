@@ -70,6 +70,8 @@ struct State {
     outbox: Vec<Job> = []
     arrived: Vec<Art> = []
     art: Map<str, Picture> = Map.new()
+    forgotten: Map<str, u64> = Map.new()
+    discard: Vec<ui.ImageId> = []
     // A page visit or a playback. Later answers for an earlier one are dropped.
     visit: u64 = 0
     sitting: u64 = 0

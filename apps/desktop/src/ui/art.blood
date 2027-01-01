@@ -38,7 +38,7 @@ fn pixels(s: State, shape: Shape) -> (u32, u32) {
 
 fn art_key(s: State, url: str, shape: Shape) -> str {
     let kind = match shape { .Poster => "p", .Thumb => "t", .Still => "s", .Wide => "w" }
-    "$kind${s.source.url}$url"
+    "${s.source.url.len()}:${s.source.url}$kind$url"
 }
 
 fn art(s: State, url: str, shape: Shape) -> ui.ImageId {
@@ -74,7 +74,8 @@ fn want_art(mut s: State, url: str, shape: Shape) {
     p.used = s.visit
     s.art.insert(key.clone(), p)
     let file = if s.cache.is_empty() { "" } else { "${s.cache}/${hashed(s.source.url)}-${hashed(url)}" }
-    s.outbox.push(Job { want: .Art(move key), lane: .Art, base: s.source.url.clone(),
+    let generation = s.forgotten.get_cloned(s.source.url) ?? 0
+    s.outbox.push(Job { want: .Art(move key), lane: .Art, base: s.source.url.clone(), visit: generation,
         header: credentials(s.source), req: Request { path: url.clone() }, w, h, file: move file })
 }
 
@@ -116,10 +117,53 @@ fn want_page_art(mut s: State) {
     }
 }
 
+fn trim_forgotten(s: State, url: str) needs { Native } {
+    if s.cache.is_empty() { return }
+    for saved in s.saved { if saved.url == url { return } }
+    Native.cache_trim(std.bytes.of_str(s.cache), std.bytes.of_str("${hashed(url)}-"), 0)
+}
+
+fn forget_art(mut s: State, url: str) needs { Native } {
+    let generation = s.forgotten.get_cloned(url) ?? 0
+    s.forgotten.insert(url.clone(), generation + 1)
+    let prefix = "${url.len()}:$url"
+    for key in s.art.keys() {
+        if !key.starts_with(prefix) { continue }
+        let p = s.art.get_cloned(key) ?? continue
+        if !p.image.is_none() { s.discard.push(p.image) }
+        let _ = s.art.remove(key)
+    }
+    let i = s.arrived.len()
+    while i > 0 {
+        i -= 1
+        if s.arrived[i].key.starts_with(prefix) { let _ = s.arrived.remove(i) ?? continue }
+    }
+    i = s.outbox.len()
+    while i > 0 {
+        i -= 1
+        if s.outbox[i].lane == .Art && s.outbox[i].base == url { let _ = s.outbox.remove(i) ?? continue }
+    }
+    trim_forgotten(s, url)
+}
+
+fn land_art(mut s: State, key: str, done: Done) needs { Native } {
+    if done.visit != (s.forgotten.get_cloned(done.base) ?? 0) {
+        trim_forgotten(s, done.base)
+        return
+    }
+    let p = s.art.get_cloned(key) ?? return
+    // A small original can be narrower than the size we asked for.
+    if p.asked != done.requested { return }
+    if !done.encoded.is_empty() { let _ = Native.cache_write(std.bytes.of_str(done.file), done.encoded.view_of()) }
+    s.arrived.push(Art { key: key.clone(), status: done.reply.status, w: done.w, h: done.h, pixels: done.pixels.clone() })
+}
+
 /// Hand finished pictures to the window and let go of ones no page has used lately.
 fn hang_art(mut s: State, mut w: ui.Window) needs { ui.WindowHost } {
+    for id in s.discard { w.release_image(id) }
+    s.discard.clear()
     for art in s.arrived {
-        let p = s.art.get_cloned(art.key) ?? Picture {}
+        let p = s.art.get_cloned(art.key) ?? continue
         if art.status != 200 || art.pixels.is_empty() { p.failed = true }
         else {
             let image = w.upload_image(art.pixels, art.w.to_u64(), art.h.to_u64())

@@ -1,0 +1,140 @@
+namespace strimi
+
+/// Use the real worker queue, with the first answer held at the network boundary.
+fn delayed(mut s: State, base: str, action: str, done: std.sync.Channel<Done>)
+    needs { Native, Dialogs, player.Mpv, std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
+    let jobs = std.sync.Channel.new<Job>(0)
+    defer std.sync.Channel.release(move jobs)
+    let sink = done.sink()
+    defer std.sync.Sink.release(move sink)
+    dispatch(mut s, jobs, jobs, jobs)
+    jobs.with_receiver { receiver =>
+        scope {
+            let worker = fork { work(receiver, sink) }
+            assert send(base, "", Request { path: "/waiting" }).ok()
+            if action == "escape" {
+                let cmds = ui.Cmds.new<Msg>()
+                queue(mut s, .Escape, mut cmds)
+                let msg = s.pending.remove(0) ?? Msg.Tick
+                update(mut s, move msg)
+            } else if action == "switch" { update(mut s, .Saved(0)) }
+            else if action == "close" { stop_playback(mut s) }
+            else { update(mut s, .Forget(0)) }
+            std.sync.Channel.close(jobs)
+            assert send(base, "", Request { path: "/release" }).ok()
+            worker.join_ok()
+        }
+    }
+}
+
+test "loopback server revokes delayed leases on Escape, close, switch and failed shutdown stop" {
+    provide { std.sys.Host, Native, Dialogs, player.Mpv, std.tasks.PoolTasks } {
+        let base = std.os.env("STRIMI_TEST_DELAYED") ?? return
+        assert base.starts_with("http://127.0.0.1:")
+        let login = send(base, "", server.code(std.os.env("STRIMI_TEST_DELAYED_CODE") ?? ""))
+        assert login.status == 204
+        let source = store.Server { url: base.clone(), token: login.cookie.clone() }
+        let item = std.os.env("STRIMI_TEST_ITEM") ?? ""
+        for action in ["escape", "close", "switch"] {
+            let s = State { source: source.clone(), page: .Detail, selected: Title { id: item.clone() },
+                saved: [store.Server { url: "http://127.0.0.1:1" }] }
+            update(mut s, .Play)
+            let done = std.sync.Channel.new<Done>(0)
+            defer std.sync.Channel.release(move done)
+            delayed(mut s, base, action, done)
+            if action == "close" { finish_workers(mut s, done) }
+            else {
+                let answer = done.recv()?
+                if action == "switch" { assert s.source.url != base }
+                land(mut s, move answer)
+                settle(mut s)
+            }
+            assert !s.playback.running && !s.opening && send(base, "", Request { path: "/clean" }).ok()
+        }
+        let response = api(source, server.lease(item))
+        let .Some(lease) = server.parse(response.data) else { assert false; return }
+        let s = State { source: source.clone(), lease: lease.clone(), playback: player.State { running: true } }
+        stop_playback(mut s)
+        let stop = s.outbox.remove(0)?
+        assert perform(move stop).reply.status == 503
+        assert send(base, "", Request { path: "/clean" }).ok()
+    }
+}
+
+test "loopback server Forget rejects held and queued art online and offline without disturbing a neighbour" {
+    provide { std.sys.Host, Native, Dialogs, player.Mpv, std.tasks.PoolTasks } {
+        let origin = std.os.env("STRIMI_TEST_DELAYED") ?? return
+        assert origin.starts_with("http://127.0.0.1:")
+        let base = "$origin/art"
+        for mode in ["/online", "/offline"] {
+            assert send(base, "", Request { path: mode.clone() }).ok()
+            let dir = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let s = State { db: store.init(dir.join("private")?), cache: dir.join("art")?, page: .Front }
+            assert Native.cache_open(std.bytes.of_str(s.cache))
+            let other = "$base/other"
+            for url in [base.clone(), other.clone()] {
+                s.source = store.Server { url: url.clone(), token: "fixture" }
+                assert store.remember(s.db, s.source) && store.cache(s.db, url, "1", "Harbor")
+                std.sys.write_text("${s.cache}/${hashed(url)}-saved", "existing")?
+                let raw = if url == base { 7u32 } else { 8u32 }
+                s.art.insert(art_key(s, "/saved", .Poster), Picture { image: ui.ImageId { raw } })
+            }
+            s.saved = store.saved(s.db)
+            s.source = s.saved[0].clone()
+            want_art(mut s, "/held.jpg", .Poster)
+            want_art(mut s, "/queued.jpg", .Poster)
+            let done = std.sync.Channel.new<Done>(0)
+            defer std.sync.Channel.release(move done)
+            delayed(mut s, base, "forget", done)
+            let logout = s.outbox.remove(0)?
+            assert perform(move logout).reply.ok() == (mode == "/online")
+            for i in 0..2u64 {
+                let answer = done.recv()?
+                if i == 0 { assert !answer.pixels.is_empty() && !answer.encoded.is_empty() }
+                else { assert answer.reply.ok() == (mode == "/online") }
+                land(mut s, move answer)
+            }
+            finish_workers(mut s, done)
+            let saved = store.saved(store.init(dir.join("private")?))
+            assert saved.len() == 1 && saved[0].url == other
+            let db = bsqlite.Database.open(s.db)?
+            defer bsqlite.Database.close(move db)
+            let rows = db.query_params("SELECT url FROM metadata", [])?
+            assert rows.rows.len() == 1 && (rows.rows[0].vals[0].as_str() ?? "") == other
+            let files = std.sys.Fs.list(s.cache)?
+            assert files.len() == 1 && files[0].name == "${hashed(other)}-saved"
+            assert s.arrived.is_empty() && s.discard.len() == 1 && s.art.len() == 1
+            s.source.url = base.clone()
+            assert art(s, "/saved", .Poster).is_none() && art(s, "/held.jpg", .Poster).is_none()
+            s.source.url = other.clone()
+            assert art(s, "/saved", .Poster).raw == 8u32 && s.discard[0].raw == 7u32
+        }
+    }
+}
+
+test "a new sign-in at the same address cannot accept a forgotten poster" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = "https://example.test"
+        let s = State { cache: dir.join("art")?, source: store.Server { url: base.clone() } }
+        assert Native.cache_open(std.bytes.of_str(s.cache))
+        let key = art_key(s, "/poster", .Poster)
+        want_art(mut s, "/poster", .Poster)
+        let old = s.outbox.remove(0)?
+        forget_art(mut s, base)
+        s.saved = [s.source.clone()]
+        want_art(mut s, "/poster", .Poster)
+        let fresh = s.outbox.remove(0)?
+        assert fresh.visit > old.visit
+        for job in [old.clone(), fresh.clone()] {
+            land_art(mut s, key, Done { want: .Art(key.clone()), base: base.clone(), visit: job.visit,
+                requested: job.w, w: 1u32, h: 1u32, encoded: [1u8], file: job.file.clone(),
+                reply: Reply { status: 200 }, pixels: [1u8, 2u8, 3u8, 255u8] })
+            let accepted = job.visit == fresh.visit
+            assert !s.arrived.is_empty() == accepted
+            assert !std.sys.Fs.list(s.cache)?.is_empty() == accepted
+        }
+    }
+}

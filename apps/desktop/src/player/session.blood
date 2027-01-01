@@ -69,7 +69,7 @@ fn play(mut s: State, move t: Title) needs { player.Mpv, std.sys.Fs } {
 
 fn land_source(mut s: State, done: Done) needs { player.Mpv, std.sys.Fs } {
     let r = done.reply
-    let late = done.visit != s.sitting || !s.opening
+    let late = done.visit != s.sitting || !s.opening || s.page != .Player || done.base != s.source.url
     if done.want is .Source {
         if late { return }
         if !r.ok() { refuse(mut s, "Could not load this video."); return }
@@ -83,7 +83,11 @@ fn land_source(mut s: State, done: Done) needs { player.Mpv, std.sys.Fs } {
         if !late { refuse(mut s, if r.ok() { "This server did not offer the original file." } else { "Could not load this video." }) }
         return
     }
-    if late { ask(mut s, .Quiet, server.revoke(l), .Playback); return }
+    if late {
+        s.outbox.push(Job { want: .Quiet, lane: .Playback, base: done.base.clone(),
+            header: done.header.clone(), req: server.revoke(l) })
+        return
+    }
     s.lease = l.clone()
     s.playback.duration = l.duration
     let following = title(prop(r.data, "nextEpisode"), "")

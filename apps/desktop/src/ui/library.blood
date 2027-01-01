@@ -386,16 +386,9 @@ fn pairing_error(status: i32) -> str {
 /// Put one finished answer on screen. Answers for a page already left are dropped.
 fn land(mut s: State, move done: Done) needs { Native, Dialogs, player.Mpv, std.sys.Fs } {
     match done.want {
-        .Art(key) => { s.arrived.push(Art { key: key.clone(), status: done.reply.status, w: done.w, h: done.h, pixels: done.pixels.clone() }); return }
+        .Art(key) => { land_art(mut s, key, done); return }
         .Lease | .Source => { land_source(mut s, done); return }
-        .Stopped(lease) => {
-            if !done.reply.ok() {
-                s.notice = "Could not save your place."
-                ask(mut s, .Quiet, server.revoke(lease), .Playback)
-            }
-            return
-        }
-        .Place => { if !done.reply.ok() { s.notice = "Could not save your place." }; return }
+        .Stopped(_) | .Place => { if !done.reply.ok() { s.notice = "Could not save your place." }; return }
         .Pulse => {
             if !done.reply.ok() && done.visit == s.sitting && s.playback.running {
                 stop_playback(mut s)
