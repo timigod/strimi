@@ -768,9 +768,7 @@ pub fn evaluate(release: &Release, target: &Target) -> Result<Candidate, RejectR
         resolution: parsed.resolution,
         cached: false,
         confirmed_series: target.wanted != Wanted::Movie
-            && identity.by_id
-            && parsed.year.is_some()
-            && parsed.year == target.year,
+            && (identity.by_id || (parsed.year.is_some() && parsed.year == target.year)),
         fallback_audio: language_points(release, &parsed, target) < 0,
         release: release.clone(),
         episodes: identity.episodes,
@@ -798,7 +796,7 @@ pub(crate) fn prefer_alternatives(
         }
     }
     // Source, codec and feed bonuses can exceed the gap between resolutions.
-    // Keep usable audio first. A matching series ID and premiere year take
+    // Keep usable audio first. A matching series ID or premiere year takes
     // precedence over cache availability, even for a higher resolution remake.
     candidates.sort_by_key(|c| {
         let uhd = movie && c.resolution == Resolution::Uhd2160;
@@ -887,13 +885,50 @@ mod tests {
     }
 
     #[test]
+    fn matching_tvdb_releases_compete_on_quality_even_when_one_omits_the_year() {
+        for (title, year, lower, higher) in [
+            (
+                "Doctor Who",
+                2005,
+                "Doctor.Who.2005.S01E01.480p.DVDRip.x264-GRP",
+                "Doctor.Who.S01E01.1080p.BluRay.x264-GRP",
+            ),
+            (
+                "Charmed",
+                2018,
+                "Charmed.2018.S01E01.720p.HDTV.x264-GRP",
+                "Charmed.S01E01.2160p.WEB-DL.x265-GRP",
+            ),
+        ] {
+            let mut target = show(title, Wanted::Episode((1, 1)));
+            target.year = Some(year);
+            let releases = [lower, higher].map(|name| {
+                let mut item = release(name);
+                item.ids.tvdb = target.ids.tvdb;
+                item
+            });
+            let mut choices = rank_releases(&releases, &target);
+            assert_eq!(choices.len(), 2);
+            assert_eq!(choices[0].release.title, higher);
+            prefer_alternatives(&mut choices, &BTreeSet::new(), false, false);
+            assert_eq!(choices[0].release.title, higher);
+        }
+    }
+
+    #[test]
     fn confirmed_series_beats_a_cached_text_collision_even_without_dub_or_anime_tags() {
         let mut target = show("HANA-KIMI", Wanted::Episode((1, 1)));
         target.year = Some(2007);
         target.ids.tvdb = Some(83104);
         let mut exact = release("HANA-KIMI.2007.S01E01.1080p.WEB-DL");
-        exact.ids.tvdb = Some(83104);
         let mut other = release("Hana-Kimi.S01E01.2160p.BluRay.HDR.x265");
+        for tvdb in [target.ids.tvdb, None] {
+            exact.ids.tvdb = tvdb;
+            let ranked = rank_releases(&[other.clone(), exact.clone()], &target);
+            assert_eq!(ranked.len(), 2);
+            assert_eq!(ranked[0].release.title, exact.title);
+        }
+        exact.ids.tvdb = target.ids.tvdb;
         other.protocol = FeedProtocol::Torznab;
         other.infohash = Some("cached".into());
         let mut choices = [
