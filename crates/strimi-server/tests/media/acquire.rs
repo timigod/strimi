@@ -968,3 +968,134 @@ async fn movie_upgrade(remove: bool) {
     tick(&owner).await;
     assert_eq!(owner.ok(STATUS).await["activeTransfers"], 0);
 }
+
+async fn cli_status(data: &Path, config: &Value) -> Value {
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_strimi-server"))
+        .env_clear()
+        .env("STRIMI_DATA_DIR", data)
+        .env("STRIMI_ACQUIRE_CONFIG_JSON", config.to_string())
+        .args(["acquire", "status"])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[tokio::test]
+async fn cli_status_never_creates_databases_or_checkpoint_sidecars() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::Builder::new()
+        .prefix("data ?#% ")
+        .tempdir()
+        .unwrap();
+    let data = dir.path();
+    let cfg = json!({"roots":roots(data),"feeds":[
+        {"id":"main","name":"Main","protocol":"newznab","url":"http://127.0.0.1:1/feed"},
+        {"id":"off","name":"Off","protocol":"torznab","url":"http://127.0.0.1:1/off","enabled":false}
+    ]});
+    let empty = cli_status(data, &cfg).await;
+    assert_eq!(fs::read_dir(data).unwrap().count(), 0);
+    assert_eq!(empty["ok"], false);
+    assert_eq!(empty["activeTitles"], 0);
+    assert_eq!(empty["activeTransfers"], 0);
+    assert_eq!(empty.get("lastSuccessAt"), Some(&Value::Null));
+    assert_eq!(
+        empty["feedHealth"],
+        json!([{"id":"main","failures":0,"resting":false,"retryAt":0}])
+    );
+    assert!(empty["disk"]["totalBytes"].as_u64().unwrap() > 0);
+
+    let path = data.join("acquire.db");
+    let db = Connection::open(&path).unwrap();
+    db.pragma_update(None, "journal_mode", "WAL").unwrap();
+    strimi_acquire::db::init_schema(&db).unwrap();
+    db.execute_batch("INSERT INTO acquire_meta VALUES('last_success_at','123',123),('consecutive_errors','2',456);").unwrap();
+    drop(db);
+    let before = fs::read(&path).unwrap();
+    assert_eq!(fs::read_dir(data).unwrap().count(), 1);
+    for mode in [0o755, 0o555] {
+        fs::set_permissions(data, fs::Permissions::from_mode(mode)).unwrap();
+        let status = cli_status(data, &cfg).await;
+        assert_eq!(status["ok"], false);
+        assert_eq!(status["lastSuccessAt"], 123);
+        assert_eq!(status["consecutiveFailures"], 2);
+        assert_eq!(status["feedHealth"], empty["feedHealth"]);
+        assert_eq!(fs::read_dir(data).unwrap().count(), 1);
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+    fs::set_permissions(data, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[tokio::test]
+async fn cli_status_matches_live_worker_on_success_and_feed_outage() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let service = Router::new().fallback(|uri: Uri| async move {
+        use axum::http::StatusCode;
+        if uri.path() == "/feed" {
+            return (StatusCode::SERVICE_UNAVAILABLE, "private outage response");
+        }
+        (StatusCode::OK, r#"{"status":true,"queue":{"slots":[],"noofslots":0},"history":{"slots":[],"noofslots":0}}"#)
+    });
+    tokio::spawn(async move { axum::serve(listener, service).await.unwrap() });
+    let cfg = json!({"roots":roots(root),
+        "feeds":[{"id":"main","name":"Main","protocol":"newznab","url":format!("{base}/feed")}],
+        "sabnzbd":{"url":base,"api_key":"test","complete_dir":root.join("done"),"min_free_gib":0}
+    });
+    let world = make_world(cfg.clone()).await;
+    let [owner, ada, _] = world.people().await;
+    let data = &world.app.config.data_dir;
+    let compare = async |status: &Value| {
+        let saved = cli_status(data, &cfg).await;
+        for key in [
+            "ok",
+            "lastSuccessAt",
+            "consecutiveFailures",
+            "lastTick",
+            "feedHealth",
+            "retentionPlan",
+            "unmatchedFiles",
+            "activeTitles",
+            "activeTransfers",
+        ] {
+            assert_eq!(saved.get(key), Some(&status[key]), "{key}: {saved}");
+        }
+        assert!(!saved.to_string().contains("private outage response"));
+        assert!(!saved.to_string().contains(&base));
+    };
+    tick(&owner).await;
+    let healthy = owner.ok(STATUS).await;
+    assert_eq!(healthy["ok"], true);
+    assert!(healthy["lastSuccessAt"].is_i64());
+    assert_eq!(healthy["consecutiveFailures"], 0);
+    assert_eq!(healthy["feedHealth"][0]["failures"], 0);
+    assert_eq!(healthy["lastTick"]["errors"], 0);
+    compare(&healthy).await;
+
+    assert_eq!(ada.post(ASK, title(1)).await.0, 201);
+    let outage = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let status = owner.ok(STATUS).await;
+            if status["feedHealth"][0]["failures"].as_u64().unwrap() > 0 {
+                break status;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(outage["ok"], false);
+    assert_eq!(outage["lastSuccessAt"], healthy["lastSuccessAt"]);
+    assert_eq!(outage["consecutiveFailures"], 1);
+    assert_eq!(outage["feedHealth"][0]["id"], "main");
+    assert_eq!(outage["feedHealth"][0]["resting"], true);
+    assert!(outage["lastTick"]["lastErrors"].to_string().contains("503"));
+    compare(&outage).await;
+}

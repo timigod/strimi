@@ -6,7 +6,7 @@ use crate::{
     requests::{Board, Order},
     util::now,
 };
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
@@ -14,20 +14,99 @@ use std::{
 };
 use strimi_acquire::{AcquireConfig, retention::filesystem_usage};
 
+const HEALTH_FIELDS: [&str; 7] = [
+    "ok",
+    "lastSuccessAt",
+    "consecutiveFailures",
+    "lastTick",
+    "feedHealth",
+    "retentionPlan",
+    "unmatchedFiles",
+];
+
+pub(super) fn disk(cfg: &AcquireConfig) -> Result<Value> {
+    // Before the first run the staging directory may not exist yet.
+    let mut path = cfg.roots.staging_dir.as_path();
+    while !path.try_exists().map_err(super::internal)? {
+        path = path
+            .parent()
+            .ok_or_else(|| super::internal("missing staging volume"))?;
+    }
+    let usage = filesystem_usage(path).map_err(super::internal)?;
+    let usable = usage.used_bytes.saturating_add(usage.avail_bytes);
+    let used_pct = (u128::from(usage.used_bytes) * 100).div_ceil(u128::from(usable.max(1))) as u64;
+    Ok(
+        json!({"totalBytes":usage.total_bytes,"usedBytes":usage.used_bytes,
+        "availBytes":usage.avail_bytes,"usedPct":used_pct}),
+    )
+}
+
+fn initial_health(cfg: &AcquireConfig) -> Value {
+    let feeds: Vec<_> = cfg
+        .feeds
+        .iter()
+        .filter(|f| f.enabled)
+        .map(|f| json!({"id":f.id,"failures":0,"resting":false,"retryAt":0}))
+        .collect();
+    json!({"ok":false,"lastSuccessAt":null,"consecutiveFailures":0,"lastTick":null,
+        "feedHealth":feeds,"retentionPlan":null,"unmatchedFiles":0})
+}
+
+fn saved_health(db: &Connection, cfg: &AcquireConfig) -> Result<Value> {
+    let meta = |key: &str| {
+        db.query_row("SELECT value FROM acquire_meta WHERE key=?", [key], |r| {
+            r.get::<_, String>(0)
+        })
+        .optional()
+    };
+    let mut health = initial_health(cfg);
+    if let Some(saved) = meta("worker_status_json")?
+        && let Ok(summary) = serde_json::from_str::<Value>(&saved)
+        && HEALTH_FIELDS.iter().all(|key| summary.get(key).is_some())
+    {
+        for key in HEALTH_FIELDS {
+            health[key] = summary[key].clone();
+        }
+    } else {
+        // Databases from before the worker published its full summary.
+        let last = meta("last_success_at")?
+            .and_then(|v| v.parse::<i64>().ok())
+            .filter(|&at| at > 0);
+        let failures = meta("consecutive_errors")?
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0);
+        health["ok"] = json!(last.is_some() && failures == 0);
+        health["lastSuccessAt"] = json!(last);
+        health["consecutiveFailures"] = json!(failures);
+    }
+    Ok(health)
+}
+
 pub(super) struct Snapshot {
     pub board: Arc<Board>,
     pub status: Value,
     pub busy: bool,
 }
 impl Snapshot {
+    pub fn empty(cfg: &AcquireConfig) -> Result<Value> {
+        Self::status(cfg, initial_health(cfg), 0, vec![], vec![], vec![])
+    }
+
+    pub fn persist_health(&self, db: &Connection) -> Result<()> {
+        let summary: serde_json::Map<_, _> = HEALTH_FIELDS
+            .into_iter()
+            .map(|key| (key.to_owned(), self.status[key].clone()))
+            .collect();
+        db.execute("INSERT OR REPLACE INTO acquire_meta(key,value,updated_at) VALUES('worker_status_json',?,?)",
+            params![Value::Object(summary).to_string(), now()])?;
+        Ok(())
+    }
+
     pub fn read(
         db: &Connection,
         cfg: &AcquireConfig,
-        feeds: Vec<Value>,
-        last: &Value,
-        plan: &Value,
+        live: Option<(Vec<Value>, &Value, &Value)>,
     ) -> Result<Self> {
-        let usage = filesystem_usage(&cfg.roots.staging_dir).map_err(super::internal)?;
         let mut transfers = HashMap::<Title, Vec<Transfer>>::new();
         let mut publishing = HashSet::new();
         let mut active = vec![];
@@ -167,22 +246,35 @@ impl Snapshot {
             orders.insert(t, order);
         }
         let board = Arc::new(Board::native(orders, films, shows));
-        let usable = usage.used_bytes.saturating_add(usage.avail_bytes);
-        let used_pct =
-            (u128::from(usage.used_bytes) * 100).div_ceil(u128::from(usable.max(1))) as u64;
-        let status = json!({
-            "stalledJobs":stalled,"unmatchedFiles":0,"lastSuccessAt":null,"consecutiveFailures":0,
-            "seasons":details,
-            "activeTitles":titles.len(), "activeTransfers":active.len(),
-            "titles":titles, "transfers":active, "feedHealth":feeds,
-            "disk":{"totalBytes":usage.total_bytes,"usedBytes":usage.used_bytes,
-                "availBytes":usage.avail_bytes,"usedPct":used_pct},
-            "lastTick":last, "retentionPlan":plan
-        });
+        let status = match live {
+            None => saved_health(db, cfg)?,
+            Some((feeds, last, plan)) => {
+                json!({"feedHealth":feeds,"lastTick":last,"retentionPlan":plan})
+            }
+        };
+        let status = Self::status(cfg, status, stalled, details, titles, active)?;
         Ok(Self {
             board,
             status,
             busy,
         })
+    }
+
+    fn status(
+        cfg: &AcquireConfig,
+        mut status: Value,
+        stalled: usize,
+        details: Vec<Value>,
+        titles: Vec<Value>,
+        active: Vec<Value>,
+    ) -> Result<Value> {
+        status["stalledJobs"] = json!(stalled);
+        status["seasons"] = Value::Array(details);
+        status["activeTitles"] = json!(titles.len());
+        status["activeTransfers"] = json!(active.len());
+        status["titles"] = Value::Array(titles);
+        status["transfers"] = Value::Array(active);
+        status["disk"] = disk(cfg)?;
+        Ok(status)
     }
 }
