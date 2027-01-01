@@ -99,6 +99,7 @@ struct State {
     muted: bool = false
     volume: i64 = 100
     quality: str = ""
+    subtitle_margin: i64 = -1
     scrub: f32 = -1.0
     idle: u64 = 0
     ticks: u64 = 0

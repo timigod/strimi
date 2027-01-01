@@ -52,11 +52,14 @@ fn render_fixture(args: Vec<str>) -> u8 needs { ui.WindowHost, ui.MacUnsafeHost,
         if job.want is .Art(key) { s.art.insert(key.clone(), Picture { image: id, asked: job.w }) }
     }
     if s.page == .Player {
-        let sample = std.bytes.of_str("artifacts/film.mkv")
+        let sample = std.bytes.of_str("artifacts/captions.mkv")
         player.Mpv.silent(true)
         player.Mpv.resize((s.width * s.scale).to_i64(), (s.height * s.scale).to_i64())
         if !player.Mpv.open(sample, [], 4000, false) { return 3u8 }
         defer player.Mpv.close()
+        if args.contains("--quiet") { s.idle = QUIET_TICKS }
+        place_subtitles(mut s)
+        let _ = player.command("sid", if args.contains("--srt") { "2" } else { "1" })
         let p = player.State {}
         let pixels: Vec<u8> = []
         // The same frames the live window shows. The first can come before the picture does.

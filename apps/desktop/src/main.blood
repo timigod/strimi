@@ -340,6 +340,7 @@ fn window_loop(mut s: State, playback: std.sync.Channel<Job>, page: std.sync.Cha
             }
         }
         if changed { want_page_art(mut s) }
+        if s.playback.running { place_subtitles(mut s) }
         let buttons = s.page != .Player || controls_up(s)
         if buttons != s.buttons { s.buttons = buttons; Dialogs.window_buttons(buttons) }
         let _ = runner.with_window(1, { mut w =>

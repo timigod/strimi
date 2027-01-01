@@ -229,3 +229,41 @@ test "a new sign-in at the same address cannot accept a forgotten poster" {
         }
     }
 }
+
+// The only light pixels in this movie belong to the subtitle.
+test "native playback lifts ASS and SRT over the controls and restores both on hide" {
+    provide { std.sys.Host, player.Mpv } {
+        let path = std.os.env("STRIMI_TEST_CAPTIONS") ?? return
+        for track in [1i64, 2i64] {
+            assert player.Mpv.open(std.bytes.of_str(path), [], 0, true)
+            defer player.Mpv.close()
+            let s = State { page: .Player, height: 800.0 }
+            let p = player.State {}
+            let pixels = Vec.filled<u8>(640 * 360 * 4, 0)
+            let stage = 0u64
+            for _ in 0..300u64 {
+                let result = player.Mpv.sample(mut p.position, mut p.duration, mut p.paused, mut p.audio, mut p.sub)
+                assert result == 0 || result == 1
+                if result == 1 && p.position > 0 && stage == 0 {
+                    assert player.command("cycle", "pause") && player.command("sid", "$track")
+                    place_subtitles(mut s)
+                    stage = 1
+                }
+                assert player.Mpv.frame(mut pixels)
+                if stage > 0 && p.sub == track {
+                    let bottom = 0u64
+                    for y in 200..360u64 {
+                        for x in 220..420u64 { if pixels[(y * 640 + x) * 4] > 150 { bottom = y; break } }
+                    }
+                    if stage == 1 && bottom > 200 && bottom < 295 {
+                        s.idle = QUIET_TICKS
+                        place_subtitles(mut s)
+                        stage = 2
+                    } else if stage == 2 && bottom > 320 { stage = 3; break }
+                }
+                std.time.sleep(std.time.millis(10))
+            }
+            assert stage == 3
+        }
+    }
+}

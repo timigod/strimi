@@ -16,6 +16,12 @@ lost --pair --lost
 servers --servers
 home --home
 home-tall --home --tall
+home-scrolled --home --scrolled
+next-up --home --blocked
+rejected --sign-in --use-code --rejected
+credentials --jellyfin --rejected
+player-srt --player --srt
+player-quiet --player --quiet
 library --library
 search --search
 requests --requests
@@ -41,6 +47,9 @@ if [ ! -s artifacts/film.mkv ]; then
     -vf "scale=2112:1188,crop=1920:1080:x='8*t':y=40,format=yuv420p" -t 6 \
     -metadata:s:a:0 language=eng -c:v libx264 -preset ultrafast -crf 20 -c:a aac artifacts/film.mkv
 fi
+printf '1\n00:00:00,000 --> 00:00:06,000\nI can see the lights.\n' > artifacts/film.srt
+ffmpeg -nostdin -loglevel error -y -i artifacts/film.mkv -i artifacts/film.srt \
+  -map 0 -map 1 -map 1 -c copy -c:s:0 ass -c:s:1 srt artifacts/captions.mkv
 case "${2:-}" in
   --*) list="$*" ;;
   *) list=$all

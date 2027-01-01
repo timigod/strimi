@@ -444,7 +444,7 @@ bool strimi_mpv_command(const char *key, size_t nk, const char *value, size_t nv
     if (!strcmp(name, "seek")) args[2] = "absolute+exact";
     else if (!strcmp(name, "sub-add")) args[2] = "auto";
     else if (!strcmp(name, "aid") || !strcmp(name, "sid") ||
-             !strcmp(name, "volume") || !strcmp(name, "sub-pos")) {
+             !strcmp(name, "volume") || !strcmp(name, "sub-pos") || !strcmp(name, "sub-margin-y")) {
         args[0] = "set"; args[1] = name; args[2] = v;
     } else if (strcmp(name, "cycle")) goto done;
     ok = mpv.command(player, args) >= 0;

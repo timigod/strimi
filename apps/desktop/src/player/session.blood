@@ -123,9 +123,21 @@ fn begin(mut s: State, path: str, header: str, start: i64) needs { player.Mpv, s
         return
     }
     let duration = s.playback.duration
+    s.subtitle_margin = -1
     s.waiting = true
     s.playback = player.State { running: true, position: start, duration }
     if s.volume != 100 { let _ = player.command("volume", "${s.volume}") }
+}
+
+/// mpv measures text margins in a 720-high frame. Styled ASS positions
+/// follow sub-pos, so move those too while the transport is on screen.
+fn place_subtitles(mut s: State) needs { player.Mpv } {
+    let lift = if controls_up(s) { (144.0 * 720.0 / std.num.max<f32>(s.height, 560.0)).ceil().to_i64() } else { 0i64 }
+    if s.subtitle_margin == lift { return }
+    let position = 100 - (lift * 100 + 719) / 720
+    if player.command("sub-margin-y", if lift > 0 { "$lift" } else { "22" }) && player.command("sub-pos", "$position") {
+        s.subtitle_margin = lift
+    }
 }
 
 fn tick(mut s: State) needs { Native, player.Mpv, std.sys.Fs } {
