@@ -594,6 +594,16 @@ export async function runningIt(run) {
     await page.goto(`${origin}/app/title/movie/9004`)
     await button(page, 'Remove').click()
     await shot('dark-remove')
+    const owner = client(strimi.origin, cookie)
+    const { itemId } = (await owner('GET', '/api/library/items')).body.items.find((item) => item.title === 'Nine Quiet Rooms')
+    const { leaseId } = (await owner('POST', '/api/watch/leases', { itemId, maxBitrate: 4_000_000 })).body
+    await button(dialog(page), 'Remove from Strimi').click()
+    await said(page, 'Someone is watching this now.')
+    check('a removal refusal has no sheet underneath it', await dialog(page).count() === 0)
+    await shot('dark-remove-refused')
+    await owner('POST', `/api/watch/leases/${leaseId}/revoke`)
+    await page.locator('.toast').last().waitFor({ state: 'hidden' })
+    await button(page, 'Remove').click()
     await button(dialog(page), 'Remove from Strimi').click()
     await said(page, 'Nine Quiet Rooms was removed')
     const left = (await client(strimi.origin, cookie)('GET', '/api/library/items')).body.items

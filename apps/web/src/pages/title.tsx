@@ -225,11 +225,10 @@ function Actions(props: { title: Hub; place: Playable | undefined }): JSX.Elemen
   const remove = async (): Promise<void> => {
     setBusy(true)
     const { title, library } = props.title
-    const done = await attempt(() => call('POST', '/owner/media/remove', { mediaType: props.title.mediaType, ...(props.title.tmdbId && { tmdbId: props.title.tmdbId }), ...(library.itemId && { itemId: library.itemId }) }))
+    const done = await attempt(() => call('POST', '/owner/media/remove', { mediaType: props.title.mediaType, ...(props.title.tmdbId && { tmdbId: props.title.tmdbId }), ...(library.itemId && { itemId: library.itemId }) }).finally(removal.close))
     setBusy(false)
     if (!done) return
     refreshTitles()
-    removal.close()
     toast(`${title} was removed`)
     back()
   }
