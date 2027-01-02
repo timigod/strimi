@@ -1,0 +1,290 @@
+namespace strimi
+
+// The same colours as Strimi on a phone.
+const AMBER: u32 = 0xF2A65Au32
+const ON_AMBER: u32 = 0x1D1003u32
+const PAGE: u32 = 0x0C0B0Eu32
+const SURFACE: u32 = 0x17151Au32
+const RAISED: u32 = 0x211E24u32
+const TEXT: u32 = 0xF3F0EAu32
+const SOFT: u32 = 0xCBC6BEu32
+const DIM: u32 = 0xA09A92u32
+const DANGER: u32 = 0xFF8F80u32
+const GOOD: u32 = 0x9FD6A3u32
+
+fn ink(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+/// White laid over the page. The window blends in linear light, where a small
+/// amount of white already looks bright, so the amount asked for is squared.
+fn glass(alpha: f32) -> ui.Color { ui.Color.from_rgb(0xFFFFFFu32, alpha * alpha * 1.1) }
+/// A dark pane that stays readable over a bright picture.
+fn smoke(alpha: f32) -> ui.Color { ui.Color.from_rgb(0x2E2B33u32, alpha) }
+fn shade(alpha: f32) -> ui.Color { ui.Color.from_rgb(PAGE, alpha) }
+
+/// Linux draws the bundled typeface, kept in the slots an app may fill.
+/// A Mac uses its own system typeface.
+fn cut(face: u8) -> u8 { if std.os.macos() { face } else { ui.FACE_USER + face } }
+fn type_at(size: f32, face: u8) -> ui.Font { ui.Font.sized(size, cut(face)) }
+
+fn type_style(size: f32, face: u8, color: u32) -> ui.Style {
+    let font = type_at(size, face)
+    if size >= 28.0 { font.letter_spacing = 0.0 - size * 0.015 }
+    ui.Style { color: .Some(ink(color)), font }
+}
+fn write(mut v: ui.View<Msg>, key: str, value: str, size: f32, face: u8, color: u32) {
+    let style = v.style(type_style(size, face, color))
+    v.text(key, value, style)
+}
+fn label(mut v: ui.View<Msg>, key: str, value: str, size: f32, color: u32) {
+    write(mut v, key, value, size, ui.FACE_SEMIBOLD, color)
+}
+fn heading(mut v: ui.View<Msg>, key: str, value: str) {
+    write(mut v, key, value, 20.0, ui.FACE_SEMIBOLD, TEXT)
+    v.describe_heading()
+}
+
+/// Shorten text so it fits in `width`, ending at a whole character. New text is
+/// measured between drawing passes, so letters are added up instead of searched for.
+fn fit(mut v: ui.View<Msg>, value: str, font: ui.Font, width: f32) -> str {
+    if v.measure_text(value, font) <= width { return value.clone() }
+    let used = v.measure_text("…", font)
+    let end = 0u64
+    let full = false
+    let at = 0u64
+    while at < value.len() {
+        let next = at + 1
+        while next < value.len() && (value.byte(next) & 192u8) == 128u8 { next += 1 }
+        used += if value.byte(at) == 32u8 { space(mut v, font) } else { v.measure_text(value[at..next], font) }
+        if used > width { full = true }
+        if !full { end = next }
+        at = next
+    }
+    while end > 0 && (value.byte(end - 1) == 32u8 || value.byte(end - 1) == 44u8) { end -= 1 }
+    "${value[0..end]}…"
+}
+fn space(mut v: ui.View<Msg>, font: ui.Font) -> f32 { v.measure_text("n n", font) - v.measure_text("nn", font) }
+fn line(mut v: ui.View<Msg>, key: str, value: str, size: f32, face: u8, color: u32, width: f32) {
+    let style = type_style(size, face, color)
+    let short = fit(mut v, value, style.font, width)
+    let id = v.style(style)
+    v.text(key, short, id)
+}
+/// Up to `lines` wrapped lines. Text that does not fit ends after a whole word.
+fn paragraph(mut v: ui.View<Msg>, key: str, value: str, size: f32, color: u32, width: f32, lines: u64) {
+    let style = type_style(size, ui.FACE_REGULAR, color)
+    style.font.line_height = size * 1.45
+    style.font.trim_line_height = false
+    // Every word is measured on its own, so one more drawing pass settles the whole block.
+    let gap = space(mut v, style.font)
+    let dots = v.measure_text("…", style.font)
+    let done = ""
+    let row = ""
+    let used = 0.0f32
+    let count = 1u64
+    let over = false
+    for word in std.text.split(value, " ") {
+        if word.is_empty() { continue }
+        let w = v.measure_text(word, style.font)
+        if over { continue }
+        // The last line keeps room for the mark that says there is more.
+        let room = if count == lines { width - dots } else { width }
+        if row.is_empty() || used + gap + w <= room {
+            used += if row.is_empty() { w } else { gap + w }
+            row = if row.is_empty() { word.clone() } else { "$row $word" }
+            continue
+        }
+        if count == lines { over = true; continue }
+        count += 1
+        done = "$done$row\n"
+        row = word.clone()
+        used = w
+    }
+    if over {
+        while row.ends_with(",") || row.ends_with(".") { row = row[0..row.len() - 1].clone() }
+        row = "$row…"
+    }
+    let id = v.style(style)
+    v.col(key, ui.Box { w: .Fixed(width + 8.0) }) { mut v => v.text("words", "$done$row", id) }
+}
+
+@derive(Copy, Eq) enum Icon {
+    Play, Pause, Rewind, Forward, Next, Sound, Muted, Voice, Tracks, Expand, Left, Right, Search, Film,
+    Server, Close, Check, Star, Plus, Retry
+}
+
+/// Line icons on a 24 by 24 grid, drawn the same on every system.
+fn icon(mut v: ui.View<Msg>, key: str, which: Icon, size: f32, color: u32) {
+    v.canvas_static(key, ui.Size.new(size, size)) { mut c => paint_icon(mut c, which, size / 24.0, ink(color)) }
+    v.decorative()
+}
+
+fn spot(p: (f32, f32), k: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(p.0 * k, p.1 * k) }
+fn stroke(mut c: ui.canvas.Ctx, k: f32, color: ui.Color, width: f32, points: [(f32, f32)]) {
+    let st = ui.canvas.StrokeStyle { width: width * k, ink: color, caps: 1u32 }
+    for i in 1..points.len {
+        c.line(ui.canvas.Pt.new(points[i - 1].0 * k, points[i - 1].1 * k), ui.canvas.Pt.new(points[i].0 * k, points[i].1 * k), st)
+    }
+}
+fn fill(mut c: ui.canvas.Ctx, k: f32, color: ui.Color, points: [(f32, f32)]) {
+    for i in 2..points.len { c.tri_solid(spot(points[0], k), spot(points[i - 1], k), spot(points[i], k), color, 0u32) }
+    stroke(mut c, k, color, 1.6, points)
+    stroke(mut c, k, color, 1.6, [points[points.len - 1], points[0]])
+}
+fn ring(mut c: ui.canvas.Ctx, k: f32, color: ui.Color, x: f32, y: f32, r: f32, from: f32, to: f32) {
+    c.arc(ui.canvas.Pt.new(x * k, y * k), r * k, from, to, ui.canvas.StrokeStyle { width: 1.9 * k, ink: color, caps: 1u32 })
+}
+
+fn paint_icon(mut c: ui.canvas.Ctx, which: Icon, k: f32, color: ui.Color) {
+    let w = 1.9
+    match which {
+        .Play => fill(mut c, k, color, [(7.5, 4.8), (19.2, 12.0), (7.5, 19.2)])
+        .Pause => {
+            stroke(mut c, k, color, 4.4, [(8.0, 6.4), (8.0, 17.6)])
+            stroke(mut c, k, color, 4.4, [(16.0, 6.4), (16.0, 17.6)])
+        }
+        .Next => {
+            fill(mut c, k, color, [(5.6, 5.8), (14.6, 12.0), (5.6, 18.2)])
+            stroke(mut c, k, color, 2.4, [(18.4, 5.6), (18.4, 18.4)])
+        }
+        .Rewind => {
+            ring(mut c, k, color, 12.0, 12.8, 8.2, 0.0 - 1.15, 3.9)
+            stroke(mut c, k, color, w, [(12.4, 1.9), (9.4, 4.6), (12.4, 7.3)])
+        }
+        .Forward => {
+            ring(mut c, k, color, 12.0, 12.8, 8.2, 0.0 - 0.76, 4.29)
+            stroke(mut c, k, color, w, [(11.6, 1.9), (14.6, 4.6), (11.6, 7.3)])
+        }
+        .Sound | .Muted => {
+            fill(mut c, k, color, [(3.6, 9.6), (6.6, 9.6), (11.0, 5.8), (11.0, 18.2), (6.6, 14.4), (3.6, 14.4)])
+            if which == .Muted {
+                stroke(mut c, k, color, w, [(15.4, 9.4), (20.6, 14.6)])
+                stroke(mut c, k, color, w, [(20.6, 9.4), (15.4, 14.6)])
+            } else {
+                ring(mut c, k, color, 11.6, 12.0, 4.4, 0.0 - 0.75, 0.75)
+                ring(mut c, k, color, 11.6, 12.0, 8.2, 0.0 - 0.75, 0.75)
+            }
+        }
+        .Voice => {
+            let bars: [(f32, f32); 5] = [(3.6, 2.2), (7.8, 5.6), (12.0, 8.2), (16.2, 4.4), (20.4, 2.2)]
+            for (x, tall) in bars { stroke(mut c, k, color, 2.1, [(x, 12.0 - tall), (x, 12.0 + tall)]) }
+        }
+        .Tracks => {
+            stroke(mut c, k, color, w, [(4.6, 4.8), (19.4, 4.8), (21.0, 6.4), (21.0, 17.6), (19.4, 19.2), (4.6, 19.2), (3.0, 17.6), (3.0, 6.4), (4.6, 4.8)])
+            stroke(mut c, k, color, w, [(6.8, 15.2), (11.4, 15.2)])
+            stroke(mut c, k, color, w, [(14.6, 15.2), (17.2, 15.2)])
+            stroke(mut c, k, color, w, [(6.8, 11.4), (9.2, 11.4)])
+            stroke(mut c, k, color, w, [(12.4, 11.4), (17.2, 11.4)])
+        }
+        .Expand => {
+            stroke(mut c, k, color, w, [(4.2, 9.2), (4.2, 4.2), (9.2, 4.2)])
+            stroke(mut c, k, color, w, [(14.8, 4.2), (19.8, 4.2), (19.8, 9.2)])
+            stroke(mut c, k, color, w, [(19.8, 14.8), (19.8, 19.8), (14.8, 19.8)])
+            stroke(mut c, k, color, w, [(9.2, 19.8), (4.2, 19.8), (4.2, 14.8)])
+        }
+        .Left => stroke(mut c, k, color, 2.2, [(14.8, 5.4), (8.2, 12.0), (14.8, 18.6)])
+        .Right => stroke(mut c, k, color, 2.2, [(9.2, 5.4), (15.8, 12.0), (9.2, 18.6)])
+        .Search => {
+            ring(mut c, k, color, 10.6, 10.6, 6.6, 0.0, 6.2832)
+            stroke(mut c, k, color, 2.1, [(15.6, 15.6), (20.4, 20.4)])
+        }
+        .Film => {
+            stroke(mut c, k, color, w, [(3.4, 5.0), (20.6, 5.0), (20.6, 19.0), (3.4, 19.0), (3.4, 5.0)])
+            stroke(mut c, k, color, w, [(8.0, 5.0), (8.0, 19.0)])
+            stroke(mut c, k, color, w, [(16.0, 5.0), (16.0, 19.0)])
+            stroke(mut c, k, color, w, [(3.4, 12.0), (20.6, 12.0)])
+        }
+        .Server => {
+            stroke(mut c, k, color, w, [(3.6, 4.6), (20.4, 4.6), (20.4, 10.8), (3.6, 10.8), (3.6, 4.6)])
+            stroke(mut c, k, color, w, [(3.6, 13.2), (20.4, 13.2), (20.4, 19.4), (3.6, 19.4), (3.6, 13.2)])
+            stroke(mut c, k, color, 2.2, [(7.2, 7.7), (7.3, 7.7)])
+            stroke(mut c, k, color, 2.2, [(7.2, 16.3), (7.3, 16.3)])
+        }
+        .Close => {
+            stroke(mut c, k, color, 2.1, [(6.4, 6.4), (17.6, 17.6)])
+            stroke(mut c, k, color, 2.1, [(17.6, 6.4), (6.4, 17.6)])
+        }
+        .Check => stroke(mut c, k, color, 2.3, [(5.0, 12.6), (9.8, 17.4), (19.2, 7.0)])
+        .Plus => {
+            stroke(mut c, k, color, 2.2, [(12.0, 5.0), (12.0, 19.0)])
+            stroke(mut c, k, color, 2.2, [(5.0, 12.0), (19.0, 12.0)])
+        }
+        .Retry => {
+            ring(mut c, k, color, 12.0, 12.0, 7.6, 0.0 - 0.6, 4.4)
+            stroke(mut c, k, color, w, [(18.9, 3.6), (18.6, 8.0), (14.2, 7.8)])
+        }
+        .Star => {
+            let p: [(f32, f32); 10] = [(12.0, 3.0), (14.5, 8.9), (20.9, 9.4), (16.0, 13.6), (17.5, 19.9), (12.0, 16.5), (6.5, 19.9), (8.0, 13.6), (3.1, 9.4), (9.5, 8.9)]
+            let mid = ui.canvas.Pt.new(12.0 * k, 12.2 * k)
+            for i in 0..10u64 {
+                let (a, b) = (p[i], p[(i + 1) % 10])
+                c.tri_solid(mid, ui.canvas.Pt.new(a.0 * k, a.1 * k), ui.canvas.Pt.new(b.0 * k, b.1 * k), color, 0u32)
+                stroke(mut c, k, color, 1.0, [a, b])
+            }
+        }
+    }
+}
+
+/// Amber is the one thing to do here. Bare is a plain link for everything else.
+@derive(Copy, Eq) enum Tone { Amber, Glass, Bare, White }
+
+fn face_of(tone: Tone) -> u32 { match tone { .Amber => ON_AMBER, .White => 0x141216u32, .Bare => SOFT, .Glass => TEXT } }
+fn skin(tone: Tone, radius: f32) -> ui.Style {
+    ui.Style {
+        bg: .Some(match tone { .Amber => ink(AMBER), .White => ink(TEXT), .Glass => smoke(0.72), .Bare => glass(0.0) })
+        hover_bg: .Some(match tone { .Amber => ink(0xF9B976u32), .White => ink(0xFFFFFFu32), .Glass => ink(0x45404Cu32), .Bare => glass(0.13) })
+        pressed_bg: .Some(match tone { .Amber => ink(0xDB9148u32), .White => ink(0xD5D1C9u32), .Glass => ink(0x38343Eu32), .Bare => glass(0.19) })
+        radius, border_w: if tone == .Glass { 1.0 } else { 0.0 }, border: .Some(glass(0.13))
+    }
+}
+
+fn pill(mut v: ui.View<Msg>, name: str, glyph: Option<Icon>, tone: Tone, move msg: Msg, wide: bool = false) {
+    let style = v.style(skin(tone, 22.0))
+    let (lead, trail): (f32, f32) = if tone == .Bare { (16.0, 16.0) } else if glyph is .Some(_) { (17.0, 21.0) } else { (21.0, 21.0) }
+    v.row(name, ui.Box { w: if wide { .Fill } else { .Hug }, h: .Fixed(44.0), gap: 8.0, align: .Center, justify: .Center,
+        pad: ui.Insets { left: lead, right: trail }, style }) { mut v =>
+        v.on_click(move msg)
+        if glyph is .Some(g) { icon(mut v, "glyph", g, 17.0, face_of(tone)) }
+        write(mut v, "name", name, if tone == .Bare { 14.0 } else { 15.0 }, if tone == .Bare { ui.FACE_MEDIUM } else { ui.FACE_SEMIBOLD }, face_of(tone))
+    }
+}
+
+/// A round control with a picture and a spoken name.
+fn round(mut v: ui.View<Msg>, name: str, glyph: Icon, size: f32, tone: Tone, move msg: Msg) {
+    let style = v.style(skin(tone, size / 2.0))
+    v.row(name, ui.Box { w: .Fixed(size), h: .Fixed(size), align: .Center, justify: .Center, style }) { mut v =>
+        v.on_click(move msg)
+        let side = if size > 50.0 { 28.0 } else { 20.0 }
+        let front = if tone == .Bare { TEXT } else { face_of(tone) }
+        v.canvas_static("glyph", ui.Size.new(side, side)) { mut c => paint_icon(mut c, glyph, side / 24.0, ink(front)) }
+        v.describe_image(name)
+    }
+}
+
+/// A text box. Its name sits inside while empty and moves above once there is text.
+fn entry(mut v: ui.View<Msg>, name: str, value: str, address: bool, width: f32) {
+    v.col(name, ui.Box { w: .Fixed(width), gap: 7.0 }) { mut v =>
+        write(mut v, "caption", if value.is_empty() { " " } else { name }, 13.0, ui.FACE_MEDIUM, DIM)
+        text_box(mut v, name, value, address)
+    }
+}
+fn text_box(mut v: ui.View<Msg>, name: str, value: str, address: bool, lead: f32 = 16.0) {
+    let style = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x050406u32, 0.5)), border_w: 1.0, border: .Some(glass(0.26)),
+        hover_border: .Some(glass(0.42)), pressed_border: .Some(ink(AMBER)), radius: 12.0,
+        color: .Some(ink(if value.is_empty() { DIM } else { TEXT })), caret_ink: .Some(ink(AMBER)), pad: ui.Insets { left: lead, right: 16.0 } })
+    let spec = ui.FieldSpec { h: .Fixed(48.0), style, font: .Some(type_at(16.0, ui.FACE_REGULAR)) }
+    if address { v.field("address", name, value, spec, { move x => .Address(move x) }) }
+    else { v.field("input", name, value, spec, { move x => .Input(move x) }) }
+}
+
+/// `1:02:09` for long films, `25:12` for everything else.
+fn stamp(ms: i64) -> str {
+    let total = std.num.max<i64>(ms, 0) / 1000
+    let (h, m, sec) = (total / 3600, total / 60 % 60, total % 60)
+    let tail = if sec < 10 { "0$sec" } else { "$sec" }
+    if h == 0 { return "$m:$tail" }
+    if m < 10 { "$h:0$m:$tail" } else { "$h:$m:$tail" }
+}
+/// `1h 52m`, or `48m`.
+fn length(ms: i64) -> str {
+    let mins = std.num.max<i64>((ms + 30000) / 60000, 1)
+    if mins < 60 { "${mins}m" } else if mins % 60 == 0 { "${mins / 60}h" } else { "${mins / 60}h ${mins % 60}m" }
+}

@@ -1,0 +1,137 @@
+namespace strimi
+
+/// The episode to play from the main button: the first one not finished.
+fn upcoming(s: State) -> Option<u64> {
+    let first: Option<u64> = .None
+    for i in 0..s.episodes.len() {
+        if s.episodes[i].season != s.season || !can_play(s.episodes[i]) { continue }
+        if first is .None { first = .Some(i) }
+        if !s.episodes[i].played { return .Some(i) }
+    }
+    first
+}
+
+fn detail(s: State, mut v: ui.View<Msg>) {
+    let t = s.selected
+    let side = margin(s)
+    let tall = std.num.clamp<f32>(s.height * 0.76, 560.0, 760.0)
+    v.scroll("detail", ui.Box { h: .Fill }) { mut v =>
+        v.stack("page", ui.Box {}) { mut v =>
+            backdrop(s, mut v, art(s, t.backdrop, .Wide), tall, 0.3)
+            v.col("rows", ui.Box { gap: 30.0, pad: ui.Insets { left: side, right: side, top: BAR + 32.0, bottom: 48.0 } }) { mut v =>
+                v.row("top", ui.Box { gap: 34.0, align: .End, min_h: if t.kind == "tv" { 340.0 } else { s.height - 230.0 } }) { mut v =>
+                    if s.width >= 860.0 {
+                        v.col("poster", ui.Box { w: .Fixed(216.0), style: v.style(ui.Style { shadow_blur: 40.0, shadow_dy: 16.0, shadow_alpha: 0.6, radius: 12.0 }) }) { mut v =>
+                            framed(mut v, art(s, t.poster, .Poster), 216.0, 324.0, t.name, { mut _v => {} })
+                        }
+                    }
+                    summary(s, mut v, t)
+                }
+                if t.kind == "tv" && !t.id.is_empty() { episodes(s, mut v) }
+            }
+        }
+    }
+}
+
+fn summary(s: State, mut v: ui.View<Msg>, t: Title) {
+    let wide = std.num.min<f32>(if s.width >= 860.0 { usable(s) - 250.0 } else { usable(s) }, 680.0)
+    v.col("about", ui.Box { gap: 14.0 }) { mut v =>
+        line(mut v, "title", t.name, 46.0, ui.FACE_BOLD, TEXT, if s.width >= 860.0 { usable(s) - 250.0 } else { usable(s) })
+        v.describe_heading()
+        facts(mut v, t)
+        if !t.summary.is_empty() { paragraph(mut v, "summary", t.summary, 15.5, SOFT, wide, if t.kind == "tv" { 3 } else { 5 }) }
+        v.spacer("air", .Fixed(1.0), .Fixed(4.0))
+        v.row("actions", ui.Box { gap: 12.0, align: .Center }) { mut v => actions(s, mut v, t) }
+    }
+}
+
+fn actions(s: State, mut v: ui.View<Msg>, t: Title) {
+    if !t.id.is_empty() {
+        if t.kind == "tv" {
+            if upcoming(s) is .Some(i) {
+                let e = s.episodes[i]
+                pill(mut v, "${if e.position > 0 { "Resume" } else { "Play" }} ${e.label}", .Some(.Play), .Amber, .Select(i))
+            }
+        } else if can_play(t) {
+            pill(mut v, if t.position > 0 { "Resume" } else { "Play" }, .Some(.Play), .Amber, .Play)
+            if t.position > 0 {
+                write(mut v, "left", if t.duration > t.position { "${length(t.duration - t.position)} left" } else { "At ${stamp(t.position)}" }, 14.5, ui.FACE_MEDIUM, SOFT)
+            }
+        }
+    }
+    if t.phase.is_empty() && !t.wanted {
+        if s.loading || s.busy { ui.kit.spinner(mut v, "busy", 20.0, ink(AMBER)) }
+        else if t.id.is_empty() && t.unreleased { write(mut v, "state", "Not out yet", 15.0, ui.FACE_MEDIUM, SOFT) }
+        return
+    }
+    if t.wanted && !t.retry {
+        pill(mut v, if t.id.is_empty() { "Request" } else { "Request more episodes" }, .Some(.Plus), if t.id.is_empty() { .Amber } else { .Glass }, .Change(.None, .Request))
+    }
+    if t.retry { pill(mut v, "Try again", .Some(.Retry), .Amber, .Change(.None, .Retry)) }
+    if t.cancel { pill(mut v, "Cancel request", .Some(.Close), .Glass, .Change(.None, .Cancel)) }
+    if s.busy { ui.kit.spinner(mut v, "busy", 20.0, ink(AMBER)) }
+    else if !t.status.is_empty() && !(t.phase == "ready" && !t.id.is_empty()) {
+        v.col("state", ui.Box { w: .Hug, gap: 8.0 }) { mut v =>
+            let words = if t.phase == "downloading" && t.progress > 0 { "${t.status} ${t.progress}%" } else { t.status.clone() }
+            write(mut v, "words", words, 14.5, ui.FACE_MEDIUM, SOFT)
+            if t.phase == "downloading" {
+                meter(mut v, 190.0, std.num.clamp<i64>(t.progress, 0, 100).to_f32() / 100.0)
+            }
+        }
+    }
+}
+
+fn episodes(s: State, mut v: ui.View<Msg>) {
+    v.col("episodes", ui.Box { gap: 18.0 }) { mut v =>
+        // A long series wraps its seasons over as many lines as it needs.
+        let across = std.num.max<u64>((usable(s) / 112.0).to_u64(), 1)
+        for r in 0..(s.seasons.len() + across - 1) / across {
+            v.row_at("seasons", r, ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                for at in (r * across)..std.num.min<u64>((r + 1) * across, s.seasons.len()) { season_tab(mut v, s.seasons[at], s.seasons[at] == s.season) }
+            }
+        }
+        let w = tile(s, .Still)
+        let n = columns(s, .Still)
+        let shown: Vec<u64> = []
+        for i in 0..s.episodes.len() { if s.episodes[i].season == s.season { shown.push(i) } }
+        if shown.is_empty() && s.loading {
+            v.row("waiting", ui.Box { gap: GAP }) { mut v =>
+                for i in 0..n { v.col_ix(i, ui.Box { w: .Fixed(w) }) { mut v => blank(mut v, w, w * 9.0 / 16.0) } }
+            }
+        }
+        for r in 0..((shown.len() + n - 1) / n) {
+            v.row_ix(r, ui.Box { gap: GAP }) { mut v =>
+                for at in (r * n)..std.num.min<u64>((r + 1) * n, shown.len()) {
+                    let i = shown[at]
+                    v.col_ix(i, ui.Box { w: .Fixed(w) }) { mut v => chapter(s, mut v, s.episodes[i], i, w) }
+                }
+            }
+        }
+    }
+}
+
+fn season_tab(mut v: ui.View<Msg>, n: i64, here: bool) {
+    let style = v.style(skin(if here { .White } else { .Glass }, 22.0))
+    v.row_at("season", n.to_u64(), ui.Box { w: .Hug, h: .Fixed(44.0), align: .Center, pad: ui.Insets.xy(18.0, 0.0), style }) { mut v =>
+        v.on_click(.Season(n))
+        write(mut v, "name", if n == 0 { "Specials" } else { "Season $n" }, 14.5, ui.FACE_SEMIBOLD, face_of(if here { .White } else { .Glass }))
+    }
+}
+
+fn chapter(s: State, mut v: ui.View<Msg>, e: Title, i: u64, w: f32) {
+    v.col("card", ui.Box { gap: 10.0 }) { mut v =>
+        if can_play(e) { v.on_click(.Select(i)) }
+        framed(mut v, art(s, e.still, .Still), w, (w * 9.0 / 16.0).floor(), e.episode, { mut v =>
+            if e.position > 0 && e.duration > 0 { bar(mut v, w, e) }
+            if e.played { seen(mut v) }
+            if can_play(e) { play_sign(mut v) }
+        })
+        v.col("words", ui.Box { gap: 6.0 }) { mut v =>
+            line(mut v, "name", "${e.number}. ${first(e.episode, e.name)}", 14.5, ui.FACE_SEMIBOLD, TEXT, w)
+            let time = if e.position > 0 && e.duration > e.position { "${length(e.duration - e.position)} left" }
+                else if e.duration > 0 { length(e.duration) } else { "" }
+            if !time.is_empty() { write(mut v, "time", time, 13.0, ui.FACE_REGULAR, DIM) }
+            if !e.summary.is_empty() { paragraph(mut v, "summary", e.summary, 13.0, DIM, w, 2) }
+        }
+    }
+}

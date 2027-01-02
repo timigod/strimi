@@ -1,0 +1,516 @@
+namespace strimi
+
+test "server addresses preserve a prefix and reject embedded credentials" {
+    assert base_url(" Media.EXAMPLE.test/screen/// ") == "https://media.example.test/screen"
+    assert base_url("http://localhost:8096/") == "http://localhost:8096"
+    assert base_url("https://a@b.example") == ""
+    assert base_url("file:///tmp/movie") == ""
+    assert base_url("https://a.example/?q=1") == ""
+    assert server.search("A & B").path == "/api/catalog/search?q=A%20%26%20B"
+}
+
+test "desktop approval needs a final session cookie" {
+    assert server.auth(Reply { status: 202 }) is .Waiting
+    assert server.auth(Reply { status: 200 }) is .Refused
+    assert server.auth(Reply { status: 401, cookie: "strimi_session=fixture" }) is .Refused
+    assert server.auth(Reply { status: 204, cookie: "strimi_session=fixture" }) is .SignedIn(_)
+    assert server.code(" ABC ").body == r#"{"code":"ABC"}"#
+}
+
+test "original leases retain generation and final progress" {
+    let json = std.json.Value.parse(r#"{"leaseId":"L","generation":3,"title":"Film","resumeMs":2500,"durationMs":40000,"directUrl":"/stream/v1/example"}"#)?
+    let .Some(l) = server.parse(json) else { assert false; return }
+    assert l.resume == 2500 && l.generation == 3
+    let stopped = std.json.Value.parse(server.stop(l, 9876).body)?
+    assert number(stopped, "generation") == 3
+    assert number(prop(stopped, "progress"), "positionMs") == 9876
+    assert server.parse(std.json.Value.parse(r#"{"leaseId":"L","generation":1,"directUrl":"https://outside.test/"}"#)?) is .None
+    assert server.parse(std.json.Value.parse(r#"{"masterUrl":"/stream/v1/example"}"#)?) is .None
+}
+
+test "direct server login and playback events use escaped JSON and ticks" {
+    let req = jelly.login("A \"B\"", "fixture")
+    assert req.path == "/Users/AuthenticateByName"
+    assert text(std.json.Value.parse(req.body)?, "Username") == "A \"B\""
+    let result = std.json.Value.parse(r#"{"User":{"Id":"42"},"AccessToken":"fixture"}"#)?
+    assert jelly.identity(result) == .Some(("42", "fixture"))
+    assert jelly.identity(.Null) is .None
+    assert jelly.stream("a/b") == "/Videos/a%2Fb/stream?static=true"
+    let sent = jelly.report(.Stopped, "42", 123, true)
+    assert sent.path == "/Sessions/Playing/Stopped"
+    assert number(std.json.Value.parse(sent.body)?, "PositionTicks") == 1230000
+}
+
+test "folder scan excludes unrelated sidecars and follows nested directories" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("Harbor.MKV")?
+        std.sys.write_text(file, "")?
+        std.sys.write_text(dir.join("Harbor.en.ass")?, "")?
+        std.sys.write_text(dir.join("Harbor.srt")?, "")?
+        std.sys.write_text(dir.join("Harbor 2.vtt")?, "")?
+        std.sys.Fs.make_dir_all(dir.join("Season")?)?
+        std.sys.write_text(dir.join("Season/One.webm")?, "")?
+        assert local.scan(dir.path())?.len() == 2
+        assert local.scan(file)?.len() == 1
+        assert local.subtitles(file).len() == 2
+        assert !local.video("Film.mp4.bak")
+    }
+}
+
+test "private database survives reopen and forget removes the server" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = store.init(dir.join("private")?)
+        assert !db.is_empty()
+        assert (std.sys.Fs.stat(db)?.mode & 511u16) == 384u16
+        let address = "https://example.test"
+        assert store.remember(db, store.Server { url: address.clone(), token: "fixture" })
+        assert store.cache(db, address, "a", "Harbor")
+        assert store.save(db, "A 'movie'.mkv", 5432)
+        assert store.saved(db).len() == 1
+        assert store.forget(db, address)
+        assert store.saved(db).is_empty()
+        assert store.resume(db, "A 'movie'.mkv") == 5432
+    }
+}
+
+test "seek and track changes leave only resume state after exit" {
+    let s = player.State { running: true, duration: 50000, position: 500 }
+    player.apply(mut s, .Pause)
+    player.apply(mut s, .Seek(51000))
+    assert s.paused && s.position == 50000
+    player.apply(mut s, .Seek(12345))
+    player.apply(mut s, .Audio(2))
+    player.apply(mut s, .Subtitle(4))
+    assert s.audio == 2 && s.sub == 4
+    player.apply(mut s, .Exit)
+    player.apply(mut s, .Seek(5))
+    assert !s.running && !s.paused && s.audio == 0 && s.sub == 0 && s.position == 12345
+}
+
+test "native playback loads a movie and seeks while paused" {
+    provide { std.sys.Host, player.Mpv } {
+        let file = std.os.env("STRIMI_TEST_VIDEO") ?? return
+        assert player.Mpv.open(std.bytes.of_str(file), [], 0, true)
+        defer player.Mpv.close()
+        let state = player.State {}
+        let requested = false
+        let pixels = Vec.filled<u8>(640 * 360 * 4, 0)
+        for _ in 0..500u64 {
+            let result = player.Mpv.sample(mut state.position, mut state.duration,
+                mut state.paused, mut state.audio, mut state.sub)
+            assert result == 0 || result == 1
+            assert player.Mpv.frame(mut pixels)
+            if !requested && result == 1 && state.position > 0 {
+                assert player.command("cycle", "pause")
+                let audio = player.tracks(false)
+                let subs = player.tracks(true)
+                assert audio.len() == 2 && audio[1].label.contains("fra")
+                assert subs.len() == 2 && subs[0].id == 0 && subs[1].id == 1
+                assert player.command("aid", "2")
+                assert player.command("sid", "1")
+                assert player.command("seek", "1.5")
+                requested = true
+            }
+            if requested && state.paused && state.position >= 1400 && state.position <= 1600 && state.audio == 2 && state.sub == 1 { return }
+            std.time.sleep(std.time.millis(10))
+        }
+        assert false
+    }
+}
+
+/// Wait for a new frame from the drawing thread, as the window does.
+fn await_frame(mut pixels: Vec<u8>, mut w: i64, mut h: i64, mut state: player.State, past: i64) -> bool needs { player.Mpv, std.sys.Clock } {
+    for _ in 0..800u64 {
+        let result = player.Mpv.sample(mut state.position, mut state.duration, mut state.paused, mut state.audio, mut state.sub)
+        if result < 0 || result > 1 { return false }
+        let fresh = player.Mpv.take(mut pixels, mut w, mut h)
+        if fresh && result == 1 && state.position >= past { return true }
+        std.time.sleep(std.time.millis(10))
+    }
+    false
+}
+
+test "native playback feeds the window, follows its size and starts again after closing" {
+    provide { std.sys.Host, player.Mpv } {
+        let file = std.os.env("STRIMI_TEST_VIDEO") ?? return
+        if std.os.macos() { return } // A Mac shares its frames instead of copying them.
+        player.Mpv.silent(true)
+        defer player.Mpv.silent(false)
+        let pixels = Vec.filled<u8>(800 * 500 * 4, 0)
+        for _ in 0..3u64 {
+            let (w, h) = (0i64, 0i64)
+            let state = player.State {}
+            player.Mpv.resize(640, 360)
+            assert player.Mpv.open(std.bytes.of_str(file), [], 0, false)
+            assert await_frame(mut pixels, mut w, mut h, mut state, 100)
+            assert w == 640 && h == 360
+            let light = 0u64
+            for i in 0..900u64 { light += pixels[i * 1024 % (640 * 360 * 4)].to_u64() }
+            assert light > 9000
+            assert player.command("cycle", "pause")
+            player.Mpv.resize(800, 500)
+            assert player.command("seek", "2.0")
+            for _ in 0..100u64 {
+                if w == 800 && h == 500 && state.position >= 1900 { break }
+                assert await_frame(mut pixels, mut w, mut h, mut state, 0)
+            }
+            assert w == 800 && h == 500 && state.paused && state.position >= 1900
+            player.Mpv.close()
+            assert !player.Mpv.take(mut pixels, mut w, mut h)
+        }
+    }
+}
+
+test "loopback server collects a desktop session and ends a signed original lease" {
+    provide { std.sys.Host, Native, player.Mpv } {
+        let base = std.os.env("STRIMI_TEST_ORIGIN") ?? return
+        assert base.starts_with("http://127.0.0.1:")
+        let code = std.os.env("STRIMI_TEST_CODE") ?? ""
+        let item = std.os.env("STRIMI_TEST_ITEM") ?? ""
+        let login = send(base, "", server.code(code))
+        assert login.status == 204 && !login.cookie.is_empty()
+        let browser = store.Server { url: base.clone(), token: login.cookie.clone() }
+        let start = send(base, "", server.start("Test desktop"))
+        assert start.status == 201
+        let poll = server.poll(text(start.data, "pollToken"))
+        assert send(base, "", poll).status == 202
+        assert api(browser, server.approve(text(start.data, "code"))).status == 204
+        let signed = send(base, "", poll)
+        assert signed.status == 200 && !signed.cookie.is_empty()
+        assert send(base, "", poll).status == 401
+        let desktop = store.Server { url: base.clone(), token: signed.cookie.clone() }
+        let home = api(desktop, server.home())
+        assert home.ok() && prop(home.data, "recentlyAdded").len() > 0
+        let listing = api(desktop, server.library())
+        assert listing.ok() && prop(listing.data, "items").len() > 0
+        assert api(desktop, server.detail(item)).ok()
+        let response = api(desktop, server.lease(item))
+        let .Some(l) = server.parse(response.data) else { assert false; return }
+        assert api(desktop, server.heartbeat(l)).ok()
+        let path = "$base${l.path}"
+        assert_decodes(path, "")
+        assert api(desktop, server.progress(l, 4000, false)).ok()
+        assert api(desktop, server.stop(l, 5200)).ok()
+        assert !api(desktop, server.heartbeat(l)).ok()
+        assert api(desktop, server.logout()).ok()
+        assert api(desktop, server.home()).status == 401
+    }
+}
+
+test "loopback direct library plays without a server lease" {
+    provide { std.sys.Host, Native, Dialogs, player.Mpv } {
+        let base = std.os.env("STRIMI_TEST_JELLYFIN") ?? return
+        assert base.starts_with("http://127.0.0.1:")
+        let auth = send(base, jelly.header("desktop", ""), jelly.login("Test viewer", "fixture"))
+        assert auth.ok()
+        let .Some(pair) = jelly.identity(auth.data) else { assert false; return }
+        let source = store.Server { url: base.clone(), user: pair.0.clone(), token: pair.1.clone(), device: "desktop" }
+        assert api(source, jelly.views()).ok()
+        let s = State { source: source.clone(), page: .Home }
+        refresh(mut s)
+        settle(mut s)
+        assert s.items.len() == 2 && s.items[0].position == 1200
+        s.page = .Search
+        s.input = "A & B"
+        refresh(mut s)
+        settle(mut s)
+        assert s.items.len() == 1 && s.items[0].name == "A & B"
+        select_title(mut s, 0)
+        settle(mut s)
+        assert s.selected.id == "42" && s.selected.duration == 3000
+        assert api(source, jelly.report(.Start, "42", 0, false)).ok()
+        let path = "$base${jelly.stream("42")}"
+        let header = "X-Emby-Token: ${source.token}"
+        assert_decodes(path, header)
+        assert api(source, jelly.report(.Progress, "42", 1000, true)).ok()
+        assert api(source, jelly.report(.Stopped, "42", 1400, true)).ok()
+        assert api(source, jelly.logout()).ok()
+    }
+}
+
+test "server cards carry their pictures, label, score and place" {
+    let card = title(std.json.Value.parse(r#"{"itemId":"7","title":"Night Ferry","seriesId":"9","label":"S1 E4","episodeName":"Ballast","year":2026,"imageUrl":"/api/library/image/7?kind=Thumb&w=640","resumeMs":1800000,"durationMs":2880000,"mediaType":"tv"}"#)?, "Continue Watching")
+    assert card.kind == "episode" && card.series == "9" && card.still.starts_with("/api/library/image/7")
+    assert remaining(card) == "S1 E4 · 18m left"
+    let film = title(std.json.Value.parse(r#"{"itemId":"3","title":"Harbor Lights","year":"2024","posterUrl":"/p","ratings":{"score":86},"durationMs":6720000}"#)?, "")
+    assert film.year == "2024" && film.rating == "86" && film.poster == "/p" && remaining(film) == "1h 52m"
+}
+
+test "direct server items point at their own artwork and never leave the server" {
+    let t = title(std.json.Value.parse(r#"{"Id":"e1","Name":"Ballast","SeriesName":"Night Ferry","Type":"Episode","SeriesId":"s1","SeriesPrimaryImageTag":"p","ImageTags":{"Primary":"t"},"ParentBackdropItemId":"s1","ParentBackdropImageTags":["b"],"IndexNumber":4,"ParentIndexNumber":1,"CommunityRating":8.14}"#)?, "")
+    assert t.name == "Night Ferry" && t.episode == "Ballast" && t.label == "S1 E4" && t.rating == "8.1"
+    assert t.still.starts_with("/Items/e1/Images/Primary?") && t.poster.starts_with("/Items/s1/Images/Primary?")
+    assert t.backdrop.starts_with("/Items/s1/Images/Backdrop/0?")
+    let s = State { source: store.Server { url: "https://a.test" } }
+    want_art(mut s, "https://elsewhere.test/a.jpg", .Poster)
+    want_art(mut s, "//elsewhere.test/a.jpg", .Poster)
+    assert s.outbox.is_empty()
+    want_art(mut s, t.poster, .Poster)
+    want_art(mut s, t.poster, .Poster)
+    assert s.outbox.len() == 1 && s.outbox[0].base == "https://a.test"
+}
+
+test "a page that was left ignores its late answer" {
+    provide { std.sys.Host, Native, Dialogs, player.Mpv } {
+        let s = State { page: .Library, source: store.Server { url: "https://a.test", token: "strimi_session=x" } }
+        refresh(mut s)
+        let first = s.visit
+        s.page = .Browse
+        refresh(mut s)
+        let data = std.json.Value.parse(r#"{"items":[{"itemId":"1","title":"Old page"}]}"#)?
+        land(mut s, Done { want: .Shelf(.Library), visit: first, reply: Reply { status: 200, data: data.clone() } })
+        assert s.items.is_empty() && s.loading
+        land(mut s, Done { want: .Shelf(.Browse), visit: s.visit, reply: Reply { status: 200, data: move data } })
+        assert s.items.len() == 1 && !s.loading
+    }
+}
+
+test "leaving before a stream opens gives its lease back" {
+    provide { std.sys.Host, Native, Dialogs, player.Mpv } {
+        let s = State { page: .Library, source: store.Server { url: "https://a.test", token: "strimi_session=x" } }
+        play(mut s, Title { id: "1", name: "Film", kind: "movie" })
+        assert s.page == .Player && s.opening && s.outbox.len() == 1
+        let asked = s.sitting
+        stop_playback(mut s)
+        s.outbox.clear()
+        let data = std.json.Value.parse(r#"{"leaseId":"L","generation":1,"directUrl":"/stream/v1/x"}"#)?
+        land(mut s, Done { want: .Lease, visit: asked, reply: Reply { status: 200, data: move data } })
+        assert !s.playback.running && s.outbox.len() == 1
+        assert s.outbox[0].req.path == "/api/watch/leases/L/revoke"
+    }
+}
+
+test "artwork fills its frame from the middle without stretching" {
+    provide { std.sys.Host } {
+        let bytes = std.sys.Fs.read("fixtures/art/harbor.jpg")?
+        let .Some(tall) = cover(bytes.view_of(), 128, 192) else { assert false; return }
+        assert tall.w == 128u32 && tall.h == 192u32 && tall.pixels.len() == 128 * 192 * 4
+        let .Some(wide) = cover(bytes.view_of(), 320, 180) else { assert false; return }
+        assert wide.w == 320u32 && wide.h == 180u32
+        // A small picture keeps its own pixels and only loses the edges.
+        let .Some(large) = cover(bytes.view_of(), 2048, 1152) else { assert false; return }
+        assert large.w == 512u32 && large.h == 288u32
+        assert cover(bytes.view_of()[0..40], 128, 192) is .None
+    }
+}
+
+test "file details and times read plainly" {
+    assert player.describe("1080|1920|hevc|bt.1886|aac|2") == "1080p HEVC"
+    assert player.describe("800|1920|h264||ac3|6") == "1080p H.264"
+    assert player.describe("2160|3840|hevc|pq|truehd|8") == "4K HEVC HDR"
+    assert player.describe("180|320|mpeg4||pcm|1") == "180p" && player.describe("") == ""
+    assert player.name("2  fra  Director") == "French · Director"
+    assert player.name("1  eng") == "English" && player.name("3") == "Track 3" && player.name("Off") == "Off"
+    assert player.name("2  film.en.srt") == "English" && player.name("2  fra  film.fr.ass") == "French" && player.name("2  film.srt") == "Track 2"
+    assert stamp(1512000) == "25:12" && stamp(3729000) == "1:02:09" && stamp(-5) == "0:00"
+    assert length(6720000) == "1h 52m" && length(20000) == "1m" && length(3600000) == "1h"
+}
+
+fn assert_decodes(path: str, header: str) needs { std.sys.Clock, player.Mpv } {
+    assert player.Mpv.open(std.bytes.of_str(path), std.bytes.of_str(header), 0, true)
+    defer player.Mpv.close()
+    let state = player.State {}
+    let pixels = Vec.filled<u8>(640 * 360 * 4, 0)
+    for _ in 0..500u64 {
+        let result = player.Mpv.sample(mut state.position, mut state.duration,
+            mut state.paused, mut state.audio, mut state.sub)
+        assert result == 0 || result == 1
+        assert player.Mpv.frame(mut pixels)
+        if state.position > 0 { break }
+        std.time.sleep(std.time.millis(10))
+    }
+    assert state.position > 0
+}
+
+test "typing updates a field before another key or submit in the same turn" {
+    let s = State { page: .Connect, use_code: true }
+    let cmds = ui.Cmds.new<Msg>()
+    queue(mut s, .Input("a"), mut cmds)
+    assert s.input == "a" && s.pending.is_empty()
+    queue(mut s, .Input("an invite"), mut cmds)
+    queue(mut s, .SignIn, mut cmds)
+    assert s.input == "an invite" && s.pending.len() == 1
+    queue(mut s, .Address("https://local.test"), mut cmds)
+    assert s.address == "https://local.test" && s.pending.len() == 1
+}
+
+test "browser approval opens only a six digit code on HTTPS or local HTTP" {
+    assert pair_url("https://media.example.test", "482913") == "https://media.example.test/pair?code=482913"
+    assert pair_code("000123") && !pair_code("12a456") && !pair_code("12345")
+    provide { Dialogs } {
+        for base in ["https://media.example.test", "https://example.test:8443/screen", "http://localhost:8096",
+            "http://127.0.0.1", "http://[::1]:5000", "http://10.0.0.2", "http://192.168.1.8", "http://172.31.0.1"] {
+            assert Dialogs.browser_url(std.bytes.of_str(pair_url(base, "482913")))
+        }
+        for base in ["file:///tmp", "javascript:alert(1)", "http://example.test", "http://localhost.example.test",
+            "http://127.0.0.1@example.test", "http://192.168.1.8.example.test", "http://172.32.0.1", "http://[::2]",
+            "https://", "https://example.test:65536", "https://a@b.test", "https://a.test/../other",
+            "https://a.test/?x", "https://a.test/#", "https://a.test/;id", "https://a.test/$(id)", "https://a.test/\n"] {
+            assert !Dialogs.browser_url(std.bytes.of_str(pair_url(base, "482913")))
+        }
+        for code in ["", "12345", "1234567", "12a456", "123456&x=1"] {
+            assert !Dialogs.browser_url(std.bytes.of_str(pair_url("https://a.test", code)))
+        }
+    }
+}
+
+test "Strimi defaults to a phone code and forgets code mode on Back" {
+    provide { std.sys.Host, Native, Dialogs, player.Mpv } {
+        let s = State { address: "media.example.test" }
+        assert s.page == .Connect && !s.use_code && sign_in_action(s) is .Pair
+        update(mut s, sign_in_action(s))
+        assert s.outbox.len() == 1 && s.outbox[0].want is .Pairing
+        let visit = s.visit
+        update(mut s, .ToggleCode)
+        assert s.use_code && !s.busy && sign_in_action(s) is .SignIn
+        let late = std.json.Value.parse(r#"{"code":"000123","pollToken":"fixture"}"#)?
+        land(mut s, Done { want: .Pairing, visit, reply: Reply { status: 201, data: move late } })
+        assert s.page == .Connect && s.pairing.is_empty()
+        s.input = "example"
+        update(mut s, sign_in_action(s))
+        assert s.outbox.len() == 2 && s.outbox[1].want is .SignIn
+        update(mut s, .ToggleCode)
+        assert !s.use_code && s.input.is_empty() && s.address == "media.example.test"
+        update(mut s, .ToggleCode)
+        update(mut s, .Back)
+        assert s.page == .Connect && !s.use_code
+        update(mut s, .Go(.Connect))
+        assert sign_in_action(s) is .Pair
+        update(mut s, .Go(.Jellyfin))
+        assert sign_in_action(s) is .SignIn
+    }
+}
+
+test "pairing distinguishes older servers, throttling, refusal and network failure" {
+    provide { std.sys.Host, Native, Dialogs, player.Mpv } {
+        let update_needed = "This Strimi server needs an update before desktop sign-in works."
+        for example in [(404i32, update_needed.clone()), (405i32, update_needed.clone()), (501i32, update_needed),
+            (0i32, "Could not reach this server. Check the address and try again."),
+            (429i32, "Too many attempts. Wait a moment and try again."),
+            (500i32, "This server returned an error. Try again in a moment."),
+            (403i32, "This server did not accept desktop sign-in. Check the address and try again.")] {
+            let s = State { page: .Connect, busy: true }
+            land(mut s, Done { want: .Pairing, reply: Reply { status: example.0 } })
+            assert s.page == .Connect && !s.busy && s.notice == example.1
+        }
+    }
+}
+
+test "only a complete pairing builds the browser link and keeps leading zeroes" {
+    provide { std.sys.Host, Native, Dialogs, player.Mpv } {
+        let s = State { page: .Connect, address: "https://media.example.test/screen" }
+        for code in ["", "12345", "1234567", "12a456", "123456&x=1", " 12345"] {
+            assert !pair_code(code)
+            let data = std.json.Value.parse("{\"code\":${quote(code)},\"pollToken\":\"fixture\"}")?
+            land(mut s, Done { want: .Pairing, reply: Reply { status: 201, data: move data } })
+            assert s.page == .Connect && s.code.is_empty() && s.pairing.is_empty()
+        }
+        let incomplete = std.json.Value.parse(r#"{"code":"000123"}"#)?
+        land(mut s, Done { want: .Pairing, reply: Reply { status: 201, data: move incomplete } })
+        assert s.page == .Connect && s.pairing.is_empty()
+        update(mut s, .Pair)
+        let data = std.json.Value.parse(r#"{"code":"000123","pollToken":"fixture"}"#)?
+        land(mut s, Done { want: .Pairing, visit: s.visit, reply: Reply { status: 201, data: move data } })
+        assert s.page == .Pair && s.pairing == "fixture" && !s.interactive && s.notice.is_empty()
+        assert pair_url(s.source.url, s.code) == "https://media.example.test/screen/pair?code=000123"
+        update(mut s, .Back)
+        assert s.page == .Connect && s.code.is_empty() && s.pairing.is_empty()
+    }
+}
+
+test "a phone code survives a dropped connection and ends only when refused" {
+    provide { std.sys.Host, Native, Dialogs, player.Mpv } {
+        let s = State { page: .Pair, pairing: "fixture", code: "000123" }
+        for status in [0i32, 500i32, 503i32] {
+            land(mut s, Done { want: .Poll, reply: Reply { status } })
+            assert s.page == .Pair && s.code == "000123" && s.notice == LOST
+        }
+        land(mut s, Done { want: .Poll, reply: Reply { status: 429 } })
+        assert s.page == .Pair && s.code == "000123"
+        land(mut s, Done { want: .Poll, reply: Reply { status: 202 } })
+        assert s.page == .Pair && s.code == "000123" && s.notice.is_empty()
+        land(mut s, Done { want: .Poll, reply: Reply { status: 410 } })
+        assert s.page == .Connect && s.code.is_empty() && s.pairing.is_empty()
+        assert s.notice == "That code ran out. Select Continue for a new one."
+        s.page = .Pair
+        land(mut s, Done { want: .Poll, reply: Reply { status: 409 } })
+        assert s.notice == "You are on too many devices. Sign one out, then select Continue."
+    }
+}
+
+test "the mark is solid inside, clear outside and the same above and below" {
+    for scale in [1.0f32, 1.5f32, 2.0f32] {
+        let p = aperture(MARK_LARGE, scale, AMBER)
+        assert p.w == (MARK_LARGE * scale).round().to_u64() && p.rgba.len() == p.w * p.h * 4
+        let k = p.w.to_f32() / 32.0
+        let row = (3.0 * k).to_u64()
+        for x in (5.0 * k).to_u64()..(18.0 * k).to_u64() { assert p.rgba[(row * p.w + x) * 4 + 3] == 255 }
+        assert p.rgba[(p.h / 2 * p.w + p.w / 2) * 4 + 3] == 0
+        for y in 0..p.h / 2 {
+            for x in 0..p.w {
+                let (a, b) = (p.rgba[(y * p.w + x) * 4 + 3].to_i32(), p.rgba[((p.h - 1 - y) * p.w + x) * 4 + 3].to_i32())
+                assert a - b <= 1 && b - a <= 1
+            }
+        }
+    }
+}
+
+test "the window bar starts clear of the window buttons" {
+    let s = State { width: 1280.0 }
+    assert bar_start(s) == margin(s)
+    s.lights = 84.0
+    assert bar_start(s) > 84.0
+}
+
+test "a fresh launch signs in directly and Jellyfin has a way back" {
+    provide { std.sys.Host, Native, Dialogs, player.Mpv } {
+        let s = State {}
+        assert start_page(s) == .Connect && s.page == .Connect && !can_go_back(s)
+        assert sign_in_action(s) is .Pair
+        update(mut s, .Go(.Jellyfin))
+        assert s.page == .Jellyfin && can_go_back(s) && sign_in_action(s) is .SignIn
+        s.input = "Viewer"
+        s.address = "https://films.example.test"
+        update(mut s, .Back)
+        assert s.page == .Connect && s.input.is_empty() && s.address.is_empty()
+        assert !s.use_code && !can_go_back(s)
+        update(mut s, .ToggleCode)
+        assert can_go_back(s)
+        update(mut s, .Back)
+        assert s.page == .Connect && !s.use_code
+    }
+}
+
+test "saved servers, adding, switching and forgetting the last server" {
+    provide { std.sys.Host, Native, Dialogs, player.Mpv } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let s = State { db: store.init(dir.join("private")?) }
+        assert store.remember(s.db, store.Server { url: "https://media.example.test", token: "fixture" })
+        s.saved = store.saved(s.db)
+        s.page = start_page(s)
+        assert s.page == .Front && !can_go_back(s) && s.outbox.is_empty()
+        update(mut s, .Go(.Connect))
+        assert can_go_back(s) && sign_in_action(s) is .Pair
+        update(mut s, .Back)
+        assert s.page == .Front
+        update(mut s, .Go(.Jellyfin))
+        update(mut s, .Back)
+        assert s.page == .Front
+        update(mut s, .Saved(0))
+        assert s.page == .Home && !s.outbox.is_empty()
+        s.busy = true
+        update(mut s, .Go(.Front))
+        assert s.page == .Front && can_go_back(s) && !s.busy
+        update(mut s, .Back)
+        assert s.page == .Home
+        update(mut s, .Go(.Front))
+        update(mut s, .Forget(0))
+        assert s.page == .Connect && s.saved.is_empty() && s.source.url.is_empty()
+        assert !can_go_back(s) && sign_in_action(s) is .Pair
+    }
+}

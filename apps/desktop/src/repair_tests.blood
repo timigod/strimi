@@ -1,0 +1,308 @@
+namespace strimi
+
+fn test_draw(s: State, mut v: ui.View<Msg>) { draw(1, s, mut v) }
+fn test_queue(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    queue(mut s, move msg, mut cmds)
+    move cmds
+}
+
+fn click_control(mut view: ui.Scene<Msg>, mut s: State, id: ui.Id) {
+    let .Some(box) = view.rect_of(id) else { assert false; return }
+    let (x, y) = (box.x + box.w / 2.0, box.y + box.h / 2.0)
+    assert box.h >= 44.0 && x > 0.0 && x < s.width && y > 0.0 && y < s.height
+    view.input_with(mut s, .Down { x, y }, test_draw, test_queue)
+    view.input_with(mut s, .Up { x, y }, test_draw, test_queue)
+}
+
+test "a blocked Next Up card opens its series and only ready cards offer playback" {
+    provide { std.sys.Host, Native, Dialogs, player.Mpv } {
+        let data = std.json.Value.parse(r#"{"nextUp":[
+            {"seriesId":"a","title":"First","itemId":"stale","playable":false,"label":"S2 E1","gap":{"seasonNumber":2}},
+            {"seriesId":"b","title":"Second","itemId":"ready","playable":true},
+            {"seriesId":"c","title":"Third","itemId":"","playable":true}]}"#)?
+        let cards = ui.key("root").child("home").child("page").child("rows").child("Next Up").child("cards")
+        for i in 0..3u64 {
+            let s = State { page: .Home, source: store.Server { url: "https://example.test" } }
+            land_shelf(mut s, .Home, Reply { status: 200, data: data.clone() })
+            let view = ui.Scene.new<Msg>(s.width, s.height)
+            let window = ui.Window.headless(.Dark)
+            let _ = view.step_with(s, mut window, ui.OutlineText {}, test_draw)
+            let card = cards.index(i).child("card")
+            assert view.rect_of(card.child("art").child("start")).is_some() == (i == 1)
+            assert remaining(s.items[i]).contains("Not available") == (i != 1)
+            click_control(mut view, mut s, card)
+            let msg = s.pending.remove(0)?
+            update(mut s, move msg)
+            if i == 1 {
+                assert s.page == .Player && s.opening && s.outbox[0].want is .Lease
+            } else {
+                assert s.page == .Detail && s.selected.kind == "tv" && !s.opening
+                assert s.selected.id == s.items[i].series && s.outbox[0].want is .Seasons
+                if i == 0 { assert s.season == 2 }
+            }
+        }
+    }
+}
+
+test "rejected sign-ins name the credential and cleared messages leave no toast" {
+    provide { std.sys.Host, Native, Dialogs, player.Mpv } {
+        let s = State {}
+        land(mut s, Done { want: .SignIn, reply: Reply { status: 401 } })
+        assert s.notice.contains("invite or recovery code") && !s.notice.contains("address") && !show_notice(s)
+        s.page = .Jellyfin
+        land(mut s, Done { want: .Direct("test"), reply: Reply { status: 401 } })
+        assert s.notice.contains("username and password") && !s.notice.contains("address") && !show_notice(s)
+        s.page = .Front
+        assert show_notice(s)
+        let view = ui.Scene.new<Msg>(s.width, s.height)
+        let window = ui.Window.headless(.Dark)
+        let toast = ui.key("root").child("notices").child("notice")
+        let _ = view.step_with(s, mut window, ui.OutlineText {}, test_draw)
+        assert view.rect_of(toast).is_some()
+        for blank in ["", "  "] {
+            s.notice = blank.clone()
+            view.invalidate()
+            let _ = view.step_with(s, mut window, ui.OutlineText {}, test_draw)
+            assert view.rect_of(toast) is .None
+        }
+    }
+}
+
+test "Home keeps a full bar above the scrolling hero" {
+    let s = State {}
+    sample_home(mut s)
+    let view = ui.Scene.new<Msg>(s.width, s.height)
+    let window = ui.Window.headless(.Dark)
+    let _ = view.step_with(s, mut window, ui.OutlineText {}, test_draw)
+    let root = ui.key("root")
+    let home = root.child("home")
+    view.input_with(mut s, .Wheel { x: 100.0, y: 260.0, dy: 136.0 }, test_draw, test_queue)
+    let _ = view.step_with(s, mut window, ui.OutlineText {}, test_draw)
+    assert view.scroll_of(home) > 0.0
+    let .Some(veil) = view.rect_of(root.child("veil")) else { assert false; return }
+    assert veil.y == 0.0 && veil.h == BAR && veil.w == s.width
+}
+
+test "loopback direct Home advances with the keyboard, the button and natural completion" {
+    provide { std.sys.Host, Native, Dialogs, player.Mpv } {
+        let base = std.os.env("STRIMI_TEST_EPISODES") ?? return
+        assert base.starts_with("http://127.0.0.1:")
+        let login = send(base, jelly.header("desktop", ""), jelly.login("Test viewer", "fixture"))
+        let .Some(pair) = jelly.identity(login.data) else { assert false; return }
+        player.Mpv.silent(true)
+        defer player.Mpv.silent(false)
+        let next = ui.key("player").child("controls").child("under").child("buttons").child("middle").child("Next episode")
+        for mode in 0..3u64 {
+            let s = State { page: .Home, source: store.Server { url: base.clone(), user: pair.0.clone(), token: pair.1.clone() } }
+            refresh(mut s)
+            settle(mut s)
+            assert s.items[0].section == "Continue Watching" && s.items[0].id == "one"
+            update(mut s, .Resume(0))
+            settle(mut s)
+            assert s.playback.running && s.playback.position == 1200 && s.next.id == "two"
+            let view = ui.Scene.new<Msg>(s.width, s.height)
+            let window = ui.Window.headless(.Dark)
+            let _ = view.step_with(s, mut window, ui.OutlineText {}, test_draw)
+            assert view.rect_of(next).is_some()
+            if mode == 0 { view.input_with(mut s, .Key { key: .Char { ch: 'n' } }, test_draw, test_queue) }
+            if mode == 1 { click_control(mut view, mut s, next) }
+            if mode < 2 {
+                let msg = s.pending.remove(0)?
+                assert msg is .Next
+                update(mut s, move msg)
+            } else {
+                for _ in 0..120u64 {
+                    std.time.sleep(std.time.millis(100))
+                    tick(mut s)
+                    if s.playing.id != "one" { break }
+                }
+            }
+            settle(mut s)
+            assert s.playing.id == "two" && s.playback.running && !has_next(s)
+            view.invalidate()
+            let _ = view.step_with(s, mut window, ui.OutlineText {}, test_draw)
+            assert view.rect_of(next) is .None
+            view.input_with(mut s, .Key { key: .Char { ch: 'n' } }, test_draw, test_queue)
+            assert s.pending.is_empty()
+            stop_playback(mut s)
+            settle(mut s)
+        }
+    }
+}
+
+/// Use the real worker queue, with the first answer held at the network boundary.
+fn delayed(mut s: State, base: str, action: str, done: std.sync.Channel<Done>)
+    needs { Native, Dialogs, player.Mpv, std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
+    let jobs = std.sync.Channel.new<Job>(0)
+    defer std.sync.Channel.release(move jobs)
+    let sink = done.sink()
+    defer std.sync.Sink.release(move sink)
+    dispatch(mut s, jobs, jobs, jobs)
+    jobs.with_receiver { receiver =>
+        scope {
+            let worker = fork { work(receiver, sink) }
+            assert send(base, "", Request { path: "/waiting" }).ok()
+            if action == "escape" {
+                let cmds = ui.Cmds.new<Msg>()
+                queue(mut s, .Escape, mut cmds)
+                let msg = s.pending.remove(0) ?? Msg.Tick
+                update(mut s, move msg)
+            } else if action == "switch" { update(mut s, .Saved(0)) }
+            else if action == "close" { stop_playback(mut s) }
+            else { update(mut s, .Forget(0)) }
+            std.sync.Channel.close(jobs)
+            assert send(base, "", Request { path: "/release" }).ok()
+            worker.join_ok()
+        }
+    }
+}
+
+test "loopback server revokes delayed leases on Escape, close, switch and failed shutdown stop" {
+    provide { std.sys.Host, Native, Dialogs, player.Mpv, std.tasks.PoolTasks } {
+        let base = std.os.env("STRIMI_TEST_DELAYED") ?? return
+        assert base.starts_with("http://127.0.0.1:")
+        let login = send(base, "", server.code(std.os.env("STRIMI_TEST_DELAYED_CODE") ?? ""))
+        assert login.status == 204
+        let source = store.Server { url: base.clone(), token: login.cookie.clone() }
+        let item = std.os.env("STRIMI_TEST_ITEM") ?? ""
+        for action in ["escape", "close", "switch"] {
+            let s = State { source: source.clone(), page: .Detail, selected: Title { id: item.clone() },
+                saved: [store.Server { url: "http://127.0.0.1:1" }] }
+            update(mut s, .Play)
+            let done = std.sync.Channel.new<Done>(0)
+            defer std.sync.Channel.release(move done)
+            delayed(mut s, base, action, done)
+            if action == "close" { finish_workers(mut s, done) }
+            else {
+                let answer = done.recv()?
+                if action == "switch" { assert s.source.url != base }
+                land(mut s, move answer)
+                settle(mut s)
+            }
+            assert !s.playback.running && !s.opening && send(base, "", Request { path: "/clean" }).ok()
+        }
+        let response = api(source, server.lease(item))
+        let .Some(lease) = server.parse(response.data) else { assert false; return }
+        let s = State { source: source.clone(), lease: lease.clone(), playback: player.State { running: true } }
+        stop_playback(mut s)
+        let stop = s.outbox.remove(0)?
+        assert perform(move stop).reply.status == 503
+        assert send(base, "", Request { path: "/clean" }).ok()
+    }
+}
+
+test "loopback server Forget rejects held and queued art online and offline without disturbing a neighbour" {
+    provide { std.sys.Host, Native, Dialogs, player.Mpv, std.tasks.PoolTasks } {
+        let origin = std.os.env("STRIMI_TEST_DELAYED") ?? return
+        assert origin.starts_with("http://127.0.0.1:")
+        let base = "$origin/art"
+        for mode in ["/online", "/offline"] {
+            assert send(base, "", Request { path: mode.clone() }).ok()
+            let dir = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let s = State { db: store.init(dir.join("private")?), cache: dir.join("art")?, page: .Front }
+            assert Native.cache_open(std.bytes.of_str(s.cache))
+            let other = "$base/other"
+            for url in [base.clone(), other.clone()] {
+                s.source = store.Server { url: url.clone(), token: "fixture" }
+                assert store.remember(s.db, s.source) && store.cache(s.db, url, "1", "Harbor")
+                std.sys.write_text("${s.cache}/${hashed(url)}-saved", "existing")?
+                let raw = if url == base { 7u32 } else { 8u32 }
+                s.art.insert(art_key(s, "/saved", .Poster), Picture { image: ui.ImageId { raw } })
+            }
+            s.saved = store.saved(s.db)
+            s.source = s.saved[0].clone()
+            want_art(mut s, "/held.jpg", .Poster)
+            want_art(mut s, "/queued.jpg", .Poster)
+            let done = std.sync.Channel.new<Done>(0)
+            defer std.sync.Channel.release(move done)
+            delayed(mut s, base, "forget", done)
+            let logout = s.outbox.remove(0)?
+            assert perform(move logout).reply.ok() == (mode == "/online")
+            for i in 0..2u64 {
+                let answer = done.recv()?
+                if i == 0 { assert !answer.pixels.is_empty() && !answer.encoded.is_empty() }
+                else { assert answer.reply.ok() == (mode == "/online") }
+                land(mut s, move answer)
+            }
+            finish_workers(mut s, done)
+            let saved = store.saved(store.init(dir.join("private")?))
+            assert saved.len() == 1 && saved[0].url == other
+            let db = bsqlite.Database.open(s.db)?
+            defer bsqlite.Database.close(move db)
+            let rows = db.query_params("SELECT url FROM metadata", [])?
+            assert rows.rows.len() == 1 && (rows.rows[0].vals[0].as_str() ?? "") == other
+            let files = std.sys.Fs.list(s.cache)?
+            assert files.len() == 1 && files[0].name == "${hashed(other)}-saved"
+            assert s.arrived.is_empty() && s.discard.len() == 1 && s.art.len() == 1
+            s.source.url = base.clone()
+            assert art(s, "/saved", .Poster).is_none() && art(s, "/held.jpg", .Poster).is_none()
+            s.source.url = other.clone()
+            assert art(s, "/saved", .Poster).raw == 8u32 && s.discard[0].raw == 7u32
+        }
+    }
+}
+
+test "a new sign-in at the same address cannot accept a forgotten poster" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = "https://example.test"
+        let s = State { cache: dir.join("art")?, source: store.Server { url: base.clone() } }
+        assert Native.cache_open(std.bytes.of_str(s.cache))
+        let key = art_key(s, "/poster", .Poster)
+        want_art(mut s, "/poster", .Poster)
+        let old = s.outbox.remove(0)?
+        forget_art(mut s, base)
+        s.saved = [s.source.clone()]
+        want_art(mut s, "/poster", .Poster)
+        let fresh = s.outbox.remove(0)?
+        assert fresh.visit > old.visit
+        for job in [old.clone(), fresh.clone()] {
+            land_art(mut s, key, Done { want: .Art(key.clone()), base: base.clone(), visit: job.visit,
+                requested: job.w, w: 1u32, h: 1u32, encoded: [1u8], file: job.file.clone(),
+                reply: Reply { status: 200 }, pixels: [1u8, 2u8, 3u8, 255u8] })
+            let accepted = job.visit == fresh.visit
+            assert !s.arrived.is_empty() == accepted
+            assert !std.sys.Fs.list(s.cache)?.is_empty() == accepted
+        }
+    }
+}
+
+// The only light pixels in this movie belong to the subtitle.
+test "native playback lifts ASS and SRT over the controls and restores both on hide" {
+    provide { std.sys.Host, player.Mpv } {
+        let path = std.os.env("STRIMI_TEST_CAPTIONS") ?? return
+        for track in [1i64, 2i64] {
+            assert player.Mpv.open(std.bytes.of_str(path), [], 0, true)
+            defer player.Mpv.close()
+            let s = State { page: .Player, height: 800.0 }
+            let p = player.State {}
+            let pixels = Vec.filled<u8>(640 * 360 * 4, 0)
+            let stage = 0u64
+            for _ in 0..300u64 {
+                let result = player.Mpv.sample(mut p.position, mut p.duration, mut p.paused, mut p.audio, mut p.sub)
+                assert result == 0 || result == 1
+                if result == 1 && p.position > 0 && stage == 0 {
+                    assert player.command("cycle", "pause") && player.command("sid", "$track")
+                    place_subtitles(mut s)
+                    stage = 1
+                }
+                assert player.Mpv.frame(mut pixels)
+                if stage > 0 && p.sub == track {
+                    let bottom = 0u64
+                    for y in 200..360u64 {
+                        for x in 220..420u64 { if pixels[(y * 640 + x) * 4] > 150 { bottom = y; break } }
+                    }
+                    if stage == 1 && bottom > 200 && bottom < 295 {
+                        s.idle = QUIET_TICKS
+                        place_subtitles(mut s)
+                        stage = 2
+                    } else if stage == 2 && bottom > 320 { stage = 3; break }
+                }
+                std.time.sleep(std.time.millis(10))
+            }
+            assert stage == 3
+        }
+    }
+}

@@ -1,0 +1,212 @@
+namespace strimi
+
+@derive(Copy, Eq)
+enum Page { Front, Connect, Jellyfin, Pair, Home, Library, Browse, Search, Requests, Detail, Player }
+@derive(Copy, Eq) enum Verb { Request, Retry, Cancel }
+enum Msg {
+    Go(Page), Address(str), Input(str), SignIn, ToggleCode, Pair, Browser, Tick, Refresh,
+    Saved(u64), Forget(u64), Select(u64), Season(i64), Play, Resume(u64), Hero(bool), Change(Option<u64>, Verb),
+    Pause, Seek(i64), Scrub(f32, bool), Skip(i64), Audio, Subtitle, Track(i64), Next, Back, Fullscreen, Volume(i64), Mute,
+    Arrived, Stir, Resized(ui.WindowInfo), More, Turn(str, i64), Escape
+}
+struct Title {
+    id: str = ""
+    name: str = ""
+    kind: str = ""
+    tmdb: i64 = 0
+    status: str = ""
+    summary: str = ""
+    section: str = ""
+    position: i64 = 0
+    duration: i64 = 0
+    year: str = ""
+    rating: str = ""
+    genres: str = ""
+    label: str = ""
+    episode: str = ""
+    series: str = ""
+    season: i64 = 0
+    number: i64 = 0
+    played: bool = false
+    playable: bool = true
+    poster: str = ""
+    still: str = ""
+    backdrop: str = ""
+    phase: str = ""
+    progress: i64 = 0
+    wanted: bool = false
+    retry: bool = false
+    cancel: bool = false
+    unreleased: bool = false
+}
+struct State {
+    page: Page = .Connect
+    previous: Page = .Home
+    interactive: bool = false
+    use_code: bool = false
+    address: str = ""
+    input: str = ""
+    notice: str = ""
+    db: str = ""
+    cache: str = ""
+    saved: Vec<store.Server> = []
+    source: store.Server = store.Server {}
+    hero: Title = Title {}
+    items: Vec<Title> = []
+    selected: Title = Title {}
+    episodes: Vec<Title> = []
+    seasons: Vec<i64> = []
+    season: i64 = 0
+    playing: Title = Title {}
+    next: Title = Title {}
+    lease: server.Lease = server.Lease {}
+    playback: player.State = player.State {}
+    tracks: Vec<player.Track> = []
+    subtitles: bool = false
+    pairing: str = ""
+    code: str = ""
+    sidecars: Vec<str> = []
+    pending: Vec<Msg> = []
+    // Requests waiting for a worker, and pictures waiting for the window.
+    outbox: Vec<Job> = []
+    arrived: Vec<Art> = []
+    art: Map<str, Picture> = Map.new()
+    forgotten: Map<str, u64> = Map.new()
+    discard: Vec<ui.ImageId> = []
+    // A page visit or a playback. Later answers for an earlier one are dropped.
+    visit: u64 = 0
+    sitting: u64 = 0
+    loading: bool = false
+    reload: bool = false
+    busy: bool = false
+    polling: bool = false
+    wake: i32 = -1i32
+    rows: u64 = 6
+    turned: Vec<(str, u64)> = []
+    // The window, in points.
+    width: f32 = 1280.0
+    height: f32 = 800.0
+    scale: f32 = 1.0
+    full: f32 = 0.0
+    // Where the Mac window buttons end. Zero in full screen and on Linux.
+    lights: f32 = 0.0
+    buttons: bool = true
+    brand: Brand = Brand {}
+    // The player.
+    frame: ui.ImageId = ui.ImageId { raw: 0u32 }
+    opening: bool = false
+    waiting: bool = false
+    muted: bool = false
+    volume: i64 = 100
+    quality: str = ""
+    subtitle_margin: i64 = -1
+    scrub: f32 = -1.0
+    idle: u64 = 0
+    ticks: u64 = 0
+}
+
+const QUIET_TICKS: u64 = 12
+
+fn draw(_id: u64, s: State, mut v: ui.View<Msg>) {
+    if s.page == .Player { hud(s, mut v); return }
+    let root = v.style(ui.Style { bg: .Some(ink(PAGE)) })
+    v.stack("root", ui.Box { h: .Fill, style: root }) { mut v =>
+        match s.page {
+            .Front | .Connect | .Jellyfin | .Pair => entrance(s, mut v)
+            .Home => home(s, mut v)
+            .Detail => detail(s, mut v)
+            _ => wall(s, mut v)
+        }
+        if !(s.page is .Front | .Connect | .Jellyfin | .Pair) { navigation(s, mut v) }
+        notice(s, mut v)
+    }
+    v.key(.Escape, ui.Mods {}, .Escape)
+    if !s.source.url.is_empty() && !(s.page is .Front | .Connect | .Jellyfin | .Pair) {
+        v.key(.Char { ch: 'f' }, ui.Mods { cmd: true }, .Go(.Search))
+        v.key(.Char { ch: 'f' }, ui.Mods { ctrl: true }, .Go(.Search))
+    }
+}
+
+/// A short message over the page. Sign-in shows its own beside the button.
+fn show_notice(s: State) -> bool { !s.notice.trim().is_empty() && !(s.page is .Connect | .Jellyfin) }
+
+fn notice(s: State, mut v: ui.View<Msg>) {
+    if !show_notice(s) { return }
+    v.col("notices", ui.Box { h: .Fill, align: .Center, justify: .End, pad: ui.Insets { bottom: if s.page == .Player { 168.0 } else { 32.0 } },
+        style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+        let style = v.style(ui.Style { bg: .Some(ink(TEXT)), radius: 22.0,
+            shadow_blur: 30.0, shadow_dy: 10.0, shadow_alpha: 0.5 })
+        v.row("notice", ui.Box { w: .Hug, min_h: 44.0, align: .Center, pad: ui.Insets.xy(21.0, 0.0), style }) { mut v =>
+            write(mut v, "words", s.notice, 14.5, ui.FACE_SEMIBOLD, 0x1B1815u32)
+        }
+        v.describe_live_polite()
+    }
+}
+
+fn place(url: str) -> str {
+    let at = std.text.find(url, "://") ?? return url.clone()
+    url[(at + 3)..url.len()].clone()
+}
+
+/// The bar along the top of the window. On a Mac the window buttons sit on its centre line.
+const BAR: f32 = 60.0
+const LIGHTS: ui.TrafficLightInset = ui.TrafficLightInset { start: 22.0, top: 23.0 }
+/// The first point in the bar that is clear of the window buttons.
+fn bar_start(s: State) -> f32 { if s.lights > 0.0 { s.lights + 22.0 } else { margin(s) } }
+
+/// The way back or the brand, then the library sections, then search and the server.
+fn navigation(s: State, mut v: ui.View<Msg>) {
+    let over = s.page == .Detail
+    let back = if over { ui.Style { gradient: .Some(ui.Gradient { from: shade(0.82), to: shade(0.0), vertical: true }) } }
+        else { ui.Style { bg: .Some(ink(PAGE)) } }
+    let style = v.style(back)
+    v.rect("veil", ui.Box { h: .Fixed(if over { BAR * 1.7 } else { BAR }), style })
+    v.stack("bar", ui.Box { h: .Fixed(BAR) }) { mut v =>
+        v.row("start", ui.Box { h: .Fill, gap: 10.0, align: .Center, pad: ui.Insets { left: bar_start(s) } }) { mut v =>
+            if s.page == .Detail { round(mut v, "Back", .Left, 44.0, .Glass, .Back) }
+            else {
+                mark(s, mut v, false)
+                if s.width >= 1000.0 { write(mut v, "name", "Strimi", 18.0, ui.FACE_BOLD, TEXT) }
+            }
+        }
+        if !s.source.url.is_empty() {
+            v.row("middle", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                let tray = v.style(ui.Style { bg: .Some(smoke(if over { 0.66 } else { 0.5 })), radius: 22.0, border_w: 1.0, border: .Some(glass(0.1)) })
+                v.row("sections", ui.Box { w: .Hug, h: .Fixed(44.0), pad: ui.Insets.xy(4.0, 0.0), style: tray }) { mut v =>
+                    let here = if s.page == .Detail { s.previous } else { s.page }
+                    tab(mut v, "Home", here == .Home, .Go(.Home))
+                    tab(mut v, "Library", here == .Library, .Go(.Library))
+                    if s.source.user.is_empty() {
+                        tab(mut v, "Browse", here == .Browse, .Go(.Browse))
+                        tab(mut v, "Requests", here == .Requests, .Go(.Requests))
+                    }
+                }
+            }
+        }
+        v.row("end", ui.Box { h: .Fill, gap: 8.0, align: .Center, justify: .End, pad: ui.Insets { right: margin(s) } }) { mut v =>
+            if !s.source.url.is_empty() { round(mut v, "Search", .Search, 44.0, if s.page == .Search { .White } else { .Glass }, .Go(.Search)) }
+            if s.width < 1000.0 { round(mut v, "Switch server", .Server, 44.0, .Glass, .Go(.Front)) }
+            else {
+                let style = v.style(skin(.Glass, 22.0))
+                v.row("Switch server", ui.Box { w: .Hug, h: .Fixed(44.0), gap: 9.0, align: .Center, pad: ui.Insets { left: 15.0, right: 18.0 }, style }) { mut v =>
+                    v.on_click(.Go(.Front))
+                    icon(mut v, "glyph", .Server, 18.0, SOFT)
+                    line(mut v, "server", if s.source.url.is_empty() { "Servers" } else { place(s.source.url) }, 14.0, ui.FACE_MEDIUM, TEXT,
+                        std.num.clamp<f32>(s.width / 2.0 - 380.0, 96.0, 240.0))
+                }
+                v.describe_click_label("Switch server")
+            }
+        }
+    }
+}
+
+fn tab(mut v: ui.View<Msg>, name: str, here: bool, move msg: Msg) {
+    v.row(name, ui.Box { w: .Hug, h: .Fill, align: .Center, style: v.style(ui.Style { radius: 22.0 }) }) { mut v =>
+        v.on_click(move msg)
+        let style = v.style(ui.Style { bg: .Some(if here { ink(0x4A4550u32) } else { glass(0.0) }), hover_bg: .Some(if here { ink(0x4A4550u32) } else { glass(0.13) }),
+            inherit_hover: true, radius: 18.0 })
+        v.row("words", ui.Box { w: .Hug, h: .Fixed(36.0), align: .Center, pad: ui.Insets.xy(15.0, 0.0), style }) { mut v =>
+            write(mut v, "name", name, 14.5, ui.FACE_SEMIBOLD, if here { TEXT } else { SOFT })
+        }
+    }
+}

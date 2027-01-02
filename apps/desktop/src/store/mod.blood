@@ -1,0 +1,75 @@
+namespace strimi.store
+
+pub struct Server {
+    url: str = ""
+    token: str = ""
+    user: str = ""
+    device: str = ""
+}
+
+pub fn init(dir: str) -> str needs { strimi.Native, std.sys.Fs } {
+    let path = std.path.join(dir, "library.db")
+    if !strimi.Native.protect(std.bytes.of_str(dir), std.bytes.of_str(path)) { return "" }
+    let db = bsqlite.Database.open_rw(path) ?? return ""
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS servers(url TEXT PRIMARY KEY, user TEXT, device TEXT, token TEXT);
+        CREATE TABLE IF NOT EXISTS metadata(url TEXT, item TEXT, title TEXT, PRIMARY KEY(url,item));
+        CREATE TABLE IF NOT EXISTS positions(path TEXT PRIMARY KEY, ms INTEGER);") ?? return ""
+    move path
+}
+
+pub fn remember(path: str, s: Server) -> bool needs { std.sys.Fs } {
+    let db = bsqlite.Database.open_rw(path) ?? return false
+    defer bsqlite.Database.close(move db)
+    let args = [bsqlite.OwnedVal.text(s.url), bsqlite.OwnedVal.text(s.user),
+        bsqlite.OwnedVal.text(s.device), bsqlite.OwnedVal.text(s.token)]
+    let _ = db.exec_params("INSERT OR REPLACE INTO servers VALUES(?,?,?,?)", args) ?? return false
+    true
+}
+
+pub fn saved(path: str) -> Vec<Server> needs { std.sys.Fs } {
+    let db = bsqlite.Database.open(path) ?? return []
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params("SELECT url,user,device,token FROM servers ORDER BY url", []) ?? return []
+    let list: Vec<Server> = []
+    for row in rows.rows {
+        list.push(Server { url: row.vals[0].as_str() ?? "", user: row.vals[1].as_str() ?? "",
+            device: row.vals[2].as_str() ?? "", token: row.vals[3].as_str() ?? "" })
+    }
+    move list
+}
+
+pub fn cache(path: str, url: str, id: str, title: str) -> bool needs { std.sys.Fs } {
+    let db = bsqlite.Database.open_rw(path) ?? return false
+    defer bsqlite.Database.close(move db)
+    let args = [bsqlite.OwnedVal.text(url), bsqlite.OwnedVal.text(id), bsqlite.OwnedVal.text(title)]
+    let _ = db.exec_params("INSERT OR REPLACE INTO metadata VALUES(?,?,?)", args) ?? return false
+    true
+}
+
+pub fn forget(path: str, url: str) -> bool needs { std.sys.Fs } {
+    let db = bsqlite.Database.open_rw(path) ?? return false
+    defer bsqlite.Database.close(move db)
+    let args = [bsqlite.OwnedVal.text(url)]
+    let _ = db.exec("BEGIN") ?? return false
+    let _ = db.exec_params("DELETE FROM servers WHERE url=?", args) ?? return false
+    let _ = db.exec_params("DELETE FROM metadata WHERE url=?", args) ?? return false
+    let _ = db.exec("COMMIT") ?? return false
+    true
+}
+
+pub fn save(path: str, file: str, ms: i64) -> bool needs { std.sys.Fs } {
+    let db = bsqlite.Database.open_rw(path) ?? return false
+    defer bsqlite.Database.close(move db)
+    let args = [bsqlite.OwnedVal.text(file), bsqlite.OwnedVal.Int(ms)]
+    let _ = db.exec_params("INSERT OR REPLACE INTO positions VALUES(?,?)", args) ?? return false
+    true
+}
+
+pub fn resume(path: str, file: str) -> i64 needs { std.sys.Fs } {
+    let db = bsqlite.Database.open(path) ?? return 0
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params("SELECT ms FROM positions WHERE path=?", [bsqlite.OwnedVal.text(file)]) ?? return 0
+    if rows.is_empty() { return 0 }
+    rows.rows[0].vals[0].as_i64() ?? 0
+}

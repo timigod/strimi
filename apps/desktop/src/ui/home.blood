@@ -1,0 +1,364 @@
+namespace strimi
+
+fn section(s: State, name: str) -> Vec<u64> {
+    let list: Vec<u64> = []
+    for i in 0..s.items.len() { if s.items[i].section == name { list.push(i) } }
+    move list
+}
+
+/// The first card on a shelf that has been turned with its arrows.
+fn shelf_start(s: State, name: str, count: u64) -> u64 {
+    for t in s.turned { if t.0 == name && t.1 < count { return t.1 } }
+    0
+}
+
+fn turn(mut s: State, name: str, by: i64) {
+    let shape = if name == "Recently Added" { Shape.Poster } else { Shape.Still }
+    let count = section(s, name).len()
+    let step = columns(s, shape)
+    let now = shelf_start(s, name, count)
+    let most = if count > step { count - step } else { 0u64 }
+    let at = if by < 0 { if now > step { now - step } else { 0u64 } } else { std.num.min<u64>(now + step, most) }
+    for i in 0..s.turned.len() { if s.turned[i].0 == name { s.turned[i].1 = at; return } }
+    s.turned.push((name.clone(), at))
+}
+
+fn hero_height(s: State) -> f32 { std.num.clamp<f32>(s.height * 0.47, 372.0, 560.0) }
+
+/// A wide picture that melts into the page on its lower and left edges.
+fn backdrop(s: State, mut v: ui.View<Msg>, image: ui.ImageId, height: f32, dim: f32) {
+    let clip = v.style(ui.Style { clip_children: true })
+    v.stack("backdrop", ui.Box { h: .Fixed(height), style: clip }) { mut v =>
+        if !image.is_none() {
+            let wide = std.num.max<f32>(s.width, height * 16.0 / 9.0)
+            v.image_styled("picture", ui.Size.new(wide, wide * 9.0 / 16.0), image, v.style(ui.Style { fade_enter: true }))
+        } else {
+            v.rect("plain", ui.Box { h: .Fill, style: v.style(ui.Style {
+                gradient: .Some(ui.Gradient { from: ui.Color.from_rgb(0x2A2026u32, 1.0), to: shade(1.0), vertical: true }) }) })
+        }
+        if dim > 0.0 { v.rect("dim", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(shade(dim)) }) }) }
+        v.rect("left", ui.Box { w: .Fixed(s.width * 0.74), h: .Fill, style: v.style(ui.Style {
+            gradient: .Some(ui.Gradient { from: shade(0.9), to: shade(0.0), vertical: false }) }) })
+        v.col("lower", ui.Box { h: .Fill, justify: .End }) { mut v =>
+            v.rect("fade", ui.Box { h: .Fixed(height * 0.62), style: v.style(ui.Style {
+                gradient: .Some(ui.Gradient { from: shade(0.0), to: shade(1.0), vertical: true }) }) })
+        }
+    }
+}
+
+/// Year, length, genres and score on one line.
+fn facts(mut v: ui.View<Msg>, t: Title) {
+    let words: Vec<str> = []
+    if !t.year.is_empty() { words.push(t.year.clone()) }
+    if t.duration > 0 { words.push(if t.kind == "tv" { "${length(t.duration)} episodes" } else { length(t.duration) }) }
+    if !t.genres.is_empty() { words.push(t.genres.clone()) }
+    v.row("facts", ui.Box { w: .Hug, gap: 9.0, align: .Center }) { mut v =>
+        for i in 0..words.len() {
+            v.row_ix(i, ui.Box { w: .Hug, gap: 9.0, align: .Center }) { mut v =>
+                if i > 0 { speck(mut v) }
+                write(mut v, "fact", words[i], 15.0, ui.FACE_MEDIUM, SOFT)
+            }
+        }
+        if !t.rating.is_empty() {
+            v.row("score", ui.Box { w: .Hug, gap: 5.0, align: .Center }) { mut v =>
+                if !words.is_empty() { speck(mut v); v.spacer("air", .Fixed(2.0), .Fixed(1.0)) }
+                icon(mut v, "star", .Star, 14.0, AMBER)
+                write(mut v, "value", t.rating, 15.0, ui.FACE_SEMIBOLD, TEXT)
+            }
+        }
+    }
+}
+fn speck(mut v: ui.View<Msg>) {
+    v.rect("speck", ui.Box { w: .Fixed(3.0), h: .Fixed(3.0), style: v.style(ui.Style { bg: .Some(ink(DIM)), radius: 1.5 }) })
+}
+
+fn home(s: State, mut v: ui.View<Msg>) {
+    let side = margin(s)
+    let tall = hero_height(s)
+    v.scroll("home", ui.Box { h: .Fill }) { mut v =>
+        v.stack("page", ui.Box {}) { mut v =>
+            if !s.hero.name.is_empty() { backdrop(s, mut v, art(s, s.hero.backdrop, .Wide), tall + 170.0, 0.0) }
+            v.col("rows", ui.Box { pad: ui.Insets { bottom: 40.0 } }) { mut v =>
+                if !s.hero.name.is_empty() { spotlight(s, mut v, tall, side) }
+                else { v.spacer("top", .Fixed(1.0), .Fixed(BAR + 24.0)) }
+                if s.items.is_empty() {
+                    if s.loading { waiting_row(s, mut v, side) }
+                    else if s.hero.name.is_empty() { empty(mut v, "No titles here yet.", s) }
+                }
+                for name in ["Continue Watching", "Next Up", "Recently Added"] { shelf(s, mut v, name, side) }
+            }
+        }
+    }
+}
+
+fn can_play(t: Title) -> bool { t.playable && !t.id.is_empty() && t.kind != "tv" }
+
+fn spotlight(s: State, mut v: ui.View<Msg>, tall: f32, side: f32) {
+    let t = s.hero
+    let wide = std.num.min<f32>(usable(s), 540.0)
+    v.col("spotlight", ui.Box { h: .Fixed(tall), justify: .End, gap: 13.0, pad: ui.Insets { left: side, right: side, bottom: 30.0 } }) { mut v =>
+        line(mut v, "title", t.name, 50.0, ui.FACE_BOLD, TEXT, std.num.min<f32>(usable(s), 860.0))
+        v.describe_heading()
+        facts(mut v, t)
+        if !t.summary.is_empty() { paragraph(mut v, "summary", t.summary, 15.5, SOFT, wide, 3) }
+        v.spacer("air", .Fixed(1.0), .Fixed(3.0))
+        v.row("actions", ui.Box { w: .Hug, gap: 10.0, align: .Center }) { mut v =>
+            if can_play(t) { pill(mut v, if t.position > 0 { "Resume" } else { "Play" }, .Some(.Play), .Amber, .Hero(true)) }
+            pill(mut v, if t.kind == "tv" { "Episodes" } else { "Details" }, .None, if !can_play(t) { .Amber } else { .Glass }, .Hero(false))
+            if can_play(t) && t.position > 0 && t.duration > t.position {
+                v.spacer("air", .Fixed(4.0), .Fixed(1.0))
+                write(mut v, "left", "${length(t.duration - t.position)} left", 14.5, ui.FACE_MEDIUM, SOFT)
+            }
+        }
+    }
+}
+
+fn empty(mut v: ui.View<Msg>, words: str, s: State) {
+    v.col("empty", ui.Box { min_h: std.num.max<f32>(s.height - 300.0, 200.0), gap: 16.0, align: .Center, justify: .Center }) { mut v =>
+        icon(mut v, "glyph", .Film, 34.0, 0x6A635Cu32)
+        write(mut v, "words", words, 16.0, ui.FACE_MEDIUM, DIM)
+        if !s.source.url.is_empty() && s.page != .Search { pill(mut v, "Refresh", .Some(.Retry), .Glass, .Refresh) }
+    }
+}
+
+fn waiting_row(s: State, mut v: ui.View<Msg>, side: f32) {
+    let w = tile(s, .Still)
+    v.row("waiting", ui.Box { gap: GAP, pad: ui.Insets { left: side, top: 40.0 } }) { mut v =>
+        for i in 0..columns(s, .Still) {
+            v.col_ix(i, ui.Box { w: .Fixed(w) }) { mut v => blank(mut v, w, w * 9.0 / 16.0) }
+        }
+    }
+}
+
+fn blank(mut v: ui.View<Msg>, w: f32, h: f32) {
+    v.rect("blank", ui.Box { w: .Fixed(w), h: .Fixed(h), style: v.style(ui.Style { bg: .Some(ink(RAISED)), radius: 12.0 }) })
+}
+
+fn shelf(s: State, mut v: ui.View<Msg>, name: str, side: f32) {
+    let list = section(s, name)
+    if list.is_empty() { return }
+    let shape = if name == "Recently Added" { Shape.Poster } else { Shape.Still }
+    let first = shelf_start(s, name, list.len())
+    let count = columns(s, shape)
+    v.col(name, ui.Box { gap: 6.0, pad: ui.Insets { left: side, right: side, bottom: 20.0 } }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(44.0), align: .Center, gap: 2.0 }) { mut v =>
+            heading(mut v, "name", name)
+            v.space()
+            if first > 0 { round(mut v, "Earlier titles", .Left, 44.0, .Bare, .Turn(name.clone(), 0 - 1)) }
+            if first + count < list.len() { round(mut v, "More titles", .Right, 44.0, .Bare, .Turn(name.clone(), 1)) }
+        }
+        v.row("cards", ui.Box { gap: GAP }) { mut v =>
+            for at in first..std.num.min<u64>(first + count, list.len()) {
+                let i = list[at]
+                v.col_ix(i, ui.Box { w: .Fixed(tile(s, shape)) }) { mut v =>
+                    if shape == .Poster { poster(s, mut v, s.items[i], .Select(i)) }
+                    else { scene(s, mut v, s.items[i], card_action(s.items[i], i)) }
+                }
+            }
+        }
+    }
+}
+
+/// The frame every picture shares: rounded, with an edge that lights up under the pointer.
+fn framed(mut v: ui.View<Msg>, image: ui.ImageId, w: f32, h: f32, name: str, over: |mut ui.View<Msg>| -> ()) {
+    let clip = v.style(ui.Style { bg: .Some(ink(RAISED)), radius: 12.0, clip_children: true })
+    v.stack("art", ui.Box { w: .Fixed(w), h: .Fixed(h), style: clip }) { mut v =>
+        if image.is_none() {
+            v.rect("wash", ui.Box { h: .Fill, style: v.style(ui.Style {
+                gradient: .Some(ui.Gradient { from: ink(0x2C2830u32), to: ink(SURFACE), vertical: true }) }) })
+            v.col("plain", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => icon(mut v, "film", .Film, 26.0, 0x6F6873u32) }
+        } else { v.image_styled("picture", ui.Size.new(w, h), image, v.style(ui.Style { fade_enter: true })) }
+        over(mut v)
+        v.rect("edge", ui.Box { h: .Fill, style: v.style(ui.Style { border_w: 1.0, border: .Some(glass(0.2)), radius: 12.0 }) })
+        v.decorative()
+        v.rect("lit", ui.Box { h: .Fill, style: v.style(ui.Style { border_w: 2.5, border: .Some(ink(AMBER)),
+            opacity: 0.0, hover_opacity: .Some(1.0), inherit_hover: true, radius: 12.0 }) })
+        v.decorative()
+    }
+    v.describe_image(name)
+}
+
+/// A play sign that appears on a picture that starts a film when clicked.
+fn play_sign(mut v: ui.View<Msg>) {
+    v.col("start", ui.Box { h: .Fill, align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000u32, 0.3)),
+        opacity: 0.0, hover_opacity: .Some(1.0), inherit_hover: true }) }) { mut v =>
+        v.row("disc", ui.Box { w: .Fixed(48.0), h: .Fixed(48.0), align: .Center, justify: .Center,
+            style: v.style(ui.Style { bg: .Some(ink(TEXT)), radius: 24.0 }) }) { mut v => icon(mut v, "play", .Play, 24.0, 0x141216u32) }
+    }
+    v.decorative()
+}
+
+/// A check in the corner of anything already watched.
+fn seen(mut v: ui.View<Msg>) {
+    v.row("seen", ui.Box { justify: .End, pad: ui.Insets.all(9.0) }) { mut v =>
+        v.row("disc", ui.Box { w: .Fixed(24.0), h: .Fixed(24.0), align: .Center, justify: .Center,
+            style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000u32, 0.72)), radius: 12.0 }) }) { mut v => icon(mut v, "check", .Check, 15.0, TEXT) }
+    }
+}
+
+fn poster(s: State, mut v: ui.View<Msg>, t: Title, move msg: Msg) {
+    let w = tile(s, .Poster)
+    v.col("card", ui.Box { gap: 10.0 }) { mut v =>
+        v.on_click(move msg)
+        framed(mut v, art(s, t.poster, .Poster), w, w * 1.5, t.name, { mut v =>
+            if t.played { seen(mut v) }
+            if t.position > 0 && t.duration > 0 { bar(mut v, w, t) }
+        })
+        v.col("words", ui.Box { gap: 5.0 }) { mut v =>
+            line(mut v, "name", t.name, 14.5, ui.FACE_SEMIBOLD, TEXT, w)
+            let hint = if !t.status.is_empty() { t.status.clone() } else if t.position > 0 && t.duration == 0 { "Resume at ${stamp(t.position)}" } else { t.year.clone() }
+            if !hint.is_empty() { line(mut v, "hint", hint, 13.0, ui.FACE_REGULAR, DIM, w) }
+        }
+    }
+}
+
+/// How much has been watched, just inside the bottom edge of a picture.
+fn bar(mut v: ui.View<Msg>, w: f32, t: Title) {
+    let whole = w - 24.0
+    let part = std.num.clamp<f32>(t.position.to_f32() / std.num.max<i64>(t.duration, 1).to_f32(), 0.02, 1.0)
+    v.col("watched", ui.Box { h: .Fill, justify: .End }) { mut v =>
+        v.col("shade", ui.Box { h: .Fixed(44.0), justify: .End, pad: ui.Insets { left: 12.0, right: 12.0, bottom: 11.0 }, style: v.style(ui.Style {
+            gradient: .Some(ui.Gradient { from: ui.Color.from_rgb(0x000000u32, 0.0), to: ui.Color.from_rgb(0x000000u32, 0.8), vertical: true }) }) }) { mut v =>
+            meter(mut v, whole, part)
+        }
+    }
+}
+fn meter(mut v: ui.View<Msg>, whole: f32, part: f32) {
+    v.stack("meter", ui.Box { w: .Fixed(whole), h: .Fixed(4.0), style: v.style(ui.Style { bg: .Some(glass(0.38)), radius: 2.0 }) }) { mut v =>
+        v.rect("fill", ui.Box { w: .Fixed(std.num.max<f32>(whole * part, 4.0)), h: .Fill, style: v.style(ui.Style { bg: .Some(ink(AMBER)), radius: 2.0 }) })
+    }
+}
+
+fn card_action(t: Title, i: u64) -> Msg {
+    if can_play(t) { .Resume(i) } else { .Select(i) }
+}
+
+/// `S1 E4 · 18m left`
+fn remaining(t: Title) -> str {
+    if !can_play(t) { return if t.label.is_empty() { "Not available" } else { "${t.label} · Not available" } }
+    let out = t.label.clone()
+    if t.position > 0 && t.duration > t.position {
+        let left = "${length(t.duration - t.position)} left"
+        return if out.is_empty() { move left } else { "$out · $left" }
+    }
+    if !t.episode.is_empty() { return if out.is_empty() { t.episode.clone() } else { "$out · ${t.episode}" } }
+    if out.is_empty() && t.duration > 0 { return length(t.duration) }
+    move out
+}
+
+fn scene(s: State, mut v: ui.View<Msg>, t: Title, move msg: Msg) {
+    let w = tile(s, .Still)
+    v.col("card", ui.Box { gap: 10.0 }) { mut v =>
+        v.on_click(move msg)
+        framed(mut v, art(s, t.still, .Still), w, (w * 9.0 / 16.0).floor(), t.name, { mut v =>
+            if t.position > 0 && t.duration > 0 { bar(mut v, w, t) }
+            if can_play(t) { play_sign(mut v) }
+        })
+        v.col("words", ui.Box { gap: 5.0 }) { mut v =>
+            line(mut v, "name", t.name, 14.5, ui.FACE_SEMIBOLD, TEXT, w)
+            line(mut v, "hint", remaining(t), 13.0, ui.FACE_REGULAR, DIM, w)
+        }
+    }
+}
+
+/// Library, Browse and Search are one wall of posters. Requests are a list.
+fn wall(s: State, mut v: ui.View<Msg>) {
+    let side = margin(s)
+    v.scroll("wall", ui.Box { h: .Fill }) { mut v =>
+        v.col("page", ui.Box { gap: 24.0, pad: ui.Insets { left: side, right: side, top: BAR + 22.0, bottom: 44.0 } }) { mut v =>
+            if s.page == .Search { finder(s, mut v) }
+            else {
+                v.row("head", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+                    write(mut v, "name", match s.page { .Browse => "Trending now", .Requests => "Requests", _ => "Library" }, 30.0, ui.FACE_BOLD, TEXT)
+                    v.describe_heading()
+                    if s.page == .Library && !s.items.is_empty() {
+                        v.row("count", ui.Box { w: .Hug, h: .Fixed(24.0), align: .Center, pad: ui.Insets.xy(9.0, 0.0), style: v.style(ui.Style { bg: .Some(ink(RAISED)), radius: 12.0 }) }) { mut v =>
+                            write(mut v, "value", "${s.items.len()}", 13.0, ui.FACE_SEMIBOLD, SOFT)
+                        }
+                    }
+                    if s.loading && !s.items.is_empty() { ui.kit.spinner(mut v, "busy", 18.0, ink(DIM)) }
+                }
+            }
+            if s.items.is_empty() {
+                if s.loading { grid_blank(s, mut v) }
+                else if s.page == .Requests { empty(mut v, "Nothing requested yet.", s) }
+                else if s.page != .Search { empty(mut v, "No titles here yet.", s) }
+                return
+            }
+            if s.page == .Requests { requests(s, mut v); return }
+            let n = columns(s, .Poster)
+            let lines = (s.items.len() + n - 1) / n
+            for r in 0..std.num.min<u64>(lines, s.rows) {
+                v.row_ix(r, ui.Box { gap: GAP }) { mut v =>
+                    for i in (r * n)..std.num.min<u64>((r + 1) * n, s.items.len()) {
+                        v.col_ix(i, ui.Box { w: .Fixed(tile(s, .Poster)), gap: 8.0 }) { mut v =>
+                            poster(s, mut v, s.items[i], .Select(i))
+                        }
+                    }
+                }
+            }
+            if lines > s.rows { v.row("more", ui.Box { justify: .Center }) { mut v => pill(mut v, "Show more titles", .None, .Glass, .More) } }
+        }
+    }
+}
+
+fn grid_blank(s: State, mut v: ui.View<Msg>) {
+    let w = tile(s, .Poster)
+    for r in 0..2u64 {
+        v.row_ix(r, ui.Box { gap: GAP }) { mut v =>
+            for i in 0..columns(s, .Poster) { v.col_ix(i, ui.Box { w: .Fixed(w) }) { mut v => blank(mut v, w, w * 1.5) } }
+        }
+    }
+}
+
+fn finder(s: State, mut v: ui.View<Msg>) {
+    v.row("search", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+        v.stack("box", ui.Box { w: .Fixed(std.num.min<f32>(usable(s) - 54.0, 620.0)) }) { mut v =>
+            text_box(mut v, "Search films and shows", s.input, false)
+        }
+        if s.loading { v.row("busy", ui.Box { w: .Fixed(44.0), align: .Center, justify: .Center }) { mut v => ui.kit.spinner(mut v, "spinner", 22.0, ink(AMBER)) } }
+        else { round(mut v, "Find", .Search, 44.0, .Amber, .Refresh) }
+    }
+    v.key(.Enter, ui.Mods {}, .Refresh)
+}
+
+const THUMB: f32 = 76.0
+fn request_columns(s: State) -> u64 { if s.width >= 1000.0 { 2 } else { 1 } }
+
+/// Every request with what is happening to it and the one thing this viewer may do.
+fn requests(s: State, mut v: ui.View<Msg>) {
+    let n = request_columns(s)
+    let w = (usable(s) - GAP * (n - 1).to_f32()) / n.to_f32()
+    let lines = (s.items.len() + n - 1) / n
+    for r in 0..std.num.min<u64>(lines, s.rows * 2) {
+        v.row_ix(r, ui.Box { gap: GAP }) { mut v =>
+            for i in (r * n)..std.num.min<u64>((r + 1) * n, s.items.len()) {
+                v.row_ix(i, ui.Box { w: .Fixed(w), h: .Fixed(THUMB * 1.5 + 24.0), gap: 8.0, align: .Center, pad: ui.Insets { left: 4.0, right: 18.0 },
+                    style: v.style(ui.Style { bg: .Some(ink(SURFACE)), radius: 18.0, border_w: 1.0, border: .Some(glass(0.1)) }) }) { mut v => wanted(s, mut v, i, w) }
+            }
+        }
+    }
+    if lines > s.rows * 2 { v.row("more", ui.Box { justify: .Center }) { mut v => pill(mut v, "Show more titles", .None, .Glass, .More) } }
+}
+
+fn wanted(s: State, mut v: ui.View<Msg>, i: u64, w: f32) {
+    let t = s.items[i]
+    let acts = t.retry || t.cancel
+    let room = w - THUMB - 60.0 - if acts { 124.0 } else { 0.0 }
+    let moving = t.phase == "downloading" || t.phase == "importing"
+    v.row("open", ui.Box { h: .Fill, gap: 18.0, align: .Center, pad: ui.Insets { left: 8.0 },
+        style: v.style(ui.Style { radius: 15.0 }) }) { mut v =>
+        v.on_click(.Select(i))
+        framed(mut v, art(s, t.poster, .Thumb), THUMB, THUMB * 1.5, t.name, { mut _v => {} })
+        v.col("words", ui.Box { gap: 6.0 }) { mut v =>
+            line(mut v, "name", t.name, 17.0, ui.FACE_SEMIBOLD, TEXT, room)
+            if !t.year.is_empty() { write(mut v, "year", t.year, 13.5, ui.FACE_REGULAR, DIM) }
+            v.spacer("air", .Fixed(1.0), .Fixed(4.0))
+            let words = if moving && t.progress > 0 { "${t.status} ${t.progress}%" } else { t.status.clone() }
+            line(mut v, "state", words, 14.0, ui.FACE_MEDIUM, if t.phase == "ready" { GOOD } else if t.retry { DANGER } else { SOFT }, room)
+            if moving { meter(mut v, std.num.min<f32>(room, 260.0), std.num.clamp<i64>(t.progress, 0, 100).to_f32() / 100.0) }
+        }
+    }
+    if t.retry { pill(mut v, "Try again", .None, .Glass, .Change(.Some(i), .Retry)) }
+    else if t.cancel { pill(mut v, "Cancel", .None, .Glass, .Change(.Some(i), .Cancel)) }
+}

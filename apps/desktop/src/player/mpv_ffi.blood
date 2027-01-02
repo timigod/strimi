@@ -1,0 +1,117 @@
+namespace strimi.player
+
+pub extern service Mpv {
+    fn open(url: [u8], header: [u8], start: i64, headless: bool) -> bool = "strimi_mpv_open"
+    fn silent(on: bool) = "strimi_mpv_silent"
+    fn command(name: [u8], value: [u8]) -> bool = "strimi_mpv_command"
+    fn sample(mut position: i64, mut duration: i64, mut paused: bool, mut audio: i64, mut sub: i64) -> i32 = "strimi_mpv_sample"
+    fn track(index: u64, subtitle: bool, mut label: [u8]) -> i64 = "strimi_mpv_track"
+    fn frame(mut rgba: [u8]) -> bool = "strimi_mpv_frame"
+    fn resize(w: i64, h: i64) = "strimi_mpv_resize"
+    fn take(mut rgba: [u8], mut w: i64, mut h: i64) -> bool = "strimi_mpv_take"
+    fn surface() -> u64 = "strimi_mpv_surface"
+    fn release(surface: u64) = "strimi_mpv_release"
+    fn details(mut out: [u8]) -> u64 = "strimi_mpv_details"
+    fn mood(mut waiting: bool, mut muted: bool, mut volume: i64) = "strimi_mpv_mood"
+    fn close() = "strimi_mpv_close"
+}
+
+pub struct State {
+    running: bool = false
+    paused: bool = false
+    position: i64 = 0
+    duration: i64 = 0
+    audio: i64 = 0
+    sub: i64 = 0
+}
+
+pub enum Action { Pause, Seek(i64), Audio(i64), Subtitle(i64), Exit }
+
+pub fn apply(mut s: State, action: Action) {
+    if !s.running { return }
+    match action {
+        .Pause => s.paused = !s.paused
+        .Seek(ms) => s.position = std.num.clamp<i64>(ms, 0, s.duration)
+        .Audio(id) => s.audio = id
+        .Subtitle(id) => s.sub = id
+        .Exit => s = State { position: s.position }
+    }
+}
+
+pub fn command(name: str, value: str) -> bool needs { Mpv } {
+    Mpv.command(std.bytes.of_str(name), std.bytes.of_str(value))
+}
+
+pub struct Track { id: i64, label: str }
+
+pub fn tracks(subtitle: bool) -> Vec<Track> needs { Mpv } {
+    let list: Vec<Track> = []
+    if subtitle { list.push(Track { id: 0, label: "Off" }) }
+    for i in 0..512u64 {
+        let buf = Vec.filled<u8>(512, 0)
+        let id = Mpv.track(i, subtitle, mut buf)
+        if id < 0 { break }
+        if id == 0 { continue }
+        let n = 0u64
+        while n < buf.len() && buf[n] != 0 { n += 1 }
+        let label = std.text.from_utf8_slice(buf.view_of()[0..n]) ?? "$id"
+        list.push(Track { id, label: move label })
+    }
+    move list
+}
+
+/// A short line about the original file, such as `1080p HEVC`. Empty until a frame is known.
+pub fn quality() -> str needs { Mpv } {
+    let buf = Vec.filled<u8>(256, 0)
+    let n = Mpv.details(mut buf)
+    describe(std.text.from_utf8_slice(buf.view_of()[0..n]) ?? "")
+}
+
+/// Turn `height|width|codec|transfer|sound|channels` into words.
+pub fn describe(details: str) -> str {
+    let parts: Vec<str> = []
+    for part in std.text.split(details, "|") { parts.push(part.clone()) }
+    if parts.len() < 6 { return "" }
+    let h = std.num.parse_i64(parts[0]) ?? return ""
+    let w = std.num.parse_i64(parts[1]) ?? return ""
+    // A wide film keeps the name of the frame it was cut from.
+    let lines = std.num.max<i64>(h, w * 9 / 16)
+    let size = if lines >= 2000 { "4K" } else if lines >= 1300 { "1440p" } else if lines >= 1000 { "1080p" }
+        else if lines >= 700 { "720p" } else { "${h}p" }
+    let codec = match parts[2] { "hevc" => "HEVC", "h264" => "H.264", "av1" => "AV1", "vp9" => "VP9", _ => "" }
+    let range = match parts[3] { "pq" => "HDR", "hlg" => "HLG", _ => "" }
+    let out = size.clone()
+    if !codec.is_empty() { out = "$out $codec" }
+    if !range.is_empty() { out = "$out $range" }
+    move out
+}
+
+/// A track as people say it. `2  fra  Director` becomes `French · Director`.
+pub fn name(label: str) -> str {
+    let parts = std.text.split(label, "  ")
+    let _ = std.num.parse_i64(parts[0]) ?? return label.clone()
+    if parts.len() < 2 { return "Track ${parts[0]}" }
+    let file = parts[parts.len() - 1]
+    if file.ends_with(".srt") || file.ends_with(".ass") || file.ends_with(".vtt") {
+        // A subtitle file beside the film says its language before the ending, as in `film.en.srt`.
+        let stem = file[0..file.len() - 4]
+        let dot = std.text.rfind(stem, ".") ?? return "Track ${parts[0]}"
+        let code = stem[dot + 1..stem.len()].clone()
+        let word = "${language(code, parts[0])}"
+        return move word
+    }
+    let spoken = "${language(parts[1], parts[0])}"
+    if parts.len() < 3 { return move spoken }
+    "$spoken · ${parts[2]}"
+}
+
+fn language(code: str, track: str) -> str {
+    match code {
+        "eng" | "en" => "English", "fra" | "fre" | "fr" => "French", "spa" | "es" => "Spanish", "deu" | "ger" | "de" => "German"
+        "ita" | "it" => "Italian", "por" | "pt" => "Portuguese", "jpn" | "ja" => "Japanese", "kor" | "ko" => "Korean"
+        "zho" | "chi" | "zh" => "Chinese", "rus" | "ru" => "Russian", "ara" | "ar" => "Arabic", "hin" | "hi" => "Hindi"
+        "nld" | "dut" | "nl" => "Dutch", "swe" | "sv" => "Swedish", "nor" | "nob" | "no" => "Norwegian", "dan" | "da" => "Danish"
+        "fin" | "fi" => "Finnish", "pol" | "pl" => "Polish", "tur" | "tr" => "Turkish", "yor" | "yo" => "Yoruba"
+        "ibo" | "ig" => "Igbo", "hau" | "ha" => "Hausa", "und" => "Track $track", other => other.clone()
+    }
+}

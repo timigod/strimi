@@ -1,0 +1,469 @@
+namespace strimi
+
+fn flag(v: std.json.Value, key: str) -> bool { prop(v, key).as_bool() ?? false }
+fn first(a: str, b: str) -> str { if a.is_empty() { b.clone() } else { a.clone() } }
+
+/// One film, series or episode from either kind of server.
+fn title(v: std.json.Value, section: str) -> Title {
+    if !text(v, "Id").is_empty() { return direct_title(v, section) }
+    let name = text(v, "title")
+    let episode = number(v, "episodeNumber")
+    let kind = text(v, "mediaType")
+    let of_series = episode > 0 || !text(v, "seriesId").is_empty() || !text(v, "episodeName").is_empty()
+    let score = number(prop(v, "ratings"), "score")
+    let year = number(v, "year")
+    Title { id: text(v, "itemId"), playable: prop(v, "playable").as_bool() ?? true, section: section.clone(),
+        name: if name.is_empty() { text(v, "name") } else { move name },
+        kind: if of_series { "episode" } else { move kind },
+        status: text(v, "message"), tmdb: number(v, "tmdbId"), summary: text(v, "overview"),
+        position: std.num.max<i64>(number(v, "positionMs"), number(v, "resumeMs")),
+        duration: number(v, "durationMs"),
+        year: if year > 0 { "$year" } else { text(v, "year") },
+        rating: if score > 0 { "$score" } else { "" },
+        label: text(v, "label"), episode: text(v, "episodeName"), series: text(v, "seriesId"),
+        season: std.num.max<i64>(number(v, "seasonNumber"), number(prop(v, "gap"), "seasonNumber")), number: episode, played: flag(v, "played"),
+        poster: text(v, "posterUrl"), still: first(text(v, "stillUrl"), text(v, "imageUrl")),
+        backdrop: text(v, "backdropUrl"), progress: number(v, "progress"), phase: text(v, "phase"),
+        retry: flag(v, "canRetry"), cancel: flag(v, "canCancel") || flag(v, "canWithdraw") }
+}
+
+fn direct_title(v: std.json.Value, section: str) -> Title {
+    let id = text(v, "Id")
+    let kind = text(v, "Type")
+    let episode = kind == "Episode"
+    let tags = prop(v, "ImageTags")
+    let primary = text(tags, "Primary")
+    let series = text(v, "SeriesId")
+    let behind = prop(v, "BackdropImageTags").at(0) ?? .Null
+    let parent = prop(v, "ParentBackdropImageTags").at(0) ?? .Null
+    let year = number(v, "ProductionYear")
+    let score = prop(v, "CommunityRating").as_f64() ?? 0.0
+    let tenths = (score * 10.0 + 0.5).to_i64()
+    let (season, count) = (number(v, "ParentIndexNumber"), number(v, "IndexNumber"))
+    let backdrop = jelly.picture(id, "Backdrop/0", behind.as_str() ?? "", 1920)
+    if backdrop.is_empty() {
+        backdrop = jelly.picture(text(v, "ParentBackdropItemId"), "Backdrop/0", parent.as_str() ?? "", 1920)
+    }
+    let still = if episode { jelly.picture(id, "Primary", primary, 720) } else { jelly.picture(id, "Thumb", text(tags, "Thumb"), 720) }
+    if still.is_empty() { still = backdrop.clone() }
+    Title { id: id.clone(), playable: !flag(v, "IsMissing") && !flag(v, "IsVirtualItem") && text(v, "LocationType") != "Virtual", section: section.clone(),
+        name: if episode && !text(v, "SeriesName").is_empty() { text(v, "SeriesName") } else { text(v, "Name") },
+        kind: if kind == "Series" { "tv" } else if episode { "episode" } else { move kind },
+        summary: text(v, "Overview"), position: number(prop(v, "UserData"), "PlaybackPositionTicks") / 10000,
+        duration: number(v, "RunTimeTicks") / 10000,
+        year: if year > 0 { "$year" } else { "" },
+        rating: if tenths > 0 { "${tenths / 10}.${tenths % 10}" } else { "" },
+        label: if episode && count > 0 { "S$season E$count" } else { "" },
+        episode: if episode { text(v, "Name") } else { "" }, series: series.clone(),
+        season, number: count, played: flag(prop(v, "UserData"), "Played"),
+        poster: if episode { jelly.picture(series, "Primary", text(v, "SeriesPrimaryImageTag"), 600) }
+            else { jelly.picture(id, "Primary", primary, 600) },
+        still: move still, backdrop: move backdrop }
+}
+
+fn append(mut rows: Vec<Title>, items: std.json.Value, section: str) {
+    if !(items.kind() is .Array) { return }
+    for i in 0..items.len() {
+        let item = items.at(i) ?? continue
+        let t = title(item, section)
+        if !t.name.is_empty() { rows.push(move t) }
+    }
+}
+
+fn credentials(source: store.Server) -> str {
+    if source.user.is_empty() { "Cookie: ${source.token}" } else { jelly.header(source.device, source.token) }
+}
+
+fn api(source: store.Server, req: Request) -> Reply needs { Native } {
+    send(source.url, credentials(source), req)
+}
+
+fn ask(mut s: State, move want: Want, move req: Request, lane: Lane = .Page) {
+    s.outbox.push(Job { want: move want, lane, visit: if lane == .Playback { s.sitting } else { s.visit },
+        base: s.source.url.clone(), header: credentials(s.source), req: move req })
+}
+
+/// Answer everything now, one request at a time. The window uses workers instead.
+fn settle(mut s: State) needs { Native, Dialogs, player.Mpv, std.sys.Fs } {
+    while !s.outbox.is_empty() {
+        let job = s.outbox.remove(0) ?? break
+        land(mut s, perform(move job))
+    }
+}
+
+fn leave_page(mut s: State) {
+    if s.page is .Connect | .Pair | .Jellyfin {
+        s.input = ""
+        s.pairing = ""
+        s.code = ""
+        s.polling = false
+    }
+    s.busy = false
+    s.use_code = false
+    s.visit += 1
+    s.loading = false
+    s.rows = 6
+}
+
+fn refresh(mut s: State) {
+    leave_page(mut s)
+    let direct = !s.source.user.is_empty()
+    let req = match s.page {
+        .Search => if direct { jelly.items(s.input) } else { server.search(s.input) }
+        .Browse => server.browse()
+        .Requests => server.activity()
+        .Home => if direct { jelly.resume() } else { server.home() }
+        _ => if direct { jelly.items("") } else { server.library() }
+    }
+    s.items.clear()
+    s.hero = Title {}
+    s.loading = true
+    let page = s.page
+    ask(mut s, .Shelf(page), move req)
+    if page == .Home && direct { ask(mut s, .Latest, jelly.latest()) }
+}
+
+fn land_shelf(mut s: State, page: Page, reply: Reply) {
+    s.loading = false
+    if !reply.ok() {
+        s.notice = if reply.status == 401 { "Sign in again to view this library." } else { "Could not load titles. Try again." }
+        return
+    }
+    if page == .Home {
+        if !s.source.user.is_empty() {
+            let later: Vec<Title> = []
+            append(mut later, prop(reply.data, "Items"), "Continue Watching")
+            for t in s.items { later.push(t.clone()) }
+            s.items = move later
+        } else {
+            append(mut s.items, prop(reply.data, "continueWatching"), "Continue Watching")
+            append(mut s.items, prop(reply.data, "nextUp"), "Next Up")
+            append(mut s.items, prop(reply.data, "recentlyAdded"), "Recently Added")
+        }
+        let heroes: Vec<Title> = []
+        append(mut heroes, prop(reply.data, "hero"), "")
+        if !heroes.is_empty() { s.hero = heroes[0].clone() } else { choose_hero(mut s) }
+    } else {
+        let section = match page { .Search => "Results", .Browse => "Trending", .Requests => "Requests", _ => "Library" }
+        append(mut s.items, prop(reply.data, if s.source.user.is_empty() { "items" } else { "Items" }), section)
+        if s.items.is_empty() && page == .Search { s.notice = "No titles found. Try another name." }
+    }
+}
+
+/// Without a featured title, lead with the first one that has a wide picture.
+fn choose_hero(mut s: State) {
+    if !s.hero.name.is_empty() && !s.hero.backdrop.is_empty() { return }
+    for t in s.items {
+        if !t.backdrop.is_empty() { s.hero = t.clone(); return }
+    }
+}
+
+fn select_title(mut s: State, index: u64) needs { std.sys.Fs } {
+    if index >= s.items.len() { return }
+    let t = s.items[index].clone()
+    show_title(mut s, move t)
+}
+
+fn show_title(mut s: State, move t: Title) needs { std.sys.Fs } {
+    if s.page != .Detail && s.page != .Player { s.previous = s.page }
+    s.page = .Detail
+    leave_page(mut s)
+    s.selected = move t
+    s.seasons.clear()
+    s.episodes.clear()
+    s.season = 0
+    if s.source.url.is_empty() {
+        s.selected.position = store.resume(s.db, s.selected.id)
+        return
+    }
+    // An episode opens the page of its series.
+    if s.selected.kind == "episode" && !s.selected.series.is_empty() {
+        s.season = s.selected.season
+        s.selected = Title { id: s.selected.series.clone(), name: s.selected.name.clone(), kind: "tv",
+            tmdb: s.selected.tmdb, year: s.selected.year.clone(), rating: s.selected.rating.clone(),
+            poster: s.selected.poster.clone(), backdrop: s.selected.backdrop.clone(), still: s.selected.still.clone() }
+    }
+    load_details(mut s)
+}
+
+fn load_details(mut s: State) {
+    let id = s.selected.id.clone()
+    let direct = !s.source.user.is_empty()
+    if !id.is_empty() {
+        s.loading = true
+        if direct {
+            ask(mut s, .Details, jelly.detail(s.source.user, id))
+            if s.selected.kind == "tv" { ask(mut s, .Seasons, jelly.episodes(id)) }
+        } else if s.selected.kind == "tv" { ask(mut s, .Seasons, server.seasons(id)) }
+        else { ask(mut s, .Details, server.detail(id)) }
+    }
+    if !direct && s.selected.tmdb > 0 && !s.selected.kind.is_empty() {
+        let kind = if s.selected.kind == "movie" { "movie" } else { "tv" }
+        ask(mut s, .Catalog, server.catalog(kind, s.selected.tmdb))
+    }
+}
+
+fn land_details(mut s: State, r: Reply) needs { std.sys.Fs } {
+    if s.selected.kind != "tv" { s.loading = false }
+    if !r.ok() { s.notice = "Could not load the details. Try again."; return }
+    if !s.source.user.is_empty() {
+        let full = title(r.data, "")
+        if s.selected.kind == "tv" {
+            if s.selected.backdrop.is_empty() || !full.backdrop.is_empty() { s.selected.backdrop = full.backdrop.clone() }
+            s.selected.poster = first(full.poster, s.selected.poster)
+            s.selected.summary = full.summary.clone()
+            s.selected.rating = full.rating.clone()
+            s.selected.year = first(full.year, s.selected.year)
+            s.selected.name = first(full.name, s.selected.name)
+        } else { s.selected = move full }
+    } else {
+        s.selected.position = number(r.data, "resumeMs")
+        s.selected.summary = first(text(r.data, "overview"), s.selected.summary)
+        s.selected.duration = number(r.data, "runtimeMs")
+        if s.selected.backdrop.is_empty() && flag(r.data, "hasBackdropArt") { s.selected.backdrop = server.picture(s.selected.id, "Backdrop", 1920) }
+        if s.selected.poster.is_empty() && flag(r.data, "hasPrimaryArt") { s.selected.poster = server.picture(s.selected.id, "Primary", 600) }
+    }
+    if !store.cache(s.db, s.source.url, s.selected.id, s.selected.name) { s.notice = "Could not save this title on this computer." }
+}
+
+fn land_seasons(mut s: State, r: Reply) {
+    s.loading = false
+    if !r.ok() { s.notice = "Could not load the episodes. Try again."; return }
+    s.seasons.clear()
+    if !s.source.user.is_empty() {
+        append(mut s.episodes, prop(r.data, "Items"), "Episodes")
+        for e in s.episodes { if !s.seasons.contains(e.season) { s.seasons.push(e.season) } }
+    } else {
+        let seasons = prop(r.data, "seasons")
+        for i in 0..seasons.len() {
+            let season = seasons.at(i) ?? continue
+            if number(season, "availableCount") > 0 || prop(season, "availableCount") is .Null { s.seasons.push(number(season, "seasonNumber")) }
+        }
+        if s.selected.backdrop.is_empty() { s.selected.backdrop = server.picture(s.selected.id, "Backdrop", 1920) }
+    }
+    if s.seasons.is_empty() { return }
+    if !s.seasons.contains(s.season) {
+        s.season = s.seasons[0]
+        for n in s.seasons { if n > 0 { s.season = n; break } }
+        // Open where the viewer left off.
+        for e in s.episodes { if !e.played && e.season > 0 { s.season = e.season; break } }
+    }
+    if s.source.user.is_empty() { open_season(mut s) }
+}
+
+fn open_season(mut s: State) {
+    let n = s.season
+    s.episodes.clear()
+    s.loading = true
+    ask(mut s, .Episodes(n), server.episodes(s.selected.id, n))
+}
+
+fn land_episodes(mut s: State, n: i64, r: Reply) {
+    if n != s.season { return }
+    s.loading = false
+    if !r.ok() { s.notice = "Could not load the episodes. Try again."; return }
+    s.episodes.clear()
+    append(mut s.episodes, prop(r.data, "episodes"), "Episodes")
+    for i in 0..s.episodes.len() {
+        let e = s.episodes[i].clone()
+        e.season = n
+        e.kind = "episode"
+        e.series = s.selected.id.clone()
+        e.tmdb = s.selected.tmdb
+        e.label = "S$n E${e.number}"
+        e.episode = e.name.clone()
+        e.name = s.selected.name.clone()
+        if e.still.is_empty() { e.still = first(s.selected.still, s.selected.backdrop) }
+        e.poster = s.selected.poster.clone()
+        s.episodes[i] = move e
+    }
+}
+
+fn land_catalog(mut s: State, r: Reply) {
+    if !r.ok() {
+        if s.selected.id.is_empty() { s.notice = "Could not load the details. Try again." }
+        return
+    }
+    s.selected.summary = first(s.selected.summary, text(r.data, "overview"))
+    s.selected.backdrop = first(s.selected.backdrop, text(r.data, "backdropUrl"))
+    s.selected.poster = first(s.selected.poster, text(r.data, "posterUrl"))
+    s.selected.year = first(s.selected.year, text(r.data, "year"))
+    let score = number(prop(r.data, "ratings"), "score")
+    if score > 0 { s.selected.rating = "$score" }
+    if s.selected.duration == 0 { s.selected.duration = number(r.data, "runtime") * 60000 }
+    let genres = prop(r.data, "genres")
+    s.selected.genres = ""
+    for i in 0..std.num.min<u64>(genres.len(), 3) {
+        let g = genres.at(i) ?? continue
+        let name = g.as_str() ?? text(g, "name")
+        s.selected.genres = if i == 0 { move name } else { "${s.selected.genres}, $name" }
+    }
+    land_request(mut s, prop(r.data, "request"))
+    let library = prop(r.data, "library")
+    if s.selected.id.is_empty() && flag(library, "available") && !text(library, "itemId").is_empty() {
+        s.selected.id = text(library, "itemId")
+        load_details(mut s)
+    }
+}
+
+fn land_request(mut s: State, v: std.json.Value) {
+    s.selected.phase = text(v, "phase")
+    s.selected.status = text(v, "message")
+    s.selected.progress = number(v, "progress")
+    s.selected.retry = flag(v, "canRetry")
+    s.selected.cancel = flag(v, "canCancel") || flag(v, "canWithdraw")
+    s.selected.wanted = flag(v, "canRequest")
+    s.selected.unreleased = flag(v, "notOutYet")
+}
+
+/// Send a request, a retry or a cancellation, then read back what the server did.
+fn change_request(mut s: State, index: Option<u64>, verb: Verb) {
+    let t = match index {
+        .Some(i) => if i < s.items.len() { s.items[i].clone() } else { return }
+        .None => s.selected.clone()
+    }
+    if t.tmdb == 0 { return }
+    let kind = if t.kind == "movie" { "movie" } else { "tv" }
+    s.busy = true
+    ask(mut s, .Change, match verb {
+        .Request => server.request(kind, t.tmdb)
+        .Retry => server.retry(kind, t.tmdb)
+        .Cancel => server.cancel(kind, t.tmdb)
+    })
+}
+
+fn land_change(mut s: State, r: Reply) {
+    s.busy = false
+    if !r.ok() {
+        s.notice = if r.status == 401 { "Sign in again to change requests." } else { "Could not change this request. Try again." }
+    }
+    if s.page == .Detail && s.selected.tmdb > 0 {
+        let kind = if s.selected.kind == "movie" { "movie" } else { "tv" }
+        ask(mut s, .Catalog, server.catalog(kind, s.selected.tmdb))
+    } else if s.page == .Requests { ask(mut s, .Shelf(.Requests), server.activity()); s.reload = true }
+}
+
+fn signed_in(mut s: State) needs { Native, std.sys.Fs } {
+    s.input = ""
+    s.pairing = ""
+    s.code = ""
+    s.busy = false
+    s.page = .Home
+    if !store.remember(s.db, s.source) { s.notice = "Signed in for this visit only." }
+    s.saved = store.saved(s.db)
+    refresh(mut s)
+}
+
+fn connect(mut s: State, pair: bool) needs { Dialogs, std.sys.Random } {
+    if s.busy { return }
+    let url = base_url(s.address)
+    if url.is_empty() { s.notice = "Enter a server address."; return }
+    if s.page == .Jellyfin && s.input.trim().is_empty() { s.notice = "Enter your username."; return }
+    if s.page == .Connect && !pair && s.input.trim().is_empty() { s.notice = "Enter your invite or recovery code."; return }
+    s.source = store.Server { url: url.clone() }
+    s.visit += 1
+    let (want, header, req) = if s.page == .Jellyfin {
+        let device = std.Uuid.v4() ?? return
+        let buf = Vec.filled<u8>(4096, 0)
+        let n = Dialogs.password(mut buf)
+        if n == 0 { s.notice = "Password entry cancelled or unavailable."; return }
+        let secret = std.text.from_utf8_slice(buf.view_of()[0..n]) ?? return
+        (Want.Direct(device.text()), jelly.header(device.text(), ""), jelly.login(s.input, secret))
+    } else if pair { (Want.Pairing, "", server.start("Strimi Desktop")) }
+    else { (Want.SignIn, "", server.code(s.input)) }
+    s.busy = true
+    s.outbox.push(Job { want: move want, visit: s.visit, base: move url, header: move header, req: move req })
+}
+
+fn sign_in_error(status: i32, direct: bool) -> str {
+    if status == 401 {
+        return if direct { "Check your username and password and try again." }
+            else { "That invite or recovery code did not work. Check it and try again." }
+    }
+    if status == 429 || status >= 500 || status == 0 { return pairing_error(status) }
+    "Could not sign in. Check the address and try again."
+}
+
+fn pairing_error(status: i32) -> str {
+    if status == 404 || status == 405 || status == 501 { return "This Strimi server needs an update before desktop sign-in works." }
+    if status == 429 { return "Too many attempts. Wait a moment and try again." }
+    if status >= 500 { return "This server returned an error. Try again in a moment." }
+    if status == 0 { return "Could not reach this server. Check the address and try again." }
+    "This server did not accept desktop sign-in. Check the address and try again."
+}
+
+/// Put one finished answer on screen. Answers for a page already left are dropped.
+fn land(mut s: State, move done: Done) needs { Native, Dialogs, player.Mpv, std.sys.Fs } {
+    match done.want {
+        .Art(key) => { land_art(mut s, key, done); return }
+        .Lease | .Source | .Following => { land_source(mut s, done); return }
+        .Stopped(_) | .Place => { if !done.reply.ok() { s.notice = "Could not save your place." }; return }
+        .Pulse => {
+            if !done.reply.ok() && done.visit == s.sitting && s.playback.running {
+                stop_playback(mut s)
+                s.notice = "The server ended playback. Open the title again."
+            }
+            return
+        }
+        .Quiet => return
+        _ => if done.visit != s.visit { return }
+    }
+    let r = done.reply
+    match done.want {
+        .Shelf(page) => {
+            if s.reload { s.items.clear(); s.reload = false }
+            land_shelf(mut s, page, r)
+        }
+        .Latest => {
+            if !r.ok() { s.notice = "Could not load new titles." }
+            append(mut s.items, r.data, "Recently Added")
+            choose_hero(mut s)
+        }
+        .Details => land_details(mut s, r)
+        .Seasons => land_seasons(mut s, r)
+        .Episodes(n) => land_episodes(mut s, n, r)
+        .Catalog => land_catalog(mut s, r)
+        .Change => land_change(mut s, r)
+        .Direct(device) => {
+            s.busy = false
+            if r.ok() && jelly.identity(r.data) is .Some(pairing) {
+                s.source.user = pairing.0.clone()
+                s.source.token = pairing.1.clone()
+                s.source.device = device.clone()
+                signed_in(mut s)
+            } else { s.notice = sign_in_error(r.status, true) }
+        }
+        .SignIn => {
+            s.busy = false
+            if server.auth(r) is .SignedIn(value) { s.source.token = value.clone(); signed_in(mut s) }
+            else { s.notice = sign_in_error(r.status, false) }
+        }
+        .Pairing => {
+            s.busy = false
+            if r.ok() && pair_code(text(r.data, "code")) && !text(r.data, "pollToken").is_empty() {
+                s.page = .Pair
+                s.code = text(r.data, "code")
+                s.pairing = text(r.data, "pollToken")
+            } else { s.notice = pairing_error(r.status) }
+        }
+        .Poll => {
+            s.polling = false
+            if s.page != .Pair { return }
+            // A dropped connection or a busy server leaves the code good. Ask again.
+            if r.status == 0 || r.status >= 500 { s.notice = LOST; return }
+            if r.status == 429 { return }
+            if s.notice == LOST { s.notice = "" }
+            match server.auth(r) {
+                .Waiting => {}
+                .SignedIn(token) => { s.source.token = token.clone(); signed_in(mut s) }
+                .Refused => {
+                    s.pairing = ""
+                    s.code = ""
+                    s.page = .Connect
+                    s.notice = if r.status == 409 { "You are on too many devices. Sign one out, then select Continue." } else { "That code ran out. Select Continue for a new one." }
+                }
+            }
+        }
+        _ => {}
+    }
+}

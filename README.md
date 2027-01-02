@@ -2,9 +2,15 @@
 
 # Strimi
 
-Strimi runs in front of your Jellyfin media server. One Rust binary serves the API, embedded web app, adaptive browser player, and optional request and disk management tools. Watch in a browser or a compatible TV app.
+Strimi runs in front of your Jellyfin media server. One Rust binary serves the API, embedded web app, adaptive browser player, and optional request and disk management tools. Watch in a browser, [Strimi Desktop](#strimi-desktop), or a compatible TV app.
 
 [See what Strimi does](https://strimi.org). A coding agent can install it for you. Give the agent [strimi.org/install.md](https://strimi.org/install.md).
+
+## Strimi Desktop
+
+Strimi Desktop is a native app for Apple Silicon Macs and x86_64 Linux. It's written in Blood `0.0.29` and uses `libmpv` for playback. The interface uses Metal on macOS and Vulkan on Linux.
+
+To build and run the app, follow the quick start for your platform in [apps/desktop/README.md](apps/desktop/README.md).
 
 ## Quickstart
 
